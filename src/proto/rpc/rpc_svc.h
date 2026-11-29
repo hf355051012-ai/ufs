@@ -1,0 +1,43 @@
+#ifndef RPC_SVC_H
+#define RPC_SVC_H
+/*=================================================================
+ * ONC RPC のトランスポート(サーバ)。自製 TCP(レコードマーク)と UDP の上で rpc_process() を回す。
+ *
+ * TCP: rpc_svc_tcp_start(port) で待ち受け、協調ジョブ "rpc-tcp" が受け皿の用意・accept・受信・
+ *      レコードの組み立て・処理・応答を回す(1 回の step は RPC_SVC_STEP_US を目安に区切る)。
+ *      応答は**短経路の非同期送信だけ**で送る(tcp_send は ACK まで待つので使わない。長経路と混ぜない。
+ *      vfio_nvme の CLAUDE.md)。送る前に短経路の枠と窓の空きを見て、足りなければ次の step で続ける
+ *      (その間はその接続の受信を止める)。
+ *      閉じる: 相手の FIN / RST、記録が上限を超えた・断片が多すぎる(RFC 5531 には決まりが無いが、
+ *      Linux の sunrpc と同じく読まずに閉じる)。
+ * UDP: rpc_svc_udp_start(port)。受信の上(netif の受信の途中)で 1 つ処理して、その場で 1 つ返す。
+ *
+ * freestanding(osal / tcp / udp / job / klib)。
+ * ===============================================================*/
+#include <stdint.h>
+
+#define RPC_SVC_MAX_TCP     4u        /* 待ち受けるポートの数 */
+#define RPC_SVC_CONNS       4u        /* 1 ポートの同時の接続 */
+#define RPC_SVC_IO_MAX      (64u * 1024u)   /* NFS の READ / WRITE の 1 回の上限(FSINFO の rtmax / wtmax)*/
+#define RPC_SVC_MAX_RECORD  (RPC_SVC_IO_MAX + 4096u)   /* 記録(要求)の上限 = WRITE のデータ + 頭 */
+#define RPC_SVC_REPLY_MAX   (RPC_SVC_IO_MAX + 4096u)   /* 応答の上限 = READ のデータ + 頭 */
+#define RPC_SVC_SCRATCH     (32u * 1024u)   /* 手続きの作業の場所(READDIR の FS の結果)*/
+#define RPC_SVC_SLOTS       32u       /* 同時に進む呼び出しの枠(全部の接続で)*/
+#define RPC_SVC_SLOTS_PER_CONN 16u
+#define RPC_SVC_RX          (16u * 1024u)
+#define RPC_SVC_UDP_MAX     1400u     /* UDP の応答の上限(IP の断片にしない) */
+#define RPC_SVC_STEP_US     30u
+
+int  rpc_svc_tcp_start(uint16_t port);
+int  rpc_svc_udp_start(uint16_t port);
+void rpc_svc_show(void);
+void rpc_svc_stat_clear(void);
+
+/* 試験用: TCP の記録の上限を一時的に下げる(0 = 既定に戻す)。 */
+void rpc_svc_set_max_record(uint32_t bytes);
+
+/* 試験用(陰性対照): 1 = 閉じるときに tcp_close()(その場で待つ)を使う。既定 0 = tcp_close_begin()。 */
+void rpc_svc_set_sync_close(int on);
+int  rpc_svc_sync_close(void);
+
+#endif /* RPC_SVC_H */

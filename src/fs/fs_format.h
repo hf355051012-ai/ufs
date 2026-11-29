@@ -1,0 +1,187 @@
+#ifndef FS_FORMAT_H
+#define FS_FORMAT_H
+/*=================================================================
+ * ufs の FS のオンディスクの形(PLAN.md 3.2 / 3.3、段階 2)。版 1。
+ *
+ * - FS のブロック = 4 KiB = 8 LBA(D2)。ブロック番号 b は LBA b * 8。PI(8 バイト / LBA)は blk_api の境界で付け外す。
+ * - **全部のメタデータのブロック**は先頭 32 バイトに fs_hdr_t(種類の magic、CRC32C、自分の番地、世代 = 最後に書いた
+ *   txn の番号、持ち主の inode)を持つ。CRC は crc 欄を 0 にしたブロック全体の CRC32C。データのブロックは何も持たない。
+ * - 置き方(ブロック番号の小さいほうから):
+ *     0                          スーパーブロック(主)
+ *     1 .. agd_n                 割り当て群(AG)の記述子
+ *     bmap_start .. +ag_count    AG ごとのビットマップ(1 ブロック。AG の大きさは 16,384 以下の 2 の冪)
+ *     jnl[0].start .. +len       ジャーナル 0(コントローラ 0)。先頭 2 ブロックがジャーナルのスーパーブロックの 2 枠
+ *     jnl[1].start .. +len       ジャーナル 1(コントローラ 1。この試作では空で持つ。PLAN.md 0.1)
+ *     ...                        データとそのほかのメタデータ(B+ 木の節)
+ *     nblocks - 1                スーパーブロック(写し)
+ * - inode は inode の B+ 木(key = 番号)の葉に 512 バイトで入る。番号は (AG << 32) | AG の中の通し番号で、使い回さない。
+ *   世代は作った txn の番号(ファイルハンドル = (fsid, 番号, 世代)は再起動・再生の後も同じ)。
+ * - ファイルの中身の位置は inode ごとの extent の B+ 木(key = ファイルの中のブロック番号)。未書き込みの印つき。
+ * - ディレクトリは inode ごとの B+ 木(key = 名前のハッシュ 47 ビット << 16 | 衝突の通し番号 = READDIR のクッキー。
+ *   最上位ビットはいつも 0。2026-11-29 に 48 ビットから変えた。版は 1 のまま: 前に作ったボリュームは残っていない)。
+ *   クッキーは項目が変わっても変わらない(消しても他の項目の key は動かない)。"." と ".." は持たない(クッキー 1 / 2 で返す)。
+ * ===============================================================*/
+#include <stdint.h>
+
+#define FS_BLOCK        4096u
+#define FS_BLOCK_LBAS   8u
+#define FS_VERSION      1u
+
+/* ---- メタデータのブロックの頭 ---- */
+typedef struct {
+    uint32_t magic;
+    uint32_t crc;        /* この欄を 0 にした 4,096 バイトの CRC32C(反転した値) */
+    uint64_t blkno;      /* 自分の番地(取り違え・置き違いの検出) */
+    uint64_t gen;        /* 最後に書いた txn の番号(古いブロックの検出) */
+    uint64_t owner;      /* 持ち主の inode(B+ 木の節)/ 0 */
+} fs_hdr_t;
+_Static_assert(sizeof(fs_hdr_t) == 32, "fs_hdr_t");
+
+enum {
+    FS_MAGIC_SB      = 0x55465331u,   /* "UFS1" */
+    FS_MAGIC_AGD     = 0x55414744u,
+    FS_MAGIC_BMAP    = 0x55424D50u,
+    FS_MAGIC_JSB     = 0x554A5342u,
+    FS_MAGIC_JDESC   = 0x554A4453u,
+    FS_MAGIC_JCOMMIT = 0x554A434Du,
+    FS_MAGIC_BT_LEAF = 0x5542544Cu,
+    FS_MAGIC_BT_NODE = 0x5542544Eu,
+};
+
+/* ---- スーパーブロック ---- */
+enum { FS_SB_CLEAN = 1, FS_SB_DIRTY = 2 };
+enum { FS_SBF_CASEFOLD = 1u };   /* 名前を大小文字を区別せずに引く(D6。FS ごと) */
+
+typedef struct {
+    uint64_t start;      /* ブロック番号 */
+    uint32_t len;        /* ブロック数(先頭 2 = ジャーナルのスーパーブロック) */
+    uint32_t ctrl;       /* 持ち主のコントローラ */
+} fs_jloc_t;
+
+typedef struct {
+    fs_hdr_t  h;
+    uint32_t  version;
+    uint32_t  flags;          /* FS_SBF_* */
+    uint8_t   uuid[16];
+    uint64_t  fsid;           /* ファイルハンドルに入れる。ジャーナルの記録にも入れて、前の FS の記録を拾わない */
+    uint64_t  nblocks;
+    uint32_t  ag_count;
+    uint32_t  ag_blocks;      /* 2 の冪、<= FS_AG_MAX_BLOCKS(16,384 = 64 MiB) */
+    uint64_t  agd_start;
+    uint32_t  agd_n;
+    uint32_t  state;          /* FS_SB_CLEAN / FS_SB_DIRTY */
+    uint64_t  bmap_start;
+    fs_jloc_t jnl[2];
+    uint64_t  ino_root;       /* inode の B+ 木の根 */
+    uint64_t  root_ino;       /* ルートのディレクトリ */
+    uint64_t  created_ns;
+    uint64_t  mount_count;
+    uint64_t  data_start;     /* 置き方の固定の部分の終わり(ここから後ろを割り当てる) */
+} fs_sb_t;
+
+/* ---- 割り当て群(AG)の記述子 ---- */
+typedef struct {
+    uint32_t free;           /* 空きブロック数 */
+    uint32_t owner;          /* 持ち主のコントローラ(0 / 1)。普段は自分の群から取る(5.3 の柱 3) */
+    uint64_t bmap_blk;
+    uint64_t next_ino;       /* この群の inode 番号の次の通し番号 */
+    uint64_t rsv;
+} fs_agd_t;
+#define FS_AGD_PER_BLOCK ((FS_BLOCK - sizeof(fs_hdr_t)) / sizeof(fs_agd_t))   /* 127 */
+
+/* ビットマップのブロック: 頭の後ろ 4,064 バイト = 32,512 ビット。1 = 使用中 */
+#define FS_BMAP_BITS ((FS_BLOCK - sizeof(fs_hdr_t)) * 8u)
+#define FS_AG_MAX_BLOCKS 16384u   /* AG の大きさの上限(2 の冪で、ビットマップ 1 ブロックの 32,512 ビットに入る最大)*/
+
+/* ---- ジャーナル(PLAN.md 3.3: 物理ジャーナル。変えたメタデータのブロックの写し)----
+ * 記録 = 記述子(対象の番地の並び)+ 写し n 個 + 確定(記述子と写しの CRC)。ジャーナルの頭から順に置き、
+ * checkpoint(全部を本来の場所へ書き終えた)で頭へ戻す。ジャーナルのスーパーブロックは 2 枠を交互に書く。 */
+typedef struct {
+    fs_hdr_t h;              /* gen = この枠を書いた回の通し番号(大きいほうが新しい) */
+    uint64_t fsid;
+    uint32_t ctrl;
+    uint32_t clean;          /* 1 = 再生するものが無い */
+    uint64_t tail_txn;       /* 頭(ログの先頭)から読む最初の txn の番号 */
+} fs_jsb_t;
+
+#define FS_JDESC_MAX ((FS_BLOCK - sizeof(fs_hdr_t) - 32u) / 8u)   /* 1 記録の写しの上限(507) */
+typedef struct {
+    fs_hdr_t h;              /* gen = txn の番号 */
+    uint64_t fsid;
+    uint64_t txn;
+    uint32_t count;
+    uint32_t ctrl;
+    uint64_t rsv;
+    uint64_t target[FS_JDESC_MAX];
+} fs_jdesc_t;
+
+typedef struct {
+    fs_hdr_t h;              /* gen = txn の番号 */
+    uint64_t fsid;
+    uint64_t txn;
+    uint32_t count;
+    uint32_t data_crc;       /* 記述子と写しの 4,096 バイトずつの CRC32C を順に積んだもの */
+} fs_jcommit_t;
+
+/* ---- B+ 木の節 ---- */
+typedef struct {
+    fs_hdr_t h;
+    uint16_t level;          /* 0 = 葉 */
+    uint16_t nkeys;
+    uint16_t vsize;          /* 葉の値の大きさ(木の種類で決まる) */
+    uint16_t tree;           /* 木の種類(FS_TREE_*) */
+    uint64_t rsv;
+} fs_btn_t;
+#define FS_BT_HDR 48u
+typedef struct { uint64_t a, b; } fs_key_t;   /* (a, b) の辞書順 */
+enum { FS_TREE_INODE = 1, FS_TREE_EXTENT = 2, FS_TREE_DIR = 3 };
+
+/* ---- inode(inode の木の葉の値、512 バイト)---- */
+enum { FS_IT_REG = 1, FS_IT_DIR = 2, FS_IT_LNK = 3, FS_IT_CHR = 4, FS_IT_BLK = 5, FS_IT_FIFO = 6, FS_IT_SOCK = 7 };
+#define FS_IT_MAX 7u
+enum { FS_IF_ORPHAN = 1u,     /* nlink 0 で、中身の解放がまだ(mount が続きをする) */
+       FS_IF_VERF = 2u };     /* 排他の作成の verifier を持つ(SETATTR で消す)*/
+#define FS_SYMLINK_MAX 255u
+typedef struct {
+    uint64_t ino;
+    uint64_t gen;
+    uint32_t type;
+    uint32_t mode;           /* 下位 12 ビット(rwx と suid / sgid / sticky) */
+    uint32_t uid, gid;
+    uint32_t nlink;
+    uint32_t flags;          /* FS_IF_* */
+    uint64_t size;
+    uint64_t blocks;         /* 割り当てたデータのブロック数 */
+    uint64_t atime_ns, mtime_ns, ctime_ns, btime_ns;
+    uint64_t change;         /* NFSv4 の change(単調増加。txn に入るので再起動の後も続く) */
+    uint64_t parent;         /* ディレクトリの親(".." に使う) */
+    uint64_t root;           /* extent の木 / ディレクトリの木の根(0 = 空) */
+    uint64_t dir_seq;        /* ディレクトリ: 項目の数(読み出しの検証用) */
+    uint8_t  symlink[FS_SYMLINK_MAX + 1u];   /* シンボリックリンクの行き先(0 で終える) */
+    /* 段階 3 で rsv から取った(版 1 のまま。前の像では 0 = 使っていない)*/
+    uint32_t rdev_major, rdev_minor;         /* FS_IT_CHR / FS_IT_BLK */
+    uint64_t verf;                           /* FS_IF_VERF のとき: 排他の作成の verifier */
+    uint8_t  rsv[512 - 120 - 256 - 16];
+} fs_inode_t;
+_Static_assert(sizeof(fs_inode_t) == 512, "fs_inode_t");
+
+/* ---- extent(extent の木の葉の値)。key = (ファイルの中のブロック番号, 0) ---- */
+enum { FS_EXT_UNWRITTEN = 1u };
+typedef struct {
+    uint64_t pblk;           /* 置き場の先頭のブロック番号 */
+    uint32_t len;            /* ブロック数 */
+    uint32_t flags;          /* FS_EXT_UNWRITTEN = 割り当て済みで未書き込み(0 で読ませる) */
+} fs_ext_t;
+
+/* ---- ディレクトリの項目(ディレクトリの木の葉の値)。key = (クッキー, 0) ---- */
+#define FS_NAME_MAX 255u
+typedef struct {
+    uint64_t ino;
+    uint8_t  type;           /* FS_IT_* */
+    uint8_t  namelen;
+    uint8_t  name[FS_NAME_MAX];
+    uint8_t  pad[5];
+} fs_dent_t;
+_Static_assert(sizeof(fs_dent_t) == 272, "fs_dent_t");
+
+#endif /* FS_FORMAT_H */

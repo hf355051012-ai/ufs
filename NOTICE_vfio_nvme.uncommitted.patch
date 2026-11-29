@@ -1,0 +1,538 @@
+diff --git a/src/mlx5.c b/src/mlx5.c
+index e8fcda4..4090731 100644
+--- a/src/mlx5.c
++++ b/src/mlx5.c
+@@ -346,6 +346,18 @@ int mlx5_hca_bringup(mlx5_dev_t *dev, const char *label, int monitor_only) {
+      * またぐ 4bit ずれた抽出になっており、常に 0(=同時 RDMA_READ 1 本)と読めて
+      * いた。その結果 write が RDMA_READ 1 本に直列化され、8k で SPDK の半分の
+      * スループットしか出ていなかった(実機の真値は req/res とも 4 = 16 本)。 */
++    /* sho = bit 0x217(byte 66 の 0x01)、sigerr_cqe = bit 0x212(byte 66 の 0x20)、umr_fence = bit 0x20a-0x20b
++     * (byte 65 の 0x30)。mlx5_ifc_cmd_hca_cap_bits より。 */
++    dev->sho        = (uint8_t)(hca_cap[66] & 0x01u);
++    dev->sigerr_cqe = (uint8_t)((hca_cap[66] >> 5) & 0x01u);
++    {
++        /* 0 = strong / 1 = small / 2 = 要らない(Linux の MLX5_CAP_UMR_FENCE_*、mlx5_get_umr_fence())。
++         * fence のモードは bit 7:5(1 = initiator small = 0x20、3 = strong ordering = 0x60)。 */
++        const uint8_t uf = (uint8_t)((hca_cap[65] >> 4) & 0x03u);
++        dev->umr_fence = (uf == 2) ? 0x00u : (uf == 1) ? 0x20u : 0x60u;
++    }
++    uart_printf("mlx5: 署名のオフロード sho=%u sigerr_cqe=%u umr_fence=%u\n", dev->sho, dev->sigerr_cqe,
++                (unsigned)((hca_cap[65] >> 4) & 0x03u));
+     dev->log_max_ra_req_qp = hca_cap[41] & 0x3Fu;
+     dev->log_max_ra_res_qp = hca_cap[43] & 0x3Fu;
+     uart_printf("mlx5: log_max_ra_req_qp=%u (max=%u) log_max_ra_res_qp=%u (max=%u)\n",
+@@ -1911,6 +1923,8 @@ uint32_t mlx5_eq_link_state(unsigned pf, int *up)
+ 
+ #define MLX5_CMD_OP_ALLOC_PD    0x800u
+ #define MLX5_CMD_OP_CREATE_MKEY 0x200u
++#define MLX5_CMD_OP_CREATE_PSV  0x600u   /* include/linux/mlx5/mlx5_ifc.h */
++#define MLX5_CMD_OP_DESTROY_PSV 0x601u
+ 
+ /*=================================================================
+  * ALLOC_PD で Protection Domain を確保する。
+@@ -3460,6 +3474,7 @@ int mlx5_qp_create_rc_ex(mlx5_dev_t *dev, mlx5_qp_t *qp, uint8_t qp_index, uint8
+     qpc[8] = (uint8_t)((IB_MTU_1024 << 5) | (20u & 0x1Fu)); // mtu(pos0-2)|log_msg_max(pos3-7)=20
+     qpc[9] = (uint8_t)((8u & 0xFu) << 3); // log_rq_size=8(256エントリ)、log_rq_stride=0(pos5-7)
+     qpc[10] = (uint8_t)((9u & 0xFu) << 3); // log_sq_size=9(512 WQEBB)、no_sq=0
++    qpc[26] |= 0x08u; // fre=1(bit 0xd4、fast registration enabled。UMR を投げるのに要る。Linux も全カーネル QP に立てる)
+     qpc[13] = (uint8_t)(qp->uarn >> 16);
+     qpc[14] = (uint8_t)(qp->uarn >> 8);
+     qpc[15] = (uint8_t)qp->uarn; // uar_page(byte13-15)
+@@ -3860,6 +3875,68 @@ static int mlx5_destroy_obj24(mlx5_dev_t *dev, uint16_t opcode, uint32_t id, con
+  * コール元:
+  *   nvmer_destroy_qp_if_valid(), nvmetr_destroy_qp_if_valid(), shell_qploop()
+  * ===============================================================*/
++/*=================================================================
++ * QP の署名 mkey(KLM、bsf_en、free の状態で作る)と PSV(mem / wire)を MLX5_SIG_POOL 組作る。
++ * Linux の mlx5_alloc_integrity_descs() と同じ形(PSV は CREATE_PSV で 2 つずつ)。
++ * 引数: dev / qp - 対象(qp->pdn の PD に作る)
++ * 戻り値: 0 = 作った / -1 = 失敗(作ったものは返す)
++ * コール元: mlx5_sig_get()(初めて使うとき)
++ * ===============================================================*/
++int mlx5_sig_pool_create(mlx5_dev_t *dev, mlx5_qp_t *qp) {
++    for (unsigned i = 0; i < MLX5_SIG_POOL; i++) {
++        uint8_t in[16] = {0}, out[32] = {0};
++        in[0] = (uint8_t)(MLX5_CMD_OP_CREATE_PSV >> 8);
++        in[1] = (uint8_t)(MLX5_CMD_OP_CREATE_PSV & 0xffu);
++        in[8] = (uint8_t)(2u << 4);   /* num_psv = 2 */
++        in[9] = (uint8_t)(qp->pdn >> 16); in[10] = (uint8_t)(qp->pdn >> 8); in[11] = (uint8_t)qp->pdn;
++        if (mlx5_cmd_exec(dev, in, sizeof(in), out, sizeof(out)) != 0 || out[0] != 0) {
++            uart_printf("mlx5: CREATE_PSV 失敗 status=0x%02x syndrome=0x%02x%02x%02x%02x\n", out[0], out[4], out[5], out[6], out[7]);
++            mlx5_sig_pool_destroy(dev, qp);
++            return -1;
++        }
++        qp->sig[i].psv_mem  = ((uint32_t)out[17] << 16) | ((uint32_t)out[18] << 8) | out[19];
++        qp->sig[i].psv_wire = ((uint32_t)out[21] << 16) | ((uint32_t)out[22] << 8) | out[23];
++
++        uint8_t mi[272] = {0}, mo[16] = {0};
++        mi[0] = (uint8_t)(MLX5_CMD_OP_CREATE_MKEY >> 8);
++        mi[1] = (uint8_t)(MLX5_CMD_OP_CREATE_MKEY & 0xffu);
++        uint8_t *mkc = &mi[16];
++        mkc[0]  = 0x40u;          /* free = 1 */
++        mkc[2]  = 0x80u | 0x08u | 0x04u | 0x02u;   /* umr_en / lw / lr / access_mode_1_0 = 2(KLM) */
++        mkc[4] = 0xFFu; mkc[5] = 0xFFu; mkc[6] = 0xFFu;   /* qpn = 0xFFFFFF */
++        mkc[12] = 0x40u;          /* bsf_en = 1 */
++        mkc[13] = (uint8_t)(qp->pdn >> 16); mkc[14] = (uint8_t)(qp->pdn >> 8); mkc[15] = (uint8_t)qp->pdn;
++        mkc[35] = 4u;             /* bsf_octword_size = 4 */
++        mkc[55] = 4u;             /* translations_octword_size = 4(strided block の 3 octword を 64 バイトへ揃える) */
++        if (mlx5_cmd_exec(dev, mi, sizeof(mi), mo, sizeof(mo)) != 0 || mo[0] != 0) {
++            uart_printf("mlx5: CREATE_MKEY(署名) 失敗 status=0x%02x syndrome=0x%02x%02x%02x%02x\n", mo[0], mo[4], mo[5], mo[6], mo[7]);
++            mlx5_sig_pool_destroy(dev, qp);
++            return -1;
++        }
++        qp->sig[i].mkey = (((uint32_t)mo[9] << 16) | ((uint32_t)mo[10] << 8) | mo[11]) << 8;
++        qp->sig[i].in_use = qp->sig[i].used = qp->sig[i].err = 0;
++        qp->sig[i].sigerr = 1;    /* Linux と同じく「次の UMR で SIGERR を有効にする」(++sigerr_count) */
++    }
++    return 0;
++}
++
++/*=================================================================
++ * 署名 mkey と PSV を返す(mlx5_qp_destroy() の中、PD を返す前)。
++ * 引数: dev / qp - 対象
++ * 戻り値: なし
++ * コール元: mlx5_qp_destroy()、mlx5_sig_pool_create() の失敗
++ * ===============================================================*/
++void mlx5_sig_pool_destroy(mlx5_dev_t *dev, mlx5_qp_t *qp) {
++    for (unsigned i = 0; i < MLX5_SIG_POOL; i++) {
++        if (qp->sig[i].mkey) (void)mlx5_destroy_obj24(dev, MLX5_CMD_OP_DESTROY_MKEY, qp->sig[i].mkey >> 8, "DESTROY_MKEY(署名)");
++        if (qp->sig[i].psv_mem) (void)mlx5_destroy_obj24(dev, MLX5_CMD_OP_DESTROY_PSV, qp->sig[i].psv_mem, "DESTROY_PSV");
++        if (qp->sig[i].psv_wire) (void)mlx5_destroy_obj24(dev, MLX5_CMD_OP_DESTROY_PSV, qp->sig[i].psv_wire, "DESTROY_PSV");
++        qp->sig[i].mkey = qp->sig[i].psv_mem = qp->sig[i].psv_wire = 0;
++        qp->sig[i].in_use = 0;
++    }
++    qp->sig_state = 0;
++}
++
+ int mlx5_qp_destroy(mlx5_dev_t *dev, mlx5_qp_t *qp) {
+     int failed = 0;
+ 
+@@ -3877,6 +3954,7 @@ int mlx5_qp_destroy(mlx5_dev_t *dev, mlx5_qp_t *qp) {
+             failed = 1;
+         }
+     }
++    mlx5_sig_pool_destroy(dev, qp);   /* 署名 mkey は QP の PD に属するので PD より先に */
+     if (qp->mkey != 0) {
+         /* CREATE_MKEY は mkey_index を返し、mlx5_create_mkey_pa*() が
+          * `index << 8` を mkey として保持している。DESTROY_MKEY が取るのは
+diff --git a/src/mlx5.h b/src/mlx5.h
+index 6f77c6c..795aade 100644
+--- a/src/mlx5.h
++++ b/src/mlx5.h
+@@ -140,6 +140,9 @@ typedef struct {
+  * イニシエータの使い方: NVMe-oF RDMA 0〜5(接続ごとに admin / IO)、iSER 6 と 8〜14(1 ポートに複数の接続)、
+  * rshort 15(最後の番号)。1 本あたり WQE 64KB + CQ 64KB なので、16 本 x 2 PF で約 4MB。 */
+ #define MLX5_NUM_RCQP 16u
++/* 1 本の RC QP が同時に使える署名 mkey の数。1 回の署名つきの RDMA は UMR などで 8 WQEBB を足すので、
++   ホストの深さ(128)x 2 WQEBB + 16 x 8 が SQ(512 WQEBB)に収まるようにしてある。尽きたら CPU で付ける。 */
++#define MLX5_SIG_POOL 16u
+ typedef struct {
+     uintptr_t wqe_cpu;     // 旧 dev->qp_wqe_cpu / qp2_wqe_cpu
+     uintptr_t dbr_cpu;     // 旧 dev->qp_dbr_cpu / qp2_dbr_cpu
+@@ -190,6 +193,9 @@ typedef struct {
+     uint32_t max_lso_bytes;
+     uint8_t log_max_ra_req_qp; // 自分がinitiatorとして持てる同時RDMA_READ/ATOMIC数
+     uint8_t log_max_ra_res_qp; // 自分がresponderとして受け付けられる同時RDMA_READ/ATOMIC数
++    /* 署名(T10-DIF)のオフロード(HCA cap の sho = bit 0x217、sigerr_cqe = bit 0x212、umr_fence = bit 0x20a-0x20b)。
++     * CX-4 Lx は sho = 0、CX-4(非 Lx)は 1。umr_fence は UMR の前に置く fence(mlx5_qp.c の mlx5_qp_post_rdma_sig())。 */
++    uint8_t sho, sigerr_cqe, umr_fence;
+     uint32_t bringup_generation;
+ 
+     uintptr_t gsi_cq_buf_cpu;
+@@ -342,6 +348,16 @@ typedef struct {
+     uint8_t  qp_index;
+     uint8_t  path_mtu;
+     uint32_t gen;         // 作ったときの dev->bringup_generation(R5: 作り直した後の古い QP には DESTROY を出さない)
++    /* 署名(T10-DIF)のオフロードに使う署名 mkey と PSV(mem / wire の 2 つ)。初めて使うときに作り
++     * (mlx5_sig_pool_create())、QP を壊すときに返す。sig_state: 0 = まだ / 1 = 作った / 2 = 作れなかった。 */
++    uint8_t  sig_state;
++    struct {
++        uint32_t mkey, psv_mem, psv_wire;
++        uint8_t  in_use;    /* 操作に貸している */
++        uint8_t  used;      /* 一度でも UMR した(次の UMR の前に LOCAL_INV が要る)*/
++        uint8_t  sigerr;    /* 受けた SIGERR の数(下位 1 ビットを次の UMR の sigerr に入れる)*/
++        uint8_t  err;       /* 貸してから SIGERR を受けた(照合の失敗)*/
++    } sig[MLX5_SIG_POOL];
+ } mlx5_qp_t;
+ 
+ /* **添字が範囲外なら 0 番へ倒す。** 昔は `qp_index == 0 ? A : B` の三項
+diff --git a/src/mlx5_qp.c b/src/mlx5_qp.c
+index 283616a..2c674e7 100644
+--- a/src/mlx5_qp.c
++++ b/src/mlx5_qp.c
+@@ -9,6 +9,7 @@
+ #include "ib_mad.h"
+ #include "timestamp.h"
+ #include "platform.h"
++#include "dif.h"   /* DIF_STRIDE(RAM ディスクの 1 ブロックの間隔)*/
+ 
+ #define MLX5_QP_CQE_SIZE        64u
+ #define MLX5_QP_CQ_NUM_ENTRIES  (MLX5_CQ_BUF_SIZE / MLX5_QP_CQE_SIZE) // 1024
+@@ -546,8 +547,22 @@ int mlx5_qp_poll_cqe(mlx5_dev_t *dev, mlx5_qp_t *qp, int *out_is_send,
+     dbr[3] = (uint8_t)qp->cq_cc;
+     dcache_clean_range((const void *)(uintptr_t)dbr, 64u);
+ 
+-    if (opcode == MLX5_CQE_OPCODE_SIG_ERR || opcode == MLX5_CQE_OPCODE_REQ_ERR ||
+-        opcode == MLX5_CQE_OPCODE_RESP_ERR) {
++    if (opcode == MLX5_CQE_OPCODE_SIG_ERR) {
++        /* 署名の照合の失敗(Linux の cq.c の MLX5_CQE_SIG_ERR と同じく、操作の完了とは別に届く)。
++         * どの署名 mkey かを控え、次の CQE を拾い直す。mkey は byte 36-39、syndrome は byte 32-33。 */
++        const uint32_t mk = ((uint32_t)cqe[36] << 24) | ((uint32_t)cqe[37] << 16) |
++                            ((uint32_t)cqe[38] << 8) | cqe[39];
++        g_mlx5_sigerr_cqe++;
++        for (unsigned i = 0; i < MLX5_SIG_POOL; i++) {
++            if ((qp->sig[i].mkey >> 8) == (mk >> 8)) {
++                qp->sig[i].err = 1;
++                qp->sig[i].sigerr++;
++                break;
++            }
++        }
++        return mlx5_qp_poll_cqe(dev, qp, out_is_send, out_recv_len, out_syndrome);
++    }
++    if (opcode == MLX5_CQE_OPCODE_REQ_ERR || opcode == MLX5_CQE_OPCODE_RESP_ERR) {
+         uint8_t synd = cqe[MLX5_CQE_OFF_SYNDROME];
+         if (out_syndrome) {
+             *out_syndrome = synd;
+@@ -790,3 +805,219 @@ int mlx5_qp_poll_cqe_gsi(mlx5_dev_t *dev, mlx5_qp_t *qp, int *out_is_send,
+ 
+     return 1;
+ }
++
++
++/* ================================================================
++ * 署名(T10-DIF)のオフロード。Linux の drivers/infiniband/hw/mlx5/wr.c の handle_reg_mr_integrity()
++ * (LOCAL_INV + 署名 UMR + SET_PSV x 2)と set_sig_data_segment()(データと PI が別の場所にある
++ * 「strided block」)を写した。データの鍵は QP の PA の mkey(qp->mkey)で、RAM ディスクはそのまま
++ * 連続、PI は別の配列。
++ * ================================================================ */
++volatile uint64_t g_mlx5_sigerr_cqe;
++volatile uint32_t g_mlx5_sig_test;
++
++static inline void wr_be16(volatile uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
++static inline void wr_be32(volatile uint8_t *p, uint32_t v) {
++    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
++}
++static inline void wr_be64(volatile uint8_t *p, uint64_t v) { wr_be32(p, (uint32_t)(v >> 32)); wr_be32(p + 4, (uint32_t)v); }
++
++/* ctrl セグメント(16 バイト)を書く。ds は 16 バイト単位の長さ。 */
++static inline void sig_ctrl(volatile uint8_t *w, uint32_t pc, uint8_t opcode, uint32_t qpn, uint32_t ds,
++                            uint8_t fm_ce_se, uint32_t imm)
++{
++    for (unsigned i = 0; i < 16; i++) w[i] = 0;
++    wr_be32(&w[0], ((pc & 0xFFFFu) << 8) | opcode);
++    wr_be32(&w[4], (qpn << 8) | ds);
++    w[11] = fm_ce_se;
++    wr_be32(&w[12], imm);
++}
++
++/*=================================================================
++ * 署名 mkey を 1 つ借りる。初めてなら作る(作れなければ以後この QP では使わない)。
++ * 引数: dev / qp - 対象
++ * 戻り値: 添字 / -1 = 全部貸している(空くまで待つ)/ -2 = この HCA では使えない
++ * コール元: nvmet_rdma.c / iscsit_iser.c
++ * ===============================================================*/
++int mlx5_sig_get(mlx5_dev_t *dev, mlx5_qp_t *qp)
++{
++    if (!dev->sho)
++        return -2;
++    if (qp->sig_state == 0)
++        qp->sig_state = (mlx5_sig_pool_create(dev, qp) == 0) ? 1u : 2u;
++    if (qp->sig_state != 1)
++        return -2;
++    for (unsigned i = 0; i < MLX5_SIG_POOL; i++) {
++        if (!qp->sig[i].in_use) {
++            qp->sig[i].in_use = 1;
++            qp->sig[i].err = 0;
++            return (int)i;
++        }
++    }
++    return -1;
++}
++
++/* 署名 mkey がいま 1 つ以上空いているか(作っていなければ、作れる見込みがあれば 1) */
++int mlx5_sig_avail(const mlx5_qp_t *qp)
++{
++    if (qp->sig_state == 0) return 1;
++    if (qp->sig_state != 1) return 0;
++    for (unsigned i = 0; i < MLX5_SIG_POOL; i++)
++        if (!qp->sig[i].in_use) return 1;
++    return 0;
++}
++
++void mlx5_sig_put(mlx5_qp_t *qp, int idx)
++{
++    if (idx >= 0 && (unsigned)idx < MLX5_SIG_POOL)
++        qp->sig[idx].in_use = 0;
++}
++
++/* 貸してから SIGERR を受けたか(受けていれば 1、消す)。操作の完了を拾った後に呼ぶ。 */
++int mlx5_sig_take_err(mlx5_qp_t *qp, int idx)
++{
++    if (idx < 0 || (unsigned)idx >= MLX5_SIG_POOL)
++        return 0;
++    int e = qp->sig[idx].err;
++    qp->sig[idx].err = 0;
++    return e;
++}
++
++/*=================================================================
++ * 署名 mkey を通した RDMA を投稿する: [LOCAL_INV] + 署名 UMR + SET_PSV(mem)+ SET_PSV(wire)+ RDMA_READ / WRITE。
++ * RAM ディスクは 1 ブロック 520 バイト(データ 512 + PI 8、dif.h)。署名 mkey はそれを「ワイヤ側は 512 バイトの
++ * 繰り返し」と読み替える。RDMA の操作だけが通知つき(CQE は 1 つ)。端をまたぐ WQE は NOP で埋めて次の周へ送る。
++ *
++ * 引数:
++ *   dev / qp  - 対象
++ *   idx       - mlx5_sig_get() の添字
++ *   mode      - MLX5_SIG_GEN = RDMA_READ(ワイヤ -> メモリ、HCA が PI を付けて置く)/
++ *               MLX5_SIG_CHECK = RDMA_WRITE(メモリ -> ワイヤ、HCA が guard と ref を照合して PI を外す。
++ *               app tag 0xFFFF のブロックは照合しない)/
++ *               MLX5_SIG_MAP_READ / MLX5_SIG_MAP_WRITE = 読み替えだけ(PI には触らない。CPU が付ける・照合する)
++ *   blk       - 先頭ブロックの実際の場所(520 バイト x nblk)
++ *   nblk, ref - ブロック数と先頭の ref tag(読み替えだけのときは ref は使わない)
++ *   loff, len - 転送する範囲(データだけを数えた先頭からのバイト位置と長さ。PI を扱うときは 0 と nblk * 512)
++ *   remote_addr / remote_rkey - 相手
++ * 戻り値: 0 = 投稿した / -1 = 失敗
++ * コール元: nvmet_rdma.c / iscsit_iser.c
++ * ===============================================================*/
++int mlx5_qp_post_rdma_sig(mlx5_dev_t *dev, mlx5_qp_t *qp, int idx, int mode, volatile uint8_t *blk,
++                          uint32_t nblk, uint32_t ref, uint32_t loff, uint32_t len,
++                          uint64_t remote_addr, uint32_t remote_rkey)
++{
++    if (idx < 0 || (unsigned)idx >= MLX5_SIG_POOL || nblk == 0 || len == 0 || loff + len > nblk * 512u)
++        return -1;
++    const int check = (mode == MLX5_SIG_CHECK || mode == MLX5_SIG_MAP_WRITE);   /* RDMA_WRITE */
++    const int pi_on = (mode == MLX5_SIG_GEN || mode == MLX5_SIG_CHECK);
++    if (pi_on && (loff != 0 || len != nblk * 512u))
++        return -1;
++    const uint32_t data_len = nblk * 512u;
++    const uint32_t tst = g_mlx5_sig_test;
++    const uint8_t umr_fm = (tst & MLX5_SIGT_UMRNF) ? 0u : dev->umr_fence;
++    const uint8_t op_fm = 0x20u;   /* initiator small(前の UMR / SET_PSV を待つ。外せない)*/
++    const uint32_t mkey = qp->sig[idx].mkey;
++    const int linv = qp->sig[idx].used;
++    const uint32_t need = (linv ? 2u : 0u) + 4u + 1u + 1u + 1u;
++    volatile uint8_t *sq_base = (volatile uint8_t *)(uintptr_t)(mlx5_qp_wqe_addr(dev, qp) + 4096u);
++    uint32_t pc = qp->sq_pc;
++    volatile uint8_t *w;
++    volatile uint8_t *last = NULL;
++
++    /* 端に収まらなければ、残りを NOP で埋める(WQE は端をまたがせない) */
++    const uint32_t room = 512u - (pc & 511u);
++    if (room < need) {
++        w = sq_base + (uint64_t)(pc & 511u) * MLX5_SEND_WQE_BB;
++        for (unsigned i = 0; i < room * MLX5_SEND_WQE_BB; i++) w[i] = 0;
++        sig_ctrl(w, pc, MLX5_OPCODE_NOP, qp->qpn, room * 4u, 0, 0);
++        last = w;
++        pc += room;
++    }
++
++    if (linv) {   /* LOCAL_INV: UMR(mkey_mask = FREE、mkey の status = free) */
++        w = sq_base + (uint64_t)(pc & 511u) * MLX5_SEND_WQE_BB;
++        for (unsigned i = 0; i < 2u * MLX5_SEND_WQE_BB; i++) w[i] = 0;
++        sig_ctrl(w, pc, 0x25u, qp->qpn, 8u, op_fm, mkey);   /* Linux も LOCAL_INV は small(UMR だけ umr_fence)*/
++        w[16] = 0x80u;                              /* umr ctrl: flags = INLINE */
++        wr_be64(&w[16 + 8], 1ull << 29);            /* mkey_mask = FREE */
++        w[64] = 0x40u;                              /* mkey seg: status = free */
++        last = w;
++        pc += 2u;
++    }
++
++    /* 署名 UMR: ctrl(16)+ umr ctrl(48)+ mkey seg(64)+ strided block(48 -> 64)+ BSF(64)= 256 バイト */
++    w = sq_base + (uint64_t)(pc & 511u) * MLX5_SEND_WQE_BB;
++    for (unsigned i = 0; i < 4u * MLX5_SEND_WQE_BB; i++) w[i] = 0;
++    sig_ctrl(w, pc, 0x25u, qp->qpn, 16u, umr_fm, mkey);
++    volatile uint8_t *u = &w[16];
++    u[0] = 0x80u | 0x20u;                           /* INLINE | CHECK_FREE */
++    wr_be16(&u[4], 4u);                             /* xlt_octowords */
++    wr_be16(&u[6], 4u);                             /* bsf_octowords */
++    wr_be64(&u[8], (1ull << 0) | (1ull << 1) | (1ull << 6) | (1ull << 8) | (1ull << 9) | (1ull << 12) |
++                   (1ull << 13) | (1ull << 17) | (1ull << 18) | (1ull << 19) | (1ull << 20) | (1ull << 23) |
++                   (1ull << 29));                   /* sig_mkey_mask() */
++    volatile uint8_t *m = &w[64];
++    m[2] = 0x80u | 0x08u | 0x04u | 0x02u;           /* UMR_EN | LOCAL_WRITE | LOCAL_READ | KLM */
++    wr_be32(&m[4], 0xFFFFFF00u | (mkey & 0xFFu));
++    wr_be32(&m[12], (1u << 24) | ((uint32_t)(qp->sig[idx].sigerr & 1u) << 26) | (1u << 30) | qp->pdn);
++    wr_be64(&m[24], (uint64_t)data_len + (pi_on ? (uint64_t)nblk * 8u : 0u));   /* len = データ(+ PI)*/
++    wr_be32(&m[32], 4u);                            /* bsfs_octo_size */
++    wr_be32(&m[52], 4u);                            /* xlt_oct_size */
++    volatile uint8_t *t = &w[128];                  /* strided block: 1 周 = データ 512(+ PI 8)*/
++    wr_be32(&t[0], pi_on ? 520u : 512u);
++    wr_be32(&t[4], 0x400u);                         /* MLX5_STRIDE_BLOCK_OP */
++    wr_be32(&t[8], nblk);
++    wr_be16(&t[14], pi_on ? 2u : 1u);
++    /* entry = stride(2)+ bcount(2)+ key(4)+ va(8)。どちらも DIF_STRIDE おき(データとその後ろの PI)*/
++    wr_be16(&t[16], DIF_STRIDE); wr_be16(&t[18], 512u); wr_be32(&t[20], qp->mkey);
++    wr_be64(&t[24], mlx5_dma_addr((const void *)(uintptr_t)blk));
++    if (pi_on) {
++        wr_be16(&t[32], DIF_STRIDE); wr_be16(&t[34], 8u); wr_be32(&t[36], qp->mkey);
++        wr_be64(&t[40], mlx5_dma_addr((const void *)(uintptr_t)(blk + 512u)));
++    }
++    volatile uint8_t *b = &w[192];                  /* BSF: basic(16)+ ext(16)+ w_inl(16)+ m_inl(16) */
++    b[0] = 0x80u;                                   /* bsf_size_sbs: basic + extended + inline */
++    b[1] = (check && pi_on) ? (uint8_t)(0xC0u | 0x0Fu) : 0u;   /* check_byte_mask: guard と ref(app は見ない) */
++    b[3] = pi_on ? 0x01u : 0u;                      /* mem.bs_selector = 512 */
++    wr_be32(&b[4], data_len);                       /* raw_data_size */
++    wr_be32(&b[12], qp->sig[idx].psv_mem);          /* m_bfs_psv */
++    volatile uint8_t *mi = &b[48];                  /* m_inl */
++    if (pi_on)
++        wr_be16(&mi[0], (1u << 15) | (1u << 14));   /* VALID | REFRESH_DIF */
++    wr_be16(&mi[2], 0u);                            /* dif_apptag */
++    wr_be32(&mi[4], ref);                           /* dif_reftag */
++    mi[8] = 0x01u;                                  /* sig_type = CRC */
++    mi[9] = 0x80u;                                  /* rp_inv_seed = REPEAT_BLOCK */
++    mi[13] = (uint8_t)((1u << 6) | (check ? 0x01u : 0u));   /* INC_REFTAG | APPTAG_ESCAPE */
++    wr_be16(&mi[14], check ? 0xFFFFu : 0u);         /* dif_app_bitmask_check */
++    last = w;
++    pc += 4u;
++
++    /* SET_PSV(mem: guard の種 0、app 0、ref)と SET_PSV(wire: PI なし)。通知なし・エラーのときだけ知らせる */
++    for (int k = 0; k < 2; k++) {
++        w = sq_base + (uint64_t)(pc & 511u) * MLX5_SEND_WQE_BB;
++        for (unsigned i = 0; i < MLX5_SEND_WQE_BB; i++) w[i] = 0;
++        sig_ctrl(w, pc, 0x20u, qp->qpn, 2u, (uint8_t)(0x02u | op_fm), 0);
++        wr_be32(&w[16], k == 0 ? qp->sig[idx].psv_mem : qp->sig[idx].psv_wire);
++        if (k == 0) wr_be32(&w[28], ref);
++        last = w;
++        pc += 1u;
++    }
++
++    /* RDMA_READ / RDMA_WRITE(通知つき、前の UMR を待つ fence)。ローカルは署名 mkey のアドレス 0 から */
++    w = sq_base + (uint64_t)(pc & 511u) * MLX5_SEND_WQE_BB;
++    for (unsigned i = 0; i < MLX5_SEND_WQE_BB; i++) w[i] = 0;
++    sig_ctrl(w, pc, check ? MLX5_OPCODE_RDMA_WRITE : MLX5_OPCODE_RDMA_READ, qp->qpn, 3u,
++             (uint8_t)(MLX5_WQE_CTRL_CQ_UPDATE | op_fm), 0);
++    wr_be64(&w[16], remote_addr);
++    wr_be32(&w[24], remote_rkey);
++    wr_be32(&w[32], len);
++    wr_be32(&w[36], mkey);
++    wr_be64(&w[40], loff);
++    last = w;
++    pc += 1u;
++
++    qp->sig[idx].used = 1;
++    mlx5_qp_ring_sq(dev, qp, (volatile uint8_t *)(uintptr_t)mlx5_qp_dbr_addr(dev, qp), pc, last);
++    return 0;
++}
+diff --git a/src/mlx5_qp.h b/src/mlx5_qp.h
+index a52c0e5..ec4f786 100644
+--- a/src/mlx5_qp.h
++++ b/src/mlx5_qp.h
+@@ -39,4 +39,28 @@ int mlx5_qp_poll_cqe_gsi(mlx5_dev_t *dev, mlx5_qp_t *qp, int *out_is_send,
+ /* 直前に mlx5_qp_poll_cqe_gsi() が拾った受信完了のデータ(GRH 40 バイトから)。 */
+ const volatile uint8_t *mlx5_qp_gsi_last_rx(mlx5_dev_t *dev);
+ 
++/* 署名 mkey(mlx5_qp.c)。RAM ディスク(1 ブロック 520 バイト = データ 512 + PI 8、dif.h)を、ワイヤ側は
++ * 512 バイトの繰り返しとして RDMA で読み書きする。GEN: RDMA_READ で引きながら HCA が PI を付ける /
++ * CHECK: RDMA_WRITE で送りながら HCA が照合して PI を外す / MAP_*: 読み替えだけ(PI は CPU)。
++ * mlx5_sig_get() の戻り値: 添字 / -1 = いま全部貸している(空くのを待つ)/ -2 = この HCA では使えない。 */
++enum { MLX5_SIG_GEN = 0, MLX5_SIG_CHECK = 1, MLX5_SIG_MAP_READ = 2, MLX5_SIG_MAP_WRITE = 3 };
++int  mlx5_sig_get(mlx5_dev_t *dev, mlx5_qp_t *qp);
++void mlx5_sig_put(mlx5_qp_t *qp, int idx);
++int  mlx5_sig_avail(const mlx5_qp_t *qp);
++int  mlx5_sig_take_err(mlx5_qp_t *qp, int idx);
++int  mlx5_qp_post_rdma_sig(mlx5_dev_t *dev, mlx5_qp_t *qp, int idx, int mode, volatile uint8_t *blk,
++                           uint32_t nblk, uint32_t ref, uint32_t loff, uint32_t len,
++                           uint64_t remote_addr, uint32_t remote_rkey);
++/* mlx5.c: 署名 mkey と PSV を作る / 返す */
++int  mlx5_sig_pool_create(mlx5_dev_t *dev, mlx5_qp_t *qp);
++void mlx5_sig_pool_destroy(mlx5_dev_t *dev, mlx5_qp_t *qp);
++extern volatile uint64_t g_mlx5_sigerr_cqe;
++/* 署名のオフロードの費用を切り分ける試験用の切り替え(シェルの `ramdif test`。0 = 通常)。どれも正しさを
++ * 捨てるので測定専用。
++ *   UMRNF   - UMR / LOCAL_INV に fence を付けない(HCA が求める umr_fence を無視する)
++ *   NOWAIT  - 署名つきの読み出しの応答を RDMA_WRITE の完了を待たずに送る(照合の結果は数えるだけ)
++ * RDMA の操作の fence は外せない(外すと UMR より先に走り、登録前の署名 mkey でローカルの保護エラーになる)。 */
++enum { MLX5_SIGT_UMRNF = 2u, MLX5_SIGT_NOWAIT = 4u };
++extern volatile uint32_t g_mlx5_sig_test;
++
+ #endif /* MLX5_QP_DATAPATH_H */
+diff --git a/src/platform/x86-linux/hal_dma.c b/src/platform/x86-linux/hal_dma.c
+index 50a3786..c95ab4f 100644
+--- a/src/platform/x86-linux/hal_dma.c
++++ b/src/platform/x86-linux/hal_dma.c
+@@ -12,8 +12,9 @@
+ /* mlx5.h(board.h 等を引き込むので include せず)の x86 分岐と同じ宣言。 */
+ uint64_t mlx5_dma_addr(const volatile void *cpu_ptr);
+ 
+-/* プール総サイズ = 256MB = 128 × 2MB hugepage(§5、hugepages を 128 枚予約済み)。 */
+-#define DMA_POOL_SIZE   (512ull * 1024ull * 1024ull)
++/* プール総サイズ。NVMe-oF RDMA の RAM ディスクは 1 ブロック 520 バイト(dif.h)で 1 つ 260MB、
++ * 常駐ターゲット(slot0)とループバック用(slot1)の 2 つ + QP のバッファが収まる大きさにする。 */
++#define DMA_POOL_SIZE   (640ull * 1024ull * 1024ull)
+ 
+ /* IOVA 割り当て起点(低位、IOMMU の IOVA 幅に確実に収まる)。 */
+ #define DMA_IOVA_BASE   0x100000000ull
+diff --git a/src/tcp.c b/src/tcp.c
+index 0c1a132..8de51ea 100644
+--- a/src/tcp.c
++++ b/src/tcp.c
+@@ -15,6 +15,7 @@
+ #include "smp.h"
+ #include "pmtu.h"
+ #include "crypto.h"   /* ISN と一時ポートの鍵付きハッシュ(RFC 6528 / RFC 6056)*/
++#include "dif.h"      /* RAM ディスク(1 ブロック 520 バイト)の論理位置の写し */
+ 
+ uint64_t g_tcp_copy2_ns = 0, g_tcp_copy2_bytes = 0;
+ uint64_t g_tcp_copy3_ns = 0, g_tcp_copy3_bytes = 0;
+@@ -5737,20 +5738,28 @@ static int tcp_send_async_enqueue(tcp_conn_t *conn, tcp_priv_t *priv,
+ 
+     if(ts_log_mode()&0x1) ts_log(TS_MK(TS_FILE_TCP, TS_FUNC_tcp_send_async_enqueue, 0), tcp_conn_arg(conn, len));
+ 
++    unsigned slot_idx = (priv->async_head + priv->async_count) % priv->async_cap;
++    tcp_async_slot_t *slot = tcp_async_slot_at(priv, conn->owner_core, slot_idx);
++
++    /* コピー版は、先に再送スロットへ写してからそこから送る。RAM ディスク(1 ブロック 520 バイト、
++     * データだけを数えた位置。dif.h)はそのままでは NIC に読ませられないので、ゼロコピーを頼まれても
++     * PI を飛ばして写す。 */
++    const void *from = buf;
++    if (is_ref && dif_region_of(buf)) is_ref = 0;
++    if (!is_ref) {
++        dif_lcopy_out(slot->buf, buf, len);
++        from = slot->buf;
++    }
+     int rc = use_lso
+-        ? tcp_send_segment_lso(conn, priv, buf, len)
+-        : tcp_send_segment(conn, priv, TCP_FLAG_PSH | TCP_FLAG_ACK, buf, len);
++        ? tcp_send_segment_lso(conn, priv, from, len)
++        : tcp_send_segment(conn, priv, TCP_FLAG_PSH | TCP_FLAG_ACK, from, len);
+     if (rc != 0) {
+         return -1;
+     }
+ 
+-    unsigned slot_idx = (priv->async_head + priv->async_count) % priv->async_cap;
+-    tcp_async_slot_t *slot = tcp_async_slot_at(priv, conn->owner_core, slot_idx);
+-
+     if (is_ref) {
+         slot->ref = (const uint8_t *)buf;
+     } else {
+-        volatile_fast_copy(slot->buf, buf, len);
+         slot->ref = 0;
+     }
+     slot->seq     = seq;
+@@ -5866,9 +5875,10 @@ static int tcp_send_async_short3(tcp_conn_t *conn, tcp_priv_t *priv,
+      * スロットへ写す必要がある。 */
+     unsigned slot_idx = (priv->async_short_head + priv->async_short_count) % g_tcp_async_short_cap;
+     tcp_async_short_slot_t *slot = &priv->async_short_slots[slot_idx];
+-    volatile_fast_copy(slot->buf, buf, len);
+-    if (len2 > 0) volatile_fast_copy(slot->buf + len, buf2, len2);
+-    if (len3 > 0) volatile_fast_copy(slot->buf + len + len2, buf3, len3);
++    /* 断片が RAM ディスク(データだけを数えた位置)なら PI を飛ばして写す(dif.h)。 */
++    dif_lcopy_out(slot->buf, buf, len);
++    if (len2 > 0) dif_lcopy_out(slot->buf + len, buf2, len2);
++    if (len3 > 0) dif_lcopy_out(slot->buf + len + len2, buf3, len3);
+ 
+     if (tcp_send_segment(conn, priv, TCP_FLAG_PSH | TCP_FLAG_ACK, slot->buf, total) != 0) {
+         return -1;
+@@ -6297,9 +6307,10 @@ static int tcp_recv_internal(tcp_conn_t *conn, void *buf, uint32_t maxlen, uint3
+             uint64_t cpt0 = timer_now();
+             uint32_t first_len = TCP_RX_BUF_SIZE - priv->rx_read;
+             if (first_len > n) first_len = n;
+-            volatile_fast_copy(vout, &priv->rx_buf[priv->rx_read], first_len);
++            /* 行き先が RAM ディスク(データだけを数えた位置)なら PI を飛ばして写す(dif.h)。 */
++            dif_lcopy_in(vout, &priv->rx_buf[priv->rx_read], first_len);
+             if (first_len < n) {
+-                volatile_fast_copy(vout + first_len, &priv->rx_buf[0], n - first_len);
++                dif_lcopy_in(vout + first_len, &priv->rx_buf[0], n - first_len);
+             }
+             g_tcp_copy3_ns    += get_ns_from(cpt0);
+             g_tcp_copy3_bytes += n;

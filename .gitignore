@@ -1,0 +1,10 @@
+build/
+build-san/
+build-analyze/
+*.o
+*.d
+*.swp
+compile_commands.json
+tags
+.claude/settings.local.json
+ufs_conf/

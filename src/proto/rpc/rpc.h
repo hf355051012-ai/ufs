@@ -1,0 +1,125 @@
+#ifndef RPC_H
+#define RPC_H
+/*=================================================================
+ * ONC RPC v2(RFC 5531)のサーバ側の芯。トランスポート(TCP / UDP)を知らない。
+ *
+ *   rpc_process(): 1 つの RPC のメッセージ(記録)を受け、呼び出しを読んで、登録したプログラムへ渡し、
+ *                  応答を書く。拒否の形はここで全部決める:
+ *     - msg_type が CALL でない                 -> 応答しない(捨てる)
+ *     - 頭が途中で切れている(xid すら無い)     -> 応答しない
+ *     - rpcvers != 2                            -> MSG_DENIED / RPC_MISMATCH(low = high = 2)
+ *     - 資格(cred)/ 検証子(verf)が壊れている -> MSG_DENIED / AUTH_ERROR / AUTH_BADCRED / AUTH_BADVERF
+ *     - 知らない資格の種類                     -> MSG_DENIED / AUTH_ERROR / AUTH_BADCRED
+ *     - プログラムが無い                        -> PROG_UNAVAIL
+ *     - 版が範囲の外                            -> PROG_MISMATCH(low / high)
+ *     - 手続きが無い                            -> PROC_UNAVAIL
+ *     - 引数が読めない                          -> GARBAGE_ARGS
+ *     - 手続きの中の失敗                        -> SYSTEM_ERR
+ *   資格は AUTH_NONE と AUTH_SYS(RFC 5531 付録 A)。AUTH_SYS は gids 16 個まで、machinename 255 文字まで、
+ *   本体の長さと中身が合うことまで見る。検証子は AUTH_NONE だけ受ける(長さ 0〜400)。
+ *
+ * freestanding(klib / osal だけ)。1 回の rpc_process() は短い(手続きの中で待たない。段階 3 から
+ * FS の非同期の待ちが入るので、そのとき「後で応答する」形を足す)。
+ * ===============================================================*/
+#include <stdint.h>
+#include "xdr.h"
+#include "netaddr.h"
+
+#define RPC_VERS 2u
+
+enum { RPC_CALL = 0, RPC_REPLY = 1 };
+enum { RPC_MSG_ACCEPTED = 0, RPC_MSG_DENIED = 1 };
+enum {
+    RPC_SUCCESS = 0, RPC_PROG_UNAVAIL = 1, RPC_PROG_MISMATCH = 2, RPC_PROC_UNAVAIL = 3,
+    RPC_GARBAGE_ARGS = 4, RPC_SYSTEM_ERR = 5,
+};
+enum { RPC_RPC_MISMATCH = 0, RPC_AUTH_ERROR = 1 };
+enum {
+    RPC_AUTH_OK = 0, RPC_AUTH_BADCRED = 1, RPC_AUTH_REJECTEDCRED = 2, RPC_AUTH_BADVERF = 3,
+    RPC_AUTH_REJECTEDVERF = 4, RPC_AUTH_TOOWEAK = 5,
+};
+enum { RPC_AUTH_NONE = 0, RPC_AUTH_SYS = 1 };
+
+#define RPC_AUTH_BODY_MAX   400u
+#define RPC_AUTH_SYS_NAME_MAX 255u
+#define RPC_AUTH_SYS_GIDS   16u
+
+typedef struct {
+    uint32_t flavor;          /* RPC_AUTH_NONE / RPC_AUTH_SYS */
+    uint32_t stamp;
+    char     machine[RPC_AUTH_SYS_NAME_MAX + 1u];
+    uint32_t uid, gid;
+    uint32_t ngids;
+    uint32_t gids[RPC_AUTH_SYS_GIDS];
+} rpc_cred_t;
+
+enum { RPC_XPRT_TCP = 6, RPC_XPRT_UDP = 17 };
+
+struct rpc_call;
+
+/* 1 つの呼び出しの文脈(手続きへ渡す) */
+typedef struct {
+    uint32_t   xid;
+    uint32_t   prog, vers, proc;
+    rpc_cred_t cred;
+    uint8_t    xprt;          /* RPC_XPRT_TCP / RPC_XPRT_UDP */
+    netaddr_t  local;         /* 受けた自分のアドレス(rpcbind の uaddr に使う) */
+    uint16_t   local_port;
+    netaddr_t  remote;
+    uint16_t   remote_port;
+    struct rpc_call *call;    /* 後で答えられる呼び出し(TCP)。NULL = その場で答える(UDP)*/
+} rpc_ctx_t;
+
+/* 手続きの戻り値: RPC_SUCCESS(res に結果を書いた)/ RPC_PROC_UNAVAIL / RPC_GARBAGE_ARGS / RPC_SYSTEM_ERR /
+ * RPC_ASYNC(後で答える。ctx->call があるときだけ。結果は ctx->call->enc に書いて rpc_call_finish() を呼ぶ)*/
+#define RPC_ASYNC 100
+#define RPC_REPLY_PENDING 0xFFFFFFFFu   /* rpc_process() の戻り値: 後で答える */
+#define RPC_CALL_PROC_BYTES 4096u
+
+/* 後で答えられる呼び出し(トランスポートが用意する。答え終わるまで中身を持つ)*/
+typedef struct rpc_call {
+    rpc_ctx_t  ctx;
+    xdr_enc_t  enc;          /* 応答(SUCCESS の頭の後ろへ結果を書く)*/
+    uint32_t   head;
+    uint8_t   *out;
+    uint32_t   cap;
+    uint8_t   *scratch;      /* 手続きが使ってよい作業の場所(READDIR など)*/
+    uint32_t   scratch_cap;
+    void     (*on_done)(struct rpc_call *c, uint32_t reply_len);   /* 0 = 答えない */
+    void      *owner;
+    uint64_t   proc_align;
+    uint8_t    proc[RPC_CALL_PROC_BYTES];   /* 手続き(NFS など)の状態 */
+} rpc_call_t;
+
+/* RPC_ASYNC で受けた呼び出しを答える。st = RPC_SUCCESS(c->enc に結果)/ RPC_SYSTEM_ERR など */
+void rpc_call_finish(rpc_call_t *c, int st);
+typedef int (*rpc_dispatch_fn)(rpc_ctx_t *ctx, xdr_dec_t *args, xdr_enc_t *res);
+
+typedef struct {
+    uint32_t        prog;
+    uint32_t        vers_lo, vers_hi;
+    const char     *name;
+    rpc_dispatch_fn dispatch;
+} rpc_program_t;
+
+#define RPC_MAX_PROGRAMS 16u
+
+/* プログラムを登録する(起動時)。0 = 成功。同じ prog を 2 度は登録できない。 */
+int  rpc_register(const rpc_program_t *p);
+const rpc_program_t *rpc_find_program(uint32_t prog);
+void rpc_unregister_all(void);   /* 試験用 */
+
+/* msg[0..len) を処理し、応答を out[0..cap) に書く。戻り値 = 応答の長さ、0 = 応答しない、RPC_REPLY_PENDING = 後で
+ * (ctx->call の on_done で長さを知らせる)。 */
+uint32_t rpc_process(const uint8_t *msg, uint32_t len, rpc_ctx_t *ctx, uint8_t *out, uint32_t cap);
+
+/* 統計(`rpc stat`)。どれも「その形で答えた / 捨てた」回数。 */
+typedef struct {
+    uint32_t calls, dropped_not_call, dropped_short;
+    uint32_t rpc_mismatch, auth_badcred, auth_badverf;
+    uint32_t prog_unavail, prog_mismatch, proc_unavail, garbage_args, system_err, success;
+    uint32_t reply_too_big;
+} rpc_stat_t;
+extern rpc_stat_t g_rpc_stat;
+
+#endif /* RPC_H */

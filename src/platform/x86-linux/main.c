@@ -1,0 +1,421 @@
+/*=================================================================
+ * ufs の入口と常駐シェル(x86-64 Linux)。
+ *
+ *   ./ufs                      NIC を使わずに常駐シェルへ(blk_emul・klib・osal の試験)
+ *   sudo ./ufs <BDF0> <BDF1>   ConnectX の 2 つの PF を vfio-pci で掴み、自製 TCP/IP を立ててから常駐シェルへ
+ *                              (例: 0000:b3:00.0 0000:b3:00.1。PF0 = 192.168.101.10、PF1 = .11)
+ *
+ * vfio_nvme の main.c(9,700 行)は写さず、ufs 用に小さく書き直した。bring-up の手順・終了の手順・
+ * 致命的なシグナルで DMA を止めるところは vfio_nvme と同じ考え方(vfio_nvme の PLAN_recovery.md R1)。
+ *
+ * 常駐シェルは標準入力を 1 行ずつ読み、空いている間は協調ジョブと受信のポーリングを回す。
+ * 標準入力が閉じたら終える(パイプで流すときは sleep で間を空けて閉じないようにする)。
+ * UFS_INIT="cmd1;cmd2" で起動時のコマンドを流せる。
+ * ===============================================================*/
+#include "uart.h"
+#include "timer.h"
+#include "smp.h"
+#include "job.h"
+#include "crc32c.h"
+#include "crc16t10.h"
+#include "crypto.h"
+#include "tls13.h"
+#include "vfio.h"
+#include "mlx5.h"
+#include "net.h"
+#include "netif.h"
+#include "arp.h"
+#include "ip.h"
+#include "ipv6.h"
+#include "udp.h"
+#include "osal.h"
+#include "klib.h"
+#include "blk_emul.h"
+#include "klib_test.h"
+#include "rpc_test.h"
+#include "fs_test.h"
+#include "rpc.h"
+#include "rpc_svc.h"
+#include "rpcbind.h"
+#include "nfs3.h"
+#include "tcp.h"
+
+#include <stdint.h>
+#include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <ctype.h>
+
+#define SHELL_LINE_MAX 512u
+#define BLKEMUL_VOL0_MIB 64u
+
+static mlx5_dev_t s_dev0, s_dev1;   /* 大きい構造体なので static */
+static int s_slot[2] = { -1, -1 };
+static int s_nic;                   /* 1 = NIC を立てた */
+static volatile sig_atomic_t s_stop_sig;
+
+/* ---- 自己検査 ---- */
+static int selftest_crc32c(void)
+{
+    const uint32_t d = ~crc32c(0xFFFFFFFFu, "123456789", 9);
+    static uint8_t buf[4096 + 8];
+    for (unsigned i = 0; i < sizeof(buf); i++) buf[i] = (uint8_t)(i * 31u + 7u);
+    int ok = d == 0xE3069283u;
+    for (unsigned off = 0; off < 8u && ok; off++) {
+        uint32_t ref = 0xFFFFFFFFu;
+        for (unsigned i = 0; i < 4096u; i++) ref = crc32c(ref, &buf[off + i], 1);
+        ok = crc32c(0xFFFFFFFFu, &buf[off], 4096u) == ref;
+    }
+    uart_printf("[selftest] crc32c(\"123456789\" = 0xE3069283、開始位置 0〜7)-> %s\n", ok ? "OK" : "NG");
+    return ok ? 0 : -1;
+}
+
+static int selftest_crc16(void)
+{
+    crc16_t10dif_init();   /* 最初の crc16_t10dif() より前に 1 回(osal_crc16_t10dif もこれを使う) */
+    int ok = crc16_t10dif("123456789", 9) == 0xD0DBu;
+    static uint8_t buf[8192 + 16];
+    uint32_t x = 0x12345678u;
+    for (unsigned i = 0; i < sizeof(buf); i++) { x = x * 1103515245u + 12345u; buf[i] = (uint8_t)(x >> 16); }
+    for (unsigned len = 16; len <= 8192u && ok; len += (len < 1024u ? 16u : 528u))
+        for (unsigned off = 0; off < 16u && ok; off++)
+            ok = crc16_t10dif(&buf[off], len) == crc16_t10dif_ref(&buf[off], len);
+    uart_printf("[selftest] crc16 t10dif(\"123456789\" = 0xD0DB、長さ 16〜8192 / 開始位置 0〜15 で基準と一致)-> %s\n",
+                ok ? "OK" : "NG");
+    return ok ? 0 : -1;
+}
+
+static int selftest_all(void)
+{
+    int rc = 0;
+    char err[64];
+    rc |= selftest_crc32c();
+    rc |= selftest_crc16();
+    const int c = crypto_selftest(err, sizeof(err));
+    uart_printf("[selftest] crypto(SHA-2 / SHA-3 / HMAC / HKDF / AES-GCM / X25519 / ML-KEM)-> %s%s\n",
+                c == 0 ? "OK" : "NG ", c == 0 ? "" : err);
+    rc |= c;
+    const int t = tls13_selftest(err, sizeof(err));
+    uart_printf("[selftest] TLS 1.3(RFC 8448)-> %s%s\n", t == 0 ? "OK" : "NG ", t == 0 ? "" : err);
+    rc |= t;
+    rc |= klib_selftest();
+    rc |= rpc_selftest();
+    rpc_svc_stat_clear();   /* 自己検査で数えた分を消す */
+    return rc ? -1 : 0;
+}
+
+/* RPC のサービス(rpcbind 111 tcp/udp、NFS 2049 tcp、mountd 20048 tcp/udp)を立てる。NIC を立てた後に 1 回。 */
+static int rpc_services_start(void)
+{
+    int rc = 0;
+    if (rpc_find_program(RPCB_PROG) == NULL) rc |= rpcbind_init();
+    if (rpc_find_program(NFS_PROG) == NULL) rc |= nfs3_init();
+    rc |= rpc_svc_tcp_start(RPCB_PORT);
+    rc |= rpc_svc_udp_start(RPCB_PORT);
+    rc |= rpc_svc_tcp_start(NFS_PORT);
+    rc |= rpc_svc_tcp_start(MOUNT_PORT);
+    rc |= rpc_svc_udp_start(MOUNT_PORT);
+    uart_printf("[main] RPC: rpcbind(111 tcp/udp)+ NFS 3(2049 tcp)+ mountd(20048 tcp/udp)-> %s\n", rc == 0 ? "OK" : "NG");
+    return rc;
+}
+
+/* ---- nfs コマンド(段階 3)----
+ *   nfs start [MiB] [fresh]  ボリューム 1 を作り(無ければ)、fresh か読めなければ mkfs、mount して /ufs をエクスポート
+ *   nfs stop                 unmount(エクスポートは残る。客の操作は失敗する)
+ *   nfs allow <a.b.c.d/p|*>  接続元を許す(何も許さないと誰も mount できない)
+ *   nfs squash on|off、nfs ro on|off、nfs stat、nfs clear */
+#define NFS_VOL 1u
+static int s_nfs_export = -1;
+static void nfs_cmd(const char *arg)
+{
+    char a1[64] = "", a2[64] = "", a3[64] = "";
+    (void)sscanf(arg, "%63s %63s %63s", a1, a2, a3);
+    if (!strcmp(a1, "start")) {
+        const unsigned long mib = a2[0] && isdigit((unsigned char)a2[0]) ? strtoul(a2, NULL, 0) : 1024ul;
+        const int fresh = !strcmp(a2, "fresh") || !strcmp(a3, "fresh");
+        int created = 0;
+        if (blk_emul_vol_create(NFS_VOL, mib) == 0) created = 1;
+        int rc = 0;
+        if (fresh || created) {
+            if (!created) { blk_emul_vol_delete(NFS_VOL); (void)blk_emul_vol_create(NFS_VOL, mib); }
+            rc = fs_test_mkfs(NFS_VOL);
+            uart_printf("nfs: ボリューム %u(%lu MiB)を mkfs -> %d\n", NFS_VOL, mib, rc);
+        }
+        if (rc == 0) rc = fs_test_mount(NFS_VOL);
+        uart_printf("nfs: mount -> %d\n", rc);
+        if (rc != 0) return;
+        vfs_fh_t root;
+        if (vfs_root(0, &root) != 0) { uart_printf("nfs: 根のハンドルが無い\n"); return; }
+        if (s_nfs_export < 0) s_nfs_export = nfs_export_add("/ufs", 0, &root);
+        else nfs_export_mut((uint32_t)s_nfs_export)->root = root;
+        uart_printf("nfs: /ufs をエクスポート(番号 %d、fsid %llx)\n", s_nfs_export, (unsigned long long)root.fsid);
+    } else if (!strcmp(a1, "stop")) {
+        uart_printf("nfs: unmount -> %d\n", fs_test_umount());
+    } else if (!strcmp(a1, "allow")) {
+        nfs_export_t *x = s_nfs_export > 0 ? nfs_export_mut((uint32_t)s_nfs_export) : NULL;
+        if (x == NULL) { uart_printf("nfs: 先に nfs start\n"); return; }
+        if (!strcmp(a2, "*")) { (void)nfs_export_allow(s_nfs_export, NULL, 0); return; }
+        unsigned b0, b1, b2, b3, p = 32;
+        if (sscanf(a2, "%u.%u.%u.%u/%u", &b0, &b1, &b2, &b3, &p) < 4 || p == 0 || p > 32) { uart_printf("nfs: allow a.b.c.d/p | *\n"); return; }
+        const netaddr_t na = netaddr_v4((b0 << 24) | (b1 << 16) | (b2 << 8) | b3);
+        uart_printf("nfs: allow %s -> %d\n", a2, nfs_export_allow(s_nfs_export, &na, (uint8_t)p));
+    } else if (!strcmp(a1, "squash") || !strcmp(a1, "ro")) {
+        nfs_export_t *x = s_nfs_export > 0 ? nfs_export_mut((uint32_t)s_nfs_export) : NULL;
+        if (x == NULL) { uart_printf("nfs: 先に nfs start\n"); return; }
+        if (!strcmp(a1, "squash")) x->root_squash = !strcmp(a2, "on");
+        else x->ro = !strcmp(a2, "on");
+        nfs_export_show();
+    } else if (!strcmp(a1, "clear")) {
+        nfs3_stat_clear();
+    } else {
+        nfs3_show();
+        mount3_show();
+    }
+}
+
+/* ---- NIC の bring-up(vfio_nvme の bringup_pf() / run_shell() の前半と同じ手順)---- */
+static int bringup_pf(int slot, mlx5_dev_t *dev, uint8_t pf_index, const char *label)
+{
+    if (slot < 0) {
+        uart_printf("[main] %s: vfio_init 失敗 -- vfio-pci へのバインド / IOMMU / modprobe vfio-pci を確かめる\n", label);
+        return -1;
+    }
+    (void)vfio_device_reset(slot);   /* 前のプロセスが残した状態から始めない */
+    vfio_enable_bus_master(slot);
+    const uint32_t id = vfio_cfg_read32(slot, 0x00);
+    uart_printf("[main] %s Vendor=0x%04X Device=0x%04X\n", label, id & 0xffffu, (id >> 16) & 0xffffu);
+    uint64_t bar_size = 0;
+    void *bar0 = vfio_map_bar(slot, 0, &bar_size);
+    if (bar0 == NULL) {
+        uart_printf("[main] %s BAR0 の mmap に失敗\n", label);
+        return -1;
+    }
+    memset(dev, 0, sizeof(*dev));
+    dev->bar0_base = (uint64_t)(uintptr_t)bar0;
+    dev->pf_index = pf_index;
+    const int rc = mlx5_hca_bringup(dev, label, 0);
+    uart_printf("[main] %s mlx5_hca_bringup -> %d (%s)\n", label, rc, rc == 0 ? "OK" : "FAILED");
+    return rc;
+}
+
+static int nic_start(const char *bdf0, const char *bdf1)
+{
+    uart_printf("\n==== bring-up: %s + %s ====\n", bdf0, bdf1);
+    s_slot[0] = vfio_init(bdf0);
+    s_slot[1] = vfio_init(bdf1);
+    if (bringup_pf(s_slot[0], &s_dev0, 0u, "PF0") != 0) return -1;
+    if (bringup_pf(s_slot[1], &s_dev1, 1u, "PF1") != 0) return -1;
+    arp_init();
+    ip_init();
+    ipv6_init();
+    udp_init();
+    mlx5_net_register_dual(&s_dev0, &s_dev1);
+    /* アドレスを使い始める前に重複の検出(RFC 5227 / RFC 4862)、RS、MLD の報告(この順で。vfio_nvme と同じ) */
+    net_dup_addr_detect(netif_find("mlx5-pf0"));
+    net_dup_addr_detect(netif_find("mlx5-pf1"));
+    ipv6_slaac_solicit(netif_find("mlx5-pf0"), SLAAC_RS_NUM, SLAAC_RS_INTERVAL_MS);
+    ipv6_slaac_solicit(netif_find("mlx5-pf1"), SLAAC_RS_NUM, SLAAC_RS_INTERVAL_MS);
+    ipv6_mld_report_all(netif_find("mlx5-pf0"));
+    ipv6_mld_report_all(netif_find("mlx5-pf1"));
+    s_nic = 1;
+    (void)rpc_services_start();
+    return 0;
+}
+
+/* 終了の手順(戻らない)。ワーカを止め、FW を止め(TEARDOWN_HCA)、Bus Master を落とし、装置を返す。 */
+static void app_shutdown(const char *reason, int code)
+{
+    static int s_in;
+    if (s_in) _exit(code);
+    s_in = 1;
+    uart_printf("\n[終了] 理由: %s\n", reason);
+    const unsigned left = smp_halt_workers(1000u);
+    if (left) uart_printf("[終了] 止まらないワーカが %u 本ある(このまま進める)\n", left);
+    if (s_nic) {
+        mlx5_dev_t *devs[2] = { &s_dev0, &s_dev1 };
+        for (int i = 0; i < 2; i++) {
+            if (s_slot[i] < 0) continue;
+            (void)mlx5_hca_shutdown(devs[i], i ? "PF1" : "PF0");
+            vfio_disable_bus_master(s_slot[i]);
+        }
+    }
+    vfio_close_all();
+    uart_printf("[終了] bye\n");
+    exit(code);
+}
+
+static void on_stop_signal(int sig)
+{
+    s_stop_sig = sig;
+    g_uart_abort = 1;
+}
+
+/* 致命的なシグナル: 片付けはできないが NIC の DMA だけは止めてから死ぬ(async-signal-safe な関数だけ) */
+static void on_fatal_signal(int sig)
+{
+    static const char msg[] = "\n[シグナル] 致命的なシグナル。NIC の DMA を止めて終わる\n";
+    (void)!write(2, msg, sizeof(msg) - 1);
+    vfio_emergency_stop_dma();
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void signals_setup(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_stop_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+    const int fatal[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT };
+    for (unsigned i = 0; i < sizeof(fatal) / sizeof(fatal[0]); i++) {
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = on_fatal_signal;
+        sa.sa_flags = SA_RESETHAND | SA_NODEFER;
+        sigemptyset(&sa.sa_mask);
+        sigaction(fatal[i], &sa, NULL);
+    }
+}
+
+/* ---- コマンド ---- */
+static void cmd_help(void)
+{
+    uart_printf("commands:\n"
+                "  help                     この一覧\n"
+                "  selftest                 起動時の自己検査をもう一度(crc / crypto / TLS / klib)\n"
+                "  klib test                klib と osal の自己検査(glibc と突き合わせる)\n"
+                "  blkemul ...              ブロック側の模擬(`blkemul help`)。`blkemul selftest` で注入の陽性 / 陰性の対\n"
+                "  jobs                     協調ジョブの一覧\n"
+                "  osal                     実時刻・領域の残り\n"
+                "  net                      NIC の受信の統計(NIC を立てたときだけ)\n"
+                "  tcpconns                 TCP の接続の一覧\n"
+                "  fs ...                   FS(fs help)。fsmodel <種> <回数> [間隔] / fscrash <種> <回数> [k の間隔] / fstorn <種> <回数>\n"
+                "  rpc [stat|clear|test|maxrec <n>|syncclose on|off|start]  ONC RPC(rpcbind 111 / NFS 2049)の統計・自己検査\n"
+                "  quit                     終わる(NIC を返す)\n");
+}
+
+static void dispatch(char *line)
+{
+    while (*line == ' ' || *line == '\t') line++;
+    size_t n = strlen(line);
+    while (n && (line[n - 1] == ' ' || line[n - 1] == '\r' || line[n - 1] == '\n')) line[--n] = 0;
+    if (!*line) return;
+    char *arg = strchr(line, ' ');
+    if (arg) { *arg++ = 0; while (*arg == ' ') arg++; } else arg = line + n;
+
+    if (!strcmp(line, "help")) cmd_help();
+    else if (!strcmp(line, "quit") || !strcmp(line, "exit")) app_shutdown("quit", 0);
+    else if (!strcmp(line, "selftest")) uart_printf("self-tests %s\n", selftest_all() == 0 ? "PASSED" : "had FAILURES");
+    else if (!strcmp(line, "klib")) (void)klib_selftest();
+    else if (!strcmp(line, "blkemul")) blk_emul_cmd(arg);
+    else if (!strcmp(line, "jobs")) job_list_dump();
+    else if (!strcmp(line, "osal")) {
+        const uint64_t w = osal_wallclock_ns();
+        uart_printf("osal: wallclock %llu.%09llu、領域の残り %llu MiB\n", (unsigned long long)(w / 1000000000ull),
+                    (unsigned long long)(w % 1000000000ull), (unsigned long long)(osal_region_avail() >> 20));
+    } else if (!strcmp(line, "net")) {
+        if (s_nic) netif_rxstat_show(!strcmp(arg, "clear"));
+        else uart_printf("net: NIC を立てていない(./ufs <BDF0> <BDF1> で起動する)\n");
+    } else if (!strcmp(line, "fs")) {
+        fs_cmd(arg);
+    } else if (!strcmp(line, "fsmodel") || !strcmp(line, "fscrash") || !strcmp(line, "fstorn") || !strcmp(line, "fsconc") || !strcmp(line, "fsdir") || !strcmp(line, "fssb") || !strcmp(line, "fsorder")) {
+        char *e1;
+        const unsigned long seed = strtoul(arg, &e1, 0);
+        char *e2;
+        const long nops = strtol(e1, &e2, 0);
+        const long x = strtol(e2, NULL, 0);
+        if (!strcmp(line, "fsmodel")) (void)fs_model_test((uint32_t)seed, nops > 0 ? (int)nops : 200, x > 0 ? (int)x : 50);
+        else if (!strcmp(line, "fscrash")) (void)fs_crash_test((uint32_t)seed, nops > 0 ? (int)nops : 60, x > 0 ? (int)x : 1);
+        else if (!strcmp(line, "fsorder")) {
+            char *e3;
+            (void)strtol(e2, &e3, 0);
+            const long nops2 = strtol(e3, NULL, 0);
+            (void)fs_order_test((uint32_t)seed, nops > 0 ? (int)nops : 10, x > 0 ? (int)x : 150, (uint32_t)(nops2 > 0 ? nops2 : 300));
+        }
+        else if (!strcmp(line, "fssb")) (void)fs_sb_test((uint32_t)seed, nops > 0 ? (int)nops : 100);
+        else if (!strcmp(line, "fsdir")) (void)fs_dir_test((uint32_t)seed, nops > 0 ? (int)nops : 100);
+        else if (!strcmp(line, "fsconc")) (void)fs_conc_test((uint32_t)seed, nops > 0 ? (int)nops : 32, x > 0 ? (int)x : 10);
+        else (void)fs_torn_test((uint32_t)seed, nops > 0 ? (int)nops : 60);
+    } else if (!strcmp(line, "nfs")) {
+        nfs_cmd(arg);
+    } else if (!strcmp(line, "tcpconns")) {
+        tcp_conns_show();
+    } else if (!strcmp(line, "rpc")) {
+        if (!strncmp(arg, "test", 4)) (void)rpc_selftest();
+        else if (!strncmp(arg, "clear", 5)) rpc_svc_stat_clear();
+        else if (!strncmp(arg, "syncclose", 9)) {
+            rpc_svc_set_sync_close(strstr(arg, "on") != NULL);
+            uart_printf("rpc: 閉じ方 = %s\n", rpc_svc_sync_close() ? "tcp_close()(その場で待つ。陰性対照)" : "tcp_close_begin()(待たない)");
+        } else if (!strncmp(arg, "maxrec", 6)) {
+            const unsigned long v = strtoul(arg + 6, NULL, 0);
+            rpc_svc_set_max_record((uint32_t)v);
+            uart_printf("rpc: 記録の上限 %lu(0 = 既定 %u。次に受ける接続から)\n", v, RPC_SVC_MAX_RECORD);
+        } else if (!strncmp(arg, "start", 5)) (void)rpc_services_start();
+        else rpc_svc_show();
+    } else uart_printf("知らないコマンド: %s(help)\n", line);
+}
+
+static void run_shell(void)
+{
+    const int fl = fcntl(0, F_GETFL, 0);
+    if (fl != -1) (void)fcntl(0, F_SETFL, fl | O_NONBLOCK);
+    setvbuf(stdout, NULL, _IONBF, 0);
+    const int in_tty = isatty(0);
+
+    const char *init = getenv("UFS_INIT");
+    if (init != NULL && *init) {
+        char buf[SHELL_LINE_MAX];
+        kstrlcpy(buf, init, sizeof(buf));
+        for (char *c = strtok(buf, ";"); c != NULL; c = strtok(NULL, ";")) {
+            uart_printf("> %s\n", c);
+            dispatch(c);
+        }
+    }
+    uart_printf("\n==== ufs 常駐シェル(%s)help で一覧 ====\n> ", s_nic ? "NIC あり" : "NIC なし");
+    char line[SHELL_LINE_MAX];
+    size_t len = 0;
+    for (;;) {
+        unsigned char ch;
+        ssize_t r;
+        while ((r = read(0, &ch, 1)) == 1) {
+            if (ch == '\n') {
+                line[len] = 0;
+                dispatch(line);
+                len = 0;
+                uart_printf("> ");
+            } else if (len + 1u < sizeof(line)) {
+                line[len++] = (char)ch;
+            }
+            if (s_stop_sig) break;
+        }
+        if (s_stop_sig) app_shutdown(s_stop_sig == SIGINT ? "SIGINT" : s_stop_sig == SIGTERM ? "SIGTERM" : "SIGHUP", 0);
+        if (r == 0 && !in_tty) app_shutdown("標準入力が閉じた", 0);
+        job_scheduler_tick();
+        /* tcp_poll(): 受信に加えて、時間で進む TCP の処理(待たずに閉じた接続の FIN の再送・FIN_WAIT_2 の
+         * 時間切れ、TIME_WAIT の掃除など)も回す。net_poll_all_and_dispatch() だけでは進まない。 */
+        if (s_nic) tcp_poll();
+        else usleep(200);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    signals_setup();
+    uart_puts("\nufs -- ファイルストレージの試作(NFS / SMB -> 自製 FS -> ブロック側の模擬)\n\n");
+    const int rc = selftest_all();
+    uart_printf("self-tests %s\n", rc == 0 ? "PASSED" : "had FAILURES");
+    if (blk_emul_init(BLKEMUL_VOL0_MIB, 0u) != 0) return 1;
+    if (argc >= 3) {
+        if (nic_start(argv[1], argv[2]) != 0) app_shutdown("bring-up に失敗", 1);
+    } else if (argc == 2) {
+        uart_printf("使い方: ./ufs(NIC なし)| sudo ./ufs <BDF0> <BDF1>\n");
+        return 2;
+    }
+    run_shell();
+    return 0;
+}

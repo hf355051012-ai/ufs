@@ -1,0 +1,49 @@
+#ifndef BLK_EMUL_H
+#define BLK_EMUL_H
+/*=================================================================
+ * ブロック側の模擬(PLAN.md 6.1)。blk_api.h の blk_ops_t を x86-linux の上で実装する。
+ * ファイル側の外(Linux のシステムコールを使ってよい)。
+ *
+ * - ボリューム: RAM の上の 1 LBA 520 バイトの並び(mmap)。作ったときは全 LBA が「書いていない」
+ *   (データ 0 / guard 0 / app 0 / ref = LBA)。
+ * - 完了は**わざと非同期**: 要求を待ち行列に積み、協調ジョブ("blk-emul")が遅延の後に実行して cb を呼ぶ。
+ * - 書き込みの PI を**別の実装(1 バイトずつの表引きの CRC16)**で照合し、合わなければ記録する(pistrict で断る)。
+ * - 注入: delay(完了の遅延)/ fail(LBA を含む I/O を n 回 EIO)/ pibad(記憶の PI を壊す)/
+ *   torn(LBA を含む次の書き込みを、その LBA から k 個だけ書いて BLK_EABORT)/ busy(待ち行列の上限を下げる)。
+ * - write log: 完了した書き込みを順に記録し、「k 番目までの書き込みだけが残った像」を別のボリュームに作り直せる。
+ * - スナップショット: その時点の全ブロックの写し(読み出し専用のボリューム)。
+ * - 二重化: 1 コントローラの実装(相方は居ない、ic_fence は数えるだけ)。
+ * ===============================================================*/
+#include <stdint.h>
+#include "blk_api.h"
+
+#define BLKEMUL_MAX_VOLS 8u
+
+/* vol0_mib MiB(データの量)のボリューム 0 を作り、完了のジョブを done_core に立てる。0 = 成功。 */
+int  blk_emul_init(uint64_t vol0_mib, unsigned done_core);
+const blk_ops_t *blk_emul_ops(void);
+
+/* シェルの `blkemul ...`(引数の文字列) */
+void blk_emul_cmd(const char *args);
+
+/* 注入が効くことを陽性 / 陰性の対で確かめる。0 = 全部合格。 */
+int  blk_emul_selftest(void);
+
+
+
+/* ---- 試験から使う口(fs_test.c)---- */
+int      blk_emul_vol_create(blk_vol_t v, uint64_t mib);
+void     blk_emul_vol_delete(blk_vol_t v);
+int      blk_emul_free_vol(void);                 /* 空いているボリュームの番号(-1 = 無い)*/
+int      blk_emul_wl_start(blk_vol_t v);
+void     blk_emul_wl_stop(void);
+uint64_t blk_emul_wl_count(void);                 /* 完了した書き込みの記録の数 */
+int      blk_emul_wl_replay(uint64_t k, blk_vol_t dst);
+int      blk_emul_wl_rec(uint64_t i, uint64_t *lba, uint64_t *nblk, int *status);
+int      blk_emul_inject_torn(blk_vol_t v, uint64_t lba, uint32_t k);
+int      blk_emul_inject_fail(blk_vol_t v, uint64_t lba, uint32_t n);
+void     blk_emul_inject_clear(void);
+int      blk_emul_copy_vol(blk_vol_t src, blk_vol_t dst);
+void     blk_emul_set_reorder(uint32_t max_us, uint32_t seed);   /* 0 = 入れ替えない */
+uint64_t blk_emul_reorder_overtakes(void);
+#endif /* BLK_EMUL_H */

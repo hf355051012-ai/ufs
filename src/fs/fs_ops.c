@@ -1,0 +1,1368 @@
+/*=================================================================
+ * FS の操作(VFS の op_ctx を非同期で進める。段階 2)。
+ *
+ * 操作の関数は「揃える → 変える」(fs_int.h の約束)。戻り値 1 = 終わった(op->status)、0 = 待つ。
+ * 揃える途中の FS_MISS は「読みを出した。完了で起こされたら最初からやり直す」。
+ * 変えた操作は、入った txn が確定するまで答えない(fs_op_done が待たせる)。
+ *
+ * 錠: READ / WRITE / 切り詰め / orphan の解放のように**何 step にも跨がる操作**は inode の錠を持つ。
+ *     1 回の呼び出しで終わるメタデータの操作は、関わる inode が錠を持たれていないことだけを確かめる。
+ * トークン: 関わる inode / ディレクトリを変える前に TOK_WRITE、読む前に TOK_READ を取る(この試作は常に許す)。
+ * ===============================================================*/
+#include "fs_int.h"
+
+fs_t g_fs[FS_MAX_MOUNTS];
+
+enum { W_NONE = 0, W_EVENT = 1, W_COMMIT = 2, W_IO = 3 };
+enum { ST_FINAL = 1000 };   /* 確定を待っている(答える直前)*/
+
+int  fs_alloc_mount(fs_t *fs, const uint32_t *bmap_cb, uint32_t n);
+void fs_jnl_reset(fs_t *fs);
+int  fs_jsb_write_now(fs_t *fs, int clean);
+
+static const char *const s_opname[VFS_OP_MAX_] = {
+    "?", "LOOKUP", "GETATTR", "SETATTR", "CREATE", "MKDIR", "SYMLINK", "LINK", "REMOVE", "RMDIR", "RENAME",
+    "READ", "WRITE", "READDIR", "FSSTAT", "READLINK", "ALLOCATE", "MKNOD", "ACCESS", "MOUNT", "UNMOUNT", "REAP",
+};
+const char *vfs_op_name(int t) { return (t > 0 && t < VFS_OP_MAX_) ? s_opname[t] : "?"; }
+
+#define WAIT_EVENT(fs, op) do { (op)->p.wait = W_EVENT; (op)->p.wait_gen = (fs)->event_gen; return 0; } while (0)
+/* 揃える段: MISS なら待つ、誤りなら終わる */
+#define TRY(fs, op, x) do { const int _r = (x); if (_r == FS_MISS) WAIT_EVENT(fs, op); \
+                            if (_r < 0) { (op)->status = -_r; return 1; } } while (0)
+#define FAIL(op, e) do { (op)->status = (e); return 1; } while (0)
+
+/* ---- 錠とトークン ---- */
+static vfs_op_t *lock_owner(fs_t *fs, uint64_t ino)
+{
+    for (unsigned i = 0; i < FS_LOCKS; i++) if (fs->locks[i].owner && fs->locks[i].ino == ino) return fs->locks[i].owner;
+    return NULL;
+}
+
+/* 他の操作が錠を持っていれば FS_MISS(待つ)。hold = 1 なら自分が持つ */
+static int lock_check(fs_t *fs, vfs_op_t *op, const uint64_t *inos, unsigned n, int hold)
+{
+    for (unsigned i = 0; i < n; i++) {
+        if (inos[i] == 0) continue;
+        vfs_op_t *o = lock_owner(fs, inos[i]);
+        if (o != NULL && o != op) { fs->st.lock_waits++; return FS_MISS; }
+    }
+    if (!hold) return 0;
+    for (unsigned i = 0; i < n; i++) {
+        if (inos[i] == 0 || lock_owner(fs, inos[i]) == op || op->p.nlocks >= 4) continue;
+        unsigned k = 0;
+        while (k < FS_LOCKS && fs->locks[k].owner) k++;
+        if (k == FS_LOCKS) return FS_MISS;
+        fs->locks[k].ino = inos[i];
+        fs->locks[k].owner = op;
+        op->p.locks[op->p.nlocks++] = inos[i];
+    }
+    return 0;
+}
+
+int fs_lock(fs_t *fs, vfs_op_t *op, const uint64_t *inos, unsigned n) { return lock_check(fs, op, inos, n, 1); }
+
+void fs_unlock(fs_t *fs, vfs_op_t *op)
+{
+    if (!op->p.nlocks) return;
+    for (unsigned i = 0; i < FS_LOCKS; i++) if (fs->locks[i].owner == op) fs->locks[i].owner = NULL;
+    op->p.nlocks = 0;
+    fs_wake(fs);
+}
+
+static uint64_t s_tok_calls;
+int fs_tok_acquire(fs_t *fs, int kind, uint64_t id, int mode, vfs_op_t *op)
+{
+    (void)fs; (void)kind; (void)id; (void)mode; (void)op;
+    s_tok_calls++;   /* 1 コントローラ: 常に自分に許す(PLAN.md 0.1。2 台目では相手に返してもらうまで待つ)*/
+    return 0;
+}
+void fs_tok_release(fs_t *fs, int kind, uint64_t id) { (void)fs; (void)kind; (void)id; }
+
+/* ---- inode ---- */
+int fs_iget(fs_t *fs, uint64_t ino, fs_inode_t **ip, uint32_t *cb, vfs_op_t *op)
+{
+    fs_cur_t c;
+    const fs_key_t k = { ino, 0 };
+    const int r = fs_bt_lookup(&fs->itree, k, &c, op);
+    if (r < 0) return r;
+    if (r == 0) return -VFS_ESTALE;
+    *ip = (fs_inode_t *)fs_bt_val(&fs->itree, &c);
+    *cb = fs_bt_val_cb(&c);
+    if ((*ip)->ino != ino) { fs->ro = 1; return -VFS_EIO; }
+    return 0;
+}
+
+/* ハンドルから引く(世代が違えば ESTALE)*/
+static int iget_fh(fs_t *fs, const vfs_fh_t *fh, fs_inode_t **ip, uint32_t *cb, vfs_op_t *op)
+{
+    if (fh->fsid != fs->sbc.fsid) return -VFS_ESTALE;
+    const int r = fs_iget(fs, fh->ino, ip, cb, op);
+    if (r < 0) return r;
+    if ((*ip)->gen != fh->gen || (*ip)->nlink == 0) return -VFS_ESTALE;
+    return 0;
+}
+
+void fs_attr_of(fs_t *fs, const fs_inode_t *ip, vfs_attr_t *a)
+{
+    a->type = ip->type;
+    a->mode = ip->mode;
+    a->nlink = ip->nlink;
+    a->uid = ip->uid;
+    a->gid = ip->gid;
+    a->size = ip->size;
+    a->used = ip->blocks * FS_BLOCK;
+    a->fsid = fs->sbc.fsid;
+    a->ino = ip->ino;
+    a->gen = ip->gen;
+    a->atime_ns = ip->atime_ns;
+    a->mtime_ns = ip->mtime_ns;
+    a->ctime_ns = ip->ctime_ns;
+    a->btime_ns = ip->btime_ns;
+    a->change = ip->change;
+    a->rdev_major = (ip->type == FS_IT_CHR || ip->type == FS_IT_BLK) ? ip->rdev_major : 0;
+    a->rdev_minor = (ip->type == FS_IT_CHR || ip->type == FS_IT_BLK) ? ip->rdev_minor : 0;
+}
+
+void fs_wcc_of(const fs_inode_t *ip, vfs_wcc_t *w)
+{
+    w->valid = 1;
+    w->size = ip->size;
+    w->mtime_ns = ip->mtime_ns;
+    w->ctime_ns = ip->ctime_ns;
+}
+
+/* ---- 権限(段階 3)----
+ * 判定は Linux の generic_permission と同じ(持ち主 -> グループ -> ほか の順で 1 組だけ見る)。root(cred NULL / uid 0)は
+ * 読み書きはいつも許し、実行はディレクトリか x がどこかに立っているときだけ許す(CAP_DAC_OVERRIDE)。
+ * knfsd の「持ち主はいつも READ / WRITE できる」(NFSD_MAY_OWNER_OVERRIDE)と「x だけのファイルも READ できる」は
+ * READ / WRITE / 切り詰めの側(fs_file.c)で足す。 */
+int fs_cred_root(const vfs_cred_t *c) { return c == NULL || c->uid == 0; }
+
+int fs_in_group(const vfs_cred_t *c, uint32_t gid)
+{
+    if (c == NULL || c->gid == gid) return 1;
+    for (uint32_t i = 0; i < c->ngids && i < VFS_CRED_GIDS; i++) if (c->gids[i] == gid) return 1;
+    return 0;
+}
+
+int fs_may(const vfs_cred_t *c, const fs_inode_t *ip, uint32_t want)
+{
+    if (fs_cred_root(c)) {
+        if (!(want & 1u) || ip->type == FS_IT_DIR || (ip->mode & 0111u)) return 0;
+        return -VFS_EACCES;
+    }
+    uint32_t bits;
+    if (c->uid == ip->uid) bits = (ip->mode >> 6) & 7u;
+    else if (fs_in_group(c, ip->gid)) bits = (ip->mode >> 3) & 7u;
+    else bits = ip->mode & 7u;
+    return (bits & want) == want ? 0 : -VFS_EACCES;
+}
+
+/* sticky のディレクトリの中の項目を消せるか(Linux の check_sticky。だめなら EPERM)*/
+static int sticky_ok(const vfs_cred_t *c, const fs_inode_t *dp, const fs_inode_t *ip)
+{
+    if (!(dp->mode & 01000u) || fs_cred_root(c)) return 1;
+    return c->uid == ip->uid || c->uid == dp->uid;
+}
+
+/* SETATTR の権限(Linux の setattr_prepare と knfsd の nfsd_setattr)。大きさは持ち主か書ける人 */
+int fs_setattr_check(fs_t *fs, const fs_inode_t *ip, const vfs_op_t *op)
+{
+    (void)fs;
+    const vfs_sattr_t *s = &op->sattr;
+    const vfs_cred_t *c = op->cred;
+    const int root = fs_cred_root(c);
+    const int owner = root || c->uid == ip->uid;
+    if ((s->mask & VFS_SA_GUARD) && ip->ctime_ns != s->guard_ctime_ns) return -VFS_ENOTSYNC;
+    if ((s->mask & VFS_SA_SIZE) && !owner && fs_may(c, ip, 2) != 0) return -VFS_EACCES;
+    if (!root) {
+        if ((s->mask & VFS_SA_UID) && (s->uid != ip->uid || !owner)) return -VFS_EPERM;
+        if ((s->mask & VFS_SA_GID) && (!owner || (s->gid != ip->gid && !fs_in_group(c, s->gid)))) return -VFS_EPERM;
+        if ((s->mask & VFS_SA_MODE) && !owner) return -VFS_EPERM;
+        if ((s->mask & (VFS_SA_ATIME | VFS_SA_MTIME)) && !owner) return -VFS_EPERM;
+        if ((s->mask & (VFS_SA_ATIME_NOW | VFS_SA_MTIME_NOW)) && !owner && fs_may(c, ip, 2) != 0) return -VFS_EACCES;
+    }
+    return 0;
+}
+
+/* SETATTR の大きさ以外を入れる(txn の中。ctime と change を進める)*/
+void fs_setattr_apply(fs_t *fs, fs_inode_t *ip, const vfs_op_t *op)
+{
+    const vfs_sattr_t *s = &op->sattr;
+    const vfs_cred_t *c = op->cred;
+    const uint64_t now = osal_wallclock_ns();
+    if (s->mask & (VFS_SA_UID | VFS_SA_GID)) {
+        if (s->mask & VFS_SA_UID) ip->uid = s->uid;
+        if (s->mask & VFS_SA_GID) ip->gid = s->gid;
+        /* 持ち主を変えたら suid を落とし、グループ実行つきの sgid も落とす(knfsd の nfsd_sanitize_attrs)*/
+        if (!(s->mask & VFS_SA_MODE) && ip->type != FS_IT_DIR) {
+            ip->mode &= ~04000u;
+            if ((ip->mode & 02010u) == 02010u) ip->mode &= ~02000u;
+        }
+    }
+    if (s->mask & VFS_SA_MODE) {
+        uint32_t m = s->mode & 07777u;
+        if (!fs_cred_root(c) && !fs_in_group(c, ip->gid)) m &= ~02000u;   /* setattr_copy */
+        ip->mode = m;
+    }
+    if (s->mask & VFS_SA_ATIME) ip->atime_ns = s->atime_ns;
+    else if (s->mask & VFS_SA_ATIME_NOW) ip->atime_ns = now;
+    if (s->mask & VFS_SA_MTIME) ip->mtime_ns = s->mtime_ns;
+    else if (s->mask & VFS_SA_MTIME_NOW) ip->mtime_ns = now;
+    ip->flags &= ~FS_IF_VERF;
+    fs_touch(fs, ip, 0, 1);
+}
+
+static void fh_of(fs_t *fs, const fs_inode_t *ip, vfs_fh_t *fh)
+{
+    fh->fsid = fs->sbc.fsid;
+    fh->ino = ip->ino;
+    fh->gen = ip->gen;
+}
+
+void fs_touch(fs_t *fs, fs_inode_t *ip, int m, int c)
+{
+    (void)fs;
+    const uint64_t now = osal_wallclock_ns();
+    if (m) ip->mtime_ns = now;
+    if (c || m) ip->ctime_ns = now;
+    ip->change++;
+}
+
+void fs_extent_bt(fs_t *fs, fs_bt_t *bt, fs_inode_t *ip, uint32_t icb)
+{
+    fs_bt_init(bt, fs, &ip->root, icb, ip->type == FS_IT_DIR ? FS_TREE_DIR : FS_TREE_EXTENT,
+               ip->type == FS_IT_DIR ? (uint16_t)sizeof(fs_dent_t) : (uint16_t)sizeof(fs_ext_t), ip->ino);
+}
+
+/* ---- 名前 ---- */
+static int name_ok(const char *name, uint32_t *len)
+{
+    if (name == NULL) return -VFS_EINVAL;
+    const size_t n = kstrnlen(name, FS_NAME_MAX + 1u);
+    if (n == 0) return -VFS_EINVAL;
+    if (n > FS_NAME_MAX) return -VFS_ENAMETOOLONG;
+    for (size_t i = 0; i < n; i++) if (name[i] == '/') return -VFS_EINVAL;
+    *len = (uint32_t)n;
+    return 0;
+}
+
+static int is_dot(const char *n, uint32_t len) { return (len == 1 && n[0] == '.') || (len == 2 && n[0] == '.' && n[1] == '.'); }
+
+static inline uint8_t fold(fs_t *fs, uint8_t c)
+{
+    return ((fs->sbc.flags & FS_SBF_CASEFOLD) && c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32u) : c;
+}
+
+/* 名前のハッシュ 47 ビット(0 にしない)。大小文字を区別しない FS では折りたたんでから。
+ * 47 ビットなのは、<< 16 したクッキーの最上位ビットを 0 にするため(段階 3): Linux の NFS 客はクッキーを
+ * そのまま telldir / seekdir の位置(符号付きの loff_t)に使い、負の位置へは seekdir できない(cthon04 special の
+ * telldir で落ちた)。knfsd + ext4 のクッキーも 63 ビットに収まる。関数名は前のまま */
+static uint64_t name_h48(fs_t *fs, const char *name, uint32_t len)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (uint32_t i = 0; i < len; i++) { h ^= fold(fs, (uint8_t)name[i]); h *= 0x100000001b3ull; }
+    uint64_t v = (h ^ (h >> 47)) & 0x7FFFFFFFFFFFull;
+    return v ? v : 1u;
+}
+
+static int name_eq(fs_t *fs, const fs_dent_t *d, const char *name, uint32_t len)
+{
+    if (d->namelen != len) return 0;
+    for (uint32_t i = 0; i < len; i++) if (fold(fs, d->name[i]) != fold(fs, (uint8_t)name[i])) return 0;
+    return 1;
+}
+
+/* ディレクトリの中で名前を探す。1 = あった(*cur / *dent)、0 = 無い(*free_seq = 空いている通し番号)、負 */
+static int dir_find(fs_t *fs, fs_bt_t *dbt, const char *name, uint32_t len, fs_cur_t *cur, fs_dent_t **dent,
+                    uint64_t *cookie_out, vfs_op_t *op)
+{
+    const uint64_t h = name_h48(fs, name, len);
+    const fs_key_t k = { h << 16, 0 };
+    int r = fs_bt_seek(dbt, k, cur, op);
+    uint64_t next_seq = 0;
+    while (r == 1) {
+        const fs_key_t key = fs_bt_key(dbt, cur);
+        if ((key.a >> 16) != h) break;
+        fs_dent_t *d = (fs_dent_t *)fs_bt_val(dbt, cur);
+        if (name_eq(fs, d, name, len)) { *dent = d; *cookie_out = key.a; return 1; }
+        const uint64_t seq = key.a & 0xFFFFu;
+        if (seq == next_seq) next_seq++;
+        r = fs_bt_next(dbt, cur, op);
+    }
+    if (r < 0) return r;
+    if (next_seq > 0xFFFFu) return -VFS_ENOSPC;
+    *cookie_out = (h << 16) | next_seq;
+    return 0;
+}
+
+/* ---- 操作の終わり ---- */
+void fs_op_done(fs_t *fs, vfs_op_t *op, int status)
+{
+    op->status = status;
+    fs_txn_end(fs, op);
+    fs_unlock(fs, op);
+}
+
+/* ---- 各操作 ---- */
+static int op_getattr(fs_t *fs, vfs_op_t *op)
+{
+    fs_inode_t *ip;
+    uint32_t cb;
+    TRY(fs, op, iget_fh(fs, &op->fh, &ip, &cb, op));
+    (void)fs_tok_acquire(fs, TOK_INODE, ip->ino, TOK_READ, op);
+    fs_attr_of(fs, ip, &op->attr);
+    FAIL(op, VFS_OK);
+}
+
+static int op_lookup(fs_t *fs, vfs_op_t *op)
+{
+    fs_inode_t *dp, *ip;
+    uint32_t dcb, icb, len;
+    TRY(fs, op, iget_fh(fs, &op->fh, &dp, &dcb, op));
+    if (dp->type != FS_IT_DIR) FAIL(op, VFS_ENOTDIR);
+    TRY(fs, op, fs_may(op->cred, dp, 1));
+    TRY(fs, op, name_ok(op->name, &len));
+    (void)fs_tok_acquire(fs, TOK_DIR, dp->ino, TOK_READ, op);
+    uint64_t ino;
+    if (len == 1 && op->name[0] == '.') ino = dp->ino;
+    else if (len == 2 && op->name[0] == '.' && op->name[1] == '.') ino = dp->parent;
+    else {
+        fs_bt_t dbt;
+        fs_cur_t c;
+        fs_dent_t *d;
+        uint64_t ck;
+        fs_extent_bt(fs, &dbt, dp, dcb);
+        const int r = dir_find(fs, &dbt, op->name, len, &c, &d, &ck, op);
+        TRY(fs, op, r);
+        if (r == 0) FAIL(op, VFS_ENOENT);
+        ino = d->ino;
+    }
+    TRY(fs, op, fs_iget(fs, ino, &ip, &icb, op));
+    TRY(fs, op, iget_fh(fs, &op->fh, &dp, &dcb, op));
+    fh_of(fs, ip, &op->out_fh);
+    fs_attr_of(fs, ip, &op->attr);
+    fs_attr_of(fs, dp, &op->dir_attr);
+    FAIL(op, VFS_OK);
+}
+
+static int op_readlink(fs_t *fs, vfs_op_t *op)
+{
+    fs_inode_t *ip;
+    uint32_t cb;
+    TRY(fs, op, iget_fh(fs, &op->fh, &ip, &cb, op));
+    if (ip->type != FS_IT_LNK) FAIL(op, VFS_EINVAL);
+    const uint32_t n = (uint32_t)kstrnlen((const char *)ip->symlink, FS_SYMLINK_MAX);
+    if (op->buf == NULL || op->len < n + 1u) FAIL(op, VFS_EINVAL);
+    kmemcpy(op->buf, ip->symlink, n);
+    ((char *)op->buf)[n] = 0;
+    op->count = n;
+    fs_attr_of(fs, ip, &op->attr);
+    FAIL(op, VFS_OK);
+}
+
+static int op_fsstat(fs_t *fs, vfs_op_t *op)
+{
+    op->st.block_size = FS_BLOCK;
+    op->st.total_bytes = (fs->nblocks - fs->sbc.data_start) * FS_BLOCK;
+    op->st.free_bytes = fs_free_blocks(fs) * FS_BLOCK;
+    op->st.total_files = 0xFFFFFFFFull;
+    op->st.free_files = 0xFFFFFFFFull;
+    op->st.name_max = FS_NAME_MAX;
+    FAIL(op, VFS_OK);
+}
+
+static int op_setattr(fs_t *fs, vfs_op_t *op)
+{
+    fs_inode_t *ip;
+    uint32_t cb;
+    if (op->sattr.mask & VFS_SA_SIZE) return fs_file_step(fs, op);   /* 大きさを変えるのは何 step にも跨がる */
+    TRY(fs, op, iget_fh(fs, &op->fh, &ip, &cb, op));
+    TRY(fs, op, fs_setattr_check(fs, ip, op));
+    const uint64_t me[1] = { ip->ino };
+    TRY(fs, op, lock_check(fs, op, me, 1, 0));
+    TRY(fs, op, fs_txn_begin(fs, op, 4));
+    TRY(fs, op, iget_fh(fs, &op->fh, &ip, &cb, op));
+    (void)fs_tok_acquire(fs, TOK_INODE, ip->ino, TOK_WRITE, op);
+    fs_dirty(fs, cb);
+    fs_wcc_of(ip, &op->pre);
+    fs_setattr_apply(fs, ip, op);
+    fs_attr_of(fs, ip, &op->attr);
+    FAIL(op, VFS_OK);
+}
+
+/* CREATE / MKDIR / SYMLINK */
+static int op_make(fs_t *fs, vfs_op_t *op)
+{
+    fs_inode_t *dp, *ip;
+    uint32_t dcb, icb, len;
+    const int type = op->type == VFS_OP_MKDIR ? FS_IT_DIR : op->type == VFS_OP_SYMLINK ? FS_IT_LNK :
+                     op->type == VFS_OP_MKNOD ? (int)op->mknod_type : FS_IT_REG;
+    if (op->type == VFS_OP_MKNOD && (type < FS_IT_CHR || type > FS_IT_SOCK)) FAIL(op, VFS_EBADTYPE);
+    TRY(fs, op, iget_fh(fs, &op->fh, &dp, &dcb, op));
+    if (dp->type != FS_IT_DIR) FAIL(op, VFS_ENOTDIR);
+    TRY(fs, op, fs_may(op->cred, dp, 1));
+    fs_wcc_of(dp, &op->pre);
+    TRY(fs, op, name_ok(op->name, &len));
+    if (is_dot(op->name, len)) FAIL(op, VFS_EEXIST);
+    if (type == FS_IT_LNK && (op->name2 == NULL || kstrnlen(op->name2, FS_SYMLINK_MAX + 1u) > FS_SYMLINK_MAX))
+        FAIL(op, VFS_ENAMETOOLONG);
+    fs_bt_t dbt;
+    fs_cur_t c;
+    fs_dent_t *d;
+    uint64_t cookie;
+    fs_extent_bt(fs, &dbt, dp, dcb);
+    const int fr = dir_find(fs, &dbt, op->name, len, &c, &d, &cookie, op);
+    TRY(fs, op, fr);
+    if (fr == 1) {
+        if (op->type == VFS_OP_CREATE && !(op->flags & VFS_CF_EXCL) && d->type == FS_IT_REG) {
+            /* NFS の UNCHECKED: あるものを返す。EXCLUSIVE: verifier が同じ(再送)ときだけ */
+            TRY(fs, op, fs_iget(fs, d->ino, &ip, &icb, op));
+            if ((op->flags & VFS_CF_VERF) && !((ip->flags & FS_IF_VERF) && ip->verf == op->verf)) FAIL(op, VFS_EEXIST);
+            op->existed = 1;
+            fh_of(fs, ip, &op->out_fh);
+            fs_attr_of(fs, ip, &op->attr);
+            TRY(fs, op, iget_fh(fs, &op->fh, &dp, &dcb, op));
+            fs_attr_of(fs, dp, &op->dir_attr);
+            FAIL(op, VFS_OK);
+        }
+        FAIL(op, VFS_EEXIST);
+    }
+    TRY(fs, op, fs_may(op->cred, dp, 3));   /* 無いときだけ書き込みを見る(knfsd の nfsd3_create_file)*/
+    if ((type == FS_IT_CHR || type == FS_IT_BLK) && !fs_cred_root(op->cred)) FAIL(op, VFS_EPERM);
+    const uint64_t me[1] = { dp->ino };
+    TRY(fs, op, lock_check(fs, op, me, 1, 0));
+    if (fs_free_blocks(fs) < 32u) FAIL(op, VFS_ENOSPC);
+    /* 揃える: 新しい inode の番号の道と、ディレクトリの項目の道 */
+    uint64_t ino_peek;
+    {
+        /* 番号は割り当てる前に見るだけ(fs_alloc_ino と同じ順で選ぶ)*/
+        const fs_agd_t *best = NULL;
+        uint32_t ag_best = 0;
+        for (int pass = 0; pass < 2 && best == NULL; pass++) {
+            for (uint32_t ag = 0; ag < fs->sbc.ag_count; ag++) {
+                const fs_agd_t *a = (const fs_agd_t *)(void *)(fs_bdata(fs, fs->agd_cb[ag / FS_AGD_PER_BLOCK]) + sizeof(fs_hdr_t)) +
+                                    (ag % FS_AGD_PER_BLOCK);
+                if (pass == 0 && a->owner != (uint32_t)fs->self) continue;
+                if (a->next_ino >= 0xFFFFFFFFull) continue;
+                best = a; ag_best = ag;
+                break;
+            }
+        }
+        if (best == NULL) FAIL(op, VFS_ENOSPC);
+        ino_peek = ((uint64_t)ag_best << 32) | best->next_ino;
+    }
+    const fs_key_t ik = { ino_peek, 0 };
+    TRY(fs, op, fs_bt_prepare(&fs->itree, ik, op));
+    const fs_key_t dk = { cookie, 0 };
+    TRY(fs, op, fs_bt_prepare(&dbt, dk, op));
+    TRY(fs, op, fs_txn_begin(fs, op, 40));
+    /* ---- 変える(ここから先は待たない)---- */
+    (void)fs_tok_acquire(fs, TOK_DIR, dp->ino, TOK_WRITE, op);
+    uint64_t ino;
+    if (fs_alloc_ino(fs, &ino) != 0 || ino != ino_peek) { fs->ro = 1; FAIL(op, VFS_EIO); }
+    static fs_inode_t ni;
+    kmemset(&ni, 0, sizeof(ni));
+    const uint64_t now = osal_wallclock_ns();
+    ni.ino = ino;
+    ni.gen = op->p.txn;
+    ni.type = (uint32_t)type;
+    {
+        /* 持ち主は呼んだ人(root だけが属性で別の持ち主を指せる。knfsd は root でないと uid / gid を落とす)。
+         * sgid のディレクトリの中ではグループを受け継ぎ、子のディレクトリは sgid も受け継ぐ(inode_init_owner)*/
+        const vfs_cred_t *cr = op->cred;
+        const int root = fs_cred_root(cr);
+        uint32_t mode = (op->sattr.mask & VFS_SA_MODE) ? (op->sattr.mode & 07777u) : (type == FS_IT_DIR ? 0755u : 0644u);
+        ni.uid = cr ? cr->uid : 0;
+        ni.gid = (dp->mode & 02000u) ? dp->gid : (cr ? cr->gid : 0);
+        if (root && (op->sattr.mask & VFS_SA_UID)) ni.uid = op->sattr.uid;
+        if (root && (op->sattr.mask & VFS_SA_GID)) ni.gid = op->sattr.gid;
+        if (type == FS_IT_LNK) mode = 0777u;
+        if (type == FS_IT_DIR && (dp->mode & 02000u)) mode |= 02000u;
+        if (type != FS_IT_DIR && (mode & 02010u) == 02010u && !root && !fs_in_group(cr, dp->gid)) mode &= ~02000u;
+        ni.mode = mode;
+        if (type == FS_IT_CHR || type == FS_IT_BLK) { ni.rdev_major = op->rdev_major; ni.rdev_minor = op->rdev_minor; }
+        if (op->type == VFS_OP_CREATE && (op->flags & VFS_CF_VERF)) { ni.flags |= FS_IF_VERF; ni.verf = op->verf; }
+    }
+    ni.nlink = type == FS_IT_DIR ? 2u : 1u;
+    ni.atime_ns = ni.mtime_ns = ni.ctime_ns = ni.btime_ns = now;
+    ni.change = 1;
+    ni.parent = dp->ino;
+    if (type == FS_IT_LNK) {
+        const uint32_t n = (uint32_t)kstrnlen(op->name2, FS_SYMLINK_MAX);
+        kmemcpy(ni.symlink, op->name2, n);
+        ni.size = n;
+    }
+    const uint64_t dino = dp->ino;
+    int r = fs_bt_insert(&fs->itree, ik, &ni, op);
+    if (r < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+    /* inode の木を変えたので、ディレクトリの inode を引き直す(葉が分かれて動いたかもしれない)*/
+    r = fs_iget(fs, dino, &dp, &dcb, op);
+    if (r < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+    fs_extent_bt(fs, &dbt, dp, dcb);
+    static fs_dent_t nd;
+    kmemset(&nd, 0, sizeof(nd));
+    nd.ino = ino;
+    nd.type = (uint8_t)type;
+    nd.namelen = (uint8_t)len;
+    kmemcpy(nd.name, op->name, len);
+    r = fs_bt_insert(&dbt, dk, &nd, op);
+    if (r < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+    fs_dirty(fs, dcb);
+    dp->dir_seq++;
+    if (type == FS_IT_DIR) dp->nlink++;
+    fs_touch(fs, dp, 1, 1);
+    fs_attr_of(fs, dp, &op->dir_attr);
+    r = fs_iget(fs, ino, &ip, &icb, op);
+    if (r < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+    fh_of(fs, ip, &op->out_fh);
+    fs_attr_of(fs, ip, &op->attr);
+    FAIL(op, VFS_OK);
+}
+
+static int op_link(fs_t *fs, vfs_op_t *op)
+{
+    fs_inode_t *dp, *ip;
+    uint32_t dcb, icb, len;
+    TRY(fs, op, iget_fh(fs, &op->fh, &ip, &icb, op));
+    if (ip->type == FS_IT_DIR) FAIL(op, VFS_EISDIR);
+    if (ip->nlink >= 65000u) FAIL(op, VFS_EMLINK);
+    const uint8_t itype = (uint8_t)ip->type;   /* 下で dp を読むと ip の入れ物が追い出されうる */
+    TRY(fs, op, iget_fh(fs, &op->fh2, &dp, &dcb, op));
+    if (dp->type != FS_IT_DIR) FAIL(op, VFS_ENOTDIR);
+    TRY(fs, op, fs_may(op->cred, dp, 3));
+    fs_wcc_of(dp, &op->pre2);
+    TRY(fs, op, name_ok(op->name, &len));
+    if (is_dot(op->name, len)) FAIL(op, VFS_EEXIST);
+    /* fs.protected_hardlinks は判定しない: Linux では linkat(2) の入口(may_linkat)にあり、knfsd が呼ぶ vfs_link には
+     * 無い(knfsd + ext4 で他人の読めないファイルへのリンクが通ることを確かめた)。SMB で要るなら段階 4 で口を分ける */
+    fs_bt_t dbt;
+    fs_cur_t c;
+    fs_dent_t *d;
+    uint64_t cookie;
+    fs_extent_bt(fs, &dbt, dp, dcb);
+    const int fr = dir_find(fs, &dbt, op->name, len, &c, &d, &cookie, op);
+    TRY(fs, op, fr);
+    if (fr == 1) FAIL(op, VFS_EEXIST);
+    const uint64_t me[2] = { dp->ino, op->fh.ino };
+    TRY(fs, op, lock_check(fs, op, me, 2, 0));
+    const fs_key_t dk = { cookie, 0 };
+    TRY(fs, op, fs_bt_prepare(&dbt, dk, op));
+    TRY(fs, op, fs_txn_begin(fs, op, 24));
+    TRY(fs, op, iget_fh(fs, &op->fh2, &dp, &dcb, op));
+    (void)fs_tok_acquire(fs, TOK_DIR, dp->ino, TOK_WRITE, op);
+    (void)fs_tok_acquire(fs, TOK_INODE, op->fh.ino, TOK_WRITE, op);
+    fs_extent_bt(fs, &dbt, dp, dcb);
+    static fs_dent_t nd;
+    kmemset(&nd, 0, sizeof(nd));
+    nd.ino = op->fh.ino;
+    nd.type = itype;
+    nd.namelen = (uint8_t)len;
+    kmemcpy(nd.name, op->name, len);
+    if (fs_bt_insert(&dbt, dk, &nd, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+    fs_dirty(fs, dcb);
+    dp->dir_seq++;
+    fs_touch(fs, dp, 1, 1);
+    fs_attr_of(fs, dp, &op->dir_attr);
+    if (fs_iget(fs, op->fh.ino, &ip, &icb, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+    fs_dirty(fs, icb);
+    ip->nlink++;
+    fs_touch(fs, ip, 0, 1);
+    fs_attr_of(fs, ip, &op->attr);
+    FAIL(op, VFS_OK);
+}
+
+void fs_orphan_add(fs_t *fs, uint64_t ino)
+{
+    for (uint32_t i = 0; i < fs->norphan; i++) if (fs->orphan[i] == ino) return;
+    if (fs->norphan < FS_ORPHANS) fs->orphan[fs->norphan++] = ino;
+    /* 溢れたら次の mount の走査で拾う(inode に FS_IF_ORPHAN が残る)*/
+}
+
+/* inode の nlink を 1 減らし、0 になったら orphan にする(中身は後で解放)*/
+static void drop_link(fs_t *fs, fs_inode_t *ip, uint32_t icb, int is_dir)
+{
+    fs_dirty(fs, icb);
+    if (is_dir) ip->nlink = 0;
+    else if (ip->nlink) ip->nlink--;
+    fs_touch(fs, ip, 0, 1);
+    if (ip->nlink == 0) {
+        ip->flags |= FS_IF_ORPHAN;
+        fs_orphan_add(fs, ip->ino);
+    }
+}
+
+/* REMOVE / RMDIR */
+static int op_remove(fs_t *fs, vfs_op_t *op)
+{
+    fs_inode_t *dp, *ip;
+    uint32_t dcb, icb, len;
+    const int rmdir = op->type == VFS_OP_RMDIR;
+    TRY(fs, op, iget_fh(fs, &op->fh, &dp, &dcb, op));
+    if (dp->type != FS_IT_DIR) FAIL(op, VFS_ENOTDIR);
+    TRY(fs, op, fs_may(op->cred, dp, 3));
+    TRY(fs, op, name_ok(op->name, &len));
+    if (is_dot(op->name, len)) FAIL(op, VFS_EACCES);   /* knfsd の nfsd_unlink と同じ */
+    fs_bt_t dbt;
+    fs_cur_t c;
+    fs_dent_t *d;
+    uint64_t cookie;
+    fs_extent_bt(fs, &dbt, dp, dcb);
+    const int fr = dir_find(fs, &dbt, op->name, len, &c, &d, &cookie, op);
+    TRY(fs, op, fr);
+    if (fr == 0) FAIL(op, VFS_ENOENT);
+    const uint64_t tino = d->ino;
+    TRY(fs, op, fs_iget(fs, tino, &ip, &icb, op));
+    TRY(fs, op, iget_fh(fs, &op->fh, &dp, &dcb, op));
+    if (!sticky_ok(op->cred, dp, ip)) FAIL(op, VFS_EPERM);
+    TRY(fs, op, fs_iget(fs, tino, &ip, &icb, op));
+    if (rmdir && ip->type != FS_IT_DIR) FAIL(op, VFS_ENOTDIR);
+    if (!rmdir && ip->type == FS_IT_DIR) FAIL(op, VFS_EISDIR);
+    if (rmdir && ip->dir_seq != 0) FAIL(op, VFS_ENOTEMPTY);
+    const uint64_t me[2] = { dp->ino, tino };
+    TRY(fs, op, lock_check(fs, op, me, 2, 0));
+    TRY(fs, op, iget_fh(fs, &op->fh, &dp, &dcb, op));
+    fs_wcc_of(dp, &op->pre);
+    fs_extent_bt(fs, &dbt, dp, dcb);
+    const fs_key_t dk = { cookie, 0 };
+    TRY(fs, op, fs_bt_prepare(&dbt, dk, op));
+    TRY(fs, op, fs_txn_begin(fs, op, 24));
+    (void)fs_tok_acquire(fs, TOK_DIR, dp->ino, TOK_WRITE, op);
+    (void)fs_tok_acquire(fs, TOK_INODE, tino, TOK_WRITE, op);
+    if (fs_bt_delete(&dbt, dk, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+    fs_dirty(fs, dcb);
+    if (dp->dir_seq) dp->dir_seq--;
+    if (rmdir && dp->nlink > 2u) dp->nlink--;
+    fs_touch(fs, dp, 1, 1);
+    fs_attr_of(fs, dp, &op->dir_attr);
+    if (fs_iget(fs, tino, &ip, &icb, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+    drop_link(fs, ip, icb, rmdir);
+    FAIL(op, VFS_OK);
+}
+
+static int op_rename(fs_t *fs, vfs_op_t *op)
+{
+    fs_inode_t *sd, *dd, *si, *di = NULL;
+    uint32_t sdcb, ddcb, sicb, dicb = 0, slen, dlen;
+    TRY(fs, op, iget_fh(fs, &op->fh, &sd, &sdcb, op));
+    TRY(fs, op, iget_fh(fs, &op->fh2, &dd, &ddcb, op));
+    if (sd->type != FS_IT_DIR || dd->type != FS_IT_DIR) FAIL(op, VFS_ENOTDIR);
+    TRY(fs, op, fs_may(op->cred, dd, 3));
+    TRY(fs, op, iget_fh(fs, &op->fh, &sd, &sdcb, op));
+    TRY(fs, op, fs_may(op->cred, sd, 3));
+    TRY(fs, op, name_ok(op->name, &slen));
+    TRY(fs, op, name_ok(op->name2, &dlen));
+    if (is_dot(op->name, slen) || is_dot(op->name2, dlen)) FAIL(op, VFS_EINVAL);
+    fs_bt_t sbt, dbt;
+    fs_cur_t c;
+    fs_dent_t *sdent, *ddent = NULL;
+    uint64_t scookie, dcookie;
+    fs_extent_bt(fs, &sbt, sd, sdcb);
+    int r = dir_find(fs, &sbt, op->name, slen, &c, &sdent, &scookie, op);
+    TRY(fs, op, r);
+    if (r == 0) FAIL(op, VFS_ENOENT);
+    const uint64_t sino = sdent->ino;
+    TRY(fs, op, iget_fh(fs, &op->fh2, &dd, &ddcb, op));
+    fs_extent_bt(fs, &dbt, dd, ddcb);
+    r = dir_find(fs, &dbt, op->name2, dlen, &c, &ddent, &dcookie, op);
+    TRY(fs, op, r);
+    const int dexists = r == 1;
+    const uint64_t dino = dexists ? ddent->ino : 0;
+    TRY(fs, op, fs_iget(fs, sino, &si, &sicb, op));
+    const int sdir = si->type == FS_IT_DIR;
+    TRY(fs, op, iget_fh(fs, &op->fh, &sd, &sdcb, op));
+    if (!sticky_ok(op->cred, sd, si)) FAIL(op, VFS_EPERM);
+    if (sdir && op->fh.ino != op->fh2.ino) TRY(fs, op, fs_may(op->cred, si, 2));   /* ".." を書き換える */
+    TRY(fs, op, fs_iget(fs, sino, &si, &sicb, op));
+    if (dexists) {
+        if (dino == sino) {   /* 同じ inode(ハードリンクどうし / 同じ名前): 何もしない */
+            TRY(fs, op, iget_fh(fs, &op->fh2, &dd, &ddcb, op));
+            fs_attr_of(fs, dd, &op->dir2_attr);
+            TRY(fs, op, iget_fh(fs, &op->fh, &sd, &sdcb, op));
+            fs_attr_of(fs, sd, &op->dir_attr);
+            FAIL(op, VFS_OK);
+        }
+        TRY(fs, op, fs_iget(fs, dino, &di, &dicb, op));
+        TRY(fs, op, iget_fh(fs, &op->fh2, &dd, &ddcb, op));
+        if (!sticky_ok(op->cred, dd, di)) FAIL(op, VFS_EPERM);
+        TRY(fs, op, fs_iget(fs, dino, &di, &dicb, op));
+        if (sdir && di->type != FS_IT_DIR) FAIL(op, VFS_ENOTDIR);
+        if (!sdir && di->type == FS_IT_DIR) FAIL(op, VFS_EISDIR);
+        if (di->type == FS_IT_DIR && di->dir_seq != 0) FAIL(op, VFS_ENOTEMPTY);
+    }
+    if (sdir && op->fh.ino != op->fh2.ino) {
+        /* 自分の下へは動かせない: 行き先から根まで親をたどる */
+        uint64_t x = op->fh2.ino;
+        for (unsigned depth = 0; depth < 4096u; depth++) {
+            if (x == sino) FAIL(op, VFS_EINVAL);
+            if (x == fs->sbc.root_ino) break;
+            fs_inode_t *xp;
+            uint32_t xcb;
+            TRY(fs, op, fs_iget(fs, x, &xp, &xcb, op));
+            x = xp->parent;
+        }
+    }
+    const uint64_t me[4] = { op->fh.ino, op->fh2.ino, sino, dino };
+    TRY(fs, op, lock_check(fs, op, me, 4, 0));
+    /* 揃える: 元の項目の道、行き先の項目の道 */
+    TRY(fs, op, iget_fh(fs, &op->fh, &sd, &sdcb, op));
+    fs_wcc_of(sd, &op->pre);
+    fs_extent_bt(fs, &sbt, sd, sdcb);
+    const fs_key_t sk = { scookie, 0 }, dk = { dcookie, 0 };
+    TRY(fs, op, fs_bt_prepare(&sbt, sk, op));
+    TRY(fs, op, iget_fh(fs, &op->fh2, &dd, &ddcb, op));
+    fs_wcc_of(dd, &op->pre2);
+    fs_extent_bt(fs, &dbt, dd, ddcb);
+    TRY(fs, op, fs_bt_prepare(&dbt, dk, op));
+    TRY(fs, op, fs_txn_begin(fs, op, 40));
+    /* ---- 変える ---- */
+    (void)fs_tok_acquire(fs, TOK_DIR, op->fh.ino, TOK_WRITE, op);
+    (void)fs_tok_acquire(fs, TOK_DIR, op->fh2.ino, TOK_WRITE, op);
+    (void)fs_tok_acquire(fs, TOK_INODE, sino, TOK_WRITE, op);
+    if (dexists) {
+        /* 行き先の項目を書き換える(key はそのまま = その名前のクッキーは変わらない)*/
+        fs_cur_t dc;
+        if (fs_bt_lookup(&dbt, dk, &dc, op) != 1) { fs->ro = 1; FAIL(op, VFS_EIO); }
+        fs_dirty(fs, fs_bt_val_cb(&dc));
+        fs_dent_t *x = (fs_dent_t *)fs_bt_val(&dbt, &dc);
+        x->ino = sino;
+        x->type = (uint8_t)si->type;
+    } else {
+        static fs_dent_t nd;
+        kmemset(&nd, 0, sizeof(nd));
+        nd.ino = sino;
+        nd.type = (uint8_t)si->type;
+        nd.namelen = (uint8_t)dlen;
+        kmemcpy(nd.name, op->name2, dlen);
+        if (fs_bt_insert(&dbt, dk, &nd, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+    }
+    /* 元の項目を消す(同じディレクトリなら、入れた後の木で引き直す)*/
+    if (fs_iget(fs, op->fh.ino, &sd, &sdcb, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+    fs_extent_bt(fs, &sbt, sd, sdcb);
+    if (fs_bt_delete(&sbt, sk, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+    fs_dirty(fs, sdcb);
+    if (sd->dir_seq) sd->dir_seq--;
+    if (sdir && op->fh.ino != op->fh2.ino && sd->nlink > 2u) sd->nlink--;
+    fs_touch(fs, sd, 1, 1);
+    fs_attr_of(fs, sd, &op->dir_attr);
+    if (fs_iget(fs, op->fh2.ino, &dd, &ddcb, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+    fs_dirty(fs, ddcb);
+    if (!dexists) dd->dir_seq++;
+    if (sdir && op->fh.ino != op->fh2.ino) dd->nlink++;          /* 子のディレクトリが移ってきた */
+    if (dexists && di != NULL && di->type == FS_IT_DIR && dd->nlink > 2u) dd->nlink--;   /* 上書きで消えた子のディレクトリ */
+    fs_touch(fs, dd, 1, 1);
+    fs_attr_of(fs, dd, &op->dir2_attr);
+    if (op->fh.ino == op->fh2.ino) op->dir_attr = op->dir2_attr;
+    if (fs_iget(fs, sino, &si, &sicb, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+    fs_dirty(fs, sicb);
+    if (sdir) si->parent = op->fh2.ino;
+    fs_touch(fs, si, 0, 1);
+    fs_attr_of(fs, si, &op->attr);
+    if (dexists) {
+        if (fs_iget(fs, dino, &di, &dicb, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+        drop_link(fs, di, dicb, di->type == FS_IT_DIR);
+    }
+    FAIL(op, VFS_OK);
+}
+
+/* READDIRPLUS の形: 項目ごとに inode を引いて属性と世代を添える。1 回に VFS_RDPLUS_MAX 項目まで(inode を引く分だけ
+ * 重いので、1 回の呼び出しを 50 us に収める)。inode を引くのに読みが要れば、最初からやり直す(何も変えていない)*/
+static int readdir_plus(fs_t *fs, vfs_op_t *op)
+{
+    fs_inode_t *dp;
+    uint32_t dcb;
+    TRY(fs, op, iget_fh(fs, &op->fh, &dp, &dcb, op));
+    uint8_t *out = (uint8_t *)op->buf;
+    uint64_t used = 0, n = 0;
+    const uint64_t cookie = op->off;
+    const uint64_t self = dp->ino, parent = dp->parent;
+#define EMITP(ck, ino_, type_, name_, len_) do { \
+        const uint32_t _sz = (uint32_t)VFS_DIRENTP_SIZE(len_); \
+        if (used + _sz > op->len || n >= VFS_RDPLUS_MAX) goto full; \
+        fs_inode_t *_ip; uint32_t _icb; \
+        const int _r = fs_iget(fs, (ino_), &_ip, &_icb, op); \
+        if (_r == FS_MISS) WAIT_EVENT(fs, op); \
+        vfs_direntp_t *_e = (vfs_direntp_t *)(void *)(out + used); \
+        kmemset(_e, 0, sizeof(*_e)); \
+        _e->cookie = (ck); _e->ino = (ino_); _e->type = (uint8_t)(type_); _e->namelen = (uint8_t)(len_); \
+        kmemcpy(_e->name, (name_), (len_)); _e->name[(len_)] = 0; \
+        if (_r == 0 && _ip->nlink != 0) { _e->has_attr = 1; _e->gen = _ip->gen; fs_attr_of(fs, _ip, &_e->attr); } \
+        used += _sz; n++; } while (0)
+    if (cookie == 0) EMITP(1, self, FS_IT_DIR, ".", 1u);
+    if (cookie <= 1) EMITP(2, parent, FS_IT_DIR, "..", 2u);
+    {
+        TRY(fs, op, iget_fh(fs, &op->fh, &dp, &dcb, op));
+        fs_bt_t dbt;
+        fs_cur_t c;
+        fs_extent_bt(fs, &dbt, dp, dcb);
+        const fs_key_t k = { cookie < 3 ? 3 : cookie + 1u, 0 };
+        int r = fs_bt_seek(&dbt, k, &c, op);
+        TRY(fs, op, r);
+        while (r == 1) {
+            const fs_key_t key = fs_bt_key(&dbt, &c);
+            /* 項目を写してから inode を引く(引いた後の項目の場所は使わない)*/
+            static fs_dent_t dc;
+            dc = *(const fs_dent_t *)fs_bt_val(&dbt, &c);
+            EMITP(key.a, dc.ino, dc.type, dc.name, dc.namelen);
+            r = fs_bt_next(&dbt, &c, op);
+            TRY(fs, op, r);
+        }
+    }
+    op->eof = 1;
+    op->count = n;
+    TRY(fs, op, iget_fh(fs, &op->fh, &dp, &dcb, op));
+    fs_attr_of(fs, dp, &op->dir_attr);
+    FAIL(op, VFS_OK);
+full:
+    op->eof = 0;
+    op->count = n;
+    if (n == 0) FAIL(op, VFS_EINVAL);
+    TRY(fs, op, iget_fh(fs, &op->fh, &dp, &dcb, op));
+    fs_attr_of(fs, dp, &op->dir_attr);
+    FAIL(op, VFS_OK);
+#undef EMITP
+}
+
+/* ACCESS(knfsd の nfsd_access と同じ対応: ディレクトリの MODIFY / EXTEND / DELETE は w + x、ファイルは w)*/
+static int op_access(fs_t *fs, vfs_op_t *op)
+{
+    fs_inode_t *ip;
+    uint32_t cb;
+    TRY(fs, op, iget_fh(fs, &op->fh, &ip, &cb, op));
+    const vfs_cred_t *c = op->cred;
+    const uint32_t want = (uint32_t)op->len;
+    uint32_t got = 0;
+    const int dir = ip->type == FS_IT_DIR;
+    if ((want & VFS_ACC_READ) && fs_may(c, ip, 4) == 0) got |= VFS_ACC_READ;
+    if (dir) {
+        if ((want & VFS_ACC_LOOKUP) && fs_may(c, ip, 1) == 0) got |= VFS_ACC_LOOKUP;
+        if ((want & VFS_ACC_MODIFY) && fs_may(c, ip, 3) == 0) got |= VFS_ACC_MODIFY;
+        if ((want & VFS_ACC_EXTEND) && fs_may(c, ip, 3) == 0) got |= VFS_ACC_EXTEND;
+        if ((want & VFS_ACC_DELETE) && fs_may(c, ip, 3) == 0) got |= VFS_ACC_DELETE;
+    } else {
+        if ((want & VFS_ACC_MODIFY) && fs_may(c, ip, 2) == 0) got |= VFS_ACC_MODIFY;
+        if ((want & VFS_ACC_EXTEND) && fs_may(c, ip, 2) == 0) got |= VFS_ACC_EXTEND;
+        if ((want & VFS_ACC_EXECUTE) && fs_may(c, ip, 1) == 0) got |= VFS_ACC_EXECUTE;
+    }
+    op->count = got;
+    fs_attr_of(fs, ip, &op->attr);
+    FAIL(op, VFS_OK);
+}
+
+/* READDIR: "."(1)、".."(2)、項目(クッキー = key)。1 回に 256 項目まで */
+static int op_readdir(fs_t *fs, vfs_op_t *op)
+{
+    fs_inode_t *dp;
+    uint32_t dcb;
+    TRY(fs, op, iget_fh(fs, &op->fh, &dp, &dcb, op));
+    if (dp->type != FS_IT_DIR) FAIL(op, VFS_ENOTDIR);
+    TRY(fs, op, fs_may(op->cred, dp, 4));
+    (void)fs_tok_acquire(fs, TOK_DIR, dp->ino, TOK_READ, op);
+    if (op->flags & VFS_RDF_PLUS) return readdir_plus(fs, op);
+    uint8_t *out = (uint8_t *)op->buf;
+    uint64_t used = 0, n = 0;
+    const uint64_t cookie = op->off;
+    const uint64_t self = dp->ino, parent = dp->parent;
+#define EMIT(ck, ino_, type_, name_, len_) do { \
+        const uint32_t _sz = (uint32_t)VFS_DIRENT_SIZE(len_); \
+        if (used + _sz > op->len) goto full; \
+        vfs_dirent_t *_e = (vfs_dirent_t *)(void *)(out + used); \
+        _e->cookie = (ck); _e->ino = (ino_); _e->type = (uint8_t)(type_); _e->namelen = (uint8_t)(len_); \
+        kmemcpy(_e->name, (name_), (len_)); _e->name[(len_)] = 0; \
+        used += _sz; n++; } while (0)
+    if (cookie == 0) EMIT(1, self, FS_IT_DIR, ".", 1u);
+    if (cookie <= 1) EMIT(2, parent, FS_IT_DIR, "..", 2u);
+    {
+        fs_bt_t dbt;
+        fs_cur_t c;
+        fs_extent_bt(fs, &dbt, dp, dcb);
+        const fs_key_t k = { cookie < 3 ? 3 : cookie + 1u, 0 };
+        int r = fs_bt_seek(&dbt, k, &c, op);
+        TRY(fs, op, r);
+        while (r == 1) {
+            if (n >= 256u) goto full;
+            const fs_key_t key = fs_bt_key(&dbt, &c);
+            const fs_dent_t *d = (const fs_dent_t *)fs_bt_val(&dbt, &c);
+            EMIT(key.a, d->ino, d->type, d->name, d->namelen);
+            r = fs_bt_next(&dbt, &c, op);
+            TRY(fs, op, r);
+        }
+    }
+    op->eof = 1;
+    op->count = n;
+    fs_attr_of(fs, dp, &op->dir_attr);
+    FAIL(op, VFS_OK);
+full:
+    op->eof = 0;
+    op->count = n;
+    if (n == 0) FAIL(op, VFS_EINVAL);   /* 1 項目も入らない */
+    fs_attr_of(fs, dp, &op->dir_attr);
+    FAIL(op, VFS_OK);
+#undef EMIT
+}
+
+/* ---- mount / unmount ---- */
+enum { MS_SB = 0, MS_REPLAY, MS_LOAD, MS_JSB, MS_ORPHAN, MS_DIRTY, MS_DIRTY_WAIT };
+
+static int load_static(fs_t *fs, vfs_op_t *op)
+{
+    int miss = 0;
+    int sb = fs_bget(fs, 0, op);
+    if (sb == FS_MISS) miss = 1;
+    else if (sb < 0 || fs_hdr_check(fs_bdata(fs, (uint32_t)sb), FS_MAGIC_SB, 0) != 0) {
+        /* 主が壊れている: 写し(末尾)から主を作り直す(番地を 0 に直して封じ直す。mount の txn で主として書かれる)*/
+        const int m = fs_bget(fs, fs->nblocks - 1u, op);
+        if (m == FS_MISS) return FS_MISS;
+        if (m < 0 || fs_hdr_check(fs_bdata(fs, (uint32_t)m), FS_MAGIC_SB, fs->nblocks - 1u) != 0) return -VFS_EIO;
+        sb = fs_bnew(fs, 0);
+        if (sb < 0) return FS_MISS;
+        kmemcpy(fs_bdata(fs, (uint32_t)sb), fs_bdata(fs, (uint32_t)m), FS_BLOCK);
+        const fs_hdr_t *h = (const fs_hdr_t *)(const void *)fs_bdata(fs, (uint32_t)m);
+        fs_hdr_seal(fs_bdata(fs, (uint32_t)sb), FS_MAGIC_SB, 0, h->gen, 0);
+        fs->ro = 0;   /* 主を読んだ誤りで読み出し専用に落としたのを戻す(写しで直した)*/
+        osal_log(OSAL_LOG_WARN, "fs: スーパーブロックの主を写しから作り直した\n");
+    }
+    for (uint32_t i = 0; i < fs->sbc.agd_n; i++) {
+        const int r = fs_bget(fs, fs->sbc.agd_start + i, op);
+        if (r == FS_MISS) miss = 1; else if (r < 0) return r;
+    }
+    for (uint32_t ag = 0; ag < fs->sbc.ag_count; ag++) {
+        const int r = fs_bget(fs, fs->sbc.bmap_start + ag, op);
+        if (r == FS_MISS) miss = 1; else if (r < 0) return r;
+    }
+    if (miss) return FS_MISS;
+    /* 全部揃った: 印を付け(pinned)、形を確かめる */
+    static uint32_t bm[4096];
+    const int sbi = fs_bget(fs, 0, op);
+    if (fs_hdr_check(fs_bdata(fs, (uint32_t)sbi), FS_MAGIC_SB, 0)) return -VFS_EIO;
+    fs->cbs[sbi].pinned = 1;
+    fs->sb_cb = (uint32_t)sbi;
+    kmemcpy(&fs->sbc, fs_bdata(fs, (uint32_t)sbi), sizeof(fs_sb_t));
+    for (uint32_t i = 0; i < fs->sbc.agd_n; i++) {
+        const int r = fs_bget(fs, fs->sbc.agd_start + i, op);
+        if (fs_hdr_check(fs_bdata(fs, (uint32_t)r), FS_MAGIC_AGD, fs->sbc.agd_start + i)) return -VFS_EIO;
+        fs->cbs[r].pinned = 1;
+        fs->agd_cb[i] = (uint32_t)r;
+    }
+    for (uint32_t ag = 0; ag < fs->sbc.ag_count; ag++) {
+        const int r = fs_bget(fs, fs->sbc.bmap_start + ag, op);
+        if (fs_hdr_check(fs_bdata(fs, (uint32_t)r), FS_MAGIC_BMAP, fs->sbc.bmap_start + ag)) return -VFS_EIO;
+        fs->cbs[r].pinned = 1;
+        bm[ag] = (uint32_t)r;
+    }
+    if (fs_alloc_mount(fs, bm, fs->sbc.ag_count) != 0) return -VFS_EIO;
+    fs_sb_t *sbp = (fs_sb_t *)(void *)fs_bdata(fs, fs->sb_cb);
+    fs_bt_init(&fs->itree, fs, &sbp->ino_root, fs->sb_cb, FS_TREE_INODE, (uint16_t)sizeof(fs_inode_t), 0);
+    return 0;
+}
+
+static int op_mount(fs_t *fs, vfs_op_t *op)
+{
+    switch (op->off) {
+    case MS_SB: {
+        int r = fs_bget(fs, 0, op);
+        if (r == FS_MISS) WAIT_EVENT(fs, op);
+        int bad = r < 0 || fs_hdr_check(fs_bdata(fs, (uint32_t)r), FS_MAGIC_SB, 0) != 0;
+        if (bad) {
+            /* 主が壊れていれば写し(末尾)*/
+            r = fs_bget(fs, fs->nblocks - 1u, op);
+            if (r == FS_MISS) WAIT_EVENT(fs, op);
+            if (r < 0 || fs_hdr_check(fs_bdata(fs, (uint32_t)r), FS_MAGIC_SB, fs->nblocks - 1u) != 0) {
+                osal_log(OSAL_LOG_ERR, "fs: スーパーブロックが主も写しも読めない\n");
+                FAIL(op, VFS_EIO);
+            }
+            osal_log(OSAL_LOG_WARN, "fs: スーパーブロックの主が壊れている。写しを使う\n");
+        }
+        kmemcpy(&fs->sbc, fs_bdata(fs, (uint32_t)r), sizeof(fs_sb_t));
+        if (fs->sbc.version != FS_VERSION || fs->sbc.nblocks != fs->nblocks || fs->sbc.ag_count > 4096u ||
+            fs->sbc.agd_n > 64u) {
+            osal_log(OSAL_LOG_ERR, "fs: スーパーブロックの中身が合わない(版 %u / ブロック %llu)\n", fs->sbc.version,
+                     (unsigned long long)fs->sbc.nblocks);
+            FAIL(op, VFS_EIO);
+        }
+        const fs_jloc_t *j = &fs->sbc.jnl[fs->self];
+        fs->jstart = j->start;
+        fs->jlog = j->start + 2u;
+        fs->jlen = j->len - 2u;
+        fs->jhead = 0;
+        op->off = MS_REPLAY;
+        op->p.state = 0;
+        return 0;
+    }
+    case MS_REPLAY: {
+        const int r = fs_replay_step(fs, op);
+        if (r < 0) FAIL(op, -r);
+        if (r == 0) { op->p.wait = W_EVENT; op->p.wait_gen = fs->event_gen; if (!fs->io_inflight) op->p.wait = W_NONE; return 0; }
+        /* 再生で本来の場所が変わったので、キャッシュを捨てて読み直す */
+        fs_bc_reset(fs);
+        fs->sb_cb = 0xFFFFFFFFu;
+        op->off = MS_LOAD;
+        return 0;
+    }
+    case MS_LOAD: {
+        const int r = load_static(fs, op);
+        if (r == FS_MISS) WAIT_EVENT(fs, op);
+        if (r < 0) FAIL(op, -r);
+        fs_jnl_reset(fs);
+        fs->committed_seq = fs->txn_seq - 1u;
+        fs->ckpt_inflight = 0;
+        if (fs_jsb_write_now(fs, 0) != 0) FAIL(op, VFS_EIO);
+        op->off = MS_JSB;
+        return 0;
+    }
+    case MS_JSB:
+        if (fs->ckpt_inflight) { op->p.wait = W_EVENT; op->p.wait_gen = fs->event_gen; return 0; }
+        if (fs->failed) FAIL(op, VFS_EIO);
+        op->off = MS_ORPHAN;
+        op->p.d = 0;
+        return 0;
+    case MS_ORPHAN: {
+        /* nlink 0 のまま残った inode を拾う(前に落ちたときに解放の途中だったもの)。1 回に 128 項目まで */
+        fs_cur_t c;
+        const fs_key_t k = { op->p.d, 0 };
+        int r = fs_bt_seek(&fs->itree, k, &c, op);
+        if (r == FS_MISS) WAIT_EVENT(fs, op);
+        unsigned n = 0;
+        while (r == 1 && n < 128u) {
+            const fs_inode_t *ip = (const fs_inode_t *)fs_bt_val(&fs->itree, &c);
+            if (ip->flags & FS_IF_ORPHAN) fs_orphan_add(fs, ip->ino);
+            op->p.d = ip->ino + 1u;
+            n++;
+            r = fs_bt_next(&fs->itree, &c, op);
+            if (r == FS_MISS) WAIT_EVENT(fs, op);
+        }
+        if (r < 0) FAIL(op, -r);
+        if (r == 1) return 0;   /* 次の step で続き */
+        op->off = MS_DIRTY;
+        return 0;
+    }
+    case MS_DIRTY: {
+        TRY(fs, op, fs_txn_begin(fs, op, 2));
+        fs_dirty(fs, fs->sb_cb);
+        fs_sb_t *sb = (fs_sb_t *)(void *)fs_bdata(fs, fs->sb_cb);
+        sb->state = FS_SB_DIRTY;
+        sb->mount_count++;
+        fs_txn_end(fs, op);
+        fs->mounted = 1;
+        if (fs->norphan) osal_log(OSAL_LOG_INFO, "fs: orphan %u 個の解放を続ける\n", fs->norphan);
+        FAIL(op, VFS_OK);   /* 確定は fs_op_done の後の待ちで */
+    }
+    default:
+        FAIL(op, VFS_EIO);
+    }
+}
+
+static int op_unmount(fs_t *fs, vfs_op_t *op)
+{
+    switch (op->off) {
+    case 0:
+        if (fs->nops > 1 || fs->reap_busy || fs->norphan) WAIT_EVENT(fs, op);
+        TRY(fs, op, fs_txn_begin(fs, op, 2));
+        fs_dirty(fs, fs->sb_cb);
+        ((fs_sb_t *)(void *)fs_bdata(fs, fs->sb_cb))->state = FS_SB_CLEAN;
+        fs_txn_end(fs, op);
+        op->off = 1;
+        return 0;
+    case 1:
+        if (fs->committing >= 0 || fs->tx[fs->run].nblocks) WAIT_EVENT(fs, op);
+        fs->ckpt_req = 1;
+        op->off = 2;
+        WAIT_EVENT(fs, op);
+    case 2:
+        if (fs->ckpt_req || fs->ckpt_state || fs->io_inflight) WAIT_EVENT(fs, op);
+        fs->mounted = 0;
+        FAIL(op, fs->failed ? VFS_EIO : VFS_OK);
+    default:
+        FAIL(op, VFS_EIO);
+    }
+}
+
+/* ---- 振り分け ---- */
+static int op_run(fs_t *fs, vfs_op_t *op)
+{
+    if (op->p.state == ST_FINAL) {
+        if (fs->committed_seq >= op->p.txn) return 1;
+        if (fs->failed) { op->status = VFS_EIO; return 1; }
+        op->p.wait = W_COMMIT;
+        op->p.wait_txn = op->p.txn;
+        return 0;
+    }
+    if ((fs->failed || fs->ro) && op->type != VFS_OP_MOUNT_ && op->type != VFS_OP_UNMOUNT_ &&
+        op->type != VFS_OP_GETATTR && op->type != VFS_OP_LOOKUP && op->type != VFS_OP_READ &&
+        op->type != VFS_OP_READDIR && op->type != VFS_OP_READLINK && op->type != VFS_OP_FSSTAT &&
+        op->type != VFS_OP_ACCESS) {
+        op->status = fs->failed ? VFS_EIO : VFS_EROFS;
+        return 1;
+    }
+    switch (op->type) {
+    case VFS_OP_GETATTR:  return op_getattr(fs, op);
+    case VFS_OP_LOOKUP:   return op_lookup(fs, op);
+    case VFS_OP_SETATTR:  return op_setattr(fs, op);
+    case VFS_OP_CREATE:
+    case VFS_OP_MKDIR:
+    case VFS_OP_SYMLINK:
+    case VFS_OP_MKNOD:    return op_make(fs, op);
+    case VFS_OP_ACCESS:   return op_access(fs, op);
+    case VFS_OP_LINK:     return op_link(fs, op);
+    case VFS_OP_REMOVE:
+    case VFS_OP_RMDIR:    return op_remove(fs, op);
+    case VFS_OP_RENAME:   return op_rename(fs, op);
+    case VFS_OP_READDIR:  return op_readdir(fs, op);
+    case VFS_OP_FSSTAT:   return op_fsstat(fs, op);
+    case VFS_OP_READLINK: return op_readlink(fs, op);
+    case VFS_OP_READ:
+    case VFS_OP_WRITE:
+    case VFS_OP_ALLOCATE: return fs_file_step(fs, op);
+    case VFS_OP_MOUNT_:   return op_mount(fs, op);
+    case VFS_OP_UNMOUNT_: return op_unmount(fs, op);
+    case VFS_OP_REAP_:    return fs_reap_step(fs, op);
+    default:
+        op->status = VFS_ENOTSUP;
+        return 1;
+    }
+}
+
+static int runnable(fs_t *fs, vfs_op_t *op)
+{
+    switch (op->p.wait) {
+    case W_EVENT:  return op->p.wait_gen != fs->event_gen;
+    case W_COMMIT: return fs->committed_seq >= op->p.wait_txn || fs->failed;
+    case W_IO:     return op->p.io_pending == 0;
+    default:       return 1;
+    }
+}
+
+static void list_remove(fs_t *fs, vfs_op_t *op)
+{
+    if (op->p.prev) op->p.prev->p.next = op->p.next; else fs->ops_head = op->p.next;
+    if (op->p.next) op->p.next->p.prev = op->p.prev;
+    op->p.in_list = 0;
+    fs->nops--;
+}
+
+static void list_add(fs_t *fs, vfs_op_t *op)
+{
+    op->p.prev = NULL;
+    op->p.next = fs->ops_head;
+    if (fs->ops_head) fs->ops_head->p.prev = op;
+    fs->ops_head = op;
+    op->p.in_list = 1;
+    fs->nops++;
+}
+
+/* 1 つの操作を 1 回進める */
+static void op_step(fs_t *fs, vfs_op_t *op)
+{
+    fs->lru_tick++;
+    fs->cur_op_name = vfs_op_name(op->type);
+    op->p.wait = W_NONE;
+    const int done = op_run(fs, op);
+    if (!done) return;
+    if (op->p.state != ST_FINAL) {
+        fs_op_done(fs, op, op->status);
+        if (op->p.dirtied && op->status == VFS_OK && fs->committed_seq < op->p.txn && !fs->failed) {
+            /* 変えた: 入った txn が確定するまで答えない */
+            op->p.state = ST_FINAL;
+            op->p.wait = W_COMMIT;
+            op->p.wait_txn = op->p.txn;
+            return;
+        }
+    }
+    if (op->p.state == ST_FINAL && fs->failed && fs->committed_seq < op->p.txn) op->status = VFS_EIO;
+    list_remove(fs, op);
+    fs_wake(fs);   /* 操作が減ったのを待つもの(unmount など)を起こす */
+    fs->st.op_count[op->type]++;
+    if (op->status != VFS_OK) fs->st.op_err[op->type]++;
+    if (op->done) op->done(op);
+}
+
+static void reap_done(vfs_op_t *op) { (void)op; g_fs[0].reap_busy = 0; fs_wake(&g_fs[0]); }
+
+static job_result_t fs_job_step(job_t *self)
+{
+    fs_t *fs = (fs_t *)self->ctx;
+    const uint64_t t0 = timer_now();
+    int worked = 0;
+    uint64_t part_max = 0;
+    const char *part_name = "jnl";
+    if (fs->ops_head != NULL) fs->free_est = fs_bc_free_estimate(fs);   /* 4,096 個を見て約 3 us。操作がある step だけ */
+    fs_jnl_poll(fs);
+    {
+        const uint64_t u = get_us_from(t0);
+        if (u > fs->st.jnl_max_us) fs->st.jnl_max_us = u;
+        part_max = u;
+    }
+    /* orphan の解放を始める */
+    if (fs->mounted && fs->norphan && !fs->reap_busy && !fs->failed) {
+        kmemset(&fs->reap_op, 0, sizeof(fs->reap_op));
+        fs->reap_op.type = VFS_OP_REAP_;
+        fs->reap_op.fh.ino = fs->orphan[0];
+        fs->reap_op.done = reap_done;   /* 確定まで済んで一覧から外れたときに reap_busy を下ろす */
+        fs->reap_busy = 1;
+        list_add(fs, &fs->reap_op);
+    }
+    vfs_op_t *op = fs->ops_head;
+    while (op != NULL) {
+        vfs_op_t *next = op->p.next;
+        if (runnable(fs, op)) {
+            const uint64_t ts = timer_now();
+            const int type = op->type;
+            op_step(fs, op);
+            const uint64_t u = get_us_from(ts);
+            if (u > fs->st.op_max_us[type]) fs->st.op_max_us[type] = u;
+            if (u > part_max) { part_max = u; part_name = vfs_op_name(type); }
+            worked = 1;
+            if (get_us_from(t0) >= FS_STEP_US) break;
+        }
+        op = next;
+    }
+    if (get_us_from(t0) < FS_STEP_US - 10u) {
+        /* 終わりの 2 回目は、step の残りがあるときだけ(ジャーナルの 1 回は最大 30 us 近い。段階 3)*/
+        const uint64_t tj = timer_now();
+        fs_jnl_poll(fs);
+        const uint64_t u = get_us_from(tj);
+        if (u > fs->st.jnl_max_us) fs->st.jnl_max_us = u;
+        if (u > part_max) { part_max = u; part_name = "jnl"; }
+    }
+    const uint64_t us = get_us_from(t0);
+    if (worked || us > 5u) {
+        fs->st.steps++;
+        if (us > fs->st.step_max_us) {
+            fs->st.step_max_us = us;
+            kstrlcpy(fs->st.slow_name, part_name, sizeof(fs->st.slow_name));
+        }
+        if (us > 50u) fs->st.steps_over50++;
+        const unsigned b = us < 5 ? 0 : us < 10 ? 1 : us < 20 ? 2 : us < 50 ? 3 : us < 100 ? 4 : 5;
+        fs->st.step_hist[b]++;
+    }
+    return JOB_WAITING;
+}
+
+/* ---- 公開の入口 ---- */
+int vfs_submit(vfs_fs_t id, vfs_op_t *op)
+{
+    if (id >= FS_MAX_MOUNTS || op == NULL || op->type <= 0 || op->type >= VFS_OP_MOUNT_) return -VFS_EINVAL;
+    fs_t *fs = &g_fs[id];
+    if (!fs->in_use || !fs->mounted) return -VFS_EINVAL;
+    if (op->p.in_list) return -VFS_EBUSY;
+    kmemset(&op->p, 0, sizeof(op->p));
+    op->status = 0;
+    op->count = 0;
+    op->eof = 0;
+    op->p.t_submit = timer_now();
+    list_add(fs, op);
+    return 0;
+}
+
+int vfs_root(vfs_fs_t id, vfs_fh_t *fh)
+{
+    if (id >= FS_MAX_MOUNTS || !g_fs[id].mounted) return -VFS_EINVAL;
+    fh->fsid = g_fs[id].sbc.fsid;
+    fh->ino = g_fs[id].sbc.root_ino;
+    fh->gen = 1;   /* mkfs が根を世代 1 で作る */
+    return 0;
+}
+
+static const blk_ops_t *s_blk_ops;
+static ufs_config_t s_cfg;
+
+int ufs_init(const blk_ops_t *ops, const ufs_config_t *cfg)
+{
+    s_blk_ops = ops;
+    s_cfg = *cfg;
+    return 0;
+}
+
+void ufs_poll(void) { job_scheduler_tick(); }
+
+typedef struct { blk_done_fn cb; void *arg; } mount_ctx_t;
+static mount_ctx_t s_mctx, s_uctx;
+static vfs_op_t s_mount_op, s_umount_op;
+
+static void mount_done(vfs_op_t *op)
+{
+    fs_t *fs = &g_fs[0];
+    if (op->status != VFS_OK) fs->mounted = 0;
+    if (s_mctx.cb) s_mctx.cb(s_mctx.arg, op->status == VFS_OK ? 0 : -op->status);
+}
+
+int ufs_mount_ex(blk_vol_t v, ufs_fs_t *out, blk_done_fn cb, void *arg)
+{
+    fs_t *fs = &g_fs[0];
+    if (s_blk_ops == NULL || fs->mounted || (fs->in_use && fs->nops)) return -VFS_EBUSY;
+    blk_vol_info_t vi;
+    if (s_blk_ops->vol_info(v, &vi) != BLK_OK) return -VFS_EINVAL;
+    const uint32_t ncb = s_cfg.cache_bytes ? (uint32_t)(s_cfg.cache_bytes / FS_BLOCK) : 4096u;
+    job_t *job = fs->job;
+    kmemset(fs, 0, sizeof(*fs));
+    fs->job = job;
+    if (fs_bc_init(fs, ncb) != 0) return -VFS_ENOSPC;
+    fs->in_use = 1;
+    fs->ops = s_blk_ops;
+    fs->vol = v;
+    fs->nblocks = vi.nblk / FS_BLOCK_LBAS;
+    fs->self = s_blk_ops->self_id();
+    fs->sb_cb = 0xFFFFFFFFu;
+    fs->committing = -1;
+    if (fs->job == NULL) {
+        fs->job = job_spawn(fs_job_step, fs, "fs");
+        if (fs->job == NULL) return -VFS_ENOSPC;
+        job_pin_to_core(fs->job, s_cfg.done_core);
+    }
+    s_mctx.cb = cb;
+    s_mctx.arg = arg;
+    kmemset(&s_mount_op, 0, sizeof(s_mount_op));
+    s_mount_op.type = VFS_OP_MOUNT_;
+    s_mount_op.done = mount_done;
+    s_mount_op.p.t_submit = timer_now();
+    list_add(fs, &s_mount_op);
+    if (out) *out = 0;
+    return 0;
+}
+
+int ufs_mount(blk_vol_t v, ufs_fs_t *out, blk_done_fn cb, void *arg) { return ufs_mount_ex(v, out, cb, arg); }
+
+static void umount_done(vfs_op_t *op)
+{
+    if (s_uctx.cb) s_uctx.cb(s_uctx.arg, op->status == VFS_OK ? 0 : -op->status);
+}
+
+int ufs_unmount_ex(ufs_fs_t id, blk_done_fn cb, void *arg)
+{
+    if (id >= FS_MAX_MOUNTS) return -VFS_EINVAL;
+    fs_t *fs = &g_fs[id];
+    if (!fs->mounted) return -VFS_EINVAL;
+    s_uctx.cb = cb;
+    s_uctx.arg = arg;
+    kmemset(&s_umount_op, 0, sizeof(s_umount_op));
+    s_umount_op.type = VFS_OP_UNMOUNT_;
+    s_umount_op.done = umount_done;
+    list_add(fs, &s_umount_op);
+    return 0;
+}
+
+int ufs_unmount(ufs_fs_t id) { return ufs_unmount_ex(id, NULL, NULL); }
+
+/* 試験用: 書き込みが止まった FS を捨てる(落ちたコントローラと同じ。キャッシュの中身は失う)*/
+void ufs_abandon(ufs_fs_t id)
+{
+    fs_t *fs = &g_fs[id];
+    while (fs->ops_head) list_remove(fs, fs->ops_head);
+    fs->failed = 1;          /* これ以上は書かない(確定も checkpoint も進めない)*/
+    fs->mounted = 0;
+    fs->reap_busy = 0;
+    /* 出した I/O の完了を待つ(完了は fs の中の io を指すので、作り直す前に終わらせる)。管理の経路 */
+    const uint64_t t0 = timer_now();
+    while (fs->io_inflight && !timeout_ms(t0, 10000)) job_scheduler_tick();
+}
+
+int ufs_freeze(ufs_fs_t fs, blk_done_fn cb, void *arg) { (void)fs; (void)cb; (void)arg; return -VFS_ENOTSUP; }
+int ufs_thaw(ufs_fs_t fs) { (void)fs; return -VFS_ENOTSUP; }
+void ufs_event(const ufs_event_t *ev) { (void)ev; }
+void ufs_ic_recv(const void *msg, uint32_t len) { (void)msg; (void)len; }
+
+const fs_stat_t *ufs_fs_stat(ufs_fs_t id) { return &g_fs[id].st; }
+void ufs_fs_stat_clear(ufs_fs_t id) { kmemset(&g_fs[id].st, 0, sizeof(g_fs[id].st)); }
+uint64_t ufs_tok_calls(void) { return s_tok_calls; }
+fs_t *ufs_fs_ptr(ufs_fs_t id) { return &g_fs[id]; }

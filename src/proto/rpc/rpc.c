@@ -1,0 +1,199 @@
+/*=================================================================
+ * ONC RPC v2(RFC 5531)のサーバ側の芯。説明は rpc.h。
+ *
+ * 呼び出し(RFC 5531 9 章):
+ *   xid, msg_type(0 = CALL), rpcvers(2), prog, vers, proc, cred(opaque_auth), verf(opaque_auth), 引数
+ * 応答:
+ *   xid, msg_type(1 = REPLY), reply_stat
+ *     MSG_ACCEPTED: verf(AUTH_NONE, 長さ 0), accept_stat, [SUCCESS: 結果 / PROG_MISMATCH: low, high]
+ *     MSG_DENIED:   reject_stat, [RPC_MISMATCH: low, high / AUTH_ERROR: auth_stat]
+ * ===============================================================*/
+#include "rpc.h"
+#include "klib.h"
+#include "osal.h"
+
+rpc_stat_t g_rpc_stat;
+
+static const rpc_program_t *s_progs[RPC_MAX_PROGRAMS];
+static unsigned s_nprogs;
+
+int rpc_register(const rpc_program_t *p)
+{
+    if (p == NULL || p->dispatch == NULL || p->vers_lo > p->vers_hi) return -1;
+    if (rpc_find_program(p->prog) != NULL || s_nprogs >= RPC_MAX_PROGRAMS) return -1;
+    s_progs[s_nprogs++] = p;
+    return 0;
+}
+
+const rpc_program_t *rpc_find_program(uint32_t prog)
+{
+    for (unsigned i = 0; i < s_nprogs; i++)
+        if (s_progs[i]->prog == prog) return s_progs[i];
+    return NULL;
+}
+
+void rpc_unregister_all(void)
+{
+    s_nprogs = 0;
+}
+
+/* AUTH_SYS(RFC 5531 付録 A): stamp, machinename<255>, uid, gid, gids<16>。本体の長さと読んだ量が合うこと。 */
+static int parse_auth_sys(const uint8_t *body, uint32_t blen, rpc_cred_t *c)
+{
+    xdr_dec_t d;
+    xdr_dec_init(&d, body, blen);
+    c->stamp = xdr_get_u32(&d);
+    (void)xdr_get_string(&d, c->machine, sizeof(c->machine), RPC_AUTH_SYS_NAME_MAX);
+    c->uid = xdr_get_u32(&d);
+    c->gid = xdr_get_u32(&d);
+    c->ngids = xdr_get_u32(&d);
+    if (d.err || c->ngids > RPC_AUTH_SYS_GIDS) return -1;
+    for (uint32_t i = 0; i < c->ngids; i++) c->gids[i] = xdr_get_u32(&d);
+    if (d.err || d.off != blen) return -1;
+    return 0;
+}
+
+static void put_reply_head(xdr_enc_t *e, uint32_t xid, uint32_t reply_stat)
+{
+    xdr_put_u32(e, xid);
+    xdr_put_u32(e, RPC_REPLY);
+    xdr_put_u32(e, reply_stat);
+}
+
+static uint32_t reply_denied_auth(xdr_enc_t *e, uint32_t xid, uint32_t why)
+{
+    put_reply_head(e, xid, RPC_MSG_DENIED);
+    xdr_put_u32(e, RPC_AUTH_ERROR);
+    xdr_put_u32(e, why);
+    return e->err ? 0 : e->len;
+}
+
+/* MSG_ACCEPTED の頭(verf = AUTH_NONE)と accept_stat */
+static void put_accepted(xdr_enc_t *e, uint32_t xid, uint32_t stat)
+{
+    put_reply_head(e, xid, RPC_MSG_ACCEPTED);
+    xdr_put_u32(e, RPC_AUTH_NONE);
+    xdr_put_u32(e, 0);
+    xdr_put_u32(e, stat);
+}
+
+uint32_t rpc_process(const uint8_t *msg, uint32_t len, rpc_ctx_t *ctx, uint8_t *out, uint32_t cap)
+{
+    xdr_dec_t d;
+    xdr_enc_t e;
+    xdr_dec_init(&d, msg, len);
+    xdr_enc_init(&e, out, cap);
+
+    const uint32_t xid = xdr_get_u32(&d);
+    const uint32_t mtype = xdr_get_u32(&d);
+    if (d.err) { g_rpc_stat.dropped_short++; return 0; }
+    if (mtype != RPC_CALL) { g_rpc_stat.dropped_not_call++; return 0; }
+    g_rpc_stat.calls++;
+    ctx->xid = xid;
+
+    const uint32_t rpcvers = xdr_get_u32(&d);
+    if (d.err) { g_rpc_stat.dropped_short++; return 0; }
+    if (rpcvers != RPC_VERS) {
+        g_rpc_stat.rpc_mismatch++;
+        put_reply_head(&e, xid, RPC_MSG_DENIED);
+        xdr_put_u32(&e, RPC_RPC_MISMATCH);
+        xdr_put_u32(&e, RPC_VERS);
+        xdr_put_u32(&e, RPC_VERS);
+        return e.err ? 0 : e.len;
+    }
+    ctx->prog = xdr_get_u32(&d);
+    ctx->vers = xdr_get_u32(&d);
+    ctx->proc = xdr_get_u32(&d);
+    if (d.err) { g_rpc_stat.dropped_short++; return 0; }
+
+    /* 資格 */
+    const uint32_t cfl = xdr_get_u32(&d);
+    const uint8_t *cbody;
+    const uint32_t clen = xdr_get_opaque(&d, &cbody, RPC_AUTH_BODY_MAX);
+    if (d.err) { g_rpc_stat.auth_badcred++; return reply_denied_auth(&e, xid, RPC_AUTH_BADCRED); }
+    kmemset(&ctx->cred, 0, sizeof(ctx->cred));
+    ctx->cred.flavor = cfl;
+    if (cfl == RPC_AUTH_NONE) {
+        if (clen != 0) { g_rpc_stat.auth_badcred++; return reply_denied_auth(&e, xid, RPC_AUTH_BADCRED); }
+    } else if (cfl == RPC_AUTH_SYS) {
+        if (parse_auth_sys(cbody, clen, &ctx->cred) != 0) {
+            g_rpc_stat.auth_badcred++;
+            return reply_denied_auth(&e, xid, RPC_AUTH_BADCRED);
+        }
+    } else {
+        g_rpc_stat.auth_badcred++;
+        return reply_denied_auth(&e, xid, RPC_AUTH_BADCRED);
+    }
+    /* 検証子(AUTH_NONE / AUTH_SYS の呼び出しでは AUTH_NONE だけ) */
+    const uint32_t vfl = xdr_get_u32(&d);
+    const uint8_t *vbody;
+    (void)xdr_get_opaque(&d, &vbody, RPC_AUTH_BODY_MAX);
+    if (d.err || vfl != RPC_AUTH_NONE) { g_rpc_stat.auth_badverf++; return reply_denied_auth(&e, xid, RPC_AUTH_BADVERF); }
+
+    const rpc_program_t *p = rpc_find_program(ctx->prog);
+    if (p == NULL) {
+        g_rpc_stat.prog_unavail++;
+        put_accepted(&e, xid, RPC_PROG_UNAVAIL);
+        return e.err ? 0 : e.len;
+    }
+    if (ctx->vers < p->vers_lo || ctx->vers > p->vers_hi) {
+        g_rpc_stat.prog_mismatch++;
+        put_accepted(&e, xid, RPC_PROG_MISMATCH);
+        xdr_put_u32(&e, p->vers_lo);
+        xdr_put_u32(&e, p->vers_hi);
+        return e.err ? 0 : e.len;
+    }
+
+    /* 手続き: 結果は SUCCESS の頭の後ろへ書かせる。失敗なら頭から書き直す */
+    put_accepted(&e, xid, RPC_SUCCESS);
+    const uint32_t head = e.len;
+    if (e.err) return 0;
+    xdr_dec_t args;
+    xdr_dec_init(&args, d.p + d.off, d.len - d.off);
+    if (ctx->call) {
+        rpc_call_t *c = ctx->call;
+        c->enc = e;
+        c->head = head;
+        c->out = out;
+        c->cap = cap;
+    }
+    const int st = p->dispatch(ctx, &args, ctx->call ? &ctx->call->enc : &e);
+    if (st == RPC_ASYNC && ctx->call) return RPC_REPLY_PENDING;
+    if (ctx->call) e = ctx->call->enc;
+    if (st == RPC_SUCCESS && !e.err) {
+        g_rpc_stat.success++;
+        return e.len;
+    }
+    int why = st;
+    if (st == RPC_SUCCESS) {   /* 結果が応答の場所に入り切らなかった */
+        g_rpc_stat.reply_too_big++;
+        why = RPC_SYSTEM_ERR;
+    }
+    if (why == RPC_PROC_UNAVAIL) g_rpc_stat.proc_unavail++;
+    else if (why == RPC_GARBAGE_ARGS) g_rpc_stat.garbage_args++;
+    else { g_rpc_stat.system_err++; why = RPC_SYSTEM_ERR; }
+    (void)head;
+    xdr_enc_init(&e, out, cap);
+    put_accepted(&e, xid, (uint32_t)why);
+    return e.err ? 0 : e.len;
+}
+
+void rpc_call_finish(rpc_call_t *c, int st)
+{
+    xdr_enc_t e = c->enc;
+    uint32_t n;
+    if (st == RPC_SUCCESS && !e.err) {
+        g_rpc_stat.success++;
+        n = e.len;
+    } else {
+        int why = st;
+        if (st == RPC_SUCCESS) { g_rpc_stat.reply_too_big++; why = RPC_SYSTEM_ERR; }
+        if (why == RPC_PROC_UNAVAIL) g_rpc_stat.proc_unavail++;
+        else if (why == RPC_GARBAGE_ARGS) g_rpc_stat.garbage_args++;
+        else { g_rpc_stat.system_err++; why = RPC_SYSTEM_ERR; }
+        xdr_enc_init(&e, c->out, c->cap);
+        put_accepted(&e, c->ctx.xid, (uint32_t)why);
+        n = e.err ? 0 : e.len;
+    }
+    if (c->on_done) c->on_done(c, n);
+}
