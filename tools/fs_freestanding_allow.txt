@@ -37,3 +37,11 @@ udp_bind
 udp_unbind
 udp_send
 udp_send6
+
+# RPC の客の側(src/proto/rpc/rpc_clnt.c。段階 4): サーバから客へ UDP で呼び返す(NLM の GRANTED、NSM の SM_NOTIFY)。
+# 宛先の MAC を ARP の表から引く・無ければ ARP を出す、送り元の NIC を選ぶ(netif の選択)だけを許す。
+arp_cache_lookup
+arp_send_request
+netif_find_by_ip
+netif_activate
+g_netif_active_slots

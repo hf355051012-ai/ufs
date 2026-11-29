@@ -205,7 +205,7 @@ static int rpcbind_dispatch(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r)
     return ctx->vers == 2u ? pmap_dispatch(ctx, a, r) : rpcb_dispatch(ctx, a, r);
 }
 
-const rpc_program_t g_rpcbind_program = { RPCB_PROG, 2u, 4u, "rpcbind", rpcbind_dispatch };
+const rpc_program_t g_rpcbind_program = { RPCB_PROG, 2u, 4u, "rpcbind", rpcbind_dispatch, 0 };
 
 int rpcbind_init(void)
 {

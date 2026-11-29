@@ -613,7 +613,7 @@ handle もこれで作れる)のを製品の段階 6e として 6c の後に作�
 | 1 ONC RPC / XDR | **完了**(閉じる経路の 50 us 超は直した。ポーリングの中の 50 us 超は段階 10) | 2026-11-29 | 下の「段階 1 の記録」 |
 | 2 FS の芯 | **完了**(残したことは記録の末尾) | 2026-11-29 | 下の「段階 2 の記録」 |
 | 3 NFSv3 | **済み**(knfsd との差 0。1 step 50 us は長い負荷で外れ値が残る) | 2026-11-29 | 下の「段階 3 の記録」 |
-| 4 NLM / NSM | 未着手 | | |
+| 4 NLM / NSM | **済み**(knfsd との差 0。knfsd に合わせない 2 点は記録) | 2026-11-29 | 下の「段階 4 の記録」 |
 | 5 NFSv4.1 | 未着手 | | |
 | 6 落ちて戻る(1 コントローラ) | 未着手 | | |
 | 7 スナップショット | 未着手 | | |
@@ -956,7 +956,59 @@ PLAN 3 章の範囲の中で次のように決めた(3 章が選択肢を挙げ�
   - xfstests は `-g quick` だけ(`auto` の長い試験は回していない)。NLM が無いので客は `nolock`(ロックの試験は段階 4)。
   - 前の区切りから: READ の写しが 2 回(段階 10)、ボリュームはプロセスのメモリ。
 
----
+### 段階 4 の記録(2026-11-29)
+
+- **作ったもの**:
+  - `src/vfs/vfs_lock.c`: **バイト範囲のロック**(POSIX の fcntl と同じ意味。プロトコルに共通で、NFSv4 / SMB でも使う)。持ち主は
+    64 ビットの不透明な値(上の 8 ビットがプロトコル)、ファイルは (fsid, ino)。同じ持ち主のロックは重ならない正規形に保つ
+    (置き換え・同じ種類のまとめ・真ん中を外すと割れる)。静的に 4,096 項目、ファイルごとのハッシュの鎖。外した・弱めたら知らせる。
+  - `src/proto/rpc/rpc_clnt.c`: **RPC の客の側**(UDP)。サーバから客の lockd / statd へ呼び返す(GRANTED、*_RES、SM_NOTIFY)。
+    ARP の表から MAC を引き(無ければ ARP を出す)、客の rpcbind(portmap v2 の GETPORT)でポートを聞き、1 秒ごとに 5 回まで送り直す。
+    応答は rpc_svc の UDP の受け口が REPLY を見分けて渡す。送り元は NLM のポート。freestanding の許す一覧に
+    `arp_cache_lookup` / `arp_send_request` / `netif_find_by_ip` / `netif_activate` / `g_netif_active_slots` を足した(送り元の NIC を選ぶため)。
+  - `src/proto/nfs3/nlm4.c`: **NLM(100021、版 1 / 3 / 4)と NSM(100024、版 1)**。TCP / UDP の 4045 に両方を置く。
+    TEST / LOCK / CANCEL / UNLOCK / GRANTED / *_MSG / *_RES / SHARE / UNSHARE / NM_LOCK / FREE_ALL。持ち主 = (客, svid)、
+    客 = (caller_name, アドレス)。待つロックは表(256)に積み、外れたら置いて **GRANTED で客に知らせる**(答えが無ければ 10 秒ごと)。
+    客が LOCK を送り直したら(知らせより先に)待ちを消す。NSM は SM_NOTIFY を受けて mon_name が caller_name か客のアドレスの文字列と
+    同じ客のロック・待ち・共有を外す。`nlm restart` が**サーバの再起動の模擬**(全部捨てる・状態を 2 進める・grace・ロックを取った客の
+    statd へ SM_NOTIFY)。RPC の層に「範囲の中で受けない版」(`vers_skip`、NLM の版 2)を足した。
+  - main の `nlm [show] | restart | grace <秒> | clear | stat clear`、`locktest <seed> <回数>`(selftest_nonic に入れた)。
+  - `tools/nlm_probe.py`: 客から生の RPC で NLM / NSM の 92 項目(2 つの客を caller_name で名乗り分ける)。`--compare` で knfsd と比べる。
+- **決めたこと**(knfsd に合わせたもの): 範囲は knfsd の `nlm4svc_retrieve_args` と同じく、始まりが OFFSET_MAX(2^63 - 1)を超えるか
+  長さ - 1 が OFFSET_MAX - 始まりを超えれば **FBIG**、長さ 0 は終わりまで。ハンドルは古ければ STALE_FH、形が違えば FAILED。
+  TEST / LOCK は客・ファイル・範囲を揃えてから grace を見て、CANCEL / UNLOCK / SHARE / UNSHARE は grace を先に見る。grace の外の
+  reclaim の LOCK は DENIED_GRACE_PERIOD、SHARE の reclaim は grace の外でも普通に扱う。版 1 / 3 は範囲 32 ビット・ハンドルは 32 バイト
+  ちょうど(違えば GARBAGE_ARGS)・結果の 5 以上を丸める(cast_status)、手続き 16〜19 は GARBAGE_ARGS、版 2 は PROG_MISMATCH 1..4。
+  SM_STAT は STAT_FAIL と状態、外からの SM_MON は STAT_FAIL(Linux の statd と同じ)。
+  **knfsd に合わせなかったもの**(knfsd の側の振る舞いと見た): (1) TEST の答えの持ち主の svid。knfsd(Linux 7.0)は **lockd の pid**
+  (Precision で pid 287292 = lockd を確かめた)を返す。ufs は持ち主の svid を返す。(2) 書きの TEST が相手の読みのロックと衝突する
+  (POSIX の F_GETLK どおり)。knfsd は GRANTED と答える(LOCK は正しく DENIED)。nlm_probe の比較はこの 2 つを「既知の差」と分けて出す。
+- **確かめ**(OptiPlex の客、`mount -o vers=3,proto=tcp`(nolock なし)):
+  - `locktest`: 範囲ロックの表を「ファイル 2 × 持ち主 4 × 64 バイト + 後ろ全部」の模型と毎回突き合わせ(衝突の有無・相手・全部のバイトの
+    種類・正規形・知らせ)、seed 3 つで約 24 万回合格。**陰性対照**: 衝突の判定を壊した表では 1 回目で落ちる。
+  - 手の確かめ(`fcntl.lockf` / `flock` を 2 プロセスで、13 項目): 衝突、**待つロックが外れて 2.00 秒で取れる**(GRANTED の知らせ。
+    無ければ客は 30 秒後に聞き直す)、範囲・割れ・読みどうし・上げ下げ・閉じると外れる・flock。ufs と knfsd で全部合格。
+    ※ 同じ客のプロセスどうしの衝突は Linux の客が先に自分で判定する(FL_ACCESS)ので、サーバの判定は nlm_probe の 2 つの客で見る。
+  - **cthon04 の lock**(`runtests -l -t`): ufs・knfsd とも全部合格。
+  - **サーバの再起動**(`nlm grace 20` + `nlm restart`): 客のプロセスがロックを持ったまま → SM_NOTIFY が届き、客が reclaim で取り直す
+    (表にロックが戻る)。grace の間はほかの客の TEST が DENIED_GRACE_PERIOD、明けると取り直したロックと衝突する。
+  - **客の再起動**: OptiPlex で `sm-notify -f`(客が起動したときに送るもの)→ ufs がその客のロックを外し、ほかの客が取れる。
+  - nlm_probe: knfsd との**差 0**(既知の差 10、knfsd のハンドルでは試せない版 3 の 4 項目は飛ばす。版 3 で取ったロックが版 4 の TEST に
+    見えることは ufs で確かめた)。
+  - xfstests `-g quick`(**nolock なし**、ロックがサーバへ行く。knfsd は段階 3 と同じ ext4 on brd 2 GiB): ufs・knfsd とも 651 件で
+    通る 119 / 落ちる 5 / 走らない 527、**knfsd が通り ufs が落ちる・走らないもの 0**。落ちる 5 件は段階 3 と同じ(193・306・309・597・634)。
+    nolock のときに knfsd だけ落ちた generic/478(ロック)は両方で通る。ufs の NLM はこの間に TEST 116 / LOCK 238 / UNLOCK 188 /
+    SHARE 12 などを受けた。
+  - selftest_nonic(locktest を含む)全部合格、freestanding の検査合格。
+- **片付け**: OptiPlex の一時的な IP と mount 先を外した。Precision の knfsd のエクスポートを消し、nfs-server と rpc-statd を止め
+  (nfs-server の自動起動は切ったまま)、brd を元の 64 MiB に戻した。ufs を止め、ConnectX の 2 ポートは mlx5_core。
+  OptiPlex の rpc-statd は nolock なしの mount で起きたもの(NFS の客として普通の状態なので残した)。
+- **踏んだこと**: 陰性対照のために Precision 側で `vfs_lock.c` を書き換え、同期で元に戻したら、**同期が Windows の古い更新時刻を写すので
+  make が `.o` を作り直さず**、壊した表が残って「読みのロックが衝突しない」不具合に見えた。同期先で書き換えたら build を消してから作る。
+  locktest の模型の側の誤り(短い範囲を作る式で乱数を 2 回引き、終わりが 63 を超えた)も直した。
+- **残したこと**: 見張る客・NSM の状態はメモリ(安定記憶は段階 6)。待つロックの知らせは 30 回(5 分)で諦める(ロックは残す)。
+  DEADLCK の検出はしない。消したファイルのロックも受ける(knfsd も受けた)。NLM / rpc-clnt のジョブの step の時間は測っていない
+  (表を全部見るのは 256 項目まで)。xfstests は quick だけ。
 
 ## 付録 A. 製品でデュアルコントローラにするときの段階(この試作の外)
 

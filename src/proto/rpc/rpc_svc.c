@@ -14,6 +14,7 @@
 #include "klib.h"
 #include "tcp.h"
 #include "udp.h"
+#include "rpc_clnt.h"
 
 /* SC_CLOSING: tcp_close_begin() の後、tcp_close_done() が 1 になるまで。**この間は tcp_conn_t を使い回さない**
  * (TCP の表がまだ指している。受け皿にすると閉じかけの接続の状態を壊す)。 */
@@ -332,7 +333,7 @@ int rpc_svc_tcp_start(uint16_t port)
 }
 
 /* ---- UDP(rpcbind と mountd。受信の上でその場で 1 つ答える。後で答える手続きは受けない)---- */
-#define SVC_UDP_PORTS 2u
+#define SVC_UDP_PORTS 3u   /* 111 / 20048 / NLM(段階 4)*/
 static uint16_t s_udp_port[SVC_UDP_PORTS];
 static uint8_t  s_udp_out[RPC_SVC_UDP_MAX];
 static uint32_t s_udp_rx, s_udp_tx, s_udp_drop;
@@ -342,6 +343,11 @@ static void svc_udp_rx(unsigned k, const uint8_t *data, size_t len, const netadd
 {
     s_udp_rx++;
     if (len > 0xFFFFFFFFu) { s_udp_drop++; return; }
+    /* REPLY は自分が出した呼び出し(rpc_clnt: NLM の GRANTED / NSM の SM_NOTIFY)の答え(段階 4)*/
+    if (len >= 8u && kld_be32(data + 4) == RPC_REPLY) {
+        if (!rpc_clnt_input(data, (uint32_t)len, src, src_port)) s_udp_drop++;
+        return;
+    }
     rpc_ctx_t ctx;
     kmemset(&ctx, 0, sizeof(ctx));
     ctx.xprt = RPC_XPRT_UDP;
@@ -361,13 +367,16 @@ static void svc_udp_rx0(const uint8_t *d, size_t l, const netaddr_t *s, uint16_t
 { svc_udp_rx(0, d, l, s, sp, dst, m); }
 static void svc_udp_rx1(const uint8_t *d, size_t l, const netaddr_t *s, uint16_t sp, const netaddr_t *dst, const uint8_t *m)
 { svc_udp_rx(1, d, l, s, sp, dst, m); }
+static void svc_udp_rx2(const uint8_t *d, size_t l, const netaddr_t *s, uint16_t sp, const netaddr_t *dst, const uint8_t *m)
+{ svc_udp_rx(2, d, l, s, sp, dst, m); }
+static const udp_handler_t s_udp_fn[SVC_UDP_PORTS] = { svc_udp_rx0, svc_udp_rx1, svc_udp_rx2 };
 
 int rpc_svc_udp_start(uint16_t port)
 {
     for (unsigned k = 0; k < SVC_UDP_PORTS; k++) if (s_udp_port[k] == port) return 0;
     for (unsigned k = 0; k < SVC_UDP_PORTS; k++) {
         if (s_udp_port[k]) continue;
-        if (udp_bind(port, k == 0 ? svc_udp_rx0 : svc_udp_rx1) != 0) return -1;
+        if (udp_bind(port, s_udp_fn[k]) != 0) return -1;
         s_udp_port[k] = port;
         osal_log(OSAL_LOG_INFO, "rpc: UDP %u で待ち受け\n", port);
         return 0;

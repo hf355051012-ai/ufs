@@ -766,7 +766,7 @@ static int nfs3_dispatch(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r)
     return start(nc, a);
 }
 
-const rpc_program_t g_nfs3_program = { NFS_PROG, 3u, 3u, "nfs", nfs3_dispatch };
+const rpc_program_t g_nfs3_program = { NFS_PROG, 3u, 3u, "nfs", nfs3_dispatch, 0 };
 
 
 

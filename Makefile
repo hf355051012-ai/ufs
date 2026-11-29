@@ -30,7 +30,7 @@ endif
 TARGET := $(BUILD_DIR)/ufs
 
 # x86-linux のプラットフォーム(HAL・osal・ブロック側の模擬・入口)
-PLATFORM_OBJS := console hal_timer hal_smp hal_dma vfio osal_linux blk_emul klib_test rpc_test fs_test main
+PLATFORM_OBJS := console hal_timer hal_smp hal_dma vfio osal_linux blk_emul klib_test rpc_test fs_test lock_test main
 
 # vfio_nvme から写した部品(NOTICE_vfio_nvme.md)
 CORE_OBJS := crc32c crc16t10 dif crypto crypto_dh crypto_aes crypto_aes_x86 crypto_x25519 crypto_mlkem tls13 \
@@ -39,10 +39,11 @@ CORE_OBJS := crc32c crc16t10 dif crypto crypto_dh crypto_aes crypto_aes_x86 cryp
 
 # ファイル側(freestanding)。段階が進むと src/fs / src/vfs / src/proto が増える
 KLIB_OBJS := kmem kfmt kpi ksort
-PROTO_OBJS := xdr rpc_rm rpc rpcbind rpc_svc nfs_export nfs3 mount3
+PROTO_OBJS := xdr rpc_rm rpc rpcbind rpc_svc rpc_clnt nfs_export nfs3 mount3 nlm4
+VFS_OBJS   := vfs_lock
 FS_OBJS    := fs_bc fs_bt fs_alloc fs_jnl fs_ops fs_file fs_mkfs fs_fsck
 
-OBJS := $(addprefix $(BUILD_DIR)/,$(addsuffix .o,$(PLATFORM_OBJS) $(CORE_OBJS) $(KLIB_OBJS) $(PROTO_OBJS) $(FS_OBJS)))
+OBJS := $(addprefix $(BUILD_DIR)/,$(addsuffix .o,$(PLATFORM_OBJS) $(CORE_OBJS) $(KLIB_OBJS) $(PROTO_OBJS) $(VFS_OBJS) $(FS_OBJS)))
 
 .PHONY: all clean check freestanding
 
@@ -61,6 +62,9 @@ $(BUILD_DIR)/%.o: src/proto/nfs3/%.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/%.o: src/fs/%.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/%.o: src/vfs/%.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/%.o: src/klib/%.c | $(BUILD_DIR)

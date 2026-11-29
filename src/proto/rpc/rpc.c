@@ -136,7 +136,7 @@ uint32_t rpc_process(const uint8_t *msg, uint32_t len, rpc_ctx_t *ctx, uint8_t *
         put_accepted(&e, xid, RPC_PROG_UNAVAIL);
         return e.err ? 0 : e.len;
     }
-    if (ctx->vers < p->vers_lo || ctx->vers > p->vers_hi) {
+    if (ctx->vers < p->vers_lo || ctx->vers > p->vers_hi || (ctx->vers < 32u && (p->vers_skip & (1u << ctx->vers)))) {
         g_rpc_stat.prog_mismatch++;
         put_accepted(&e, xid, RPC_PROG_MISMATCH);
         xdr_put_u32(&e, p->vers_lo);

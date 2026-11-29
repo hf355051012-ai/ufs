@@ -38,6 +38,9 @@
 #include "rpc_svc.h"
 #include "rpcbind.h"
 #include "nfs3.h"
+#include "nlm.h"
+#include "rpc_clnt.h"
+#include "lock_test.h"
 #include "tcp.h"
 
 #include <stdint.h>
@@ -118,7 +121,11 @@ static int rpc_services_start(void)
     rc |= rpc_svc_tcp_start(NFS_PORT);
     rc |= rpc_svc_tcp_start(MOUNT_PORT);
     rc |= rpc_svc_udp_start(MOUNT_PORT);
-    uart_printf("[main] RPC: rpcbind(111 tcp/udp)+ NFS 3(2049 tcp)+ mountd(20048 tcp/udp)-> %s\n", rc == 0 ? "OK" : "NG");
+    if (rpc_find_program(NLM_PROG) == NULL) rc |= nlm_init();
+    rc |= rpc_svc_tcp_start(NLM_PORT);
+    rc |= rpc_svc_udp_start(NLM_PORT);
+    uart_printf("[main] RPC: rpcbind(111 tcp/udp)+ NFS 3(2049 tcp)+ mountd(20048 tcp/udp)+ NLM 4 / NSM(%u tcp/udp)-> %s\n",
+                NLM_PORT, rc == 0 ? "OK" : "NG");
     return rc;
 }
 
@@ -343,6 +350,21 @@ static void dispatch(char *line)
         else (void)fs_torn_test((uint32_t)seed, nops > 0 ? (int)nops : 60);
     } else if (!strcmp(line, "nfs")) {
         nfs_cmd(arg);
+    } else if (!strcmp(line, "nlm")) {
+        /* nlm [show] | restart | grace <秒> | clear | stat clear */
+        if (!strncmp(arg, "restart", 7)) nlm_restart();
+        else if (!strncmp(arg, "grace", 5)) {
+            nlm_set_grace((uint32_t)strtoul(arg + 5, NULL, 0));
+            uart_printf("nlm: grace %lu 秒(次の restart から)\n", strtoul(arg + 5, NULL, 0));
+        } else if (!strncmp(arg, "clear", 5)) { nlm_clear(); uart_printf("nlm: 全部捨てた\n"); }
+        else if (!strncmp(arg, "stat clear", 10)) nlm_stat_clear();
+        else { nlm_show(); rpc_clnt_show(); }
+    } else if (!strcmp(line, "locktest")) {
+        /* locktest <seed> <回数>: 範囲ロックの表をバイトごとの模型と突き合わせる */
+        char *e1;
+        const unsigned long seed = strtoul(arg, &e1, 0);
+        const long n = strtol(e1, NULL, 0);
+        (void)lock_model_test((uint32_t)seed, n > 0 ? (int)n : 20000);
     } else if (!strcmp(line, "tcpconns")) {
         tcp_conns_show();
     } else if (!strcmp(line, "rpc")) {

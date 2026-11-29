@@ -100,6 +100,7 @@ typedef struct {
     uint32_t        vers_lo, vers_hi;
     const char     *name;
     rpc_dispatch_fn dispatch;
+    uint32_t        vers_skip;   /* 範囲の中で受けない版のビット(1u << 版)。PROG_MISMATCH(lo, hi)で答える(NLM の版 2)*/
 } rpc_program_t;
 
 #define RPC_MAX_PROGRAMS 16u
