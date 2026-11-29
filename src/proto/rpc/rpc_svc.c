@@ -15,6 +15,7 @@
 #include "tcp.h"
 #include "udp.h"
 #include "rpc_clnt.h"
+#include "vfs_stable.h"
 
 /* SC_CLOSING: tcp_close_begin() の後、tcp_close_done() が 1 になるまで。**この間は tcp_conn_t を使い回さない**
  * (TCP の表がまだ指している。受け皿にすると閉じかけの接続の状態を壊す)。 */
@@ -119,6 +120,7 @@ static void slot_reply(svc_slot_t *s, uint32_t n)
 {
     svc_conn_t *c = s->conn;
     if (c == NULL || n == 0 || c->st != SC_ACTIVE) { slot_put(s); return; }
+    vfs_stable_fence();   /* 安定記憶の写しを、客に応答が届く前に確定する(段階 6、D26 のダミーリード)*/
     kst_be32(s->rep, RPC_RM_LAST | n);
     s->reply_len = n + 4u;
     s->st = SL_READY;
@@ -410,6 +412,7 @@ static void svc_udp_rx(unsigned k, const uint8_t *data, size_t len, const netadd
     ctx.remote_port = src_port;
     const uint32_t n = rpc_process(data, (uint32_t)len, &ctx, s_udp_out, sizeof(s_udp_out));
     if (n == 0 || n == RPC_REPLY_PENDING) { s_udp_drop++; return; }
+    vfs_stable_fence();
     const int rc = src->family == NETADDR_V4
         ? udp_send(src->a, src_mac, s_udp_port[k], src_port, s_udp_out, (uint16_t)n)
         : udp_send6(src->a, src_mac, s_udp_port[k], src_port, s_udp_out, (uint16_t)n);

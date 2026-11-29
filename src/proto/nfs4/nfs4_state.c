@@ -9,11 +9,15 @@
  *              lock の stateid は (lock-owner, ファイル) ごと。範囲ロックの持ち主は lock-owner(VFS_LOWN_NFS4 | 番号)。
  *   lease    : SEQUENCE で延ばす。lease の 2 倍の間延ばさない client は消す(knfsd の courteous server と同じく、
  *              lease の切れた直後には消さない。衝突の判定で先に消すことはしない)。
- *   grace    : 再起動の模擬(n4s_restart)で状態を全部捨て、状態を持っていた client の co_ownerid だけを「記録」に残す
- *              (安定記憶の模擬。段階 6 でボリュームの外へ)。grace の間、記録にある client だけが取り戻せる。
+ *   grace    : 起動したとき(n4s_boot)、安定記憶(vfs_stable)にある client の co_ownerid を「取り戻せる」記録にして
+ *              grace に入る。記録は RECLAIM_COMPLETE で書き(応答の前に RPC が確定する)、client を捨てたら消す。
+ *              記録にある client が全部 RECLAIM_COMPLETE を済ませ、NLM も待っていなければ grace を早く終える。
+ *              grace が終わったら、戻ってこなかった client の記録を消す。再起動の模擬(n4s_restart)はメモリの中で同じことをする。
  * 1 つのコア(NFS のジョブ)からだけ触る。
  * ===============================================================*/
 #include "nfs4_int.h"
+#include "nlm.h"
+#include "vfs_stable.h"
 #include "klib.h"
 #include "osal.h"
 
@@ -29,7 +33,19 @@ static uint32_t s_gen;
 static uint32_t s_grace_s = NFS4_LEASE_S;
 
 /* 再起動の前に状態を持っていた client(co_ownerid)*/
-static struct { int in_use; uint32_t len; uint8_t owner[NFS4_OPAQUE_LIMIT]; } s_rec[N4_RECLAIM];
+static struct { int in_use; uint32_t len; uint8_t owner[NFS4_OPAQUE_LIMIT]; int seen; } s_rec[N4_RECLAIM];
+static uint32_t s_nrec;          /* 起動で読んだ記録の数 */
+static int      s_grace_was;
+static uint64_t s_boot_t;        /* 起動の処理をした時刻(取り戻しにかかった時間を出す)*/
+
+/* 安定記憶の NFSv4 の区画: 取り戻せる client(中身を書いてから印)*/
+typedef struct { uint32_t in_use; uint32_t len; uint8_t owner[NFS4_OPAQUE_LIMIT]; } n4_disk_rec_t;
+static n4_disk_rec_t *disk_recs(void)
+{
+    _Static_assert(N4_RECLAIM * sizeof(n4_disk_rec_t) <= 128u * 1024u, "NFSv4 の区画に入ること");
+    return (n4_disk_rec_t *)vfs_stable_area(VFS_ST_NFS4, NULL);
+}
+static void disk_put(uint32_t i, uint32_t len) { vfs_stable_write(VFS_ST_NFS4, i * (uint32_t)sizeof(n4_disk_rec_t), len); }
 
 static void new_boot(void)
 {
@@ -101,8 +117,99 @@ static int pred_client_owner(uint64_t o, void *arg)
     return oi < N4_OWNERS && g_n4_owner[oi].in_use && g_n4_owner[oi].client == ci;
 }
 
+static void unrecord(const n4_client_t *c)
+{
+    n4_disk_rec_t *d = disk_recs();
+    if (d == NULL || !c->recorded) return;
+    for (uint32_t i = 0; i < N4_CLIENTS; i++) {   /* 同じ持ち主の別の記録済みの client が居れば残す */
+        const n4_client_t *o = &g_n4_client[i];
+        if (o != c && o->in_use && o->recorded && o->ownerlen == c->ownerlen && kmemcmp(o->owner, c->owner, c->ownerlen) == 0) return;
+    }
+    for (uint32_t i = 0; i < N4_RECLAIM; i++) {
+        if (d[i].in_use && d[i].len == c->ownerlen && kmemcmp(d[i].owner, c->owner, c->ownerlen) == 0) { d[i].in_use = 0; disk_put(i, 4u); }
+    }
+}
+
+void n4s_record(n4_client_t *c)
+{
+    for (uint32_t i = 0; i < N4_RECLAIM; i++)
+        if (s_rec[i].in_use && !s_rec[i].seen && s_rec[i].len == c->ownerlen && kmemcmp(s_rec[i].owner, c->owner, c->ownerlen) == 0) {
+            s_rec[i].seen = 1;
+            osal_log(OSAL_LOG_INFO, "nfs4: client %llx が取り戻し終えた(起動の処理から %llu ms)\n", (unsigned long long)c->clientid,
+                     (unsigned long long)(get_us_from(s_boot_t) / 1000u));
+        }
+    n4_disk_rec_t *d = disk_recs();
+    if (d == NULL || c->recorded) return;
+    uint32_t fr = N4_RECLAIM;
+    for (uint32_t i = 0; i < N4_RECLAIM; i++) {
+        if (d[i].in_use && d[i].len == c->ownerlen && kmemcmp(d[i].owner, c->owner, c->ownerlen) == 0) { c->recorded = 1; return; }
+        if (!d[i].in_use && fr == N4_RECLAIM) fr = i;
+    }
+    if (fr == N4_RECLAIM) { osal_log(OSAL_LOG_WARN, "nfs4: 安定記憶の client の記録が満杯(%u)\n", N4_RECLAIM); return; }
+    d[fr].len = c->ownerlen;
+    kmemcpy(d[fr].owner, c->owner, c->ownerlen);
+    disk_put(fr, (uint32_t)sizeof(n4_disk_rec_t));
+    d[fr].in_use = 1;
+    disk_put(fr, 4u);
+    c->recorded = 1;
+}
+
+void n4s_boot(int fresh)
+{
+    static int booted;
+    n4_disk_rec_t *d = disk_recs();
+    if (d == NULL || booted) return;
+    booted = 1;
+    kmemset(s_rec, 0, sizeof(s_rec));
+    s_nrec = 0;
+    for (uint32_t i = 0; i < N4_RECLAIM; i++) {
+        if (!d[i].in_use) continue;
+        if (fresh || d[i].len == 0 || d[i].len > NFS4_OPAQUE_LIMIT) { d[i].in_use = 0; disk_put(i, 4u); continue; }
+        s_rec[s_nrec].in_use = 1;
+        s_rec[s_nrec].len = d[i].len;
+        kmemcpy(s_rec[s_nrec].owner, d[i].owner, d[i].len);
+        s_nrec++;
+    }
+    vfs_stable_fence();
+    s_boot_t = timer_now();
+    if (s_nrec) vfs_lock_grace_begin(ticks_to_us(timer_now()), s_grace_s);
+    osal_log(OSAL_LOG_INFO, "nfs4: 起動: 取り戻せる client %u%s\n", s_nrec, s_nrec ? "、grace に入る" : "");
+}
+
+/* grace の終わり(段階 6): 早く終えてよいか、終わったら戻ってこなかった client の記録を消す */
+static void grace_tick(void)
+{
+    const int g = n4s_in_grace();
+    if (g && s_nrec) {
+        uint32_t seen = 0;
+        for (uint32_t i = 0; i < N4_RECLAIM; i++) seen += s_rec[i].in_use && s_rec[i].seen;
+        if (seen == s_nrec && nlm_boot_hosts() == 0) {
+            vfs_lock_grace_end();
+            osal_log(OSAL_LOG_INFO, "nfs4: 記録にある client %u が全部 RECLAIM_COMPLETE を済ませた。grace を終える\n", s_nrec);
+        }
+    }
+    if (s_grace_was && !n4s_in_grace()) {
+        n4_disk_rec_t *d = disk_recs();
+        uint32_t purged = 0;
+        for (uint32_t i = 0; d && i < N4_RECLAIM; i++) {
+            if (!d[i].in_use) continue;
+            int live = 0;
+            for (uint32_t k = 0; k < N4_CLIENTS && !live; k++) {
+                const n4_client_t *c = &g_n4_client[k];
+                live = c->in_use && c->recorded && c->ownerlen == d[i].len && kmemcmp(c->owner, d[i].owner, d[i].len) == 0;
+            }
+            if (!live) { d[i].in_use = 0; disk_put(i, 4u); purged++; }
+        }
+        if (purged) osal_log(OSAL_LOG_INFO, "nfs4: grace の間に戻ってこなかった client の記録 %u を消した\n", purged);
+        kmemset(s_rec, 0, sizeof(s_rec));
+        s_nrec = 0;
+    }
+    s_grace_was = n4s_in_grace();
+}
+
 void n4s_client_free(n4_client_t *c)
 {
+    unrecord(c);
     uint32_t ci = n4s_client_index(c);
     (void)vfs_lock_release_if(pred_client_owner, &ci);
     for (uint32_t i = 0; i < N4_STATES; i++) if (g_n4_state[i].in_use && g_n4_state[i].client == ci) g_n4_state[i].in_use = 0;
@@ -146,6 +253,8 @@ void n4s_tick(void)
 {
     /* 未確認の client は lease の間に確認されなければ消す(RFC 8881 18.35.4)。確認済みは lease の 2 倍延ばさなければ
      * 消す(それまでは courteous: 衝突したときだけ消す。n4s_courtesy_expire)。grace の間は消さない */
+    grace_tick();
+    vfs_stable_tick();
     if (n4s_in_grace()) return;
     const uint64_t lease = (uint64_t)NFS4_LEASE_S * 1000000ull;
     for (uint32_t i = 0; i < N4_CLIENTS; i++) {

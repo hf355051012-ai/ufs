@@ -43,6 +43,10 @@
 int  nlm_init(void);
 /* サーバの再起動の模擬: ロック・待ち・共有を全部捨て、状態を進めて grace に入り、SM_NOTIFY を送る */
 void nlm_restart(void);
+/* 起動したとき(段階 6): 安定記憶から NSM の状態番号と見張っていた客を読み、状態番号を進めて書き、記録にある客へ
+ * SM_NOTIFY を送って grace に入る(客が無ければ grace に入らない)。fresh なら記録を捨ててから */
+void nlm_boot(int fresh);
+uint32_t nlm_boot_hosts(void);   /* 起動で SM_NOTIFY を送った客の数(NFSv4 が grace を早く終えてよいかに使う)*/
 void nlm_set_grace(uint32_t sec);
 int  nlm_in_grace(void);
 void nlm_show(void);

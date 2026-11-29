@@ -31,6 +31,7 @@ typedef struct {
     uint64_t renewed;            /* 最後に lease を延ばした時刻(timer_now)*/
     int      reclaim_ok;         /* grace の間に取り戻してよい(再起動の前に状態を持っていた)*/
     int      reclaim_done;       /* RECLAIM_COMPLETE を受けた */
+    int      recorded;           /* 安定記憶に記録した(段階 6。RECLAIM_COMPLETE で書き、client を捨てたら消す)*/
     int      had_state;          /* 何か状態を持った(再起動の記録に残す)*/
     uint32_t revoked;            /* 取り消した delegation で、まだ FREE_STATEID を受けていない数(SEQUENCE の旗)*/
 } n4_client_t;
@@ -118,6 +119,8 @@ int      n4s_client_has_state(const n4_client_t *c);
 uint32_t n4s_client_sessions(const n4_client_t *c);
 void     n4s_renew(n4_client_t *c);
 int      n4s_reclaimable(const uint8_t *owner, uint32_t len);
+void     n4s_record(n4_client_t *c);          /* 安定記憶に書く(RECLAIM_COMPLETE。段階 6)*/
+void     n4s_boot(int fresh);                 /* 起動したとき: 安定記憶から取り戻せる client を読み、あれば grace へ */
 
 n4_session_t *n4s_session_by_id(const uint8_t id[NFS4_SESSIONID]);
 n4_session_t *n4s_session_new(uint32_t client);

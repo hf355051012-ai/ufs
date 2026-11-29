@@ -100,7 +100,14 @@ static job_result_t clnt_step(job_t *self)
         cl_t *c = &s_cl[i];
         if (c->st == CL_FREE) continue;
         if (c->st == CL_ARP) {
-            if (arp_cache_lookup(netaddr_v4_host(&c->dst), c->mac) == 0) {
+            /* ARP の表はポートごと: 送り元のポートの表を引く(段階 6。起動し直した直後は客から ARP が来ないので、
+             * ほかのポートの表を引くといつまでも見つからない)*/
+            netif_t *lni = netif_find_by_ip(netaddr_v4_host(&c->local));
+            netif_t *lprev = g_active_ctx;
+            if (lni) netif_activate(lni);
+            const int hit = arp_cache_lookup(netaddr_v4_host(&c->dst), c->mac) == 0;
+            if (lni && lprev) netif_activate(lprev);
+            if (hit) {
                 c->st = c->port ? CL_CALL : CL_GETPORT;
                 c->tries = 0;
                 c->sent = 0;

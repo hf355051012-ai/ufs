@@ -19,6 +19,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #define EV_QD_MAX        256u
 /* 1 回の step の費用の上限。書き込み 1 ブロック(PI の照合 + 写し)= EV_COST_WRITE、読み出し 1 ブロック = 1。
@@ -48,6 +51,7 @@ typedef struct {
     blk_vol_t parent;
     char      name[BLK_SNAP_NAME_MAX];
     uint64_t  created_ns;
+    int       shm;          /* /dev/shm のファイルを写している(プロセスが落ちても残る。段階 6)*/
 } ev_vol_t;
 
 enum { OP_READ = 1, OP_WRITE, OP_FLUSH, OP_UNMAP, OP_CGET, OP_CPUT, OP_SNAP };
@@ -102,6 +106,7 @@ typedef struct {
     uint64_t steps, steps_over50, step_max_us, split, time_cut;
     uint64_t step_hist[6];   /* <5 <10 <20 <50 <100 >=100 us */
     uint64_t ic_send_nopeer, mirror_writes, mirror_bytes, fences, mirror_pending;
+    uint64_t mirror_applied, mirror_overflow;
 } ev_stat_t;
 
 static ev_vol_t   s_vol[BLKEMUL_MAX_VOLS];
@@ -122,7 +127,16 @@ static ev_torn_t  s_torn[EV_MAX_TORN];
 static int        s_pistrict;
 static ev_stat_t  s_st;
 static job_t     *s_job;
-static uint8_t    s_mirror[EV_MIRROR_BYTES] __attribute__((aligned(64)));
+static uint8_t    s_mirror[EV_MIRROR_BYTES] __attribute__((aligned(64)));   /* 自分の側(プロセスの中。落ちると消える)*/
+/* 相方の側の代わり(段階 6): /dev/shm のファイル。ic_mirror_write は溜めるだけで、ic_fence で初めてここへ写す
+ * (ダミーリードより後のライトは落ちたときに消える = ダミーリードを忘れた箇所が分かる)。起動時は自分の側をここから作る */
+#define EV_SHM_DIR "/dev/shm"
+static uint8_t   *s_peer;
+#define EV_PEND_RECS 4096u
+static struct { uint32_t off, len, data; } s_pend[EV_PEND_RECS];
+static uint8_t    s_pend_data[EV_MIRROR_BYTES];
+static uint32_t   s_pend_n, s_pend_used;
+static int64_t    s_crash_after = -1;   /* 0 になったら次の書き込みを始める前に落ちる(`blkemul crash after <n>`)*/
 
 static int         s_wl_on;
 static blk_vol_t   s_wl_vol;
@@ -185,6 +199,60 @@ static int ev_pi_bad(const uint8_t *blk, uint64_t lba)
     return 0;
 }
 
+/* ---- /dev/shm(段階 6: プロセスが落ちても残るボリュームと写しの領域)----
+ * 戻り値: 写した先頭、*had = 同じ大きさのファイルが既にあった */
+/* 置き場(既定 /dev/shm。環境変数 UFS_SHM_DIR で変える: 自己試験が常駐の ufs と取り合わないように)*/
+static const char *ev_shm_dir(void)
+{
+    const char *d = getenv("UFS_SHM_DIR");
+    return d && *d ? d : EV_SHM_DIR;
+}
+
+static void *ev_shm_map(const char *name, size_t bytes, int *had)
+{
+    char path[160];
+    snprintf(path, sizeof(path), "%s/%s", ev_shm_dir(), name);
+    *had = 0;
+    const int fd = open(path, O_RDWR | O_CREAT, 0600);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) == 0 && (size_t)st.st_size == bytes) *had = 1;
+    else if (ftruncate(fd, 0) != 0 || ftruncate(fd, (off_t)bytes) != 0) { close(fd); return NULL; }
+    void *m = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, fd, 0);
+    close(fd);
+    return m == MAP_FAILED ? NULL : m;
+}
+
+static void ev_shm_unlink(const char *name)
+{
+    char path[160];
+    snprintf(path, sizeof(path), "%s/%s", ev_shm_dir(), name);
+    (void)unlink(path);
+}
+
+/* /dev/shm に置くボリューム。同じ大きさのものが残っていればそのまま使う(1)、新しく作れば 0、失敗は負 */
+static int ev_vol_create_shm(blk_vol_t id, uint64_t nblk)
+{
+    if (id == 0 || id >= BLKEMUL_MAX_VOLS || nblk == 0 || s_vol[id].in_use) return -1;
+    const size_t bytes = (size_t)nblk * BLK_LBA_STRIDE;
+    char name[32];
+    snprintf(name, sizeof(name), "ufs_vol%u", (unsigned)id);
+    int had = 0;
+    uint8_t *m = (uint8_t *)ev_shm_map(name, bytes, &had);
+    if (m == NULL) return -1;
+    ev_vol_t *v = &s_vol[id];
+    memset(v, 0, sizeof(*v));
+    v->mem = m;
+    v->bytes = bytes;
+    v->nblk = nblk;
+    v->parent = id;
+    v->created_ns = osal_wallclock_ns();
+    v->shm = 1;
+    if (!had) for (uint64_t l = 0; l < nblk; l++) kst_be32(v->mem + l * BLK_LBA_STRIDE + BLK_LBA_DATA + 4, (uint32_t)l);
+    v->in_use = 1;
+    return had;
+}
+
 /* ---- ボリュームの作成・削除 ---- */
 static int ev_vol_create(blk_vol_t id, uint64_t nblk)
 {
@@ -208,6 +276,11 @@ static void ev_vol_delete(blk_vol_t id)
 {
     if (id >= BLKEMUL_MAX_VOLS || !s_vol[id].in_use) return;
     munmap(s_vol[id].mem, s_vol[id].bytes);
+    if (s_vol[id].shm) {
+        char name[32];
+        snprintf(name, sizeof(name), "ufs_vol%u", (unsigned)id);
+        ev_shm_unlink(name);
+    }
     memset(&s_vol[id], 0, sizeof(s_vol[id]));
 }
 
@@ -475,19 +548,36 @@ static void *op_ic_mirror_base(uint32_t *size)
     if (size) *size = EV_MIRROR_BYTES;
     return s_mirror;
 }
+static void ev_pend_apply(void)
+{
+    for (uint32_t i = 0; i < s_pend_n; i++) memcpy(s_peer + s_pend[i].off, s_pend_data + s_pend[i].data, s_pend[i].len);
+    s_st.mirror_applied += s_pend_n;
+    s_pend_n = 0;
+    s_pend_used = 0;
+}
 static int op_ic_mirror_write(uint32_t off, const void *src, uint32_t len)
 {
     if (off > EV_MIRROR_BYTES || len > EV_MIRROR_BYTES - off) return BLK_EINVAL;
-    (void)src;   /* 相方は居ない。数えるだけ(段階 6 で「ダミーリード前のライトは落ちたら捨てる」層を挟む)*/
     s_st.mirror_writes++;
     s_st.mirror_bytes += len;
     s_st.mirror_pending++;
+    if (s_peer == NULL) return BLK_OK;
+    /* posted write: 溜めるだけ(相方に届いたかはダミーリードまで分からない)。溢れたら先に届いたことにする */
+    if (s_pend_n >= EV_PEND_RECS || len > EV_MIRROR_BYTES - s_pend_used) { s_st.mirror_overflow++; ev_pend_apply(); }
+    if (len > EV_MIRROR_BYTES) return BLK_EINVAL;
+    memcpy(s_pend_data + s_pend_used, src, len);
+    s_pend[s_pend_n].off = off;
+    s_pend[s_pend_n].len = len;
+    s_pend[s_pend_n].data = s_pend_used;
+    s_pend_n++;
+    s_pend_used += len;
     return BLK_OK;
 }
 static void op_ic_fence(void)
 {
     s_st.fences++;
     s_st.mirror_pending = 0;
+    if (s_peer) ev_pend_apply();
 }
 
 static const blk_ops_t s_ops = {
@@ -606,6 +696,11 @@ static int ev_run(ev_req_t *r, unsigned *budget)
         r->status = BLK_OK;
         return 1;
     case OP_WRITE:
+        if (r->prog == 0 && r->scan_prog == 0 && s_crash_after >= 0 && s_crash_after-- == 0) {
+            uart_printf("[blkemul] 注入: 書き込み(vol %u lba %llu、%llu LBA)を始める前に落ちる\n", (unsigned)r->vol,
+                        (unsigned long long)r->lba, (unsigned long long)n);
+            _exit(137);   /* 完了を返していない書き込みと、ダミーリードより後の写しは残らない */
+        }
         while (!r->scanned && r->scan_prog < n && ev_more(budget, EV_COST_WRITE, 1)) {
             if (ev_pi_note(ev_sgl_blk(r->sgl, r->scan_prog), r->lba + r->scan_prog)) r->pibad++;
             r->scan_prog++;
@@ -759,6 +854,12 @@ int blk_emul_init(uint64_t vol0_mib, unsigned done_core)
         uart_printf("[blkemul] ボリューム 0(%llu MiB)を作れない\n", (unsigned long long)vol0_mib);
         return -1;
     }
+    int had = 0;
+    s_peer = (uint8_t *)ev_shm_map("ufs_mirror", EV_MIRROR_BYTES, &had);
+    if (s_peer) memcpy(s_mirror, s_peer, EV_MIRROR_BYTES);   /* 落ちる前に確定した分から始める */
+    uart_printf("[blkemul] 写しの領域: %s(%s/ufs_mirror、%u KiB)\n",
+                s_peer == NULL ? "相方の代わりを作れない(数えるだけ)" : had ? "前の中身を読んだ" : "新しく作った", ev_shm_dir(),
+                EV_MIRROR_BYTES / 1024u);
     s_job = job_spawn(ev_step, NULL, "blk-emul");
     if (s_job == NULL) return -1;
     job_pin_to_core(s_job, done_core);
@@ -803,10 +904,11 @@ static void ev_show(void)
                 (unsigned long long)s_st.step_hist[0], (unsigned long long)s_st.step_hist[1],
                 (unsigned long long)s_st.step_hist[2], (unsigned long long)s_st.step_hist[3],
                 (unsigned long long)s_st.step_hist[4], (unsigned long long)s_st.step_hist[5]);
-    uart_printf("  ic: send(相方なし)%llu、mirror_write %llu 回 %llu バイト、fence %llu 回、fence 待ち %llu\n",
+    uart_printf("  ic: send(相方なし)%llu、mirror_write %llu 回 %llu バイト、fence %llu 回、fence 待ち %llu、相方の側へ写した %llu、溢れて先に写した %llu\n",
                 (unsigned long long)s_st.ic_send_nopeer, (unsigned long long)s_st.mirror_writes,
                 (unsigned long long)s_st.mirror_bytes, (unsigned long long)s_st.fences,
-                (unsigned long long)s_st.mirror_pending);
+                (unsigned long long)s_st.mirror_pending, (unsigned long long)s_st.mirror_applied,
+                (unsigned long long)s_st.mirror_overflow);
     uart_printf("  write log: %s vol %u、%llu 件、データ %llu バイト%s\n", s_wl_on ? "on" : "off", s_wl_vol,
                 (unsigned long long)s_wl_n, (unsigned long long)s_wl_data_used, s_wl_overflow ? "(溢れた)" : "");
 }
@@ -900,6 +1002,13 @@ void blk_emul_cmd(const char *args)
         uart_printf("blkemul: 完了の順の入れ替え 0〜%u us(追い越し %llu 回)\n", (unsigned)s_reorder_us,
                     (unsigned long long)s_reorder_overtakes);
         return;
+    }
+    if (ev_word(&p, "crash")) {
+        /* blkemul crash: すぐ落ちる。blkemul crash after <n>: n 個の書き込みを済ませ、次の書き込みを始める前に落ちる(段階 6)*/
+        if (ev_word(&p, "after")) { s_crash_after = (int64_t)ev_num(&p); uart_printf("blkemul: 書き込み %lld 個の後に落ちる\n", (long long)s_crash_after); return; }
+        if (ev_word(&p, "off")) { s_crash_after = -1; uart_printf("blkemul: 落ちる注入を外した\n"); return; }
+        uart_printf("[blkemul] 注入: いま落ちる\n");
+        _exit(137);
     }
     if (ev_word(&p, "pistrict")) { s_pistrict = ev_word(&p, "on"); uart_printf("blkemul: pistrict %s\n", s_pistrict ? "on" : "off"); return; }
     if (ev_word(&p, "fail")) {
@@ -1350,19 +1459,35 @@ int blk_emul_selftest(void)
 
     /* 11. 二重化(1 コントローラ): 相方なし、ダミーリードは数えるだけ */
     {
-        const uint64_t f0 = s_st.fences, m0 = s_st.mirror_writes;
+        uint64_t f0 = s_st.fences, m0 = s_st.mirror_writes;
         uint32_t sz = 0;
         void *base = s_ops.ic_mirror_base(&sz);
         const int a = s_ops.ic_mirror_write(0, base, 64);
         const int b = s_ops.ic_mirror_write(sz - 8u, base, 16);   /* 範囲外 */
         s_ops.ic_fence();
         const int snd = s_ops.ic_send("x", 1, st_cb, NULL);
-        snprintf(msg, sizeof(msg), "self %d peer %d、mirror %d / 範囲外 %d、fence +%llu、send %d",
-                 s_ops.self_id(), s_ops.peer_alive(), a, b, (unsigned long long)(s_st.fences - f0), snd);
+        /* 段階 6: ダミーリードの前は相方の側(/dev/shm)が変わらず、後で変わる。領域の末尾 64 バイト(安定記憶の外)で試す */
+        int held = 1, landed = 1;
+        if (s_peer) {
+            uint8_t *own = (uint8_t *)base + sz - 64u;
+            uint8_t keep[64];
+            memcpy(keep, own, 64);
+            for (unsigned i = 0; i < 64; i++) own[i] = (uint8_t)(keep[i] ^ 0x5Au);
+            (void)s_ops.ic_mirror_write(sz - 64u, own, 64);
+            held = memcmp(s_peer + sz - 64u, keep, 64) == 0;
+            s_ops.ic_fence();
+            landed = memcmp(s_peer + sz - 64u, own, 64) == 0;
+            memcpy(own, keep, 64);
+            (void)s_ops.ic_mirror_write(sz - 64u, own, 64);
+            s_ops.ic_fence();
+            m0 += 2;
+        }
+        snprintf(msg, sizeof(msg), "self %d peer %d、mirror %d / 範囲外 %d、fence +%llu、send %d、確定前は届かない %d / 確定で届く %d",
+                 s_ops.self_id(), s_ops.peer_alive(), a, b, (unsigned long long)(s_st.fences - f0), snd, held, landed);
         st_report("ic(self 0・相方なし・範囲外は BLK_EINVAL・fence を数える・send は BLK_ENOPEER)",
                   s_ops.self_id() == 0 && !s_ops.peer_alive() && a == 0 && b == BLK_EINVAL &&
-                  s_st.fences - f0 == 1 && s_st.mirror_writes - m0 == 1 && s_st.mirror_pending == 0 &&
-                  snd == BLK_ENOPEER, msg);
+                  s_st.fences - f0 == (s_peer ? 3u : 1u) && s_st.mirror_writes - m0 == 1 && s_st.mirror_pending == 0 &&
+                  snd == BLK_ENOPEER && held && landed, msg);
     }
 
     /* 12. step の区切り(D18): (A) 8 LBA の書き込み 64 件を一度に積む、(B) 1,024 LBA(512 KiB)の書き込み 1 件を
@@ -1433,6 +1558,7 @@ int blk_emul_selftest(void)
  * 試験から使う口(FS の試験: fs_test.c)。シェルのコマンドと同じことを関数で。
  * ===============================================================*/
 int blk_emul_vol_create(blk_vol_t v, uint64_t mib) { return ev_vol_create(v, (mib << 20) / BLK_LBA_DATA); }
+int blk_emul_vol_create_shm(blk_vol_t v, uint64_t mib) { return ev_vol_create_shm(v, (mib << 20) / BLK_LBA_DATA); }
 void blk_emul_vol_delete(blk_vol_t v) { if (v != 0) ev_vol_delete(v); }
 int blk_emul_free_vol(void) { return ev_free_slot(); }
 int blk_emul_wl_start(blk_vol_t v) { return ev_wl_start(v); }

@@ -2,6 +2,7 @@
  * NLM v4 と NSM のサーバ。説明は nlm.h。
  * ===============================================================*/
 #include "nlm.h"
+#include "vfs_stable.h"
 #include "nfs_export.h"
 #include "rpc.h"
 #include "rpcbind.h"
@@ -43,7 +44,23 @@ typedef struct {
     netaddr_t local;          /* 客が繋いできた自分のアドレス(送り元・SM_NOTIFY の mon_name)*/
     int       monitored;      /* LOCK を受けたことがある(再起動で SM_NOTIFY を送る)*/
     int32_t   nsm_state;
+    int       stored;         /* 安定記憶に書いた(段階 6)*/
+    /* SM_NOTIFY の送り直し(段階 6: 起動した直後はリンクや ARP がまだで届かないことがある。statd と同じく送り直す)*/
+    uint8_t   notify_pending, notify_inflight;
+    uint32_t  notify_tries;
+    uint64_t  notify_next;
 } nlm_host_t;
+#define NLM_NOTIFY_RETRY_US 5000000ull
+#define NLM_NOTIFY_TRIES    60u
+
+/* 安定記憶の NSM の区画(段階 6): [0] 状態番号、[64〜] 見張っている客(s_host と同じ番号)*/
+typedef struct {
+    uint32_t  in_use;
+    uint32_t  rsv;
+    netaddr_t addr, local;
+    char      name[NLM_NAME_MAX + 1u];
+} nsm_disk_host_t;
+#define NSM_DISK_HOSTS 64u
 
 enum { W_FREE = 0, W_WAIT, W_GRANTING, W_REGRANT };
 typedef struct {
@@ -103,6 +120,8 @@ static void ip_str(char *b, uint32_t n, const netaddr_t *a)
 }
 
 /* 客を引く(無ければ作る)。NLM_HOSTS = 空きが無い */
+static void host_store(uint32_t hi);
+
 static uint32_t host_get(const char *name, uint32_t nlen, const netaddr_t *addr, const netaddr_t *local)
 {
     if (nlen > NLM_NAME_MAX) nlen = NLM_NAME_MAX;
@@ -380,7 +399,7 @@ static void do_lock(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r, int *bad, int nm
     if (rs) { put_res(r, ck, ckn, rs); return; }
     const int grace = nlm_in_grace();
     if ((grace && !reclaim) || (!grace && reclaim)) { put_res(r, ck, ckn, NLM4_DENIED_GRACE_PERIOD); return; }
-    if (!nm) { s_host[hi].monitored = 1; s_host[hi].nsm_state = state; }
+    if (!nm) { s_host[hi].monitored = 1; s_host[hi].nsm_state = state; host_store(hi); }
     const uint64_t ow = owner_of(hi, l.svid);
     const uint32_t type = excl ? VFS_LK_WRITE : VFS_LK_READ;
     nlm_wait_t *w = wait_find(ow, &k, s, e);
@@ -650,6 +669,8 @@ static int nsm_dispatch(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r)
 static const rpc_program_t s_nlm_prog = { NLM_PROG, 1u, 4u, "nlockmgr", nlm_dispatch, 1u << 2 };   /* 版 1 / 3 / 4 */
 static const rpc_program_t s_nsm_prog = { NSM_PROG, 1u, 1u, "status", nsm_dispatch, 0 };
 
+static void send_notify(uint32_t hi);
+
 /* ---- ジョブ: 待ちの見直し、知らせ直し ---- */
 static job_result_t nlm_step(job_t *self)
 {
@@ -658,6 +679,10 @@ static job_result_t nlm_step(job_t *self)
     for (uint32_t i = 0; i < NLM_WAITS; i++) {
         nlm_wait_t *w = &s_wait[i];
         if (w->st == W_REGRANT && get_us_from(w->next) >= NLM_REGRANT_US) send_granted(w);
+    }
+    for (uint32_t i = 0; i < NLM_HOSTS; i++) {
+        nlm_host_t *h = &s_host[i];
+        if (h->in_use && h->notify_pending && !h->notify_inflight && get_us_from(h->notify_next) >= NLM_NOTIFY_RETRY_US) send_notify(i);
     }
     return JOB_WAITING;
 }
@@ -683,8 +708,33 @@ int nlm_init(void)
 /* ---- 再起動の模擬 ---- */
 static void notify_done(void *ctx, int st, xdr_dec_t *res)
 {
-    (void)ctx; (void)res;
+    (void)res;
+    const uint32_t hi = (uint32_t)(uintptr_t)ctx;
     if (st == 0) s_st.notify_ok++; else s_st.notify_fail++;
+    if (hi >= NLM_HOSTS) return;
+    nlm_host_t *h = &s_host[hi];
+    h->notify_inflight = 0;
+    if (st == 0 || ++h->notify_tries >= NLM_NOTIFY_TRIES) h->notify_pending = 0;
+    else h->notify_next = timer_now();   /* NLM_NOTIFY_RETRY_US 後に nlm_step が送り直す */
+}
+
+static void send_notify(uint32_t hi)
+{
+    nlm_host_t *h = &s_host[hi];
+    static uint8_t a[256];
+    xdr_enc_t e;
+    xdr_enc_init(&e, a, sizeof(a));
+    char me[64];
+    ip_str(me, sizeof(me), &h->local);
+    xdr_put_string(&e, me);           /* mon_name: 客が mount に使った名前(ここではアドレス)*/
+    xdr_put_u32(&e, (uint32_t)s_state);
+    s_st.notify_sent++;
+    h->notify_inflight = 1;
+    if (rpc_clnt_call(&h->local, &h->addr, 0, NSM_PROG, 1u, SM_NOTIFY, a, e.len, notify_done, (void *)(uintptr_t)hi) != 0) {
+        s_st.notify_fail++;
+        h->notify_inflight = 0;
+        h->notify_next = timer_now();
+    }
 }
 
 void nlm_clear(void)
@@ -694,11 +744,10 @@ void nlm_clear(void)
     kmemset(s_share, 0, sizeof(s_share));
 }
 
-void nlm_restart(void)
+/* 見張っている客へ「再起動した」と知らせる(状態番号は s_state)*/
+/* now = 0: 印だけ立てて nlm_step に送らせる(起動の処理は RPC の口を開ける前に行うので、rpc_clnt がまだ無い)*/
+static uint32_t notify_all_ex(int now)
 {
-    nlm_clear();
-    s_state += 2;
-    vfs_lock_grace_begin(ticks_to_us(timer_now()), s_grace_s);
     uint32_t n = 0;
     for (uint32_t i = 0; i < NLM_HOSTS; i++) {
         nlm_host_t *h = &s_host[i];
@@ -707,18 +756,95 @@ void nlm_restart(void)
         int dup = 0;
         for (uint32_t j = 0; j < i; j++) if (s_host[j].in_use && s_host[j].monitored && netaddr_eq(&s_host[j].addr, &h->addr)) dup = 1;
         if (dup) continue;
-        static uint8_t a[256];
-        xdr_enc_t e;
-        xdr_enc_init(&e, a, sizeof(a));
-        char me[64];
-        ip_str(me, sizeof(me), &h->local);
-        xdr_put_string(&e, me);           /* mon_name: 客が mount に使った名前(ここではアドレス)*/
-        xdr_put_u32(&e, (uint32_t)s_state);
-        s_st.notify_sent++;
-        if (rpc_clnt_call(&h->local, &h->addr, 0, NSM_PROG, 1u, SM_NOTIFY, a, e.len, notify_done, NULL) != 0) s_st.notify_fail++;
+        h->notify_pending = 1;
+        h->notify_tries = 0;
+        h->notify_inflight = 0;
+        h->notify_next = 0;   /* nlm_step がすぐに送る */
+        if (now) send_notify(i);
         n++;
     }
+    return n;
+}
+static uint32_t notify_all(void) { return notify_all_ex(1); }
+
+void nlm_restart(void)
+{
+    nlm_clear();
+    s_state += 2;
+    vfs_lock_grace_begin(ticks_to_us(timer_now()), s_grace_s);
+    const uint32_t n = notify_all();
     osal_log(OSAL_LOG_INFO, "nlm: 再起動の模擬: 状態 %d、grace %u 秒、SM_NOTIFY を %u 台へ\n", s_state, s_grace_s, n);
+}
+
+/* ---- 安定記憶(段階 6)---- */
+static nsm_disk_host_t *disk_hosts(void)
+{
+    uint32_t sz = 0;
+    uint8_t *a = (uint8_t *)vfs_stable_area(VFS_ST_NSM, &sz);
+    _Static_assert(64u + NSM_DISK_HOSTS * sizeof(nsm_disk_host_t) <= 64u * 1024u, "NSM の区画に入ること");
+    return a ? (nsm_disk_host_t *)(void *)(a + 64) : NULL;
+}
+
+/* 見張り始めた客を書く(中身の後に印。応答の前に RPC が確定する)*/
+static void host_store(uint32_t hi)
+{
+    nlm_host_t *h = &s_host[hi];
+    nsm_disk_host_t *d = disk_hosts();
+    if (h->stored || d == NULL || hi >= NSM_DISK_HOSTS) return;
+    nsm_disk_host_t *x = &d[hi];
+    kmemset(x, 0, sizeof(*x));
+    x->addr = h->addr;
+    x->local = h->local;
+    kstrlcpy(x->name, h->name, sizeof(x->name));
+    const uint32_t off = 64u + hi * (uint32_t)sizeof(*x);
+    vfs_stable_write(VFS_ST_NSM, off, (uint32_t)sizeof(*x));
+    x->in_use = 1;
+    vfs_stable_write(VFS_ST_NSM, off, 4u);
+    h->stored = 1;
+}
+
+static uint32_t s_boot_hosts;
+static int s_booted;
+uint32_t nlm_boot_hosts(void) { return s_boot_hosts; }
+
+void nlm_boot(int fresh)
+{
+    uint32_t sz = 0;
+    uint8_t *a = (uint8_t *)vfs_stable_area(VFS_ST_NSM, &sz);
+    nsm_disk_host_t *d = disk_hosts();
+    if (a == NULL || d == NULL || s_booted) return;
+    s_booted = 1;
+    if (fresh) {
+        for (uint32_t i = 0; i < NSM_DISK_HOSTS; i++) d[i].in_use = 0;
+        vfs_stable_write(VFS_ST_NSM, 64u, NSM_DISK_HOSTS * (uint32_t)sizeof(nsm_disk_host_t));
+    }
+    /* 状態番号: 前の起動の奇数から 2 進める(初めてなら 1)*/
+    int32_t st = 0;
+    kmemcpy(&st, a, sizeof(st));
+    st = st <= 0 ? 1 : ((st | 1) + 2);
+    s_state = st;
+    kmemcpy(a, &st, sizeof(st));
+    vfs_stable_write(VFS_ST_NSM, 0, sizeof(st));
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < NSM_DISK_HOSTS && i < NLM_HOSTS; i++) {
+        if (!d[i].in_use) continue;
+        nlm_host_t *h = &s_host[i];
+        kmemset(h, 0, sizeof(*h));
+        h->in_use = 1;
+        kstrlcpy(h->name, d[i].name, sizeof(h->name));
+        h->addr = d[i].addr;
+        h->local = d[i].local;
+        h->monitored = 1;
+        h->stored = 1;
+        n++;
+    }
+    vfs_stable_fence();
+    if (n) {
+        vfs_lock_grace_begin(ticks_to_us(timer_now()), s_grace_s);
+        s_boot_hosts = notify_all_ex(0);
+    }
+    osal_log(OSAL_LOG_INFO, "nlm: 起動: 状態 %d、見張っていた客 %u(SM_NOTIFY %u 台)%s\n", s_state, n, s_boot_hosts,
+             n ? "、grace に入る" : "");
 }
 
 void nlm_set_grace(uint32_t sec) { s_grace_s = sec; }

@@ -242,6 +242,7 @@ void vfs_lock_grace_begin(uint64_t now_us, uint32_t sec)
     if (end > s_grace_end_us) s_grace_end_us = end;   /* 両方が始めたら長いほう */
 }
 int vfs_lock_in_grace(uint64_t now_us) { return s_grace_end_us != 0 && now_us < s_grace_end_us; }
+void vfs_lock_grace_end(void) { s_grace_end_us = 0; }
 
 void vfs_lock_foreach(int (*fn)(const vfs_lkey_t *k, const vfs_lconf_t *l, void *arg), void *arg)
 {

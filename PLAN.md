@@ -615,7 +615,7 @@ handle もこれで作れる)のを製品の段階 6e として 6c の後に作�
 | 3 NFSv3 | **済み**(knfsd との差 0。1 step 50 us は長い負荷で外れ値が残る) | 2026-11-29 | 下の「段階 3 の記録」 |
 | 4 NLM / NSM | **済み**(knfsd との差 0。knfsd に合わせない 2 点は記録) | 2026-11-29 | 下の「段階 4 の記録」 |
 | 5 NFSv4.1 | **済み**(pynfs 4.1・xfstests quick v4.1 / v4.2 で knfsd との差 0。delegation・xattr・4.2 の穴あけ / SEEK・ACL も。ACL の継承などは記録) | 2026-11-29 | 下の「段階 5 の記録」 |
-| 6 落ちて戻る(1 コントローラ) | 未着手 | | |
+| 6 落ちて戻る(1 コントローラ) | **済み**(kill -9 を 100 回で NG 0。陰性対照 (1)(2) とも欠けを出す。grace は 90 秒が要る) | 2026-11-30 | 下の「段階 6 の記録」 |
 | 7 スナップショット | 未着手 | | |
 | 8 NFS の守り | 未着手 | | |
 | 9 SMB 3.1.1 | 未着手 | | |
@@ -1164,6 +1164,84 @@ PLAN 3 章の範囲の中で次のように決めた(3 章が選択肢を挙げ�
   generic/314 は前は ufs だけ通っていたが、acl 属性を出すようになって客の ls が `drwxr-sr-x+` と出すようになり、knfsd と同じ形で落ちる。
 - **残したこと**: 継承(FILE_INHERIT / DIRECTORY_INHERIT で、作ったファイルに親の ACL を写す)、作るときの acl、READ_DATA /
   WRITE_DATA / EXECUTE 以外のビット(APPEND・DELETE・DELETE_CHILD・WRITE_ACL など)の判定、名前@ドメインの who。
+
+### 段階 6 の記録(2026-11-30)
+
+#### 作ったもの
+
+- **プロセスの外のボリュームと安定記憶**(blk_emul):
+  - NFS のボリューム 1 は `/dev/shm/ufs_vol1` を MAP_SHARED で持つ。大きさが合えば前の中身をそのまま使う。
+  - ブロック側の写しの領域(`ic_mirror`、1 MiB)は、自分の側をプロセスのメモリ、相手の側を `/dev/shm/ufs_mirror` に置く。
+    `ic_mirror_write` は確定待ちの記録に積むだけで相手へは届かず、`ic_fence()`(ダミーリード)が積んだ分を相手へ写す。
+    起動の時は相手の側から自分の側を作る。こうして「fence より後の写しは落ちたら消える」になる(6.2)。
+  - `UFS_SHM_DIR` で置き場を変えられる(selftest は `/tmp/ufs_selftest_shm`)。`ufs_stop.sh` は `KEEP_SHM=1` で無ければ消す。
+  - `blkemul crash` / `crash after <n>` は `_exit(137)` で落とす(確定前に落ちるの注入)。selftest 11 は「確定前は届かない、
+    確定で届く」を見る。100 回の繰り返しは kill -9 だけを使った。
+- **安定記憶の層**(`src/vfs/vfs_stable.c`、写しの領域の中):
+  - 頭 4 KiB(印 "UFST"・版・起動の回数)、NFSv4 の client の記録 128 KiB、NSM 64 KiB。
+  - 中身を写してから使用中の印を写す(写しは順に届く)。
+  - **`vfs_stable_fence()` を全部の RPC の応答の前に呼ぶ**(TCP は `slot_reply`、UDP は `udp_send` の前)。確定待ちが無ければ何もしない。
+- **NFSv4**:
+  - client の記録(owner、64 個)は RECLAIM_COMPLETE で書き、client を捨てるときに消す。
+  - 起動の処理(`nfs4_boot`)で読み、記録があるときだけ grace に入る。全部の記録が取り戻し終え、NLM の取り戻す客も 0 なら、
+    grace を早く終える。grace が終わったら、来なかった記録を捨てる。
+- **NSM**:
+  - 状態番号を安定記憶に持ち、起動ごとに 2 進める。見張る客は最初の LOCK で書く。
+  - 起動の処理で読んで grace に入り、SM_NOTIFY を送る印を立てる。`nlm_step` が送り、答えが無ければ 5 秒ごとに 60 回まで送り直す。
+- **起動し直しの順**(`tools/ufs_crash.sh`): `UFS_NORPC=1` で RPC の口を閉じたまま起動する。
+  1. `nfs start <MiB> noboot`(mount とエクスポート。FSCK=1 なら先に mount → umount → fsck)
+  2. allow と squash
+  3. `nfs boot`(安定記憶を読んで grace)
+  4. `rpc start`(口を開ける。SM_NOTIFY はこの後)
+  - 口を grace の前に開けると、先に繋ぎ直した客の取り戻しが NO_GRACE で断られた。SM_NOTIFY を allow の前に送ると、
+    客の取り戻しが FAILED になった。knfsd も準備が済むまで待ち受けない。
+- **トークンの呼び出しの位置**: 段階 2 からある(`fs_ops.c` の TOK_READ / TOK_WRITE、`fs_alloc.c` の群の持ち主。常に自分に許す)。
+- 検査のコマンド: `stable`(数を見る)、`stable late <秒>`(陰性対照)、`fs nowait on`(陰性対照。段階 2 からある)。
+
+#### 踏んだこと
+
+- **rpc_clnt が違う口の ARP の表を引いていた**(ARP の表は口ごと)。SM_NOTIFY がいつまでも ARP を待った。
+  `arp_cache_lookup` の前に送る口の netif を選ぶようにした(段階 4 では客から先に話しかけてきたので出なかった)。
+- **grace は 90 秒要る**。kill -9 で消えた TCP に対して、Linux の客は再送の間隔を延ばしながら待っている。そのため v4 の取り戻しは
+  起動の処理から 1 秒未満か、2〜51 秒かかる。20 秒では短すぎて NO_GRACE が出た。
+- `stable late` を最後の fence から測ると、すぐに確定してしまい陰性にならなかった。確定待ちになった時刻から測るように直した。
+
+#### 確かめ(Precision の ufs、OptiPlex の Linux 6.x の客)
+
+- **繰り返し**(`tools/crash_loop.sh 100`、grace 90 秒)。
+  - 動かし続けたもの:
+    - fio 2 本(v3 と v4.1、O_DIRECT の 16 KiB randwrite、`verify=crc32c verify_backlog=64 verify_fatal=1`)
+    - 追記係 2 本(`crash_hold.py append`。O_DIRECT | O_SYNC の 4 KiB の追記に、作る・伸ばす・消すが混ざる。
+      答えが返るたびに客のローカルに控える)
+    - ロックを持ち続ける係 2 本(v4.1 で t/a、v3 で t/b)
+    - 64 MiB のファイルとその md5
+  - 1 回ごとの手順: 1〜40 秒の乱数の後に kill -9 し、起動し直す(再生 → fsck → mount)。grace の後に、次を見る。
+    - fsck の誤り 0
+    - md5 が合う
+    - fio が 2 本とも生きていて、verify の誤りが無い
+    - 追記係が答えた記録が全部読める(O_DIRECT で読む)
+    - 別の客から NLM の TEST をかけて、2 つとも DENIED holder(= 取り戻された)
+  - **結果: 100 回中 NG 0**(2026-11-29〜30、約 6 時間 36 分)。
+    - kill からエクスポートし直すまで、平均 6.67 秒、最長 6.79 秒。
+    - v4 の取り戻し(起動の処理から最後の client の RECLAIM_COMPLETE まで)は、72 回が 1 秒未満、28 回が 2.1〜51.3 秒
+      (客の TCP の再送の待ち)。
+    - fio は 2 本とも `err= 0` で、合わせて約 1.16 TiB 読み書きした。
+- **陰性対照 (1)**(確定の前に応答する。`fs nowait on`、NOLOCK、grace 10 秒で 5 回): 3 回目で追記係が欠けを見つけた
+  (「app.31 の 21 番が違う」)。
+- **陰性対照 (2)**(`tools/fence_test.sh`): fresh で起動し直す。客が v4.1 と v3 で mount してロックを取り、すぐに kill -9 して起動し直す。
+  grace の後に TEST する。
+  - 陽性(late 0): a DENIED、b DENIED。
+  - 陰性(`stable late 60`、応答の前に確定しない): a GRANTED、b GRANTED(起動の処理が読んだ client の記録 0・NSM の客 0。客の dmesg に
+    「lost 1 locks」)。
+- freestanding の検査は通った。selftest_nonic は全部合格した(2026-11-30。blkemul selftest 11 の確定前 / 後を含む)。
+
+#### 残したこと・この試作の限り
+
+- NSM の見張る客は、fresh で起動し直すまで消さない(客が UNMON しても安定記憶には残す)。
+- RFC 8881 の 8.4.3 の端の条件(grace の間に記録を持たない client が来た場合など)は、knfsd と比べていない。
+- 起動し直しの時間は約 6.7 秒(kill からエクスポートし直すまで)。その中身は fsck が 1 回と mount が 2 回。
+- 1 step 50 us は、この段階では測っていない。
+- SMB の durable handle は段階 9 で扱う。DRC は残さない(6.3。knfsd と同じ弱さ)。
 
 ## 付録 A. 製品でデュアルコントローラにするときの段階(この試作の外)
 

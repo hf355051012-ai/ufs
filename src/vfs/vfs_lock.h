@@ -55,6 +55,7 @@ void vfs_lock_set_notify(void (*fn)(const vfs_lkey_t *k));
  * 再起動の模擬が始め、sec 秒で終わる。時刻は呼び出し側が渡す(単調時計の us)*/
 void vfs_lock_grace_begin(uint64_t now_us, uint32_t sec);
 int  vfs_lock_in_grace(uint64_t now_us);
+void vfs_lock_grace_end(void);   /* 取り戻す客が全部済んだ(段階 6)*/
 /* 全部を順に見る(表示用)。fn が 0 以外を返したらやめる */
 void vfs_lock_foreach(int (*fn)(const vfs_lkey_t *k, const vfs_lconf_t *l, void *arg), void *arg);
 

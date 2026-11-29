@@ -594,6 +594,7 @@ static int op_reclaim_complete(n4c_t *c)
     if (one_fs) return done(c, c->cur.valid ? NFS4_OK : NFS4ERR_NOFILEHANDLE);   /* FS ごとの完了は扱わない(knfsd と同じ)*/
     if (cl->reclaim_done) return done_err(c, NFS4ERR_COMPLETE_ALREADY);
     cl->reclaim_done = 1;
+    n4s_record(cl);   /* 安定記憶へ(応答の前に RPC が確定する。段階 6)*/
     return done(c, NFS4_OK);
 }
 
@@ -2527,6 +2528,7 @@ int nfs4_init(void)
 }
 
 void nfs4_restart(void) { n4s_restart(); }
+void nfs4_boot(int fresh) { n4s_boot(fresh); }
 void nfs4_set_grace(uint32_t sec) { n4s_set_grace(sec); }
 
 static const char *op_name(uint32_t op)

@@ -104,6 +104,8 @@ int  nfs4_init(void);
 int  nfs4_dispatch(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r);
 /* サーバの再起動の模擬(状態を全部捨て、client の記録だけ残して grace に入る)*/
 void nfs4_restart(void);
+/* 起動したとき(段階 6): 安定記憶から取り戻せる client を読み、あれば grace に入る。fresh なら記録を捨てる */
+void nfs4_boot(int fresh);
 void nfs4_set_grace(uint32_t sec);
 void nfs4_show(void);
 void nfs4_stat_clear(void);

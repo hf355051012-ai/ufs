@@ -42,6 +42,7 @@
 #include "nfs4.h"
 #include "rpc_clnt.h"
 #include "lock_test.h"
+#include "vfs_stable.h"
 #include "tcp.h"
 
 #include <stdint.h>
@@ -132,12 +133,17 @@ static int rpc_services_start(void)
 }
 
 /* ---- nfs コマンド(段階 3)----
- *   nfs start [MiB] [fresh]  ボリューム 1 を作り(無ければ)、fresh か読めなければ mkfs、mount して /ufs をエクスポート
+ *   nfs start [MiB] [fresh]  ボリューム 1(/dev/shm/ufs_vol1。プロセスが落ちても残る)を作るか前のものを使い、
+ *                            fresh か新しく作ったなら mkfs、mount して /ufs をエクスポート。最初の start で安定記憶から
+ *                            NFSv4 の client と NSM の客を読んで grace に入る(段階 6。mkfs したなら記録は捨てる)
+ *   nfs start ... noboot     起動の処理(安定記憶・grace・SM_NOTIFY)を後の nfs boot に回す
+ *   nfs boot                 起動の処理をする(1 回だけ効く)
  *   nfs stop                 unmount(エクスポートは残る。客の操作は失敗する)
  *   nfs allow <a.b.c.d/p|*>  接続元を許す(何も許さないと誰も mount できない)
  *   nfs squash on|off、nfs ro on|off、nfs stat、nfs clear */
 #define NFS_VOL 1u
 static int s_nfs_export = -1;
+static int s_boot_fresh;   /* nfs boot で記録を捨てる(mkfs した)*/
 static void nfs_cmd(const char *arg)
 {
     char a1[64] = "", a2[64] = "", a3[64] = "";
@@ -146,21 +152,33 @@ static void nfs_cmd(const char *arg)
         const unsigned long mib = a2[0] && isdigit((unsigned char)a2[0]) ? strtoul(a2, NULL, 0) : 1024ul;
         const int fresh = !strcmp(a2, "fresh") || !strcmp(a3, "fresh");
         int created = 0;
-        if (blk_emul_vol_create(NFS_VOL, mib) == 0) created = 1;
+        const int vr = blk_emul_vol_create_shm(NFS_VOL, mib);   /* 1 = 前のものを使う、0 = 新しい、負 = もうある */
+        if (vr == 0) created = 1;
+        if (vr == 1) uart_printf("nfs: ボリューム %u は前の起動のものを使う(/dev/shm/ufs_vol%u)\n", NFS_VOL, NFS_VOL);
         int rc = 0;
         if (fresh || created) {
-            if (!created) { blk_emul_vol_delete(NFS_VOL); (void)blk_emul_vol_create(NFS_VOL, mib); }
+            if (!created) { blk_emul_vol_delete(NFS_VOL); (void)blk_emul_vol_create_shm(NFS_VOL, mib); }
             rc = fs_test_mkfs(NFS_VOL);
             uart_printf("nfs: ボリューム %u(%lu MiB)を mkfs -> %d\n", NFS_VOL, mib, rc);
         }
         if (rc == 0) rc = fs_test_mount(NFS_VOL);
         uart_printf("nfs: mount -> %d\n", rc);
         if (rc != 0) return;
+        s_boot_fresh |= fresh || created;
         vfs_fh_t root;
         if (vfs_root(0, &root) != 0) { uart_printf("nfs: 根のハンドルが無い\n"); return; }
         if (s_nfs_export < 0) s_nfs_export = nfs_export_add("/ufs", 0, &root);
         else nfs_export_mut((uint32_t)s_nfs_export)->root = root;
         uart_printf("nfs: /ufs をエクスポート(番号 %d、fsid %llx)\n", s_nfs_export, (unsigned long long)root.fsid);
+        /* noboot: 起動の処理(安定記憶を読んで grace、SM_NOTIFY)は後の `nfs boot` で。落ちて戻るでは、エクスポートの設定と
+         * RPC の口を開けた後にする(先に SM_NOTIFY を送ると、客の取り戻しが設定の前に届いて断ってしまう)*/
+        if (strstr(arg, "noboot") != NULL) { uart_printf("nfs: noboot(起動の処理は nfs boot で)\n"); return; }
+        nfs4_boot(s_boot_fresh);
+        nlm_boot(s_boot_fresh);
+    } else if (!strcmp(a1, "boot")) {
+        nfs4_boot(s_boot_fresh);
+        nlm_boot(s_boot_fresh);
+        uart_printf("nfs: boot 済み\n");
     } else if (!strcmp(a1, "stop")) {
         uart_printf("nfs: unmount -> %d\n", fs_test_umount());
     } else if (!strcmp(a1, "allow")) {
@@ -230,7 +248,9 @@ static int nic_start(const char *bdf0, const char *bdf1)
     ipv6_mld_report_all(netif_find("mlx5-pf0"));
     ipv6_mld_report_all(netif_find("mlx5-pf1"));
     s_nic = 1;
-    (void)rpc_services_start();
+    /* UFS_NORPC=1: RPC の口を開けない(落ちて戻るで、mount・エクスポートの設定の後に rpc start で開ける。段階 6)*/
+    const char *norpc = getenv("UFS_NORPC");
+    if (norpc == NULL || *norpc != '1') (void)rpc_services_start();
     return 0;
 }
 
@@ -362,6 +382,10 @@ static void dispatch(char *line)
             uart_printf("nfs4: grace %lu 秒(次の restart から)\n", strtoul(arg + 5, NULL, 0));
         } else if (!strncmp(arg, "stat clear", 10)) nfs4_stat_clear();
         else nfs4_show();
+    } else if (!strcmp(line, "stable")) {
+        /* stable [show] | late <秒>(陰性対照: 応答の前に確定せず、その秒数ごとにまとめて確定する。0 = 戻す)*/
+        if (!strncmp(arg, "late", 4)) vfs_stable_set_late((uint32_t)strtoul(arg + 4, NULL, 0));
+        vfs_stable_show();
     } else if (!strcmp(line, "nlm")) {
         /* nlm [show] | restart | grace <秒> | clear | stat clear */
         if (!strncmp(arg, "restart", 7)) nlm_restart();
@@ -444,6 +468,7 @@ int main(int argc, char **argv)
     const int rc = selftest_all();
     uart_printf("self-tests %s\n", rc == 0 ? "PASSED" : "had FAILURES");
     if (blk_emul_init(BLKEMUL_VOL0_MIB, 0u) != 0) return 1;
+    (void)vfs_stable_attach(blk_emul_ops());   /* 安定記憶(段階 6): 写しの領域から前の起動の記録を読む */
     if (argc >= 3) {
         if (nic_start(argv[1], argv[2]) != 0) app_shutdown("bring-up に失敗", 1);
     } else if (argc == 2) {

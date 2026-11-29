@@ -30,6 +30,8 @@ tools/fs_freestanding_check.sh || rc=1
 
 echo "== ufs(NIC なし)"
 LOG=/tmp/ufs_selftest.log
+# 写しの領域とボリュームの置き場(常駐の ufs の /dev/shm と取り合わない。段階 6)
+SHM=/tmp/ufs_selftest_shm; rm -rf "$SHM"; mkdir -p "$SHM"
 {
     for _ in $(seq "$REPEAT"); do echo "blkemul selftest"; done
     if [ "$FS" = 1 ]; then
@@ -48,7 +50,7 @@ LOG=/tmp/ufs_selftest.log
         echo "fs unordered off"
     fi
     echo quit
-} | UFS_CONF_DIR=/tmp/ufs_conf timeout -s KILL 600 ./build/ufs >"$LOG" 2>&1
+} | UFS_CONF_DIR=/tmp/ufs_conf UFS_SHM_DIR="$SHM" timeout -s KILL 600 ./build/ufs >"$LOG" 2>&1
 urc=$?
 # 陰性対照(fs unordered on の後)は落ちるのが正しいので、NG の検査はその前までの部分で行う
 POS=/tmp/ufs_selftest_pos.log

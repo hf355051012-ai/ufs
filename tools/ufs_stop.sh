@@ -14,6 +14,8 @@ if pgrep -x ufs > /dev/null; then
 fi
 [ -f /tmp/ufs_holder.pid ] && kill "$(cat /tmp/ufs_holder.pid)" 2>/dev/null
 rm -f /tmp/ufs_in /tmp/ufs_holder.pid
+# 落ちて戻るためにプロセスの外へ置いたボリュームと安定記憶(段階 6)。KEEP_SHM=1 なら残す
+[ -z "${KEEP_SHM:-}" ] && sudo rm -f /dev/shm/ufs_vol* /dev/shm/ufs_mirror
 grep -E "終了|bye" /tmp/ufs.log 2>/dev/null | tail -2
 
 for b in "${BDFS[@]}"; do

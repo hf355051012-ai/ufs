@@ -12,7 +12,9 @@
  *   torn(LBA を含む次の書き込みを、その LBA から k 個だけ書いて BLK_EABORT)/ busy(待ち行列の上限を下げる)。
  * - write log: 完了した書き込みを順に記録し、「k 番目までの書き込みだけが残った像」を別のボリュームに作り直せる。
  * - スナップショット: その時点の全ブロックの写し(読み出し専用のボリューム)。
- * - 二重化: 1 コントローラの実装(相方は居ない、ic_fence は数えるだけ)。
+ * - 二重化: 1 コントローラの実装(相方は居ない)。写しの領域の相方の側の代わりを /dev/shm/ufs_mirror に置き、
+ *   ic_mirror_write は溜めるだけ、ic_fence で初めてそこへ写す(段階 6)。起動時は自分の側をそこから作る。
+ * - 落ちる注入(段階 6): `blkemul crash`(すぐ)/ `blkemul crash after <n>`(n 個の書き込みの後、次を始める前)。
  * ===============================================================*/
 #include <stdint.h>
 #include "blk_api.h"
@@ -33,6 +35,9 @@ int  blk_emul_selftest(void);
 
 /* ---- 試験から使う口(fs_test.c)---- */
 int      blk_emul_vol_create(blk_vol_t v, uint64_t mib);
+/* /dev/shm/ufs_vol<v> に置く(プロセスが落ちても残る。段階 6)。同じ大きさのものが残っていればそのまま使って 1、
+ * 新しく作れば 0、失敗は負。blk_emul_vol_delete でファイルも消す */
+int      blk_emul_vol_create_shm(blk_vol_t v, uint64_t mib);
 void     blk_emul_vol_delete(blk_vol_t v);
 int      blk_emul_free_vol(void);                 /* 空いているボリュームの番号(-1 = 無い)*/
 int      blk_emul_wl_start(blk_vol_t v);
