@@ -31,6 +31,17 @@
 int  rpc_svc_tcp_start(uint16_t port);
 int  rpc_svc_udp_start(uint16_t port);
 void rpc_svc_show(void);
+/* そのポートの接続を全部閉じる(サーバの再起動の模擬: 客に繋ぎ直させる)。戻り値 = 閉じた数 */
+uint32_t rpc_svc_tcp_drop(uint16_t port);
+
+/* back channel(段階 5、NFSv4.1 の CB): 客の接続の上でサーバから呼ぶ。
+ *   rpc_svc_conn_call(): 記録(RPC の CALL。レコードマークは付けない)をその接続の送りの並びに積む。0 = 積んだ、
+ *                        -1 = 接続がもう無い(閉じた / 使い回された)/ 枠が無い / 大きすぎる
+ *   受けた記録が REPLY なら、手続きに回さず set_reply_handler() の関数へ渡す(接続の ID つき)*/
+typedef void (*rpc_svc_reply_fn)(uint64_t conn_id, const uint8_t *msg, uint32_t len);
+void rpc_svc_set_reply_handler(rpc_svc_reply_fn fn);
+int  rpc_svc_conn_call(uint64_t conn_id, const void *msg, uint32_t len);
+int  rpc_svc_conn_alive(uint64_t conn_id);
 void rpc_svc_stat_clear(void);
 
 /* 試験用: TCP の記録の上限を一時的に下げる(0 = 既定に戻す)。 */

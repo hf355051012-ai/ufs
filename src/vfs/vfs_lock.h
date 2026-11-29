@@ -24,6 +24,7 @@
 
 enum { VFS_LK_READ = 1, VFS_LK_WRITE = 2 };
 #define VFS_LOWN_NLM  (1ull << 56)
+#define VFS_LOWN_NFS4 (2ull << 56)   /* NFSv4 の lock-owner(下位 32 ビット = 持ち主の表の番号)*/
 
 typedef struct { uint64_t fsid, ino; } vfs_lkey_t;
 
@@ -45,7 +46,15 @@ void vfs_lock_clear(void);
 uint32_t vfs_lock_count(void);
 /* 持ち主がこのファイルに持っているか(試験・表示用)*/
 int  vfs_lock_held(const vfs_lkey_t *k, uint64_t owner, uint64_t start, uint64_t end, uint32_t type);
+/* 持ち主がこのファイルに何か 1 つでもロックを持っているか(NFSv4 の CLOSE の LOCKS_HELD)*/
+int  vfs_lock_owner_has(const vfs_lkey_t *k, uint64_t owner);
+/* 持ち主がどこかのファイルに 1 つでも持っているか(全部を見る)*/
+int  vfs_lock_owner_any(uint64_t owner);
 void vfs_lock_set_notify(void (*fn)(const vfs_lkey_t *k));
+/* サーバ全体の grace(段階 5): NLM と NFSv4 が同じものを見る(knfsd の locks_in_grace と同じく 1 つ)。
+ * 再起動の模擬が始め、sec 秒で終わる。時刻は呼び出し側が渡す(単調時計の us)*/
+void vfs_lock_grace_begin(uint64_t now_us, uint32_t sec);
+int  vfs_lock_in_grace(uint64_t now_us);
 /* 全部を順に見る(表示用)。fn が 0 以外を返したらやめる */
 void vfs_lock_foreach(int (*fn)(const vfs_lkey_t *k, const vfs_lconf_t *l, void *arg), void *arg);
 

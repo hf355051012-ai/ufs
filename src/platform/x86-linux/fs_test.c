@@ -139,8 +139,10 @@ static int ent_new(model_t *m, int dir, const char *name, int node)
 }
 
 /* ---- 操作の記録(作り直しに使う)---- */
-enum { MK_CREATE = 1, MK_MKDIR, MK_SYMLINK, MK_LINK, MK_REMOVE, MK_RMDIR, MK_RENAME, MK_WRITE, MK_TRUNC, MK_ALLOC, MK_MODE, MK_CREATEX };
-static const char *const s_mkname[] = { "?", "CREATE", "MKDIR", "SYMLINK", "LINK", "REMOVE", "RMDIR", "RENAME", "WRITE", "TRUNC", "ALLOC", "MODE", "CREATE(excl)" };
+enum { MK_CREATE = 1, MK_MKDIR, MK_SYMLINK, MK_LINK, MK_REMOVE, MK_RMDIR, MK_RENAME, MK_WRITE, MK_TRUNC, MK_ALLOC, MK_MODE, MK_CREATEX,
+       MK_PUNCH, MK_SEEK };
+static const char *const s_mkname[] = { "?", "CREATE", "MKDIR", "SYMLINK", "LINK", "REMOVE", "RMDIR", "RENAME", "WRITE", "TRUNC", "ALLOC", "MODE", "CREATE(excl)",
+                                        "PUNCH", "SEEK" };
 typedef struct {
     int      kind;
     int      a, b;           /* モデルのノード(ディレクトリ / 対象)*/
@@ -150,6 +152,8 @@ typedef struct {
     /* FS の結果 */
     int      status;
     uint64_t ino, gen;       /* 作ったもの */
+    uint64_t res_off;        /* SEEK の結果 */
+    int      res_eof;
     uint64_t w_before, w_ack;
 } mop_t;
 
@@ -262,7 +266,28 @@ static int model_apply(model_t *m, const mop_t *o)
         if (sdir && o->a != o->b) { dn->nlink--; dd->nlink++; m->n[x].parent = o->b; }
         return VFS_OK;
     }
-    case MK_WRITE: case MK_TRUNC: case MK_ALLOC: {
+    case MK_SEEK: {   /* 段階 5: 模型は穴とデータを分けないので、結果の性質だけを見る */
+        const mnode_t *t = &m->n[o->b];
+        if (!t->used) return VFS_ESTALE;
+        if (t->type == VFS_DIR) return VFS_EISDIR;
+        if (t->type != VFS_REG) return VFS_EINVAL;
+        if (o->off >= t->size) return VFS_ENXIO;
+        const int hole = (o->len & 1u) != 0;
+        if (!hole && o->status == VFS_ENXIO) {   /* 後ろにデータが無い: 残りは全部 0 */
+            for (uint64_t i = o->off; i < t->size; i++) if (t->data[i]) return -900;
+            return VFS_ENXIO;
+        }
+        if (o->status != VFS_OK) return VFS_OK;   /* 違えば上で NG になる */
+        const uint64_t r = o->res_off;
+        if (r < o->off || r > t->size) return -901;
+        if (!hole) { for (uint64_t i = o->off; i < r; i++) if (t->data[i]) return -902; }   /* 飛ばしたところは 0 */
+        else if (r < t->size) {   /* 穴の始まりからそのブロックの終わりまでは 0 */
+            const uint64_t e = (r / 4096u + 1u) * 4096u < t->size ? (r / 4096u + 1u) * 4096u : t->size;
+            for (uint64_t i = r; i < e; i++) if (t->data[i]) return -903;
+        }
+        return VFS_OK;
+    }
+    case MK_WRITE: case MK_TRUNC: case MK_ALLOC: case MK_PUNCH: {
         mnode_t *t = &m->n[o->b];
         if (!t->used) return VFS_ESTALE;
         if (t->type == VFS_DIR) return VFS_EISDIR;
@@ -275,6 +300,9 @@ static int model_apply(model_t *m, const mop_t *o)
         } else if (o->kind == MK_TRUNC) {
             if (o->off > t->size) memset(t->data + t->size, 0, o->off - t->size);
             t->size = o->off;
+        } else if (o->kind == MK_PUNCH) {   /* 大きさの中だけ 0 に、大きさは変えない */
+            const uint64_t e = o->off + o->len < t->size ? o->off + o->len : t->size;
+            if (o->off < e) memset(t->data + o->off, 0, e - o->off);
         } else {
             if (o->off + o->len > t->size) { memset(t->data + t->size, 0, o->off + o->len - t->size); t->size = o->off + o->len; }
         }
@@ -325,13 +353,16 @@ static void gen_op(const model_t *m, mop_t *o)
     else if (r < 38) { o->kind = MK_REMOVE; o->a = pick_node(m, VFS_DIR); pick_name(o->n1, o->a, m); }
     else if (r < 42) { o->kind = MK_RMDIR; o->a = pick_node(m, VFS_DIR); pick_name(o->n1, o->a, m); }
     else if (r < 52) { o->kind = MK_RENAME; o->a = pick_node(m, VFS_DIR); pick_name(o->n1, o->a, m); o->b = pick_node(m, VFS_DIR); pick_name(o->n2, o->b, m); }
-    else if (r < 80) {
+    else if (r < 76) {
         o->kind = MK_WRITE; o->b = pick_node(m, VFS_REG);
         const uint32_t sh = rnd() % 4u;
         o->off = sh == 0 ? 0 : sh == 1 ? (rnd() % 16u) * 4096u : rnd() % (M_FMAX - 1u);
         o->len = 1u + rnd() % (sh == 3 ? 300u : 20000u);
         if (o->off + o->len > M_FMAX) o->len = M_FMAX - o->off;
     }
+    else if (r < 80) { o->kind = MK_PUNCH; o->b = pick_node(m, VFS_REG); o->off = (rnd() & 1u) ? rnd() % M_FMAX : (rnd() % 16u) * 4096u;
+                       o->len = 1u + ((rnd() & 1u) ? rnd() % 20000u : (rnd() % 4u) * 4096u); }
+    else if (r < 83) { o->kind = MK_SEEK; o->b = pick_node(m, VFS_REG); o->off = rnd() % M_FMAX; o->len = rnd() & 1u; }
     else if (r < 88) { o->kind = MK_TRUNC; o->b = pick_node(m, VFS_REG); o->off = (rnd() & 1u) ? rnd() % M_FMAX : (rnd() % 8u) * 4096u; }
     else if (r < 92) { o->kind = MK_ALLOC; o->b = pick_node(m, VFS_REG); o->off = rnd() % (M_FMAX / 2u); o->len = 1u + rnd() % (M_FMAX / 2u); }
     else { o->kind = MK_MODE; o->b = pick_node(m, 0); }
@@ -384,10 +415,14 @@ static void fs_apply(const model_t *m, mop_t *o)
         break;
     case MK_TRUNC: op.type = VFS_OP_SETATTR; op.fh = fh_of_node(m, o->b); op.sattr.mask = VFS_SA_SIZE; op.sattr.size = o->off; break;
     case MK_ALLOC: op.type = VFS_OP_ALLOCATE; op.fh = fh_of_node(m, o->b); op.off = o->off; op.len = o->len; break;
+    case MK_PUNCH: op.type = VFS_OP_PUNCH; op.fh = fh_of_node(m, o->b); op.off = o->off; op.len = o->len; break;
+    case MK_SEEK: op.type = VFS_OP_SEEK; op.fh = fh_of_node(m, o->b); op.off = o->off; op.flags = (uint32_t)o->len; break;
     case MK_MODE: op.type = VFS_OP_SETATTR; op.fh = fh_of_node(m, o->b); op.sattr.mask = VFS_SA_MODE; op.sattr.mode = o->mode; break;
     default: break;
     }
     o->status = run_op(&op);
+    o->res_off = op.off;
+    o->res_eof = op.eof;
     o->ino = op.attr.ino;
     o->gen = op.attr.gen;
     o->w_ack = blk_emul_wl_count();
@@ -669,7 +704,7 @@ int fs_crash_test(uint32_t seed, int nops, int stride)
             e = compare_fs(&s_mb, NULL, -1, 1);
             if (e == 0) zone_new++;
             const int kd = s_ops[idef].kind;
-            if (e && (kd == MK_WRITE || kd == MK_TRUNC || kd == MK_ALLOC)) {
+            if (e && (kd == MK_WRITE || kd == MK_TRUNC || kd == MK_ALLOC || kd == MK_PUNCH)) {   /* PUNCH も途中ではブロックごとの混ざり(段階 5)*/
                 e = compare_fs(&s_ma, &s_mb, s_ops[idef].b, 1);
                 if (e == 0) mixed++;
             }
@@ -969,6 +1004,144 @@ int fs_dir_test(uint32_t seed, int n)
     const int ok = missing == 0 && dup == 0 && ghost == 0 && fk == 0;
     uart_printf("[fsdir] %s\n", ok ? "合格(クッキーが変わらない)" : "不合格");
     return ok ? 0 : 1;
+}
+
+/* ---- NFSv4 の ACL(段階 5、D7): 照合の順・mode の決め直し・mount し直し・chmod で捨てる・消したら返す ---- */
+static int acl_access(const vfs_fh_t *fh, const vfs_cred_t *cr, uint32_t want, uint32_t *got)
+{
+    static vfs_op_t op;
+    memset(&op, 0, sizeof(op));
+    op.type = VFS_OP_ACCESS; op.fh = *fh; op.cred = cr; op.len = want;
+    const int r = run_op(&op);
+    *got = (uint32_t)op.count;
+    return r;
+}
+
+static int acl_set(const vfs_fh_t *fh, const vfs_cred_t *cr, vfs_ace_t *a, uint32_t n, vfs_attr_t *attr)
+{
+    static vfs_op_t op;
+    memset(&op, 0, sizeof(op));
+    op.type = VFS_OP_SETACL; op.fh = *fh; op.cred = cr; op.buf = a; op.len = n;
+    const int r = run_op(&op);
+    if (attr) *attr = op.attr;
+    return r;
+}
+
+int fs_acl_test(void)
+{
+    uart_printf("[fsacl] ACL の照合・mode・mount し直し・chmod・解放\n");
+    if (vols_fresh(64) != 0) return -1;
+    if (fs_mkfs(blk_emul_ops(), s_T, &s_mkopt) != 0 || do_mount(s_T) != 0) return -1;
+    model_reset(&s_m);
+    int bad = 0;
+#define CHK(cond, ...) do { if (!(cond)) { bad++; uart_printf("  NG " __VA_ARGS__); uart_printf("\n"); } } while (0)
+    static vfs_op_t op;
+    const vfs_fh_t root = fh_of_node(&s_m, 0);
+    /* 持ち主 1000:100 のファイル f とディレクトリ d、d/x */
+    vfs_fh_t f, d;
+    memset(&op, 0, sizeof(op));
+    op.type = VFS_OP_CREATE; op.fh = root; op.name = "f"; op.flags = VFS_CF_EXCL;
+    op.sattr.mask = VFS_SA_MODE | VFS_SA_UID | VFS_SA_GID; op.sattr.mode = 0600; op.sattr.uid = 1000; op.sattr.gid = 100;
+    CHK(run_op(&op) == VFS_OK, "CREATE f %d", op.status);
+    f = op.out_fh;
+    memset(&op, 0, sizeof(op));
+    op.type = VFS_OP_MKDIR; op.fh = root; op.name = "d";
+    op.sattr.mask = VFS_SA_MODE | VFS_SA_UID | VFS_SA_GID; op.sattr.mode = 0755; op.sattr.uid = 1000; op.sattr.gid = 100;
+    CHK(run_op(&op) == VFS_OK, "MKDIR d %d", op.status);
+    d = op.out_fh;
+    memset(&op, 0, sizeof(op));
+    op.type = VFS_OP_CREATE; op.fh = d; op.name = "x"; op.flags = VFS_CF_EXCL;
+    CHK(run_op(&op) == VFS_OK, "CREATE d/x %d", op.status);
+    static const vfs_cred_t owner = { 1000, 100, 0, { 0 } }, alice = { 2000, 200, 0, { 0 } }, bob = { 3000, 100, 0, { 0 } },
+                            carol = { 4000, 300, 1, { 500 } }, dave = { 5000, 999, 0, { 0 } };
+    const uint32_t R = VFS_ACEM_READ_DATA, W = VFS_ACEM_WRITE_DATA, X = VFS_ACEM_EXECUTE;
+    vfs_ace_t acl[8] = {
+        { VFS_ACE_DENY,  0,              VFS_ACE_WHO_ID,       0, W,     3000 },   /* bob は書けない(GROUP@ より先)*/
+        { VFS_ACE_ALLOW, 0,              VFS_ACE_WHO_OWNER,    0, R | W, 0 },
+        { VFS_ACE_ALLOW, 0,              VFS_ACE_WHO_ID,       0, R,     2000 },   /* alice は読める */
+        { VFS_ACE_ALLOW, VFS_ACEF_GROUP, VFS_ACE_WHO_ID,       0, R | W, 500 },    /* グループ 500 は読み書き */
+        { VFS_ACE_ALLOW, VFS_ACEF_GROUP, VFS_ACE_WHO_GROUP,    0, R | W, 0 },
+        { VFS_ACE_AUDIT, 0,              VFS_ACE_WHO_EVERYONE, 0, R | W, 0 },      /* 見ない */
+        { VFS_ACE_ALLOW, VFS_ACEF_INHERIT_ONLY, VFS_ACE_WHO_EVERYONE, 0, R | W, 0 },   /* 見ない */
+        { VFS_ACE_ALLOW, 0,              VFS_ACE_WHO_EVERYONE, 0, 0,     0 },
+    };
+    vfs_attr_t at;
+    CHK(acl_set(&f, &alice, acl, 8, NULL) == VFS_EPERM, "持ち主でない SETACL が EPERM にならない");
+    CHK(acl_set(&f, &owner, acl, 8, &at) == VFS_OK, "SETACL");
+    CHK(at.has_acl == 1 && (at.mode & 07777u) == 0660u, "mode 0x%x has_acl %u(0x1b0 / 1 のはず)", at.mode, at.has_acl);
+    const uint32_t RM = VFS_ACC_READ | VFS_ACC_MODIFY;
+    for (int pass = 0; pass < 2; pass++) {   /* 2 回目は mount し直して(ACL のブロックを読み直して)*/
+        const struct { const vfs_cred_t *c; uint32_t want; const char *who; } cs[] = {
+            { &owner, RM, "持ち主" }, { &alice, VFS_ACC_READ, "alice" }, { &bob, VFS_ACC_READ, "bob" },
+            { &carol, RM, "carol" }, { &dave, 0, "dave" },
+        };
+        for (unsigned i = 0; i < sizeof(cs) / sizeof(cs[0]); i++) {
+            uint32_t got = 0;
+            const int r = acl_access(&f, cs[i].c, RM, &got);
+            CHK(r == VFS_OK && got == cs[i].want, "回 %d: %s の ACCESS %d 0x%x(0x%x のはず)", pass, cs[i].who, r, got, cs[i].want);
+        }
+        memset(&op, 0, sizeof(op));
+        op.type = VFS_OP_READ; op.fh = f; op.cred = &dave; op.len = 1; static uint8_t rb[8]; op.buf = rb;
+        CHK(run_op(&op) == VFS_EACCES, "回 %d: dave の READ %d(EACCES のはず)", pass, op.status);
+        memset(&op, 0, sizeof(op));
+        op.type = VFS_OP_WRITE; op.fh = f; op.cred = &carol; op.len = 4; op.buf = (void *)"abcd";
+        CHK(run_op(&op) == VFS_OK, "回 %d: carol の WRITE %d", pass, op.status);
+        if (pass == 0) CHK(do_unmount() == 0 && do_mount(s_T) == 0, "mount し直し");
+    }
+    /* 読み戻し */
+    static vfs_ace_t back[VFS_ACL_MAX];
+    memset(&op, 0, sizeof(op));
+    op.type = VFS_OP_GETACL; op.fh = f; op.buf = back; op.len = VFS_ACL_MAX;
+    CHK(run_op(&op) == VFS_OK && op.count == 8 && memcmp(back, acl, sizeof(acl)) == 0, "GETACL %d 数 %llu", op.status,
+        (unsigned long long)op.count);
+    memset(&op, 0, sizeof(op));
+    op.type = VFS_OP_GETACL; op.fh = f; op.buf = back; op.len = 3;
+    CHK(run_op(&op) == VFS_ERANGE, "入らない GETACL %d(ERANGE のはず)", op.status);
+    /* ディレクトリ: alice だけ x を拒む */
+    vfs_ace_t dacl[3] = {
+        { VFS_ACE_DENY,  0, VFS_ACE_WHO_ID,       0, X,         2000 },
+        { VFS_ACE_ALLOW, 0, VFS_ACE_WHO_OWNER,    0, R | W | X, 0 },
+        { VFS_ACE_ALLOW, 0, VFS_ACE_WHO_EVERYONE, 0, R | X,     0 },
+    };
+    CHK(acl_set(&d, &owner, dacl, 3, &at) == VFS_OK && (at.mode & 0777u) == 0755u, "ディレクトリの SETACL mode 0x%x", at.mode);
+    memset(&op, 0, sizeof(op));
+    op.type = VFS_OP_LOOKUP; op.fh = d; op.name = "x"; op.cred = &alice;
+    CHK(run_op(&op) == VFS_EACCES, "alice の LOOKUP %d(EACCES のはず)", op.status);
+    memset(&op, 0, sizeof(op));
+    op.type = VFS_OP_LOOKUP; op.fh = d; op.name = "x"; op.cred = &bob;
+    CHK(run_op(&op) == VFS_OK, "bob の LOOKUP %d", op.status);
+    memset(&op, 0, sizeof(op));
+    op.type = VFS_OP_CREATE; op.fh = d; op.name = "y"; op.cred = &bob; op.flags = VFS_CF_EXCL;
+    CHK(run_op(&op) == VFS_EACCES, "bob の CREATE %d(EACCES のはず)", op.status);
+    /* 上限 */
+    static vfs_ace_t many[VFS_ACL_MAX + 1u];
+    for (uint32_t i = 0; i <= VFS_ACL_MAX; i++) { many[i] = acl[2]; many[i].id = 10000u + i; }
+    CHK(acl_set(&d, &owner, many, VFS_ACL_MAX + 1u, NULL) == VFS_E2BIG, "上限を超えた SETACL が E2BIG にならない");
+    CHK(acl_set(&d, &owner, many, VFS_ACL_MAX, &at) == VFS_OK, "上限の SETACL");
+    memset(&op, 0, sizeof(op));
+    op.type = VFS_OP_GETACL; op.fh = d; op.buf = back; op.len = VFS_ACL_MAX;
+    CHK(run_op(&op) == VFS_OK && op.count == VFS_ACL_MAX && back[VFS_ACL_MAX - 1u].id == 10000u + VFS_ACL_MAX - 1u, "上限の GETACL");
+    /* chmod で捨てる */
+    memset(&op, 0, sizeof(op));
+    op.type = VFS_OP_SETATTR; op.fh = f; op.cred = &owner; op.sattr.mask = VFS_SA_MODE; op.sattr.mode = 0644;
+    CHK(run_op(&op) == VFS_OK && op.attr.has_acl == 0, "chmod %d has_acl %u", op.status, op.attr.has_acl);
+    memset(&op, 0, sizeof(op));
+    op.type = VFS_OP_GETACL; op.fh = f; op.buf = back; op.len = VFS_ACL_MAX;
+    CHK(run_op(&op) == VFS_ENODATA, "chmod の後の GETACL %d(ENODATA のはず)", op.status);
+    uint32_t got = 0;
+    CHK(acl_access(&f, &dave, RM, &got) == VFS_OK && got == VFS_ACC_READ, "chmod の後の dave 0x%x(mode で読める)", got);
+    /* 置き直してから消す(reap で返す)。d の ACL は残して fsck に見せる */
+    CHK(acl_set(&f, &owner, acl, 2, NULL) == VFS_OK, "置き直し");
+    memset(&op, 0, sizeof(op));
+    op.type = VFS_OP_REMOVE; op.fh = root; op.name = "f";
+    CHK(run_op(&op) == VFS_OK, "REMOVE f %d", op.status);
+    const int u = do_unmount();
+    fs_fsck_t fr;
+    const int fk = fsck_vol(s_T, 1, &fr);
+    CHK(u == 0 && fk == 0, "unmount %d fsck %d", u, fk);
+#undef CHK
+    uart_printf("[fsacl] %s\n", bad == 0 ? "合格" : "不合格");
+    return bad == 0 ? 0 : 1;
 }
 
 /* ---- スーパーブロックの写し: 主の PI を壊しても写しで mount でき、unmount で主が書き直される ---- */

@@ -9,6 +9,7 @@ int  fs_torn_test(uint32_t seed, int nops);
 int  fs_conc_test(uint32_t seed, int nfiles, int rounds);
 int  fs_dir_test(uint32_t seed, int n);
 int  fs_sb_test(uint32_t seed, int nops);
+int  fs_acl_test(void);
 int  fs_order_test(uint32_t seed0, int count, int nops, uint32_t reorder_us);
 void fs_cmd(const char *args);
 /* NFS の試験用(main の nfs コマンド): ボリューム v を mkfs / mount / unmount する。0 = 成功 */

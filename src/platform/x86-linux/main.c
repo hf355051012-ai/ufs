@@ -39,6 +39,7 @@
 #include "rpcbind.h"
 #include "nfs3.h"
 #include "nlm.h"
+#include "nfs4.h"
 #include "rpc_clnt.h"
 #include "lock_test.h"
 #include "tcp.h"
@@ -122,6 +123,7 @@ static int rpc_services_start(void)
     rc |= rpc_svc_tcp_start(MOUNT_PORT);
     rc |= rpc_svc_udp_start(MOUNT_PORT);
     if (rpc_find_program(NLM_PROG) == NULL) rc |= nlm_init();
+    rc |= nfs4_init();
     rc |= rpc_svc_tcp_start(NLM_PORT);
     rc |= rpc_svc_udp_start(NLM_PORT);
     uart_printf("[main] RPC: rpcbind(111 tcp/udp)+ NFS 3(2049 tcp)+ mountd(20048 tcp/udp)+ NLM 4 / NSM(%u tcp/udp)-> %s\n",
@@ -330,6 +332,8 @@ static void dispatch(char *line)
         else uart_printf("net: NIC を立てていない(./ufs <BDF0> <BDF1> で起動する)\n");
     } else if (!strcmp(line, "fs")) {
         fs_cmd(arg);
+    } else if (!strcmp(line, "fsacl")) {
+        (void)fs_acl_test();
     } else if (!strcmp(line, "fsmodel") || !strcmp(line, "fscrash") || !strcmp(line, "fstorn") || !strcmp(line, "fsconc") || !strcmp(line, "fsdir") || !strcmp(line, "fssb") || !strcmp(line, "fsorder")) {
         char *e1;
         const unsigned long seed = strtoul(arg, &e1, 0);
@@ -350,6 +354,14 @@ static void dispatch(char *line)
         else (void)fs_torn_test((uint32_t)seed, nops > 0 ? (int)nops : 60);
     } else if (!strcmp(line, "nfs")) {
         nfs_cmd(arg);
+    } else if (!strcmp(line, "nfs4")) {
+        /* nfs4 [show] | restart | grace <秒> | stat clear */
+        if (!strncmp(arg, "restart", 7)) { nfs4_restart(); uart_printf("nfs4: 2049 の接続を %u 本閉じた\n", rpc_svc_tcp_drop(NFS_PORT)); }
+        else if (!strncmp(arg, "grace", 5)) {
+            nfs4_set_grace((uint32_t)strtoul(arg + 5, NULL, 0));
+            uart_printf("nfs4: grace %lu 秒(次の restart から)\n", strtoul(arg + 5, NULL, 0));
+        } else if (!strncmp(arg, "stat clear", 10)) nfs4_stat_clear();
+        else nfs4_show();
     } else if (!strcmp(line, "nlm")) {
         /* nlm [show] | restart | grace <秒> | clear | stat clear */
         if (!strncmp(arg, "restart", 7)) nlm_restart();

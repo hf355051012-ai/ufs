@@ -47,6 +47,8 @@ enum {
     FS_MAGIC_BT_LEAF = 0x5542544Cu,
     FS_MAGIC_BT_NODE = 0x5542544Eu,
     FS_MAGIC_SYMLINK = 0x55534C4Bu,   /* 長いシンボリックリンクの行き先(頭の後ろに 0 で終える文字列。段階 3)*/
+    FS_MAGIC_XATTR   = 0x55584154u,   /* 拡張属性(1 つのファイルの分を 1 ブロックに。段階 5)*/
+    FS_MAGIC_ACL     = 0x5541434Cu,   /* NFSv4 の ACL(1 つのファイルの分を 1 ブロックに。段階 5、D7)*/
 };
 
 /* ---- スーパーブロック ---- */
@@ -164,7 +166,9 @@ typedef struct {
     /* 段階 3 で rsv から取った(版 1 のまま。前の像では 0 = 使っていない)*/
     uint32_t rdev_major, rdev_minor;         /* FS_IT_CHR / FS_IT_BLK */
     uint64_t verf;                           /* FS_IF_VERF のとき: 排他の作成の verifier */
-    uint8_t  rsv[512 - 120 - 256 - 16];
+    uint64_t xattr_blk;                      /* 段階 5: 拡張属性のブロック(0 = 無い。前の像では 0)*/
+    uint64_t acl_blk;                        /* 段階 5: ACL のブロック(0 = 無い = mode が全部)*/
+    uint8_t  rsv[512 - 120 - 256 - 16 - 8 - 8];
 } fs_inode_t;
 _Static_assert(sizeof(fs_inode_t) == 512, "fs_inode_t");
 

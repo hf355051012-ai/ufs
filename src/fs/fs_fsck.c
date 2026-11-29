@@ -24,6 +24,8 @@ typedef struct {
     uint32_t type, nlink, flags;
     uint32_t links, subdirs, entries;
     uint64_t ext_blocks;
+    uint64_t xattr_blk;
+    uint64_t acl_blk;
 } fi_t;
 
 static fi_t s_in[FSCK_MAX_INODES];
@@ -177,6 +179,8 @@ static void inode_cb(fs_key_t k, const uint8_t *val, void *arg)
     kmemset(f, 0, sizeof(*f));
     f->ino = ip->ino; f->parent = ip->parent; f->root = ip->root; f->size = ip->size; f->blocks = ip->blocks;
     f->dir_seq = ip->dir_seq; f->type = ip->type; f->nlink = ip->nlink; f->flags = ip->flags;
+    f->xattr_blk = ip->xattr_blk;
+    f->acl_blk = ip->acl_blk;
 }
 
 typedef struct { fi_t *f; uint64_t prev_end; } ext_arg_t;
@@ -271,6 +275,44 @@ int fs_fsck(const blk_ops_t *ops, blk_vol_t vol, fs_fsck_t *r)
                     (unsigned long long)f->size);
         } else {
             err("fsck: シンボリックリンク %llu が木を持つ\n", (unsigned long long)f->ino);
+        }
+    }
+    /* 拡張属性のブロック: 印・頭・項目の並びが使ったバイト数で閉じること */
+    for (uint32_t i = 0; i < s_nin; i++) {
+        const fi_t *f = &s_in[i];
+        if (f->xattr_blk == 0) continue;
+        static uint8_t xb[FS_BLOCK];
+        if (f->type != FS_IT_REG && f->type != FS_IT_DIR) err("fsck: inode %llu(種類 %u)が拡張属性を持つ\n", (unsigned long long)f->ino, f->type);
+        if (mark(f->xattr_blk, "拡張属性") != 0) continue;
+        if (rd(f->xattr_blk, xb, FS_MAGIC_XATTR, "拡張属性") != 0) continue;
+        const uint32_t used = kld_be16(xb + sizeof(fs_hdr_t)), cnt = kld_be16(xb + sizeof(fs_hdr_t) + 2u);
+        uint32_t o = 0, n = 0;
+        while (o + 4u <= used && o < FS_BLOCK) {
+            const uint8_t *e = xb + sizeof(fs_hdr_t) + 4u + o;
+            if (e[0] == 0) break;
+            o += 4u + e[0] + kld_be16(e + 2);
+            n++;
+        }
+        if (o != used || n != cnt || used == 0 || used > FS_BLOCK - sizeof(fs_hdr_t) - 4u)
+            err("fsck: inode %llu の拡張属性の並びが壊れている(使った %u / 数 %u、たどれた %u / %u)\n", (unsigned long long)f->ino,
+                used, cnt, o, n);
+    }
+    /* ACL のブロック(段階 5): 印・頭・数、ACE の種類と who */
+    for (uint32_t i = 0; i < s_nin; i++) {
+        const fi_t *f = &s_in[i];
+        if (f->acl_blk == 0) continue;
+        static uint8_t ab[FS_BLOCK];
+        if (f->type != FS_IT_REG && f->type != FS_IT_DIR) err("fsck: inode %llu(種類 %u)が ACL を持つ\n", (unsigned long long)f->ino, f->type);
+        if (mark(f->acl_blk, "ACL") != 0) continue;
+        if (rd(f->acl_blk, ab, FS_MAGIC_ACL, "ACL") != 0) continue;
+        const uint32_t n = kld_be16(ab + sizeof(fs_hdr_t));
+        if (n > VFS_ACL_MAX) { err("fsck: inode %llu の ACL の数 %u が多すぎる\n", (unsigned long long)f->ino, n); continue; }
+        for (uint32_t k = 0; k < n; k++) {
+            const uint8_t *e = ab + sizeof(fs_hdr_t) + 4u + k * 12u;
+            if (e[0] > VFS_ACE_ALARM || e[2] > VFS_ACE_WHO_EVERYONE || e[3] != 0) {
+                err("fsck: inode %llu の ACE %u が壊れている(種類 %u / who %u)\n", (unsigned long long)f->ino, k, e[0], e[2]);
+                break;
+            }
         }
     }
     /* inode ごとの数 */

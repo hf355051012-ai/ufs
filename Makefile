@@ -12,7 +12,7 @@
 
 CC      := gcc
 CFLAGS  := -Wall -Wextra -O2 -ffunction-sections -fdata-sections -MMD -MP \
-           -Iinclude -Isrc -Isrc/klib -Isrc/proto/rpc -Isrc/proto/nfs3 -Isrc/fs -Isrc/vfs -Isrc/platform/x86-linux -msse4.2 -mpclmul -pthread -D_GNU_SOURCE
+           -Iinclude -Isrc -Isrc/klib -Isrc/proto/rpc -Isrc/proto/nfs3 -Isrc/proto/nfs4 -Isrc/fs -Isrc/vfs -Isrc/platform/x86-linux -msse4.2 -mpclmul -pthread -D_GNU_SOURCE
 HARDEN_CFLAGS  := -fstack-protector-strong -fstack-clash-protection -fcf-protection=full -fPIE \
                   -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3
 HARDEN_LDFLAGS := -pie -Wl,-z,relro,-z,now -Wl,-z,noexecstack
@@ -39,7 +39,7 @@ CORE_OBJS := crc32c crc16t10 dif crypto crypto_dh crypto_aes crypto_aes_x86 cryp
 
 # ファイル側(freestanding)。段階が進むと src/fs / src/vfs / src/proto が増える
 KLIB_OBJS := kmem kfmt kpi ksort
-PROTO_OBJS := xdr rpc_rm rpc rpcbind rpc_svc rpc_clnt nfs_export nfs3 mount3 nlm4
+PROTO_OBJS := xdr rpc_rm rpc rpcbind rpc_svc rpc_clnt nfs_export nfs3 mount3 nlm4 nfs4 nfs4_state nfs4_attr nfs4_cb
 VFS_OBJS   := vfs_lock
 FS_OBJS    := fs_bc fs_bt fs_alloc fs_jnl fs_ops fs_file fs_mkfs fs_fsck
 
@@ -59,6 +59,9 @@ $(BUILD_DIR)/%.o: src/proto/rpc/%.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/%.o: src/proto/nfs3/%.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/%.o: src/proto/nfs4/%.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/%.o: src/fs/%.c | $(BUILD_DIR)

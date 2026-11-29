@@ -263,6 +263,8 @@ int      fs_alloc(fs_t *fs, uint64_t goal, uint32_t want, uint64_t *pblk, uint32
 void     fs_free(fs_t *fs, uint64_t pblk, uint32_t len, int meta);
 int      fs_alloc_ino(fs_t *fs, uint64_t *ino);
 uint64_t fs_free_blocks(fs_t *fs);
+/* root のために残すブロックの数(ext4 の reserved blocks と同じく全体の 5%。段階 5)*/
+uint64_t fs_reserved_blocks(fs_t *fs);
 int      fs_busy_room(fs_t *fs);
 void     fs_busy_release(fs_t *fs, uint64_t committed_seq, int ckpt_done);
 void     fs_busy_mark_unmap(fs_t *fs, uint64_t seq, uint64_t blk, uint32_t len);
@@ -294,7 +296,9 @@ void     fs_orphan_add(fs_t *fs, uint64_t ino);
 /* 権限(Linux の generic_permission / knfsd の nfsd_permission に合わせる。cred = NULL は root)*/
 int      fs_cred_root(const vfs_cred_t *c);
 int      fs_in_group(const vfs_cred_t *c, uint32_t gid);
-int      fs_may(const vfs_cred_t *c, const fs_inode_t *ip, uint32_t want);   /* want = 4 r / 2 w / 1 x。0 / -VFS_EACCES */
+/* 権限(want: 4 = r、2 = w、1 = x)。0 / -VFS_EACCES。ACL を持てばそのブロックを引く: 無ければ FS_MISS(読みを出した。
+ * ip はもう使えないので、呼び出し側はそのまま戻ってやり直す)。段階 5 */
+int      fs_may(fs_t *fs, const vfs_cred_t *c, const fs_inode_t *ip, uint32_t want);   /* want = 4 r / 2 w / 1 x。0 / -VFS_EACCES */
 int      fs_setattr_check(fs_t *fs, const fs_inode_t *ip, const vfs_op_t *op);
 void     fs_setattr_apply(fs_t *fs, fs_inode_t *ip, const vfs_op_t *op);
 void     fs_wcc_of(const fs_inode_t *ip, vfs_wcc_t *w);

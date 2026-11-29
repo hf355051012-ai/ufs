@@ -7,7 +7,7 @@
 #   2. make freestanding(tools/fs_freestanding_check.sh、陰性対照つき)
 #   3. ./build/ufs を NIC なしで起動し、起動時の自己検査(crc / crypto / TLS / klib + osal / rpc)、
 #      `blkemul selftest`(注入の陽性 / 陰性の対)を REPEAT 回(既定 2)、
-#      FS の短い試験(fsmodel / fscrash / fstorn / fsconc / fsdir / fssb)と範囲ロックの模型(locktest)。FS=0 で FS の試験を飛ばす
+#      FS の短い試験(fsmodel / fscrash / fstorn / fsconc / fsdir / fssb / fsacl)と範囲ロックの模型(locktest)。FS=0 で FS の試験を飛ばす
 #
 # シェルは 1 行ずつ同期で実行するので、コマンドは並べて流すだけでよい(sleep は要らない)。
 # ConnectX には触らない(vfio_nvme と取り合わない)。終了コード 0 = 全部合格。
@@ -39,6 +39,7 @@ LOG=/tmp/ufs_selftest.log
         echo "fsconc 1 32 5"
         echo "fsdir 1 100"
         echo "fssb 1 100"
+        echo "fsacl"
         echo "locktest 1 20000"
         echo "locktest 2 20000"
         echo "fsorder 1 3 100 300"
@@ -59,7 +60,7 @@ grep -q 'self-tests PASSED' "$LOG" || rc=1
 [ "$(grep -c '\[blkemul selftest\] 合格' "$LOG")" = "$REPEAT" ] || rc=1
 grep -q '^  NG ' "$POS" && rc=1
 if [ "$FS" = 1 ]; then
-    for t in fsmodel fscrash fstorn fsconc fsdir fssb locktest; do
+    for t in fsmodel fscrash fstorn fsconc fsdir fssb fsacl locktest; do
         grep -q "\[$t\] 合格" "$POS" || { echo "$t: 合格の行が無い"; rc=1; }
     done
     grep -q '^\[fsorder\] .* -- 合格' "$LOG" || { echo "fsorder(陽性): 合格の行が無い"; rc=1; }

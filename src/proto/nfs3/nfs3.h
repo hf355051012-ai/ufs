@@ -30,7 +30,7 @@
 #define NFS3_DTPREF     (32u * 1024u)
 #define NFS3_PATH_MAX   4096u   /* knfsd の NFS3_MAXPATHLEN(= PATH_MAX)。行き先は call の scratch に置く */
 
-extern const rpc_program_t g_nfs3_program;
+extern rpc_program_t g_nfs3_program;   /* 段階 5: nfs4_init() が vers_hi を 4 にする */
 extern const rpc_program_t g_mount3_program;
 
 /* rpc に登録し、rpcbind の表に 100003 v3 tcp 2049 と 100005 v1〜3 tcp / udp 20048 を入れる */

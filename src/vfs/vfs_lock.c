@@ -218,7 +218,30 @@ int vfs_lock_held(const vfs_lkey_t *k, uint64_t owner, uint64_t start, uint64_t 
     return 0;
 }
 
+int vfs_lock_owner_has(const vfs_lkey_t *k, uint64_t owner)
+{
+    init();
+    for (uint32_t i = s_head[hash(k)]; i != NIL; i = s_lk[i].next)
+        if (key_eq(&s_lk[i].key, k) && s_lk[i].owner == owner) return 1;
+    return 0;
+}
+
+int vfs_lock_owner_any(uint64_t owner)
+{
+    init();
+    for (uint32_t i = 0; i < VFS_LOCKS; i++) if (s_lk[i].in_use && s_lk[i].owner == owner) return 1;
+    return 0;
+}
+
 void vfs_lock_set_notify(void (*fn)(const vfs_lkey_t *k)) { s_notify = fn; }
+
+static uint64_t s_grace_end_us;
+void vfs_lock_grace_begin(uint64_t now_us, uint32_t sec)
+{
+    const uint64_t end = now_us + (uint64_t)sec * 1000000ull;
+    if (end > s_grace_end_us) s_grace_end_us = end;   /* 両方が始めたら長いほう */
+}
+int vfs_lock_in_grace(uint64_t now_us) { return s_grace_end_us != 0 && now_us < s_grace_end_us; }
 
 void vfs_lock_foreach(int (*fn)(const vfs_lkey_t *k, const vfs_lconf_t *l, void *arg), void *arg)
 {

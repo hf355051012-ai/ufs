@@ -614,7 +614,7 @@ handle もこれで作れる)のを製品の段階 6e として 6c の後に作�
 | 2 FS の芯 | **完了**(残したことは記録の末尾) | 2026-11-29 | 下の「段階 2 の記録」 |
 | 3 NFSv3 | **済み**(knfsd との差 0。1 step 50 us は長い負荷で外れ値が残る) | 2026-11-29 | 下の「段階 3 の記録」 |
 | 4 NLM / NSM | **済み**(knfsd との差 0。knfsd に合わせない 2 点は記録) | 2026-11-29 | 下の「段階 4 の記録」 |
-| 5 NFSv4.1 | 未着手 | | |
+| 5 NFSv4.1 | **済み**(pynfs 4.1・xfstests quick v4.1 / v4.2 で knfsd との差 0。delegation・xattr・4.2 の穴あけ / SEEK・ACL も。ACL の継承などは記録) | 2026-11-29 | 下の「段階 5 の記録」 |
 | 6 落ちて戻る(1 コントローラ) | 未着手 | | |
 | 7 スナップショット | 未着手 | | |
 | 8 NFS の守り | 未着手 | | |
@@ -1009,6 +1009,161 @@ PLAN 3 章の範囲の中で次のように決めた(3 章が選択肢を挙げ�
 - **残したこと**: 見張る客・NSM の状態はメモリ(安定記憶は段階 6)。待つロックの知らせは 30 回(5 分)で諦める(ロックは残す)。
   DEADLCK の検出はしない。消したファイルのロックも受ける(knfsd も受けた)。NLM / rpc-clnt のジョブの step の時間は測っていない
   (表を全部見るのは 256 項目まで)。xfstests は quick だけ。
+
+### 段階 5 の記録(2026-11-29〜)
+
+#### 区切り 1: COMPOUND・セッション・名前空間・OPEN / LOCK(客の手の確かめまで)
+
+- **作ったもの**(`src/proto/nfs4/`、freestanding の検査に載せた):
+  - `nfs4.c`: NFS のプログラム 100003 の**版 4**(2049、同じ口。`g_nfs3_program` の版の上限を `nfs4_init()` が 4 にする)。
+    COMPOUND は FS の完了を待って次の操作へ進む非同期の状態機械(呼び出しの状態は `rpc_call_t` の proc の中)。minorversion 1 / 2
+    (0 は MINOR_VERS_MISMATCH)。先頭の SEQUENCE の約束(EXCHANGE_ID / CREATE_SESSION / DESTROY_SESSION / DESTROY_CLIENTID /
+    BIND_CONN_TO_SESSION は SEQUENCE 無しで 1 つだけ。ほかは OP_NOT_IN_SESSION、2 番目以降の SEQUENCE は SEQUENCE_POS)、
+    応答の大きさの見積もり(REP_TOO_BIG(_TO_CACHE))、スロットの応答のキャッシュ(cachethis なら 3 KiB まで全部、なければ
+    再送に RETRY_UNCACHED_REP)。
+    操作: ACCESS / CLOSE / COMMIT / CREATE / GETATTR / GETFH / LINK / LOCK / LOCKT / LOCKU / LOOKUP / LOOKUPP / NVERIFY / OPEN
+    (CLAIM_NULL / FH / PREVIOUS、UNCHECKED / GUARDED / EXCLUSIVE4 / EXCLUSIVE4_1)/ OPEN_DOWNGRADE / PUTFH / PUTPUBFH / PUTROOTFH /
+    READ / READDIR / READLINK / REMOVE(ディレクトリは RMDIR に回す)/ RENAME / RESTOREFH / SAVEFH / SECINFO / SECINFO_NO_NAME /
+    SETATTR / VERIFY / WRITE / BACKCHANNEL_CTL / BIND_CONN_TO_SESSION / EXCHANGE_ID / CREATE_SESSION / DESTROY_SESSION /
+    FREE_STATEID / SEQUENCE / TEST_STATEID / DESTROY_CLIENTID / RECLAIM_COMPLETE / ALLOCATE(4.2)。4.0 だけの操作・delegation・
+    pNFS・SSV・4.2 の残りは NOTSUPP、知らない番号は OP_ILLEGAL。
+  - `nfs4_state.c`: client(EXCHANGE_ID で未確認 → 最初の CREATE_SESSION で確認。上 32 ビットに起動の値)、session(スロット 32 まで)、
+    open-owner / lock-owner、open / lock の stateid(other = 起動の値 + 番号 + 世代)、共有の予約、lease(2 倍の間延ばさない client を
+    消す)、**再起動の模擬**(`nfs4 restart`: 状態を捨て、状態を持っていた client の co_ownerid だけを記録に残して grace。
+    2049 の接続も閉じて客に繋ぎ直させる)。
+  - `nfs4_attr.c`: 属性(knfsd の 4.1 の supported に合わせた 46 個。ACL は無し)、owner / owner_group は数字の文字列。
+  - 擬似の根(PUTROOTFH = エクスポートの名前を並べた仮のディレクトリ。客は `server:/ufs` を PUTROOTFH + LOOKUP で引く)。
+  - VFS: wcc に change(change_info の before)、範囲ロックに `vfs_lock_owner_has` / `vfs_lock_owner_any` と**サーバに 1 つの grace**
+    (`vfs_lock_grace_begin` / `vfs_lock_in_grace`。NLM と NFSv4 が同じものを見る。knfsd の locks_in_grace と同じ)。
+    NFSv4 の lock-owner は範囲ロックの持ち主 `VFS_LOWN_NFS4 | 番号` なので、**NLM のロックと互いに衝突する**。
+  - RPC: `rpc_svc_tcp_drop(port)`(そのポートの接続を閉じる。再起動の模擬に使う)。main に `nfs4 [show] | restart | grace <秒> | stat clear`。
+- **確かめ**(OptiPlex の客、`mount -t nfs -o vers=4.1 192.168.101.11:/ufs`):
+  - mount(rsize = wsize = 64 KiB)、段階 3 の手の確かめ(64 MiB の md5、mkdir、symlink、ハードリンク、mv、mkfifo / mknod、chmod / chown、
+    truncate、touch -d のナノ秒、300 個の作成と削除)が v3 と同じ結果。
+  - cthon04 basic / general / special / **lock** 全部合格、fsx 5 通り、`fio --verify=crc32c` 3 通り合格。
+  - **再起動の模擬**(`nfs4 restart`、grace 90 秒): ロックを持った客が BADSESSION → STALE_CLIENTID → EXCHANGE_ID → CREATE_SESSION →
+    OPEN(CLAIM_PREVIOUS)と LOCK(reclaim)→ RECLAIM_COMPLETE で取り直す(表に open 1 / lock 1 が戻る)。grace の間は NLM の別の客の
+    TEST が DENIED_GRACE_PERIOD、明けると取り直した v4.1 のロックと衝突する。
+- **見つけて直したこと**:
+  1. cthon04 の lock の 15 番で LOCK が RESOURCE: lock-owner の表(1,024)を使い切っていた(Linux の客は FREE_STATEID で stateid を
+     返すが、持ち主を空けていなかった)。→ stateid を捨てたとき、その持ち主の state もロックも無ければ持ち主も空ける。
+  2. 再起動の模擬で客が取り直さない: 接続が残るので客は気づかず、lease の延長(約 60 秒ごと)まで来ない。→ 接続を閉じ、grace は
+     lease と同じ 90 秒(knfsd と同じ理由。20 秒の grace では延長より先に明ける)。
+  3. NLM と NFSv4 の grace が別々で、片方の grace の間にもう片方がロックを取れた。→ grace を範囲ロックの表の側に 1 つ。
+- **この区切りで残したこと**: pynfs と knfsd との比較(下の区切り)、ACL、DEALLOCATE / SEEK(4.2)、delegation(出さない)、
+  backchannel(CB は使わない)、client の記録はメモリ(安定記憶は段階 6)。
+
+#### 区切り 2: knfsd との比較(xfstests・cthon04・pynfs)
+
+- **道具**(利用者の許可を得て): OptiPlex に apt の `python3-ply`、pynfs(git `cd47018`、`~/nfstools/pynfs`)、pynfs が使う `xdrlib3`
+  (Python 3.13 で標準ライブラリから外れた xdrlib の代わり)は `~/nfstools/venv`(`--system-site-packages`)に pip で入れた。
+  比べる台本 `tools/pynfs_cmp.py`(knfsd が PASS で ufs が PASS でない項目を出す)。
+- **knfsd の基準(v4.1、ext4 on brd 2 GiB)**: cthon04 basic / general / special / lock・fsx 5 通り・fio 3 通り全部合格、
+  xfstests quick は通る 120 / 落ちる 6 / 走らない 525、**pynfs の 4.1 の `all`(198 件)は全部 PASS**。
+- **ufs で見つけて knfsd に合わせたもの**:
+  - xfstests generic/126: OPEN の権限。読みは「読めるか、実行できる」(knfsd の NFSD_MAY_READ_IF_EXEC)、持ち主の特別扱いは作った
+    ばかりのときだけ。generic/258: 1970 年より前の時刻(nfstime4 の秒は符号付き。FS の時刻を符号付きのナノ秒として扱う)。
+  - pynfs: client の表を使い回すときに前の欄(RECLAIM_COMPLETE 済み・CREATE_SESSION の応答の写し)を残していた(RECC1 / RECC2 /
+    CSESS4)。RECLAIM_COMPLETE の前の普通の OPEN は GRACE(RECC3)。CREATE_SESSION: 確認の後は principal が変わってよい(CSESS10)、
+    知らない旗は INVAL(CSESS15)、back channel が小さすぎれば TOOSMALL(CSESS29)、cachethis で maxresponsesize_cached に SEQUENCE も
+    入らなければ REP_TOO_BIG_TO_CACHE(CSESS27)。EXCHANGE_ID: principal が違い状態の無い古い記録はその場で捨てる(EID5e)、
+    未確認の client は lease で消す(EID9)。ハンドルを変える操作はいまの stateid を無効にし、SAVEFH / RESTOREFH は stateid も
+    保存・復元する(CSID5)。自分自身・同じ inode のハードリンクへの RENAME の change_info を前と後で同じに(RNM18〜20。FS が wcc を
+    埋めていなかった)。**courteous server**: 衝突の相手の client の lease が切れていれば、その client の状態を捨てて通す(相手が
+    何人いても。OPEN の共有の予約と LOCK、COUR2〜6)。client / session の表を 256 に広げ、一杯なら lease の切れた client から捨てる。
+- **結果**: ufs の pynfs の `all` は **176 / 198 PASS**。knfsd が通り ufs が通らない 22 件は **delegation(DELEG 12 件)と
+  xattr(RFC 8276、XATT 10 件)だけ**。どちらも 2 章の表と 2.2 で段階 5 の範囲の外にしてあった機能。
+  → **利用者の判断で両方を段階 5 で作る**(2026-11-29。2 章の「delegation は最初は出さない」を変えた)。
+
+#### 区切り 3: 拡張属性(xattr)と delegation
+
+- **拡張属性**(RFC 8276、NFSv4.2):
+  - FS: 1 つのファイルの拡張属性を、メタデータのブロック 1 つ(`FS_MAGIC_XATTR`)に詰めて持つ(合わせて 4,064 バイトまで。ext4 と
+    同じく 1 ブロック)。inode の予備から `xattr_blk`(8 バイト)を取った(前の像では 0 = 無い。版は 1 のまま)。中身は
+    [名前の長さ][0][値の長さ][名前][値] の並び。変えるときは新しい中身を組み立ててからジャーナルを通して写し、全部消えたら
+    ブロックを返す。orphan の解放と fsck(印・頭・並びが閉じること)も足した。VFS に `GETXATTR` / `SETXATTR`(CREATE /
+    REPLACE)/ `LISTXATTR` / `REMOVEXATTR` と `VFS_ENODATA` / `E2BIG` / `ERANGE`。普通のファイルとディレクトリだけ(Linux の
+    `user.` と同じ)、読む・並べるは読みの権限、置く・消すは書きの権限。
+  - NFSv4.2: GETXATTR / SETXATTR / LISTXATTRS / REMOVEXATTR、属性 xattr_support(82)、ACCESS の XAREAD / XAWRITE / XALIST。
+    knfsd と同じく 4.2 の客にだけ見せる(supported_attrs が minorversion で変わる)。NOXATTR / XATTR2BIG。
+- **back channel**(RPC の層): 呼び出しの文脈に接続の ID(番号 + accept ごとの世代)を持たせ、`rpc_svc_conn_call()` でその接続の
+  送りの並びに CALL の記録を積む(応答と同じ枠と短経路)。受けた記録が REPLY なら手続きに回さず `rpc_svc_set_reply_handler()` の
+  関数へ渡す。
+- **delegation**(`nfs4_cb.c` と nfs4.c):
+  - CB: CREATE_SESSION(CONN_BACK_CHAN)/ BIND_CONN_TO_SESSION(BACK / BOTH)の接続へ、CB_COMPOUND = [CB_SEQUENCE,
+    CB_RECALL / CB_GETATTR] を送る。資格は callback_sec_parms の最初の AUTH_NONE / AUTH_SYS(BACKCHANNEL_CTL で変える)。
+  - 渡す: 客が OPEN で求めたとき(WANT_READ / WRITE / ANY_DELEG)だけ。Linux の客は求めないので渡さない(knfsd は求められなくても
+    渡す。ここは合わせていない)。条件は back channel があり、ほかの客の衝突する open / delegation が無いこと。
+  - 返させる: ほかの客の衝突する OPEN(読みの delegation に書き、書きの delegation に何でも。自分の OPEN とは衝突しない)で
+    CB_RECALL を送り DELAY で答える。lease の間に DELEGRETURN が無ければ取り消す(その stateid の READ / TEST_STATEID は
+    DELEG_REVOKED、SEQUENCE の RECALLABLE_STATE_REVOKED の旗は FREE_STATEID まで)。
+  - 書きの delegation を持つ客がいるファイルに別の客が GETATTR(change / size)をしたら、持ち主へ CB_GETATTR で問い、変わって
+    いれば大きさは持ち主のもの・change は 1 進めて答える(RFC 8881 10.4.3。答えが無ければ 5 秒で自分の値)。
+  - 属性 open_arguments(RFC 9754、4.2)。OPEN の WANT_DELEG_TIMESTAMPS / OPEN_XOR_DELEGATION の旗は受けて使わない
+    (時刻の delegation は渡さない)。
+- **確かめ**: pynfs の xattr 11 件・deleg 13 件が全部 PASS(CB_RECALL 8 回 / CB_GETATTR 2 回、答えは全部返った)。Linux の客
+  (`vers=4.2`)の `setfattr` / `getfattr` / `setfattr -x`。selftest_nonic 全部合格。
+- **pynfs の 4.1 の `all`: ufs も 198 / 198 PASS(knfsd と同じ合格の集合、差 0)**。xfstests quick(v4.1)も knfsd との差 0。
+
+#### 区切り 4: `vers=4.2`(穴あけ・SEEK)
+
+- v4.2 の xfstests quick で knfsd との差が 22 件(落ちる 9、走らない 13)。走らないのは xfs_io の fpunch / fzero(DEALLOCATE)、
+  落ちるのは SEEK_DATA / SEEK_HOLE、fallocate の権限、拡張属性の名前。
+- **作ったもの**: FS に `VFS_OP_PUNCH`(端の半端なブロックは書いてあるときだけ読んで 0 で埋め、丸ごと入るブロックの extent を外す。
+  跨がる extent は左右に割る。大きさは変えない)と `VFS_OP_SEEK`(区間をたどる。未書き込みの extent は穴 = ext4 と同じ。大きさの後ろは
+  データなら ENXIO、穴なら EOF)。NFSv4.2 の DEALLOCATE / SEEK。fsmodel に PUNCH と SEEK を足した(SEEK は模型が穴を区別しないので
+  「飛ばしたところは 0」「穴の始まりのブロックは 0」「大きさ以上は ENXIO」の性質を見る)。
+- **直したこと**: fallocate も root でなければ suid / sgid を落とす。sgid は「グループ実行がある、または書いた人がそのグループに
+  属さない」なら落とす(新しい Linux の setattr_should_drop_sgid。WRITE / 切り詰め / fallocate / 穴あけ。chown は knfsd の
+  nfsd_sanitize_attrs のまま)。拡張属性の名前は `/` を受ける(knfsd と同じ)。
+- **見つけた不具合(データを壊す)**: generic/263(fsx の O_DIRECT)で 1 ブロックが 0 で読めた。fsx の `-X`(操作のたびにファイル全体を
+  比べる)で、切り詰め → 大きさの後ろへの mmap の書き込み → さらに後ろの zero_range(客は DEALLOCATE + ALLOCATE)の順で起きると分かった。
+  穴あけの範囲がまるごと大きさの後ろのとき、末尾の半端なブロックの計算が大きさの位置のブロックを指し、客が直前に書き戻したデータを
+  0 にしていた。→ 0 で埋めるのは [off, min(終わり, 大きさ)) の中だけ、空なら何も埋めない。直した後、`fsx -X` を seed 3 つで食い違い 0。
+  (ローカルの tmpfs で同じ操作の列を再生して比べる二分探索は、tmpfs が KEEP_SIZE を受けるため zero_range の大きさの扱いが NFS の客と
+  違い、手本にならなかった)
+- **空きの食い違い(generic/112・113・117)**: generic/103 が「df の avail − 512 KiB」まで fallocate してファイルを残すため、続く
+  generic/112(fsx の 10 MiB の事前確保)が ENOSPC で落ちていた。knfsd では ext4 が全体の 5% を root のために残し、avail はそれを
+  除いた値なので、no_root_squash の root の書き込みは予約から取れて通る。→ ufs の FS も**全体の 5% を root のために残す**
+  (`fs_reserved_blocks`)。FSSTAT の abytes と v4 の space_avail は予約を除いた値(fbytes / space_free は全部の空き)。
+  root でない人の書き込み・確保は、予約に食い込むところで ENOSPC にする。あわせて、書き込みの確保が ENOSPC になったときに
+  解放待ちのブロックがあれば、待ってからやり直すようにした。
+- **クラッシュの検査**: fscrash / fsorder の模型に PUNCH を足すと、PUNCH の途中で落ちた像が「前」とも「後」とも合わなかった。
+  端の半端なブロックを 0 で埋める書き込みと extent の外しは別の確定なので、WRITE / TRUNC / ALLOC と同じく
+  「ブロックごとに前か後のどちらか」を認めるようにした(Linux の穴あけも落ちたときの原子性は約束しない)。古い中身は見えない。
+- **確かめ**: v4.2 の xfstests quick で **knfsd が通り ufs が落ちる / 走らないのは 0**(ufs 通 159・落 7、knfsd 通 154・落 12)。
+  selftest_nonic 全部合格。予約・sgid・穴あけの直しの後に流し直し、pynfs 4.1 も 198 / 198(差 0)、xfstests quick の v4.1
+  (ufs 通 121・knfsd 通 120)と v3(ufs 通 119・knfsd 通 118)も差 0。
+- **tshark**(v4.1 / v4.2 の mount で作る・書く・リンク・名前の変更・chmod・時刻・切り詰め・拡張属性・穴あけ・SEEK・fallocate・
+  flock / lockf、2,704 包): Malformed 0。警告は CLOSE の stateid(RFC 8881 の勧める seqid ffffffff の値そのもの。knfsd も同じ)と、
+  属性 86 の open_arguments を Wireshark 4.6.4 がまだ知らないことだけ。
+
+#### 区切り 5: ACL(D7: mode + NFSv4 ACL)
+
+- **作ったもの**:
+  - FS: inode に `acl_blk`(段階 5 で rsv から 8 バイト)、ACL のブロック(FS_MAGIC_ACL。ACE 1 個 12 バイトで 338 個まで)。
+    VFS に `VFS_OP_GETACL` / `VFS_OP_SETACL`、属性に `has_acl`。SETACL は持ち主か root だけ、普通のファイルとディレクトリだけ。
+    置いたら mode の rwx を ACL から決め直す(OWNER@ / GROUP@ / EVERYONE@ に許すもの。suid / sgid / sticky は残す)。
+    **chmod は ACL を捨てる**(ZFS の aclmode=discard と同じ。knfsd は POSIX ACL の名前つきの項目を残す)。消したファイルの
+    ACL のブロックは reap で返す。fsck は印・頭・数・ACE の種類と who を見る。
+  - 権限: `fs_may` が fs を受け取り、ACL を持つ inode はそのブロックを引いて RFC 8881 6.2.1 の順で決める(先頭から、まだ
+    決まっていないビットを ALLOW なら許し DENY なら拒む。INHERIT_ONLY と AUDIT / ALARM は見ない。見るのは READ_DATA /
+    WRITE_DATA / EXECUTE だけ)。キャッシュに無ければ読みを出して FS_MISS(呼び出し元 25 か所はそのまま戻ってやり直す。
+    当たりは追い出さないので、当たれば inode の指し先はそのまま使える)。
+  - NFSv4: 属性 acl / aclsupport(ALLOW | DENY)。持つファイルは GETATTR で GETACL を挟んで(呼び出しの scratch に引く)そのまま
+    返す。持たないファイルは mode から knfsd(nfs4acl.c)と同じ形を組み立てる。SETATTR の acl は who が OWNER@ / GROUP@ /
+    EVERYONE@ か数字の文字列。ほかの属性と一緒なら SETATTR の後に SETACL。CREATE / OPEN の作るときの acl は受けない
+    (ATTRNOTSUPP)。READDIR は ACL を持つ項目の acl を返さない(ビットを落とす)。
+- **踏んだこと**: `vfs_submit` は `op->count` を 0 に戻すので、SETACL の数を count で渡すと空の ACL が置かれていた(len で渡す)。
+- **確かめ**: FS の試験 `fsacl`(照合の順、名前つきの利用者・グループ、mode の決め直し、mount し直して読み直す道、ディレクトリの x、
+  上限、chmod、消したら返す、fsck。selftest_nonic に入れた)。客の `tools/acl_probe.py`(拡張属性 system.nfs4_acl を直に
+  読み書きする。nfs4-acl-tools は要らない)を ufs と knfsd にかけた: **mode から組み立てた ACL(ファイル 9 種・ディレクトリ 3 種)は
+  knfsd と同じ**。置いた ACL の読み戻しと判定は違う(knfsd は POSIX ACL に変えて形が変わり、例では持ち主まで書けなくなった。
+  ufs は置いたまま返し、判定も RFC のとおり)。ACE 203 個(nfs/001 と同じ並び)は両方とも置けて 203 個返る。
+  ACL を足した後も pynfs 4.1 は 198 / 198(差 0)、v4.2 の xfstests quick も knfsd との差 0(ufs 通 158・落 8)。
+  generic/314 は前は ufs だけ通っていたが、acl 属性を出すようになって客の ls が `drwxr-sr-x+` と出すようになり、knfsd と同じ形で落ちる。
+- **残したこと**: 継承(FILE_INHERIT / DIRECTORY_INHERIT で、作ったファイルに親の ACL を写す)、作るときの acl、READ_DATA /
+  WRITE_DATA / EXECUTE 以外のビット(APPEND・DELETE・DELETE_CHILD・WRITE_ACL など)の判定、名前@ドメインの who。
 
 ## 付録 A. 製品でデュアルコントローラにするときの段階(この試作の外)
 

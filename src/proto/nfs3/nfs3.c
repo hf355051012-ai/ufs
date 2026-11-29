@@ -2,6 +2,7 @@
  * NFSv3(RFC 1813)。説明は nfs3.h。
  * ===============================================================*/
 #include "nfs3.h"
+#include "nfs4.h"
 #include "rpcbind.h"
 #include "klib.h"
 #include "osal.h"
@@ -702,8 +703,8 @@ static void op_done(vfs_op_t *op)
         reply_begin(nc, ns);
         put_post(e, 1, &nc->attr);
         xdr_put_u64(e, op->st.total_bytes);
-        xdr_put_u64(e, op->st.free_bytes);
-        xdr_put_u64(e, op->st.free_bytes);
+        xdr_put_u64(e, op->st.free_bytes);    /* fbytes */
+        xdr_put_u64(e, op->st.avail_bytes);   /* abytes: root でない人の分 */
         xdr_put_u64(e, op->st.total_files);
         xdr_put_u64(e, op->st.free_files);
         xdr_put_u64(e, op->st.free_files);
@@ -753,6 +754,7 @@ static void op_done(vfs_op_t *op)
 
 static int nfs3_dispatch(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r)
 {
+    if (ctx->vers == 4u) return nfs4_dispatch(ctx, a, r);   /* 段階 5: 同じプログラムの版 4 */
     (void)r;
     if (ctx->proc == NFSPROC3_NULL) { s_st.calls[0]++; return RPC_SUCCESS; }   /* 引数も結果も void */
     if (ctx->proc >= NFSPROC3_NPROC) return RPC_PROC_UNAVAIL;
@@ -766,7 +768,7 @@ static int nfs3_dispatch(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r)
     return start(nc, a);
 }
 
-const rpc_program_t g_nfs3_program = { NFS_PROG, 3u, 3u, "nfs", nfs3_dispatch, 0 };
+rpc_program_t g_nfs3_program = { NFS_PROG, 3u, 3u, "nfs", nfs3_dispatch, 0 };
 
 
 

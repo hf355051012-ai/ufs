@@ -71,6 +71,8 @@ uint64_t fs_free_blocks(fs_t *fs)
     return n;
 }
 
+uint64_t fs_reserved_blocks(fs_t *fs) { return (fs->nblocks - fs->sbc.data_start) / 20u; }
+
 int fs_busy_room(fs_t *fs) { return (int)(FS_BUSY_MAX - fs->nbusy); }
 
 static inline int usable(fs_t *fs, uint8_t *m, uint32_t ag, uint32_t i)

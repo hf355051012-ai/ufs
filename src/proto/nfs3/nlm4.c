@@ -78,7 +78,6 @@ static nlm_wait_t  s_wait[NLM_WAITS];
 static nlm_share_t s_share[NLM_SHARES];
 static int32_t     s_state = 1;          /* NSM の状態(奇数 = 動いている)*/
 static uint32_t    s_grace_s = NLM_GRACE_S_DEFAULT;
-static uint64_t    s_grace_t0;           /* 0 = grace でない */
 static int         s_rescan;
 static uint32_t    s_cookie;
 static job_t      *s_job;
@@ -94,12 +93,8 @@ static uint64_t owner_of(uint32_t host, int32_t svid) { return VFS_LOWN_NLM | ((
 static int owner_is_nlm(uint64_t o) { return (o >> 56) == (VFS_LOWN_NLM >> 56); }
 static uint32_t owner_host(uint64_t o) { return (uint32_t)((o >> 32) & 0xFFFFFFu); }
 
-int nlm_in_grace(void)
-{
-    if (s_grace_t0 == 0) return 0;
-    if (get_us_from(s_grace_t0) >= (uint64_t)s_grace_s * 1000000ull) { s_grace_t0 = 0; return 0; }
-    return 1;
-}
+/* grace はサーバに 1 つ(NFSv4 と共有。vfs_lock の grace)*/
+int nlm_in_grace(void) { return vfs_lock_in_grace(ticks_to_us(timer_now())); }
 
 static void ip_str(char *b, uint32_t n, const netaddr_t *a)
 {
@@ -703,8 +698,7 @@ void nlm_restart(void)
 {
     nlm_clear();
     s_state += 2;
-    s_grace_t0 = timer_now();
-    if (s_grace_t0 == 0) s_grace_t0 = 1;
+    vfs_lock_grace_begin(ticks_to_us(timer_now()), s_grace_s);
     uint32_t n = 0;
     for (uint32_t i = 0; i < NLM_HOSTS; i++) {
         nlm_host_t *h = &s_host[i];

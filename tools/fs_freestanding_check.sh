@@ -36,7 +36,7 @@ CCINC="$("$CC" -print-file-name=include)"
 CFLAGS=(-std=gnu11 -O2 -Wall -Wextra -Werror
         -ffreestanding -fno-builtin -nostdinc -isystem "$CCINC"
         -fno-stack-protector -fno-pic -fno-asynchronous-unwind-tables
-        -I"$ROOT/include" -I"$ROOT/src/klib" -I"$ROOT/src/proto/rpc" -I"$ROOT/src/proto/nfs3" -I"$ROOT/src/fs" -I"$ROOT/src/vfs" -I"$ROOT/src")
+        -I"$ROOT/include" -I"$ROOT/src/klib" -I"$ROOT/src/proto/rpc" -I"$ROOT/src/proto/nfs3" -I"$ROOT/src/proto/nfs4" -I"$ROOT/src/fs" -I"$ROOT/src/vfs" -I"$ROOT/src")
 ALLOW="$ROOT/tools/fs_freestanding_allow.txt"
 DIRS=(src/fs src/vfs src/proto src/klib)
 

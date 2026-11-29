@@ -47,6 +47,7 @@ typedef struct svc_conn {
     uint32_t    tx_off;       /* 先頭の応答の送った量 */
     uint32_t    nslots;       /* この接続が持っている枠 */
     uint32_t    records, replies;
+    uint32_t    gen;          /* accept ごとに 1 進める(接続の ID に入れて、使い回しを見分ける)*/
     uint8_t     rx[RPC_SVC_RX];
 } __attribute__((aligned(64))) svc_conn_t;
 
@@ -70,6 +71,9 @@ struct svc_tcp {
 };
 
 static svc_tcp_t  s_tcp[RPC_SVC_MAX_TCP];
+static rpc_svc_reply_fn s_reply_fn;
+static uint32_t s_cb_sent, s_cb_replies, s_cb_fail;
+static uint32_t s_conn_gen;
 static svc_slot_t s_slots[RPC_SVC_SLOTS];
 static uint32_t   s_slots_used, s_slots_max;
 static uint32_t   s_max_record = RPC_SVC_MAX_RECORD;
@@ -150,6 +154,45 @@ static void conn_close(svc_tcp_t *s, svc_conn_t *c, uint32_t *why)
     c->tx_off = 0;
 }
 
+void rpc_svc_set_reply_handler(rpc_svc_reply_fn fn) { s_reply_fn = fn; }
+
+static svc_conn_t *conn_of(uint64_t id)
+{
+    const uint32_t si = (uint32_t)(id >> 8) & 0xFFu, ci = (uint32_t)id & 0xFFu, gen = (uint32_t)(id >> 16);
+    if (si >= RPC_SVC_MAX_TCP || ci >= RPC_SVC_CONNS || gen == 0) return NULL;
+    svc_conn_t *c = &s_tcp[si].conns[ci];
+    return (s_tcp[si].in_use && c->st == SC_ACTIVE && c->gen == gen) ? c : NULL;
+}
+
+int rpc_svc_conn_alive(uint64_t id) { return conn_of(id) != NULL; }
+
+int rpc_svc_conn_call(uint64_t id, const void *msg, uint32_t len)
+{
+    svc_conn_t *c = conn_of(id);
+    if (c == NULL || len == 0 || len > RPC_SVC_REPLY_MAX) { s_cb_fail++; return -1; }
+    svc_slot_t *sl = slot_get(c);
+    if (sl == NULL) { s_cb_fail++; return -1; }
+    kmemcpy(sl->rep + 4, msg, len);
+    slot_reply(sl, len);   /* 応答と同じ並びで送る(短経路)*/
+    s_cb_sent++;
+    return 0;
+}
+
+uint32_t rpc_svc_tcp_drop(uint16_t port)
+{
+    uint32_t n = 0;
+    for (unsigned i = 0; i < RPC_SVC_MAX_TCP; i++) {
+        svc_tcp_t *s = &s_tcp[i];
+        if (!s->in_use || s->port != port) continue;
+        for (unsigned k = 0; k < RPC_SVC_CONNS; k++) {
+            if (s->conns[k].st != SC_ACTIVE) continue;
+            conn_close(s, &s->conns[k], &s->closed_err);
+            n++;
+        }
+    }
+    return n;
+}
+
 /* 並んだ応答を短経路で送る。0 = 送り切った、1 = まだ(次の step)、-1 = 失敗 */
 static int conn_flush(svc_tcp_t *s, svc_conn_t *c, uint64_t t0)
 {
@@ -225,8 +268,16 @@ static int conn_step(svc_tcp_t *s, svc_conn_t *c, uint64_t t0)
         c->rx_slot = NULL;
         const uint32_t mlen = c->rm.msg_len;
         rpc_rm_next(&c->rm);
+        const uint64_t cid = ((uint64_t)c->gen << 16) | ((uint64_t)(s - s_tcp) << 8) | (uint64_t)(c - s->conns);
+        if (mlen >= 8u && kld_be32(sl->req + 4) == RPC_REPLY) {   /* back channel の答え(段階 5)*/
+            s_cb_replies++;
+            if (s_reply_fn) s_reply_fn(cid, sl->req, mlen);
+            slot_put(sl);
+            continue;
+        }
         rpc_call_t *call = &sl->call;
         kmemset(&call->ctx, 0, sizeof(call->ctx));
+        call->ctx.conn_id = cid;
         call->ctx.xprt = RPC_XPRT_TCP;
         call->ctx.local = c->tcp.local_ip;
         call->ctx.local_port = c->tcp.local_port;
@@ -279,6 +330,8 @@ static job_result_t svc_tcp_step(job_t *self)
         svc_conn_t *c = s->armed;
         s->armed = NULL;
         c->st = SC_ACTIVE;
+        c->gen = ++s_conn_gen;
+        if (c->gen == 0) c->gen = ++s_conn_gen;
         c->srv = s;
         c->rx_len = c->rx_off = 0;
         c->rx_slot = NULL;
@@ -416,6 +469,7 @@ void rpc_svc_show(void)
     for (unsigned k = 0; k < SVC_UDP_PORTS; k++)
         if (s_udp_port[k]) osal_log(OSAL_LOG_INFO, "rpc: UDP %u で待ち受け\n", s_udp_port[k]);
     osal_log(OSAL_LOG_INFO, "rpc: UDP: 受けた %u、返した %u、捨てた %u\n", s_udp_rx, s_udp_tx, s_udp_drop);
+    osal_log(OSAL_LOG_INFO, "rpc: back channel: 呼んだ %u、答え %u、送れない %u\n", s_cb_sent, s_cb_replies, s_cb_fail);
 }
 
 void rpc_svc_stat_clear(void)

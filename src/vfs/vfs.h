@@ -22,6 +22,10 @@ enum {
     VFS_ENOENT = 2, VFS_EIO = 5, VFS_EEXIST = 17, VFS_EXDEV = 18, VFS_ENOTDIR = 20, VFS_EISDIR = 21,
     VFS_EINVAL = 22, VFS_EFBIG = 27, VFS_ENOSPC = 28, VFS_EROFS = 30, VFS_EMLINK = 31,
     VFS_ENAMETOOLONG = 63, VFS_ENOTEMPTY = 66, VFS_ESTALE = 70, VFS_ENOTSUP = 95, VFS_EBUSY = 16,
+    VFS_ENODATA = 61,        /* 拡張属性が無い(段階 5)*/
+    VFS_ENXIO = 6,           /* SEEK: 大きさより後ろ */
+    VFS_E2BIG = 7,           /* 拡張属性の値が大きすぎる */
+    VFS_ERANGE = 34,         /* 拡張属性の値が buf に入らない */
     VFS_ENOTSYNC = 10002,    /* SETATTR の guard(ctime)が合わない */
     VFS_EBADTYPE = 10007,    /* MKNOD で作れない種類 */
 };
@@ -41,6 +45,7 @@ typedef struct {
 typedef struct {
     uint32_t valid;
     uint64_t size, mtime_ns, ctime_ns;
+    uint64_t change;         /* NFSv4 の change_info の before(段階 5)*/
 } vfs_wcc_t;
 
 /* ACCESS の問い(NFSv3 の ACCESS3_* と同じビット)*/
@@ -64,7 +69,25 @@ typedef struct {
     uint64_t atime_ns, mtime_ns, ctime_ns, btime_ns;
     uint64_t change;
     uint32_t rdev_major, rdev_minor;   /* VFS_CHR / VFS_BLK */
+    uint32_t has_acl;        /* ACL を持つ(段階 5。無ければ mode が全部)*/
 } vfs_attr_t;
+
+/* NFSv4 の ACE(段階 5、D7: mode + NFSv4 ACL)。type / flag / mask は NFSv4 の ACE4_* と同じ値。
+ * who: VFS_ACE_WHO_ID なら id が利用者(flag に VFS_ACEF_GROUP があればグループ)、ほかは OWNER@ / GROUP@ / EVERYONE@ */
+typedef struct {
+    uint8_t  type;
+    uint8_t  flag;
+    uint8_t  who;
+    uint8_t  rsv;
+    uint32_t mask;
+    uint32_t id;
+} vfs_ace_t;
+enum { VFS_ACE_ALLOW = 0, VFS_ACE_DENY = 1, VFS_ACE_AUDIT = 2, VFS_ACE_ALARM = 3 };
+enum { VFS_ACE_WHO_ID = 0, VFS_ACE_WHO_OWNER = 1, VFS_ACE_WHO_GROUP = 2, VFS_ACE_WHO_EVERYONE = 3 };
+enum { VFS_ACEF_FILE_INHERIT = 0x1u, VFS_ACEF_DIR_INHERIT = 0x2u, VFS_ACEF_NO_PROPAGATE = 0x4u,
+       VFS_ACEF_INHERIT_ONLY = 0x8u, VFS_ACEF_GROUP = 0x40u };
+enum { VFS_ACEM_READ_DATA = 0x1u, VFS_ACEM_WRITE_DATA = 0x2u, VFS_ACEM_APPEND = 0x4u, VFS_ACEM_EXECUTE = 0x20u };
+#define VFS_ACL_MAX 338u     /* 1 つのファイルの ACE の数の上限(メタデータのブロック 1 つ)*/
 
 enum {
     VFS_SA_MODE = 1u, VFS_SA_UID = 2u, VFS_SA_GID = 4u, VFS_SA_SIZE = 8u,
@@ -82,6 +105,7 @@ typedef struct {
 
 typedef struct {
     uint64_t total_bytes, free_bytes;
+    uint64_t avail_bytes;    /* root でない人が使える分(free から root のための予約を除いた分。ext4 と同じ 5%。段階 5)*/
     uint64_t total_files, free_files;
     uint32_t block_size;
     uint32_t name_max;
@@ -91,6 +115,26 @@ enum {
     VFS_OP_LOOKUP = 1, VFS_OP_GETATTR, VFS_OP_SETATTR, VFS_OP_CREATE, VFS_OP_MKDIR, VFS_OP_SYMLINK,
     VFS_OP_LINK, VFS_OP_REMOVE, VFS_OP_RMDIR, VFS_OP_RENAME, VFS_OP_READ, VFS_OP_WRITE, VFS_OP_READDIR,
     VFS_OP_FSSTAT, VFS_OP_READLINK, VFS_OP_ALLOCATE, VFS_OP_MKNOD, VFS_OP_ACCESS,
+    /* 拡張属性(段階 5、NFSv4.2 の RFC 8276)。名前は op->name、値は op->buf / op->len。
+     *   GETXATTR: 値を buf へ(count = 長さ。入らなければ ERANGE)、無ければ ENODATA
+     *   SETXATTR: flags に VFS_XA_CREATE(あれば EEXIST)/ VFS_XA_REPLACE(無ければ ENODATA)
+     *   LISTXATTR: off 番目からの名前を buf へ [長さ 1 バイト][名前] の並びで(count = 名前の数、eof)
+     *   REMOVEXATTR: 無ければ ENODATA
+     * 1 つのファイルの拡張属性は合わせて 1 ブロック(4,064 バイト)まで(ext4 と同じ)。普通のファイルとディレクトリだけ */
+    VFS_OP_GETXATTR, VFS_OP_SETXATTR, VFS_OP_LISTXATTR, VFS_OP_REMOVEXATTR,
+    /* 段階 5(NFSv4.2):
+     *   PUNCH: [off, off+len) を穴にする(大きさは変えない。端の半端なブロックは 0 で埋める。fallocate の PUNCH_HOLE)
+     *   SEEK: off から次のデータ(flags 0)/ 穴(flags 1)を探す。結果は off と eof。off が大きさ以上なら ENXIO。
+     *         未書き込みの extent は穴として扱う(ext4 と同じ)*/
+    VFS_OP_PUNCH, VFS_OP_SEEK,
+    /* 段階 5(D7): NFSv4 の ACL。buf は vfs_ace_t の並び。
+     *   GETACL: len = 入る数、count = 数。持たなければ ENODATA(呼び出し側が mode から組み立てる)。入らなければ ERANGE
+     *   SETACL: len = 数(VFS_ACL_MAX まで、超えれば E2BIG)。持ち主か root だけ(EPERM)。普通のファイルとディレクトリだけ。
+     *           mode の rwx は ACL から決め直す(OWNER@ / GROUP@ / EVERYONE@ に許すもの。suid / sgid / sticky は残す)。
+     *           SETATTR で mode を変えると ACL は捨てる(ZFS の aclmode=discard と同じ)
+     * ACL を持つファイルの権限は ACL で決める(RFC 8881 6.2.1: 先頭から、まだ決まっていないビットを許す / 拒む。
+     * 最後まで決まらなければ拒む)。見るのは READ_DATA / WRITE_DATA / EXECUTE(r / w / x に当たるもの)だけ */
+    VFS_OP_GETACL, VFS_OP_SETACL,
     /* FS の内側で使う(呼び出し側は使わない) */
     VFS_OP_MOUNT_, VFS_OP_UNMOUNT_, VFS_OP_REAP_,
     VFS_OP_MAX_
@@ -177,6 +221,7 @@ typedef struct vfs_op {
 enum { VFS_CF_EXCL = 1u,        /* あれば EEXIST(NFS の GUARDED)*/
        VFS_CF_VERF = 2u };      /* 排他の作成(NFS の EXCLUSIVE): あって verf が同じなら成功、違えば EEXIST */
 enum { VFS_RDF_PLUS = 1u };
+enum { VFS_XA_CREATE = 1u, VFS_XA_REPLACE = 2u };
 
 #define VFS_MAX_IO (1024u * 1024u)   /* 1 回の READ / WRITE の上限 */
 

@@ -22,7 +22,8 @@ int  fs_jsb_write_now(fs_t *fs, int clean);
 
 static const char *const s_opname[VFS_OP_MAX_] = {
     "?", "LOOKUP", "GETATTR", "SETATTR", "CREATE", "MKDIR", "SYMLINK", "LINK", "REMOVE", "RMDIR", "RENAME",
-    "READ", "WRITE", "READDIR", "FSSTAT", "READLINK", "ALLOCATE", "MKNOD", "ACCESS", "MOUNT", "UNMOUNT", "REAP",
+    "READ", "WRITE", "READDIR", "FSSTAT", "READLINK", "ALLOCATE", "MKNOD", "ACCESS", "GETXATTR", "SETXATTR",
+    "LISTXATTR", "REMOVEXATTR", "PUNCH", "SEEK", "GETACL", "SETACL", "MOUNT", "UNMOUNT", "REAP",
 };
 const char *vfs_op_name(int t) { return (t > 0 && t < VFS_OP_MAX_) ? s_opname[t] : "?"; }
 
@@ -122,6 +123,7 @@ void fs_attr_of(fs_t *fs, const fs_inode_t *ip, vfs_attr_t *a)
     a->change = ip->change;
     a->rdev_major = (ip->type == FS_IT_CHR || ip->type == FS_IT_BLK) ? ip->rdev_major : 0;
     a->rdev_minor = (ip->type == FS_IT_CHR || ip->type == FS_IT_BLK) ? ip->rdev_minor : 0;
+    a->has_acl = ip->acl_blk != 0;
 }
 
 void fs_wcc_of(const fs_inode_t *ip, vfs_wcc_t *w)
@@ -130,6 +132,7 @@ void fs_wcc_of(const fs_inode_t *ip, vfs_wcc_t *w)
     w->size = ip->size;
     w->mtime_ns = ip->mtime_ns;
     w->ctime_ns = ip->ctime_ns;
+    w->change = ip->change;
 }
 
 /* ---- 権限(段階 3)----
@@ -146,11 +149,23 @@ int fs_in_group(const vfs_cred_t *c, uint32_t gid)
     return 0;
 }
 
-int fs_may(const vfs_cred_t *c, const fs_inode_t *ip, uint32_t want)
+static uint32_t rwx_to_ace(uint32_t want);
+static uint32_t acl_eval(const uint8_t *b, const vfs_cred_t *c, uint32_t uid, uint32_t gid, uint32_t cls, uint32_t need);
+
+int fs_may(fs_t *fs, const vfs_cred_t *c, const fs_inode_t *ip, uint32_t want)
 {
     if (fs_cred_root(c)) {
         if (!(want & 1u) || ip->type == FS_IT_DIR || (ip->mode & 0111u)) return 0;
         return -VFS_EACCES;
+    }
+    if (ip->acl_blk != 0) {   /* ACL で決める(段階 5)。当たりは追い出さないので、当たれば ip はまだ使える */
+        const uint32_t uid = ip->uid, gid = ip->gid;
+        const int r = fs_bget(fs, ip->acl_blk, NULL);
+        if (r < 0) return r;
+        const uint8_t *b = fs_bdata(fs, (uint32_t)r);
+        if (((const fs_hdr_t *)(const void *)b)->magic != FS_MAGIC_ACL) { fs->ro = 1; return -VFS_EIO; }
+        const uint32_t need = rwx_to_ace(want);
+        return acl_eval(b, c, uid, gid, 0, need) == need ? 0 : -VFS_EACCES;
     }
     uint32_t bits;
     if (c->uid == ip->uid) bits = (ip->mode >> 6) & 7u;
@@ -169,19 +184,18 @@ static int sticky_ok(const vfs_cred_t *c, const fs_inode_t *dp, const fs_inode_t
 /* SETATTR の権限(Linux の setattr_prepare と knfsd の nfsd_setattr)。大きさは持ち主か書ける人 */
 int fs_setattr_check(fs_t *fs, const fs_inode_t *ip, const vfs_op_t *op)
 {
-    (void)fs;
     const vfs_sattr_t *s = &op->sattr;
     const vfs_cred_t *c = op->cred;
     const int root = fs_cred_root(c);
     const int owner = root || c->uid == ip->uid;
     if ((s->mask & VFS_SA_GUARD) && ip->ctime_ns != s->guard_ctime_ns) return -VFS_ENOTSYNC;
-    if ((s->mask & VFS_SA_SIZE) && !owner && fs_may(c, ip, 2) != 0) return -VFS_EACCES;
+    if ((s->mask & VFS_SA_SIZE) && !owner) { const int r = fs_may(fs, c, ip, 2); if (r) return r; }
     if (!root) {
         if ((s->mask & VFS_SA_UID) && (s->uid != ip->uid || !owner)) return -VFS_EPERM;
         if ((s->mask & VFS_SA_GID) && (!owner || (s->gid != ip->gid && !fs_in_group(c, s->gid)))) return -VFS_EPERM;
         if ((s->mask & VFS_SA_MODE) && !owner) return -VFS_EPERM;
         if ((s->mask & (VFS_SA_ATIME | VFS_SA_MTIME)) && !owner) return -VFS_EPERM;
-        if ((s->mask & (VFS_SA_ATIME_NOW | VFS_SA_MTIME_NOW)) && !owner && fs_may(c, ip, 2) != 0) return -VFS_EACCES;
+        if ((s->mask & (VFS_SA_ATIME_NOW | VFS_SA_MTIME_NOW)) && !owner) { const int r = fs_may(fs, c, ip, 2); if (r) return r; }
     }
     return 0;
 }
@@ -200,6 +214,12 @@ void fs_setattr_apply(fs_t *fs, fs_inode_t *ip, const vfs_op_t *op)
             ip->mode &= ~04000u;
             if ((ip->mode & 02010u) == 02010u) ip->mode &= ~02000u;
         }
+    }
+    if ((s->mask & VFS_SA_MODE) && ip->acl_blk != 0) {   /* mode を変えたら ACL は捨てる(ZFS の aclmode=discard。段階 5)*/
+        const uint64_t old = ip->acl_blk;
+        ip->acl_blk = 0;
+        fs_txn_free(fs, old, 1, 1);
+        fs_bforget(fs, old);
     }
     if (s->mask & VFS_SA_MODE) {
         uint32_t m = s->mode & 07777u;
@@ -322,7 +342,7 @@ static int op_lookup(fs_t *fs, vfs_op_t *op)
     uint32_t dcb, icb, len;
     TRY(fs, op, iget_fh(fs, &op->fh, &dp, &dcb, op));
     if (dp->type != FS_IT_DIR) FAIL(op, VFS_ENOTDIR);
-    TRY(fs, op, fs_may(op->cred, dp, 1));
+    TRY(fs, op, fs_may(fs, op->cred, dp, 1));
     TRY(fs, op, name_ok(op->name, &len));
     (void)fs_tok_acquire(fs, TOK_DIR, dp->ino, TOK_READ, op);
     uint64_t ino;
@@ -383,7 +403,9 @@ static int op_fsstat(fs_t *fs, vfs_op_t *op)
 {
     op->st.block_size = FS_BLOCK;
     op->st.total_bytes = (fs->nblocks - fs->sbc.data_start) * FS_BLOCK;
-    op->st.free_bytes = fs_free_blocks(fs) * FS_BLOCK;
+    const uint64_t fr = fs_free_blocks(fs), rs = fs_reserved_blocks(fs);
+    op->st.free_bytes = fr * FS_BLOCK;
+    op->st.avail_bytes = (fr > rs ? fr - rs : 0) * FS_BLOCK;
     op->st.total_files = 0xFFFFFFFFull;
     op->st.free_files = 0xFFFFFFFFull;
     op->st.name_max = FS_NAME_MAX;
@@ -399,12 +421,316 @@ static int op_setattr(fs_t *fs, vfs_op_t *op)
     TRY(fs, op, fs_setattr_check(fs, ip, op));
     const uint64_t me[1] = { ip->ino };
     TRY(fs, op, lock_check(fs, op, me, 1, 0));
-    TRY(fs, op, fs_txn_begin(fs, op, 4));
+    TRY(fs, op, fs_txn_begin(fs, op, 8));   /* ACL を捨てるかもしれない */
     TRY(fs, op, iget_fh(fs, &op->fh, &ip, &cb, op));
     (void)fs_tok_acquire(fs, TOK_INODE, ip->ino, TOK_WRITE, op);
     fs_dirty(fs, cb);
     fs_wcc_of(ip, &op->pre);
     fs_setattr_apply(fs, ip, op);
+    fs_attr_of(fs, ip, &op->attr);
+    FAIL(op, VFS_OK);
+}
+
+/* ---- 拡張属性(段階 5)----
+ * 1 つのファイルの拡張属性を、メタデータのブロック 1 つ(FS_MAGIC_XATTR)に詰めて持つ。inode の xattr_blk がその番地。
+ * ブロックの中: 頭(32)、使ったバイト数(be16)、数(be16)、項目 [名前の長さ 1][0][値の長さ be16][名前][値] の並び。
+ * 変えるときは新しい中身を作業の場所に組み立ててから、ジャーナルを通して写す(全部消えたらブロックを返す)。*/
+#define XA_HDR  (sizeof(fs_hdr_t) + 4u)
+#define XA_ROOM (FS_BLOCK - XA_HDR)
+static uint8_t s_xa_new[FS_BLOCK];
+
+/* 名前の項目を探す。項目の先頭の位置(XA_HDR からの相対)、無ければ -1 */
+static int xa_find(const uint8_t *b, const char *name, uint32_t nlen)
+{
+    const uint32_t used = kld_be16(b + sizeof(fs_hdr_t));
+    uint32_t o = 0;
+    while (o + 4u <= used) {
+        const uint8_t *e = b + XA_HDR + o;
+        const uint32_t nl = e[0], vl = kld_be16(e + 2);
+        if (nl == nlen && kmemcmp(e + 4, name, nlen) == 0) return (int)o;
+        o += 4u + nl + vl;
+    }
+    return -1;
+}
+
+static int op_xattr(fs_t *fs, vfs_op_t *op)
+{
+    fs_inode_t *ip;
+    uint32_t icb;
+    TRY(fs, op, iget_fh(fs, &op->fh, &ip, &icb, op));
+    if (ip->type != FS_IT_REG && ip->type != FS_IT_DIR) FAIL(op, VFS_EPERM);   /* Linux の user. と同じ */
+    const int wr = op->type == VFS_OP_SETXATTR || op->type == VFS_OP_REMOVEXATTR;
+    TRY(fs, op, fs_may(fs, op->cred, ip, wr ? 2 : 4));
+    uint32_t nlen = 0;
+    if (op->type != VFS_OP_LISTXATTR) {
+        nlen = op->name ? (uint32_t)kstrnlen(op->name, 256) : 0;
+        if (nlen == 0) FAIL(op, VFS_EINVAL);
+        if (nlen > 255u) FAIL(op, VFS_ENAMETOOLONG);
+    }
+    const uint64_t blk = ip->xattr_blk;
+    static const uint8_t s_empty[FS_BLOCK];
+    const uint8_t *b = s_empty;
+    if (blk) {
+        const int r = fs_bget(fs, blk, op);
+        TRY(fs, op, r);
+        b = fs_bdata(fs, (uint32_t)r);
+        if (((const fs_hdr_t *)(const void *)b)->magic != FS_MAGIC_XATTR) { fs->ro = 1; FAIL(op, VFS_EIO); }
+        TRY(fs, op, iget_fh(fs, &op->fh, &ip, &icb, op));   /* ブロックを読むと inode が追い出されうる */
+    }
+    const uint32_t used = kld_be16(b + sizeof(fs_hdr_t)), cnt = kld_be16(b + sizeof(fs_hdr_t) + 2u);
+    if (op->type == VFS_OP_GETXATTR) {
+        const int o = xa_find(b, op->name, nlen);
+        if (o < 0) FAIL(op, VFS_ENODATA);
+        const uint8_t *e = b + XA_HDR + (uint32_t)o;
+        const uint32_t vl = kld_be16(e + 2);
+        if (vl > op->len) FAIL(op, VFS_ERANGE);
+        kmemcpy(op->buf, e + 4u + e[0], vl);
+        op->count = vl;
+        fs_attr_of(fs, ip, &op->attr);
+        FAIL(op, VFS_OK);
+    }
+    if (op->type == VFS_OP_LISTXATTR) {
+        uint32_t o = 0, idx = 0, w = 0, n = 0;
+        uint8_t *out = (uint8_t *)op->buf;
+        op->eof = 1;
+        while (o + 4u <= used) {
+            const uint8_t *e = b + XA_HDR + o;
+            const uint32_t nl = e[0], vl = kld_be16(e + 2);
+            if (idx >= op->off) {
+                if (w + 1u + nl > op->len) { op->eof = 0; break; }
+                out[w] = (uint8_t)nl;
+                kmemcpy(out + w + 1u, e + 4, nl);
+                w += 1u + nl;
+                n++;
+            }
+            idx++;
+            o += 4u + nl + vl;
+        }
+        op->count = n;
+        fs_attr_of(fs, ip, &op->attr);
+        FAIL(op, VFS_OK);
+    }
+    /* SET / REMOVE: 新しい中身を組み立てる(ここまでで誤りを全部見る)*/
+    const int o = xa_find(b, op->name, nlen);
+    if (op->type == VFS_OP_REMOVEXATTR && o < 0) FAIL(op, VFS_ENODATA);
+    if (op->type == VFS_OP_SETXATTR) {
+        if ((op->flags & VFS_XA_CREATE) && o >= 0) FAIL(op, VFS_EEXIST);
+        if ((op->flags & VFS_XA_REPLACE) && o < 0) FAIL(op, VFS_ENODATA);
+        if (op->len > XA_ROOM - 4u - nlen) FAIL(op, VFS_E2BIG);
+    }
+    uint32_t w = 0, ncnt = 0, p = 0;
+    while (p + 4u <= used) {
+        const uint8_t *e = b + XA_HDR + p;
+        const uint32_t l = 4u + e[0] + kld_be16(e + 2);
+        if ((int)p != o) { kmemcpy(s_xa_new + XA_HDR + w, e, l); w += l; ncnt++; }
+        p += l;
+    }
+    if (op->type == VFS_OP_SETXATTR) {
+        if (w + 4u + nlen + op->len > XA_ROOM) FAIL(op, VFS_ENOSPC);
+        uint8_t *e = s_xa_new + XA_HDR + w;
+        e[0] = (uint8_t)nlen;
+        e[1] = 0;
+        kst_be16(e + 2, (uint16_t)op->len);
+        kmemcpy(e + 4, op->name, nlen);
+        kmemcpy(e + 4u + nlen, op->buf, op->len);
+        w += 4u + nlen + (uint32_t)op->len;
+        ncnt++;
+    }
+    (void)cnt;
+    const uint64_t me[1] = { ip->ino };
+    TRY(fs, op, lock_check(fs, op, me, 1, 0));
+    if (fs_free_blocks(fs) < 8u) FAIL(op, VFS_ENOSPC);
+    TRY(fs, op, fs_txn_begin(fs, op, 8));
+    /* ---- 変える(ここから先は待たない)---- */
+    TRY(fs, op, iget_fh(fs, &op->fh, &ip, &icb, op));
+    (void)fs_tok_acquire(fs, TOK_INODE, ip->ino, TOK_WRITE, op);
+    fs_dirty(fs, icb);
+    fs_wcc_of(ip, &op->pre);
+    const uint64_t ino = ip->ino;
+    if (w == 0) {
+        if (ip->xattr_blk) {
+            const uint64_t old = ip->xattr_blk;
+            ip->xattr_blk = 0;
+            fs_txn_free(fs, old, 1, 1);
+            fs_bforget(fs, old);
+        }
+    } else {
+        int bcb;
+        if (ip->xattr_blk == 0) {
+            uint64_t pblk;
+            uint32_t got;
+            if (fs_alloc(fs, 0, 1, &pblk, &got, 1) != 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+            bcb = fs_bnew(fs, pblk);
+            if (bcb < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+            if (fs_iget(fs, ino, &ip, &icb, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+            ip->xattr_blk = pblk;
+        } else {
+            bcb = fs_bget(fs, ip->xattr_blk, op);
+            if (bcb < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }   /* 揃えてある */
+            if (fs_iget(fs, ino, &ip, &icb, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+        }
+        uint8_t *d = fs_bdata(fs, (uint32_t)bcb);
+        fs_hdr_t *h = (fs_hdr_t *)(void *)d;
+        h->magic = FS_MAGIC_XATTR;
+        h->blkno = ip->xattr_blk;
+        h->owner = ino;
+        kst_be16(d + sizeof(fs_hdr_t), (uint16_t)w);
+        kst_be16(d + sizeof(fs_hdr_t) + 2u, (uint16_t)ncnt);
+        kmemcpy(d + XA_HDR, s_xa_new + XA_HDR, w);
+        kmemset(d + XA_HDR + w, 0, XA_ROOM - w);
+        fs_dirty(fs, (uint32_t)bcb);
+        fs_dirty(fs, icb);
+    }
+    fs_touch(fs, ip, 0, 1);
+    fs_attr_of(fs, ip, &op->attr);
+    FAIL(op, VFS_OK);
+}
+
+/* ---- NFSv4 の ACL(段階 5、D7)----
+ * 1 つのファイルの ACL を、メタデータのブロック 1 つ(FS_MAGIC_ACL)に持つ。inode の acl_blk がその番地。
+ * ブロックの中: 頭(32)、数(be16)、0(be16)、ACE [type 1][flag 1][who 1][0][mask be32][id be32] の並び。*/
+#define ACL_HDR (sizeof(fs_hdr_t) + 4u)
+#define ACE_SZ 12u
+_Static_assert(ACL_HDR + VFS_ACL_MAX * ACE_SZ <= FS_BLOCK, "ACL が 1 ブロックに入ること");
+#define ACE_RWX (VFS_ACEM_READ_DATA | VFS_ACEM_WRITE_DATA | VFS_ACEM_EXECUTE)
+
+static uint32_t rwx_to_ace(uint32_t want)
+{
+    return ((want & 4u) ? VFS_ACEM_READ_DATA : 0u) | ((want & 2u) ? VFS_ACEM_WRITE_DATA : 0u) |
+           ((want & 1u) ? VFS_ACEM_EXECUTE : 0u);
+}
+
+static uint32_t ace_to_rwx(uint32_t m)
+{
+    return ((m & VFS_ACEM_READ_DATA) ? 4u : 0u) | ((m & VFS_ACEM_WRITE_DATA) ? 2u : 0u) | ((m & VFS_ACEM_EXECUTE) ? 1u : 0u);
+}
+
+/* ACL で need のどのビットを許すか(RFC 8881 6.2.1: 先頭から、まだ決まっていないビットを ALLOW なら許し DENY なら拒む。
+ * INHERIT_ONLY と AUDIT / ALARM は見ない。最後まで決まらないビットは拒む)。
+ * c != NULL: 呼び出した人で照合する。c == NULL: who の種類だけで照合する(cls: 1 = OWNER@、2 = GROUP@、4 = EVERYONE@。mode を決める)*/
+static uint32_t acl_eval(const uint8_t *b, const vfs_cred_t *c, uint32_t uid, uint32_t gid, uint32_t cls, uint32_t need)
+{
+    const uint32_t n = kld_be16(b + sizeof(fs_hdr_t));
+    uint32_t allowed = 0, decided = 0;
+    for (uint32_t i = 0; i < n && i < VFS_ACL_MAX && decided != need; i++) {
+        const uint8_t *e = b + ACL_HDR + i * ACE_SZ;
+        if (e[0] > VFS_ACE_DENY || (e[1] & VFS_ACEF_INHERIT_ONLY)) continue;
+        int m;
+        if (c == NULL) {
+            m = (e[2] == VFS_ACE_WHO_OWNER && (cls & 1u)) || (e[2] == VFS_ACE_WHO_GROUP && (cls & 2u)) ||
+                (e[2] == VFS_ACE_WHO_EVERYONE && (cls & 4u));
+        } else {
+            switch (e[2]) {
+            case VFS_ACE_WHO_OWNER: m = c->uid == uid; break;
+            case VFS_ACE_WHO_GROUP: m = fs_in_group(c, gid); break;
+            case VFS_ACE_WHO_EVERYONE: m = 1; break;
+            default: {
+                const uint32_t id = kld_be32(e + 8);
+                m = (e[1] & VFS_ACEF_GROUP) ? fs_in_group(c, id) : c->uid == id;
+                break;
+            }
+            }
+        }
+        if (!m) continue;
+        const uint32_t bits = kld_be32(e + 4) & need & ~decided;
+        if (e[0] == VFS_ACE_ALLOW) allowed |= bits;
+        decided |= bits;
+    }
+    return allowed;
+}
+
+/* ACL から mode の rwx を決める(suid / sgid / sticky は old のまま)*/
+static uint32_t acl_mode(const uint8_t *b, uint32_t old)
+{
+    const uint32_t o = ace_to_rwx(acl_eval(b, NULL, 0, 0, 1u | 4u, ACE_RWX));
+    const uint32_t g = ace_to_rwx(acl_eval(b, NULL, 0, 0, 2u | 4u, ACE_RWX));
+    const uint32_t t = ace_to_rwx(acl_eval(b, NULL, 0, 0, 4u, ACE_RWX));
+    return (old & 07000u) | (o << 6) | (g << 3) | t;
+}
+
+static int op_acl(fs_t *fs, vfs_op_t *op)
+{
+    fs_inode_t *ip;
+    uint32_t icb;
+    TRY(fs, op, iget_fh(fs, &op->fh, &ip, &icb, op));
+    if (op->type == VFS_OP_GETACL) {
+        if (ip->acl_blk == 0) FAIL(op, VFS_ENODATA);
+        const int r = fs_bget(fs, ip->acl_blk, op);
+        TRY(fs, op, r);
+        TRY(fs, op, iget_fh(fs, &op->fh, &ip, &icb, op));
+        const uint8_t *b = fs_bdata(fs, (uint32_t)r);
+        const uint32_t n = kld_be16(b + sizeof(fs_hdr_t));
+        if (((const fs_hdr_t *)(const void *)b)->magic != FS_MAGIC_ACL || n > VFS_ACL_MAX) { fs->ro = 1; FAIL(op, VFS_EIO); }
+        if (n > op->len) FAIL(op, VFS_ERANGE);
+        vfs_ace_t *out = (vfs_ace_t *)op->buf;
+        for (uint32_t i = 0; i < n; i++) {
+            const uint8_t *e = b + ACL_HDR + i * ACE_SZ;
+            out[i].type = e[0];
+            out[i].flag = e[1];
+            out[i].who = e[2];
+            out[i].rsv = 0;
+            out[i].mask = kld_be32(e + 4);
+            out[i].id = kld_be32(e + 8);
+        }
+        op->count = n;
+        fs_attr_of(fs, ip, &op->attr);
+        FAIL(op, VFS_OK);
+    }
+    /* SETACL: ここまでで誤りを全部見る */
+    if (ip->type != FS_IT_REG && ip->type != FS_IT_DIR) FAIL(op, VFS_EINVAL);
+    if (!fs_cred_root(op->cred) && op->cred->uid != ip->uid) FAIL(op, VFS_EPERM);
+    if (op->len > VFS_ACL_MAX) FAIL(op, VFS_E2BIG);
+    const uint32_t nace = (uint32_t)op->len;
+    const vfs_ace_t *in = (const vfs_ace_t *)op->buf;
+    for (uint32_t i = 0; i < nace; i++)
+        if (in[i].type > VFS_ACE_ALARM || in[i].who > VFS_ACE_WHO_EVERYONE) FAIL(op, VFS_EINVAL);
+    if (ip->acl_blk) {
+        TRY(fs, op, fs_bget(fs, ip->acl_blk, op));
+        TRY(fs, op, iget_fh(fs, &op->fh, &ip, &icb, op));
+    }
+    const uint64_t me[1] = { ip->ino };
+    TRY(fs, op, lock_check(fs, op, me, 1, 0));
+    if (fs_free_blocks(fs) < 8u) FAIL(op, VFS_ENOSPC);
+    TRY(fs, op, fs_txn_begin(fs, op, 8));
+    /* ---- 変える(ここから先は待たない)---- */
+    TRY(fs, op, iget_fh(fs, &op->fh, &ip, &icb, op));
+    (void)fs_tok_acquire(fs, TOK_INODE, ip->ino, TOK_WRITE, op);
+    fs_dirty(fs, icb);
+    fs_wcc_of(ip, &op->pre);
+    const uint64_t ino = ip->ino;
+    int bcb;
+    if (ip->acl_blk == 0) {
+        uint64_t pblk;
+        uint32_t got;
+        if (fs_alloc(fs, 0, 1, &pblk, &got, 1) != 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+        bcb = fs_bnew(fs, pblk);
+        if (bcb < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+        if (fs_iget(fs, ino, &ip, &icb, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+        ip->acl_blk = pblk;
+    } else {
+        bcb = fs_bget(fs, ip->acl_blk, op);
+        if (bcb < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }   /* 揃えてある */
+        if (fs_iget(fs, ino, &ip, &icb, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+    }
+    uint8_t *d = fs_bdata(fs, (uint32_t)bcb);
+    kmemset(d, 0, FS_BLOCK);
+    fs_hdr_t *h = (fs_hdr_t *)(void *)d;
+    h->magic = FS_MAGIC_ACL;
+    h->blkno = ip->acl_blk;
+    h->owner = ino;
+    kst_be16(d + sizeof(fs_hdr_t), (uint16_t)nace);
+    for (uint32_t i = 0; i < nace; i++) {
+        uint8_t *e = d + ACL_HDR + i * ACE_SZ;
+        e[0] = in[i].type;
+        e[1] = in[i].flag;
+        e[2] = in[i].who;
+        kst_be32(e + 4, in[i].mask);
+        kst_be32(e + 8, in[i].who == VFS_ACE_WHO_ID ? in[i].id : 0u);
+    }
+    fs_dirty(fs, (uint32_t)bcb);
+    fs_dirty(fs, icb);
+    ip->mode = acl_mode(d, ip->mode);
+    fs_touch(fs, ip, 0, 1);
     fs_attr_of(fs, ip, &op->attr);
     FAIL(op, VFS_OK);
 }
@@ -419,7 +745,7 @@ static int op_make(fs_t *fs, vfs_op_t *op)
     if (op->type == VFS_OP_MKNOD && (type < FS_IT_CHR || type > FS_IT_SOCK)) FAIL(op, VFS_EBADTYPE);
     TRY(fs, op, iget_fh(fs, &op->fh, &dp, &dcb, op));
     if (dp->type != FS_IT_DIR) FAIL(op, VFS_ENOTDIR);
-    TRY(fs, op, fs_may(op->cred, dp, 1));
+    TRY(fs, op, fs_may(fs, op->cred, dp, 1));
     fs_wcc_of(dp, &op->pre);
     TRY(fs, op, name_ok(op->name, &len));
     if (is_dot(op->name, len)) FAIL(op, VFS_EEXIST);
@@ -447,7 +773,7 @@ static int op_make(fs_t *fs, vfs_op_t *op)
         }
         FAIL(op, VFS_EEXIST);
     }
-    TRY(fs, op, fs_may(op->cred, dp, 3));   /* 無いときだけ書き込みを見る(knfsd の nfsd3_create_file)*/
+    TRY(fs, op, fs_may(fs, op->cred, dp, 3));   /* 無いときだけ書き込みを見る(knfsd の nfsd3_create_file)*/
     if ((type == FS_IT_CHR || type == FS_IT_BLK) && !fs_cred_root(op->cred)) FAIL(op, VFS_EPERM);
     const uint64_t me[1] = { dp->ino };
     TRY(fs, op, lock_check(fs, op, me, 1, 0));
@@ -567,7 +893,7 @@ static int op_link(fs_t *fs, vfs_op_t *op)
     const uint8_t itype = (uint8_t)ip->type;   /* 下で dp を読むと ip の入れ物が追い出されうる */
     TRY(fs, op, iget_fh(fs, &op->fh2, &dp, &dcb, op));
     if (dp->type != FS_IT_DIR) FAIL(op, VFS_ENOTDIR);
-    TRY(fs, op, fs_may(op->cred, dp, 3));
+    TRY(fs, op, fs_may(fs, op->cred, dp, 3));
     fs_wcc_of(dp, &op->pre2);
     TRY(fs, op, name_ok(op->name, &len));
     if (is_dot(op->name, len)) FAIL(op, VFS_EEXIST);
@@ -637,7 +963,7 @@ static int op_remove(fs_t *fs, vfs_op_t *op)
     const int rmdir = op->type == VFS_OP_RMDIR;
     TRY(fs, op, iget_fh(fs, &op->fh, &dp, &dcb, op));
     if (dp->type != FS_IT_DIR) FAIL(op, VFS_ENOTDIR);
-    TRY(fs, op, fs_may(op->cred, dp, 3));
+    TRY(fs, op, fs_may(fs, op->cred, dp, 3));
     TRY(fs, op, name_ok(op->name, &len));
     if (is_dot(op->name, len)) FAIL(op, VFS_EACCES);   /* knfsd の nfsd_unlink と同じ */
     fs_bt_t dbt;
@@ -684,9 +1010,9 @@ static int op_rename(fs_t *fs, vfs_op_t *op)
     TRY(fs, op, iget_fh(fs, &op->fh, &sd, &sdcb, op));
     TRY(fs, op, iget_fh(fs, &op->fh2, &dd, &ddcb, op));
     if (sd->type != FS_IT_DIR || dd->type != FS_IT_DIR) FAIL(op, VFS_ENOTDIR);
-    TRY(fs, op, fs_may(op->cred, dd, 3));
+    TRY(fs, op, fs_may(fs, op->cred, dd, 3));
     TRY(fs, op, iget_fh(fs, &op->fh, &sd, &sdcb, op));
-    TRY(fs, op, fs_may(op->cred, sd, 3));
+    TRY(fs, op, fs_may(fs, op->cred, sd, 3));
     TRY(fs, op, name_ok(op->name, &slen));
     TRY(fs, op, name_ok(op->name2, &dlen));
     if (is_dot(op->name, slen) || is_dot(op->name2, dlen)) FAIL(op, VFS_EINVAL);
@@ -709,14 +1035,16 @@ static int op_rename(fs_t *fs, vfs_op_t *op)
     const int sdir = si->type == FS_IT_DIR;
     TRY(fs, op, iget_fh(fs, &op->fh, &sd, &sdcb, op));
     if (!sticky_ok(op->cred, sd, si)) FAIL(op, VFS_EPERM);
-    if (sdir && op->fh.ino != op->fh2.ino) TRY(fs, op, fs_may(op->cred, si, 2));   /* ".." を書き換える */
+    if (sdir && op->fh.ino != op->fh2.ino) TRY(fs, op, fs_may(fs, op->cred, si, 2));   /* ".." を書き換える */
     TRY(fs, op, fs_iget(fs, sino, &si, &sicb, op));
     if (dexists) {
         if (dino == sino) {   /* 同じ inode(ハードリンクどうし / 同じ名前): 何もしない */
             TRY(fs, op, iget_fh(fs, &op->fh2, &dd, &ddcb, op));
             fs_attr_of(fs, dd, &op->dir2_attr);
+            fs_wcc_of(dd, &op->pre2);   /* 変えていない: 前と後が同じ(NFSv4 の change_info)*/
             TRY(fs, op, iget_fh(fs, &op->fh, &sd, &sdcb, op));
             fs_attr_of(fs, sd, &op->dir_attr);
+            fs_wcc_of(sd, &op->pre);
             FAIL(op, VFS_OK);
         }
         TRY(fs, op, fs_iget(fs, dino, &di, &dicb, op));
@@ -870,17 +1198,21 @@ static int op_access(fs_t *fs, vfs_op_t *op)
     const uint32_t want = (uint32_t)op->len;
     uint32_t got = 0;
     const int dir = ip->type == FS_IT_DIR;
-    if ((want & VFS_ACC_READ) && fs_may(c, ip, 4) == 0) got |= VFS_ACC_READ;
+    /* fs_may が FS_MISS / EIO なら(ACL のブロックを読む)戻ってやり直す */
+#define ACC(bit, w) do { if (want & (bit)) { const int _m = fs_may(fs, c, ip, (w)); \
+                         if (_m == 0) got |= (bit); else if (_m != -VFS_EACCES) TRY(fs, op, _m); } } while (0)
+    ACC(VFS_ACC_READ, 4u);
     if (dir) {
-        if ((want & VFS_ACC_LOOKUP) && fs_may(c, ip, 1) == 0) got |= VFS_ACC_LOOKUP;
-        if ((want & VFS_ACC_MODIFY) && fs_may(c, ip, 3) == 0) got |= VFS_ACC_MODIFY;
-        if ((want & VFS_ACC_EXTEND) && fs_may(c, ip, 3) == 0) got |= VFS_ACC_EXTEND;
-        if ((want & VFS_ACC_DELETE) && fs_may(c, ip, 3) == 0) got |= VFS_ACC_DELETE;
+        ACC(VFS_ACC_LOOKUP, 1u);
+        ACC(VFS_ACC_MODIFY, 3u);
+        ACC(VFS_ACC_EXTEND, 3u);
+        ACC(VFS_ACC_DELETE, 3u);
     } else {
-        if ((want & VFS_ACC_MODIFY) && fs_may(c, ip, 2) == 0) got |= VFS_ACC_MODIFY;
-        if ((want & VFS_ACC_EXTEND) && fs_may(c, ip, 2) == 0) got |= VFS_ACC_EXTEND;
-        if ((want & VFS_ACC_EXECUTE) && fs_may(c, ip, 1) == 0) got |= VFS_ACC_EXECUTE;
+        ACC(VFS_ACC_MODIFY, 2u);
+        ACC(VFS_ACC_EXTEND, 2u);
+        ACC(VFS_ACC_EXECUTE, 1u);
     }
+#undef ACC
     op->count = got;
     fs_attr_of(fs, ip, &op->attr);
     FAIL(op, VFS_OK);
@@ -893,7 +1225,7 @@ static int op_readdir(fs_t *fs, vfs_op_t *op)
     uint32_t dcb;
     TRY(fs, op, iget_fh(fs, &op->fh, &dp, &dcb, op));
     if (dp->type != FS_IT_DIR) FAIL(op, VFS_ENOTDIR);
-    TRY(fs, op, fs_may(op->cred, dp, 4));
+    TRY(fs, op, fs_may(fs, op->cred, dp, 4));
     (void)fs_tok_acquire(fs, TOK_DIR, dp->ino, TOK_READ, op);
     if (op->flags & VFS_RDF_PLUS) return readdir_plus(fs, op);
     uint8_t *out = (uint8_t *)op->buf;
@@ -1127,7 +1459,8 @@ static int op_run(fs_t *fs, vfs_op_t *op)
     if ((fs->failed || fs->ro) && op->type != VFS_OP_MOUNT_ && op->type != VFS_OP_UNMOUNT_ &&
         op->type != VFS_OP_GETATTR && op->type != VFS_OP_LOOKUP && op->type != VFS_OP_READ &&
         op->type != VFS_OP_READDIR && op->type != VFS_OP_READLINK && op->type != VFS_OP_FSSTAT &&
-        op->type != VFS_OP_ACCESS) {
+        op->type != VFS_OP_ACCESS && op->type != VFS_OP_GETXATTR && op->type != VFS_OP_LISTXATTR &&
+        op->type != VFS_OP_SEEK && op->type != VFS_OP_GETACL) {
         op->status = fs->failed ? VFS_EIO : VFS_EROFS;
         return 1;
     }
@@ -1147,9 +1480,13 @@ static int op_run(fs_t *fs, vfs_op_t *op)
     case VFS_OP_READDIR:  return op_readdir(fs, op);
     case VFS_OP_FSSTAT:   return op_fsstat(fs, op);
     case VFS_OP_READLINK: return op_readlink(fs, op);
+    case VFS_OP_GETXATTR: case VFS_OP_SETXATTR: case VFS_OP_LISTXATTR: case VFS_OP_REMOVEXATTR: return op_xattr(fs, op);
+    case VFS_OP_GETACL: case VFS_OP_SETACL: return op_acl(fs, op);
     case VFS_OP_READ:
     case VFS_OP_WRITE:
-    case VFS_OP_ALLOCATE: return fs_file_step(fs, op);
+    case VFS_OP_ALLOCATE:
+    case VFS_OP_PUNCH:
+    case VFS_OP_SEEK:     return fs_file_step(fs, op);
     case VFS_OP_MOUNT_:   return op_mount(fs, op);
     case VFS_OP_UNMOUNT_: return op_unmount(fs, op);
     case VFS_OP_REAP_:    return fs_reap_step(fs, op);

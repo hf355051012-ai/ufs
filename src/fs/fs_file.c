@@ -195,8 +195,11 @@ static int do_read(fs_t *fs, vfs_op_t *op)
         if (ip->type != FS_IT_REG) FAIL(op, VFS_EINVAL);
         if (op->len > VFS_MAX_IO) FAIL(op, VFS_EINVAL);
         /* knfsd: 持ち主はいつも読める、x だけでも読める */
-        if (!fs_cred_root(op->cred) && op->cred->uid != ip->uid && fs_may(op->cred, ip, 4) != 0 && fs_may(op->cred, ip, 1) != 0)
-            FAIL(op, VFS_EACCES);
+        if (!fs_cred_root(op->cred) && op->cred->uid != ip->uid) {
+            int m = fs_may(fs, op->cred, ip, 4);
+            if (m == -VFS_EACCES) m = fs_may(fs, op->cred, ip, 1);
+            TRY(fs, op, m);
+        }
         const uint64_t me[1] = { ip->ino };
         TRY(fs, op, fs_lock(fs, op, me, 1));
         (void)fs_tok_acquire(fs, TOK_INODE, ip->ino, TOK_READ, op);
@@ -276,7 +279,7 @@ static int do_write(fs_t *fs, vfs_op_t *op)
         if (ip->type != FS_IT_REG) FAIL(op, VFS_EINVAL);
         if (op->len > VFS_MAX_IO && !alloc_only) FAIL(op, VFS_EINVAL);
         if (op->off + op->len > FS_MAX_FILE_BYTES) FAIL(op, VFS_EFBIG);
-        if (!fs_cred_root(op->cred) && op->cred->uid != ip->uid && fs_may(op->cred, ip, 2) != 0) FAIL(op, VFS_EACCES);
+        if (!fs_cred_root(op->cred) && op->cred->uid != ip->uid) TRY(fs, op, fs_may(fs, op->cred, ip, 2));
         const uint64_t me[1] = { ip->ino };
         TRY(fs, op, fs_lock(fs, op, me, 1));
         p->pos = op->off;
@@ -309,7 +312,9 @@ static int do_write(fs_t *fs, vfs_op_t *op)
             if (wio == NULL) WAIT_EVENT(fs, op);
         }
         if (s.kind != SEG_WRITTEN) {
-            if (fs_free_blocks(fs) < s.n + 16u) { if (wio) fs_io_free(fs, wio); FAIL(op, VFS_ENOSPC); }
+            /* root でない人は予約(全体の 5%)に食い込めない(ext4 と同じ)*/
+            const uint64_t need = s.n + 16u + (fs_cred_root(op->cred) ? 0u : fs_reserved_blocks(fs));
+            if (fs_free_blocks(fs) < need) { if (wio) fs_io_free(fs, wio); FAIL(op, VFS_ENOSPC); }
             const int tb = fs_txn_begin(fs, op, 24);
             if (tb != 0) {
                 if (wio) fs_io_free(fs, wio);
@@ -323,7 +328,14 @@ static int do_write(fs_t *fs, vfs_op_t *op)
                 uint64_t pb;
                 uint32_t got;
                 const int r = ext_fill_hole(fs, &bt, ip, icb, &s, alloc_only ? FS_EXT_UNWRITTEN : 0, &pb, &got, op);
-                if (r == -VFS_ENOSPC) { if (wio) fs_io_free(fs, wio); fs_txn_end(fs, op); FAIL(op, VFS_ENOSPC); }
+                if (r == -VFS_ENOSPC) {
+                    if (wio) fs_io_free(fs, wio);
+                    fs_txn_end(fs, op);
+                    /* 解放して確定 / UNMAP を待っているブロックがあれば、使えるようになるのを待つ(大きなファイルを消した
+                     * 直後に、空きの数には入っているのに取れない間がある。ext4 は待たずに使える。xfstests generic/112・113)*/
+                    if (fs->nbusy > 0 && p->restarts++ < 100000u) WAIT_EVENT(fs, op);
+                    FAIL(op, VFS_ENOSPC);
+                }
                 if (r < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
                 s.pblk = pb;
                 s.n = got;
@@ -431,9 +443,9 @@ static int do_write(fs_t *fs, vfs_op_t *op)
         fs_wcc_of(ip, &op->pre);
         if (op->off + op->len > ip->size) ip->size = op->off + op->len;
         /* root でない人が書いたら suid と(グループ実行つきの)sgid を落とす(file_remove_privs)*/
-        if (!alloc_only && !fs_cred_root(op->cred)) {
+        if (!fs_cred_root(op->cred)) {   /* fallocate も(file_modified。xfstests generic/683)*/
             ip->mode &= ~04000u;
-            if ((ip->mode & 02010u) == 02010u) ip->mode &= ~02000u;
+            if ((ip->mode & 02000u) && ((ip->mode & 010u) || !fs_in_group(op->cred, ip->gid))) ip->mode &= ~02000u;   /* setattr_should_drop_sgid */
         }
         fs_touch(fs, ip, alloc_only ? 0 : 1, 1);
         fs_attr_of(fs, ip, &op->attr);
@@ -562,7 +574,7 @@ static int do_truncate(fs_t *fs, vfs_op_t *op)
     }
     case TR_META: {
         TRY(fs, op, iget_fh(fs, &op->fh, &ip, &icb, op));
-        TRY(fs, op, fs_txn_begin(fs, op, 4));
+        TRY(fs, op, fs_txn_begin(fs, op, 8));   /* ACL を捨てるかもしれない */
         (void)fs_tok_acquire(fs, TOK_INODE, ip->ino, TOK_WRITE, op);
         fs_dirty(fs, icb);
         fs_wcc_of(ip, &op->pre);
@@ -570,7 +582,7 @@ static int do_truncate(fs_t *fs, vfs_op_t *op)
         ip->size = nsize;
         if (!fs_cred_root(op->cred)) {   /* 大きさを変えるのも書き込み(file_remove_privs)*/
             ip->mode &= ~04000u;
-            if ((ip->mode & 02010u) == 02010u) ip->mode &= ~02000u;
+            if ((ip->mode & 02000u) && ((ip->mode & 010u) || !fs_in_group(op->cred, ip->gid))) ip->mode &= ~02000u;   /* setattr_should_drop_sgid */
         }
         fs_setattr_apply(fs, ip, op);
         fs_attr_of(fs, ip, &op->attr);
@@ -581,12 +593,233 @@ static int do_truncate(fs_t *fs, vfs_op_t *op)
     }
 }
 
+/* ---- PUNCH(穴あけ。段階 5)----
+ * 端の半端なブロックを 0 で埋め(書いてあるブロックだけ。読んで混ぜて書く)、丸ごと入るブロック [b0, b1) の extent を外す
+ * (1 step に 1 つの extent。跨がる extent は左右に割る)。最後に mtime / ctime と suid / sgid(root でなければ落とす)。*/
+enum { PH_START = 0, PH_HEAD, PH_ZWAIT, PH_ZWWAIT, PH_TAIL, PH_FREE, PH_META };
+
+/* ブロック fb の [zs, ze)(ブロックの中のバイト)を 0 にする RMW を始める。1 = 要らない(書いていない)、0 = 出した */
+static int zero_start(fs_t *fs, vfs_op_t *op, fs_inode_t *ip, uint32_t icb, uint64_t fb, uint32_t zs, uint32_t ze, int *rc)
+{
+    vfs_op_priv_t *p = &op->p;
+    fs_bt_t bt;
+    fs_extent_bt(fs, &bt, ip, icb);
+    seg_t s;
+    const int r = seg_find(fs, &bt, fb, 1, &s, op);
+    if (r == FS_MISS) { *rc = 0; p->wait = W_EVENT; p->wait_gen = fs->event_gen; return -1; }
+    if (r < 0) { op->status = -r; *rc = 1; return -1; }
+    if (s.kind != SEG_WRITTEN) return 1;
+    fs_io_t *io = fs_io_alloc(fs, 1);
+    if (io == NULL) { *rc = 0; p->wait = W_EVENT; p->wait_gen = fs->event_gen; return -1; }
+    io->kind = IO_DATA_READ;
+    io->op = op;
+    io->dst = fs_io_buf(fs, io);
+    io->dst_len = 1;
+    io->file_off = 0;
+    p->iop = io;
+    p->a = s.pblk;
+    p->b = zs;
+    p->c = ze;
+    p->f = p->g = 0;
+    p->io_pending = 1;
+    p->io_err = 0;
+    if (fs_io_submit_read(fs, io, s.pblk, 1) != BLK_OK) {
+        fs_io_free(fs, io); p->iop = NULL; p->io_pending = 0;
+        *rc = 0; p->wait = W_EVENT; p->wait_gen = fs->event_gen; return -1;
+    }
+    return 0;
+}
+
+static int do_punch(fs_t *fs, vfs_op_t *op)
+{
+    fs_inode_t *ip;
+    uint32_t icb;
+    vfs_op_priv_t *p = &op->p;
+    const uint64_t off = op->off, end = op->off + op->len;
+    switch (p->state) {
+    case PH_START: {
+        TRY(fs, op, iget_fh(fs, &op->fh, &ip, &icb, op));
+        if (ip->type == FS_IT_DIR) FAIL(op, VFS_EISDIR);
+        if (ip->type != FS_IT_REG) FAIL(op, VFS_EINVAL);
+        if (op->len == 0 || end < off) FAIL(op, VFS_EINVAL);
+        if (!fs_cred_root(op->cred) && op->cred->uid != ip->uid) TRY(fs, op, fs_may(fs, op->cred, ip, 2));
+        const uint64_t me[1] = { ip->ino };
+        TRY(fs, op, fs_lock(fs, op, me, 1));
+        p->d = ip->size;                       /* 0 で埋めるのは大きさの中だけ */
+        p->state = PH_HEAD;
+        return 0;
+    }
+    case PH_HEAD: case PH_TAIL: {
+        TRY(fs, op, iget_fh(fs, &op->fh, &ip, &icb, op));
+        /* 0 で埋めるのは [off, lim)(lim = 範囲の終わりと大きさの小さいほう)の中だけ。範囲がまるごと大きさの後ろなら
+         * 何も埋めない(xfstests generic/263 で、大きさの位置のブロックを 0 にしてデータを壊した)*/
+        const uint64_t lim = end < p->d ? end : p->d;
+        if (lim <= off) { p->state = PH_FREE; return 0; }
+        uint64_t fb;
+        uint32_t zs, ze;
+        if (p->state == PH_HEAD) {   /* 先頭の半端: [off, 次のブロックの頭 か lim) */
+            fb = off / FS_BLOCK;
+            zs = (uint32_t)(off % FS_BLOCK);
+            const uint64_t bend = (fb + 1u) * FS_BLOCK;
+            ze = (uint32_t)((lim < bend ? lim : bend) - fb * FS_BLOCK);
+            if (zs == 0 && lim >= bend) { p->state = PH_TAIL; return 0; }   /* 丸ごと入る: 外すほうで */
+        } else {                      /* 末尾の半端: [末尾のブロックの頭, lim)(先頭と同じブロックなら済んでいる)*/
+            fb = lim / FS_BLOCK;
+            zs = 0;
+            ze = (uint32_t)(lim % FS_BLOCK);
+            if (ze == 0 || fb <= off / FS_BLOCK) { p->state = PH_FREE; return 0; }
+        }
+        if (ze <= zs) { p->state = p->state == PH_HEAD ? PH_TAIL : PH_FREE; return 0; }
+        int rc = 0;
+        const int z = zero_start(fs, op, ip, icb, fb, zs, ze, &rc);
+        if (z < 0) return rc;
+        if (z == 1) { p->state = p->state == PH_HEAD ? PH_TAIL : PH_FREE; return 0; }
+        p->e = p->state;              /* 戻る先 */
+        p->state = PH_ZWAIT;
+        WAIT_IO(op);
+    }
+    case PH_ZWAIT: {
+        if (p->io_pending) WAIT_IO(op);
+        fs_io_t *io = (fs_io_t *)p->iop;
+        if (p->io_err) { fs_io_free(fs, io); p->iop = NULL; FAIL(op, p->io_err); }
+        static uint8_t s_blk[FS_BLOCK];
+        uint32_t bad;
+        if (kpi_copy_out(s_blk, fs_io_buf(fs, io), FS_BLOCK_LBAS, p->a * FS_BLOCK_LBAS, &bad) != KPI_OK) {
+            fs_io_free(fs, io); p->iop = NULL; FAIL(op, VFS_EIO);
+        }
+        kmemset(s_blk + p->b, 0, (size_t)(p->c - p->b));
+        kpi_copy_in(fs_io_buf(fs, io), s_blk, FS_BLOCK_LBAS, p->a * FS_BLOCK_LBAS);
+        io->kind = IO_DATA_WRITE;
+        p->io_pending = 1;
+        if (fs_io_submit_write(fs, io, p->a, 1) != BLK_OK) { p->io_pending = 0; WAIT_EVENT(fs, op); }
+        p->state = PH_ZWWAIT;
+        WAIT_IO(op);
+    }
+    case PH_ZWWAIT:
+        if (p->io_pending) WAIT_IO(op);
+        fs_io_free(fs, (fs_io_t *)p->iop);
+        p->iop = NULL;
+        if (p->io_err) FAIL(op, p->io_err);
+        p->state = p->e == PH_HEAD ? PH_TAIL : PH_FREE;
+        return 0;
+    case PH_FREE: {
+        /* 丸ごと入るブロック [b0, b1) の extent を 1 つずつ外す(後ろから)*/
+        const uint64_t b0 = (off + FS_BLOCK - 1u) / FS_BLOCK, b1 = end / FS_BLOCK;
+        if (b1 <= b0) { p->state = PH_META; return 0; }
+        TRY(fs, op, iget_fh(fs, &op->fh, &ip, &icb, op));
+        fs_bt_t bt;
+        fs_extent_bt(fs, &bt, ip, icb);
+        fs_cur_t c;
+        const fs_key_t top = { b1 - 1u, 0 };
+        int r = fs_bt_floor(&bt, top, &c, op);
+        TRY(fs, op, r);
+        if (r == 0) { p->state = PH_META; return 0; }
+        const fs_key_t ek = fs_bt_key(&bt, &c);
+        const fs_ext_t e = *(const fs_ext_t *)fs_bt_val(&bt, &c);
+        if (ek.a + e.len <= b0) { p->state = PH_META; return 0; }   /* もう範囲に重ならない */
+        const fs_key_t rk = { b1, 0 };
+        const int right = ek.a + e.len > b1;
+        TRY(fs, op, fs_bt_prepare(&bt, ek, op));
+        if (right) TRY(fs, op, fs_bt_prepare(&bt, rk, op));
+        TRY(fs, op, fs_txn_begin(fs, op, 24));
+        (void)fs_tok_acquire(fs, TOK_INODE, ip->ino, TOK_WRITE, op);
+        if (iget_fh(fs, &op->fh, &ip, &icb, op) != 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+        fs_extent_bt(fs, &bt, ip, icb);
+        fs_dirty(fs, icb);
+        const uint64_t cs = ek.a > b0 ? ek.a : b0;                       /* 外す [cs, ce) */
+        const uint64_t ce = ek.a + e.len < b1 ? ek.a + e.len : b1;
+        fs_txn_free(fs, e.pblk + (cs - ek.a), (uint32_t)(ce - cs), 0);
+        ip->blocks -= ce - cs;
+        int rr = 0;
+        if (ek.a < b0) {                                                 /* 左が残る: 縮める */
+            if (fs_bt_lookup(&bt, ek, &c, op) != 1) { fs->ro = 1; FAIL(op, VFS_EIO); }
+            fs_dirty(fs, fs_bt_val_cb(&c));
+            ((fs_ext_t *)fs_bt_val(&bt, &c))->len = (uint32_t)(b0 - ek.a);
+        } else {
+            rr = fs_bt_delete(&bt, ek, op);
+        }
+        if (rr == 0 && right) {                                          /* 右が残る: b1 から入れ直す */
+            const fs_ext_t ne = { e.pblk + (b1 - ek.a), (uint32_t)(ek.a + e.len - b1), e.flags };
+            rr = fs_bt_insert(&bt, rk, &ne, op);
+        }
+        if (rr < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+        fs_txn_end(fs, op);
+        return 0;   /* 次の周回で次の extent */
+    }
+    case PH_META: {
+        TRY(fs, op, iget_fh(fs, &op->fh, &ip, &icb, op));
+        TRY(fs, op, fs_txn_begin(fs, op, 4));
+        (void)fs_tok_acquire(fs, TOK_INODE, ip->ino, TOK_WRITE, op);
+        fs_dirty(fs, icb);
+        fs_wcc_of(ip, &op->pre);
+        if (!fs_cred_root(op->cred)) {
+            ip->mode &= ~04000u;
+            if ((ip->mode & 02000u) && ((ip->mode & 010u) || !fs_in_group(op->cred, ip->gid))) ip->mode &= ~02000u;   /* setattr_should_drop_sgid */
+        }
+        fs_touch(fs, ip, 1, 1);
+        fs_attr_of(fs, ip, &op->attr);
+        FAIL(op, VFS_OK);
+    }
+    default:
+        FAIL(op, VFS_EIO);
+    }
+}
+
+/* ---- SEEK(段階 5)----
+ * off のブロックから区間を順にたどる(1 回に 64 区間まで。続きは次の周回)。データ = 書いてある extent、穴 = 穴と未書き込み。
+ * 大きさの後ろは穴(EOF)。結果は op->off、op->eof = 結果が大きさ以上。*/
+static int do_seek(fs_t *fs, vfs_op_t *op)
+{
+    fs_inode_t *ip;
+    uint32_t icb;
+    vfs_op_priv_t *p = &op->p;
+    TRY(fs, op, iget_fh(fs, &op->fh, &ip, &icb, op));
+    if (ip->type == FS_IT_DIR) FAIL(op, VFS_EISDIR);
+    if (ip->type != FS_IT_REG) FAIL(op, VFS_EINVAL);
+    const uint64_t size = ip->size;
+    if (p->state == 0) {
+        if (op->off >= size) FAIL(op, VFS_ENXIO);
+        p->a = op->off / FS_BLOCK;   /* いま見ているブロック */
+        p->state = 1;
+    }
+    const int want_hole = (op->flags & 1u) != 0;
+    fs_bt_t bt;
+    fs_extent_bt(fs, &bt, ip, icb);
+    const uint64_t nb = (size + FS_BLOCK - 1u) / FS_BLOCK;
+    for (int k = 0; k < 64; k++) {
+        if (p->a >= nb) {   /* 大きさの後ろ: データは無い、穴は EOF */
+            if (!want_hole) FAIL(op, VFS_ENXIO);
+            op->off = size;
+            op->eof = 1;
+            FAIL(op, VFS_OK);
+        }
+        seg_t s;
+        TRY(fs, op, seg_find(fs, &bt, p->a, nb - p->a, &s, op));
+        const int is_data = s.kind == SEG_WRITTEN;
+        if (is_data != want_hole) {
+            uint64_t r = s.fb * FS_BLOCK;
+            if (r < op->off) r = op->off;
+            if (r >= size) {
+                if (!want_hole) FAIL(op, VFS_ENXIO);
+                r = size;
+            }
+            op->off = r;
+            op->eof = r >= size;
+            FAIL(op, VFS_OK);
+        }
+        p->a = s.fb + s.n;
+    }
+    return 0;   /* 続きは次の周回 */
+}
+
 int fs_file_step(fs_t *fs, vfs_op_t *op)
 {
     for (int k = 0; k < 64; k++) {
         int r;
         if (op->type == VFS_OP_READ) r = do_read(fs, op);
         else if (op->type == VFS_OP_SETATTR) r = do_truncate(fs, op);
+        else if (op->type == VFS_OP_PUNCH) r = do_punch(fs, op);
+        else if (op->type == VFS_OP_SEEK) r = do_seek(fs, op);
         else r = do_write(fs, op);
         if (r == 1 || op->p.wait != W_NONE) return r;
         /* 待たずに次の状態へ進んだ: 同じ呼び出しで続ける(区切りは呼ぶ側の時間の上限)*/
@@ -631,6 +864,28 @@ int fs_reap_step(fs_t *fs, vfs_op_t *op)
     if (r < 0 || ip->nlink != 0 || !(ip->flags & FS_IF_ORPHAN)) {
         orphan_remove(fs, ino);   /* reap_busy は op が本当に終わったとき(fs_ops.c の reap_done)に下ろす */
         FAIL(op, VFS_OK);
+    }
+    if (ip->acl_blk != 0) {   /* ACL のブロック(段階 5)*/
+        TRY(fs, op, fs_txn_begin(fs, op, 8));
+        if (fs_iget(fs, ino, &ip, &icb, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+        fs_dirty(fs, icb);
+        const uint64_t blk = ip->acl_blk;
+        ip->acl_blk = 0;
+        fs_txn_free(fs, blk, 1, 1);
+        fs_bforget(fs, blk);
+        fs_txn_end(fs, op);
+        WAIT_EVENT(fs, op);
+    }
+    if (ip->xattr_blk != 0) {   /* 拡張属性のブロック */
+        TRY(fs, op, fs_txn_begin(fs, op, 8));
+        if (fs_iget(fs, ino, &ip, &icb, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+        fs_dirty(fs, icb);
+        const uint64_t blk = ip->xattr_blk;
+        ip->xattr_blk = 0;
+        fs_txn_free(fs, blk, 1, 1);
+        fs_bforget(fs, blk);
+        fs_txn_end(fs, op);
+        WAIT_EVENT(fs, op);
     }
     if ((ip->flags & FS_IF_LONGLNK) && ip->root != 0) {   /* 長いシンボリックリンクの行き先のブロック */
         TRY(fs, op, fs_txn_begin(fs, op, 8));

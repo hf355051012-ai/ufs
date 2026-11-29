@@ -68,6 +68,7 @@ typedef struct {
     netaddr_t  remote;
     uint16_t   remote_port;
     struct rpc_call *call;    /* 後で答えられる呼び出し(TCP)。NULL = その場で答える(UDP)*/
+    uint64_t   conn_id;       /* 受けた接続(TCP。0 = 無い)。back channel で呼び返すのに使う(段階 5、rpc_svc_conn_call)*/
 } rpc_ctx_t;
 
 /* 手続きの戻り値: RPC_SUCCESS(res に結果を書いた)/ RPC_PROC_UNAVAIL / RPC_GARBAGE_ARGS / RPC_SYSTEM_ERR /

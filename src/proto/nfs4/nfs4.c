@@ -1,0 +1,2571 @@
+/*=================================================================
+ * NFSv4.1 / v4.2 の COMPOUND と各操作(段階 5)。説明は nfs4.h。
+ *
+ * COMPOUND の進み方: 引数の頭(tag, minorversion, 操作の数)を読み、応答の頭を書き、操作を 1 つずつ読んで行う。
+ * FS を要る操作は vfs_submit() して RPC_ASYNC で返り、FS の完了(op_done)から続き(c->cont)を呼んで次の操作へ進む。
+ * 操作が失敗したらそこで止め、それまでの結果と止めた操作の結果を返す(RFC 8881 16.2.3)。
+ * 状態の約束(先頭の SEQUENCE、スロット、応答のキャッシュ)は SEQUENCE と finish() が見る。
+ * 1 つの呼び出しの状態(n4c_t)は rpc_call_t の proc の中に置く。
+ * ===============================================================*/
+#include "nfs4_int.h"
+#include "nfs3.h"
+#include "rpcbind.h"
+#include "klib.h"
+#include "osal.h"
+#include "job.h"
+
+enum { N4_DONE = 0, N4_ASYNC = 1 };
+
+typedef struct {
+    int      valid;
+    int      pseudo;
+    uint8_t  exp_id;
+    vfs_fh_t fh;
+} n4fh_t;
+
+typedef struct n4c {
+    vfs_op_t      op;
+    vfs_cred_t    cred;
+    rpc_call_t   *call;
+    xdr_dec_t     d;
+    uint32_t      minor, nops, opi, opnum;
+    uint32_t      opst;            /* いまの操作の状態 */
+    uint32_t      st_pos, cnt_pos, op_pos;
+    uint32_t      reqlen;
+    n4fh_t        cur, saved;
+    nfs4_stateid_t cur_sid, saved_sid;
+    int           cur_sid_valid, saved_sid_valid;
+    int           sess, slot, cachethis, replayed;
+    int           in_dispatch, finished;
+    uint32_t      seqid;
+    uint32_t      maxresp, maxresp_cached, maxops;
+    int         (*cont)(struct n4c *c);
+    int           phase;
+    /* 操作ごとの作業 */
+    uint32_t      bm[FATTR4_WORDS], sset[FATTR4_WORDS];
+    vfs_sattr_t   sa;
+    vfs_attr_t    attr, dattr;
+    vfs_fsstat_t  fsst;
+    int           have_fsst;
+    int           have_acl;        /* GETATTR: 引いた ACL が scratch にある / SETATTR: 置く ACL が scratch にある */
+    uint32_t      nacl;
+    vfs_wcc_t     pre, pre2;
+    uint64_t      u64a, u64b;
+    uint32_t      u32a, u32b, u32c, u32d, u32e;
+    nfs4_stateid_t sid;
+    uint32_t      data_pos;
+    char          name[256];
+    char          name2[256];
+    /* OPEN */
+    uint32_t      o_access, o_deny, o_type, o_how, o_claim, o_ownerlen, o_created;
+    const uint8_t *o_owner;
+    uint8_t       o_verf[NFS4_VERIFIER];
+    vfs_fh_t      o_dir;
+} n4c_t;
+_Static_assert(sizeof(n4c_t) <= RPC_CALL_PROC_BYTES, "n4c_t は rpc_call_t の proc に入ること");
+
+static struct {
+    uint64_t compounds, ops[OP_MAX_], errs[OP_MAX_], last_err[OP_MAX_];
+    uint64_t replays, uncached_replays, minor_mismatch, submit_fail, cache_too_big;
+} s_st;
+static job_t *s_job;
+
+/* ---- 小物 ---- */
+static xdr_enc_t *E(n4c_t *c) { return &c->call->enc; }
+
+static uint32_t err4(int v)
+{
+    switch (v) {
+    case VFS_OK: return NFS4_OK;
+    case VFS_EPERM: return NFS4ERR_PERM;
+    case VFS_ENOENT: return NFS4ERR_NOENT;
+    case VFS_EIO: return NFS4ERR_IO;
+    case VFS_EACCES: return NFS4ERR_ACCESS;
+    case VFS_EEXIST: return NFS4ERR_EXIST;
+    case VFS_EXDEV: return NFS4ERR_XDEV;
+    case VFS_ENOTDIR: return NFS4ERR_NOTDIR;
+    case VFS_EISDIR: return NFS4ERR_ISDIR;
+    case VFS_EINVAL: return NFS4ERR_INVAL;
+    case VFS_EFBIG: return NFS4ERR_FBIG;
+    case VFS_ENOSPC: return NFS4ERR_NOSPC;
+    case VFS_EROFS: return NFS4ERR_ROFS;
+    case VFS_EMLINK: return NFS4ERR_MLINK;
+    case VFS_ENAMETOOLONG: return NFS4ERR_NAMETOOLONG;
+    case VFS_ENOTEMPTY: return NFS4ERR_NOTEMPTY;
+    case VFS_ESTALE: return NFS4ERR_STALE;
+    case VFS_ENOTSUP: return NFS4ERR_NOTSUPP;
+    case VFS_EBUSY: return NFS4ERR_DELAY;
+    case VFS_EBADTYPE: return NFS4ERR_BADTYPE;
+    case VFS_ENODATA: return NFS4ERR_NOXATTR;
+    case VFS_ENXIO: return NFS4ERR_NXIO;
+    case VFS_E2BIG: case VFS_ERANGE: return NFS4ERR_XATTR2BIG;
+    default: return NFS4ERR_SERVERFAULT;
+    }
+}
+
+/* 操作の結果: 状態を書く(体は呼び出し側がこの後に書く)。done_err は体を書かずに終える */
+static int done(n4c_t *c, uint32_t st)
+{
+    xdr_patch_u32(E(c), c->op_pos, st);
+    c->opst = st;
+    return N4_DONE;
+}
+
+static int done_err(n4c_t *c, uint32_t st)
+{
+    E(c)->len = c->op_pos + 4u;
+    return done(c, st);
+}
+
+static const nfs_export_t *exp_of(const n4fh_t *f) { return f->pseudo ? NULL : nfs_export_get(f->exp_id); }
+
+static void make_cred(n4c_t *c, const nfs_export_t *x)
+{
+    const rpc_cred_t *rc = &c->call->ctx.cred;
+    vfs_cred_t *v = &c->cred;
+    kmemset(v, 0, sizeof(*v));
+    const uint32_t au = x ? x->anon_uid : 65534u, ag = x ? x->anon_gid : 65534u;
+    if (rc->flavor == RPC_AUTH_SYS) {
+        v->uid = rc->uid;
+        v->gid = rc->gid;
+        v->ngids = rc->ngids > VFS_CRED_GIDS ? VFS_CRED_GIDS : rc->ngids;
+        for (uint32_t i = 0; i < v->ngids; i++) v->gids[i] = rc->gids[i];
+    } else {
+        v->uid = au;
+        v->gid = ag;
+    }
+    if (x == NULL || x->root_squash) {
+        if (v->uid == 0) v->uid = au;
+        if (v->gid == 0) v->gid = ag;
+        for (uint32_t i = 0; i < v->ngids; i++) if (v->gids[i] == 0) v->gids[i] = ag;
+    }
+}
+
+static void op_done(vfs_op_t *op);
+static void run(n4c_t *c);
+
+/* FS へ出す。cont は完了の後の続き */
+static int submit(n4c_t *c, int type, int (*cont)(n4c_t *c))
+{
+    const nfs_export_t *x = exp_of(&c->cur);
+    if (x == NULL) return done_err(c, NFS4ERR_SERVERFAULT);
+    vfs_op_t *op = &c->op;
+    op->type = type;
+    op->cred = &c->cred;
+    op->done = op_done;
+    op->ctx = c;
+    c->cont = cont;
+    if (vfs_submit(x->fs, op) != 0) { s_st.submit_fail++; return done_err(c, NFS4ERR_DELAY); }
+    return N4_ASYNC;
+}
+
+static void op_reset(n4c_t *c) { kmemset(&c->op, 0, sizeof(c->op)); }
+
+static void op_done(vfs_op_t *op)
+{
+    n4c_t *c = (n4c_t *)op->ctx;
+    if (c->cont(c) == N4_DONE) run(c);
+}
+
+/* ---- ハンドル ---- */
+static void pseudo_fh_bytes(uint8_t out[NFS_FH_SIZE])
+{
+    kmemset(out, 0, NFS_FH_SIZE);
+    kst_be32(out, NFS_FH_MAGIC);
+    out[4] = NFS_FH_VERSION;
+    out[5] = 0;          /* エクスポートの番号 0 = 擬似の根 */
+    out[23] = 1;         /* ino 1 */
+    out[31] = 1;         /* 世代 1 */
+}
+
+static void fh_bytes(const n4fh_t *f, uint8_t out[NFS_FH_SIZE])
+{
+    if (f->pseudo) { pseudo_fh_bytes(out); return; }
+    nfs_fh_encode(out, nfs_export_get(f->exp_id), &f->fh);
+}
+
+/* 0 / NFS4ERR_BADHANDLE / NFS4ERR_STALE / NFS4ERR_ACCESS */
+static uint32_t fh_parse(n4c_t *c, const uint8_t *p, uint32_t n, n4fh_t *f)
+{
+    uint8_t ps[NFS_FH_SIZE];
+    pseudo_fh_bytes(ps);
+    if (n == NFS_FH_SIZE && kmemcmp(p, ps, NFS_FH_SIZE) == 0) {
+        kmemset(f, 0, sizeof(*f));
+        f->valid = 1;
+        f->pseudo = 1;
+        return 0;
+    }
+    const nfs_export_t *x = NULL;
+    vfs_fh_t fh;
+    const int r = nfs_fh_decode(p, n, &x, &fh);
+    if (r == -1) return NFS4ERR_BADHANDLE;
+    if (r != 0) return NFS4ERR_STALE;
+    if (!nfs_export_client_ok(x, &c->call->ctx.remote)) return NFS4ERR_ACCESS;
+    f->valid = 1;
+    f->pseudo = 0;
+    f->exp_id = x->id;
+    f->fh = fh;
+    return 0;
+}
+
+static void pseudo_attr(vfs_attr_t *a)
+{
+    kmemset(a, 0, sizeof(*a));
+    a->type = VFS_DIR;
+    a->mode = 0555u;
+    a->nlink = 2u;
+    a->ino = 1u;
+    a->change = g_n4_boot;
+    a->size = 4096u;
+}
+
+/* 名前(component4)を読む。0 / NFS4ERR_* */
+static uint32_t get_name(xdr_dec_t *d, char *out)
+{
+    const uint8_t *p;
+    const uint32_t n = xdr_get_opaque(d, &p, 8192u);
+    if (d->err) return NFS4ERR_BADXDR;
+    if (n == 0) return NFS4ERR_INVAL;
+    if (n > 255u) return NFS4ERR_NAMETOOLONG;
+    for (uint32_t i = 0; i < n; i++) if (p[i] == '/' || p[i] == 0) return NFS4ERR_BADNAME;
+    if ((n == 1 && p[0] == '.') || (n == 2 && p[0] == '.' && p[1] == '.')) return NFS4ERR_BADNAME;
+    kmemcpy(out, p, n);
+    out[n] = 0;
+    return 0;
+}
+
+static void get_stateid(xdr_dec_t *d, nfs4_stateid_t *s)
+{
+    s->seqid = xdr_get_u32(d);
+    const uint8_t *o = xdr_get_fixed(d, NFS4_OTHER);
+    if (o) kmemcpy(s->other, o, NFS4_OTHER);
+}
+
+static void put_stateid(xdr_enc_t *e, const nfs4_stateid_t *s)
+{
+    xdr_put_u32(e, s->seqid);
+    xdr_put_fixed(e, s->other, NFS4_OTHER);
+}
+
+static void put_cinfo(xdr_enc_t *e, uint64_t before, uint64_t after)
+{
+    xdr_put_bool(e, 1);
+    xdr_put_u64(e, before);
+    xdr_put_u64(e, after);
+}
+
+/* 「いまの stateid」(seqid 1、other 0。RFC 8881 16.2.3.1.2)を差し替える */
+static uint32_t use_current(n4c_t *c, nfs4_stateid_t *s)
+{
+    int zero = 1;
+    for (uint32_t i = 0; i < NFS4_OTHER; i++) if (s->other[i]) zero = 0;
+    if (!zero || s->seqid != 1u) return 0;
+    if (!c->cur_sid_valid) return NFS4ERR_BAD_STATEID;
+    *s = c->cur_sid;
+    return 0;
+}
+
+static void set_current(n4c_t *c, const nfs4_stateid_t *s) { c->cur_sid = *s; c->cur_sid_valid = 1; }
+
+static n4_client_t *sess_client(n4c_t *c)
+{
+    if (c->sess < 0) return NULL;
+    n4_session_t *s = &g_n4_session[c->sess];
+    return s->in_use ? &g_n4_client[s->client] : NULL;
+}
+
+/* READ / WRITE / SETATTR(大きさ)の stateid を調べる。want = OPEN4_SHARE_ACCESS_READ / WRITE */
+static uint32_t check_stateid(n4c_t *c, nfs4_stateid_t *s, uint32_t want)
+{
+    uint32_t st = use_current(c, s);
+    if (st) return st;
+    int bypass = 0;
+    const vfs_lkey_t k = { c->cur.fh.fsid, c->cur.fh.ino };
+    if (n4s_is_special(s, &bypass)) {
+        if (bypass && want == OPEN4_SHARE_ACCESS_READ) return 0;
+        /* 特別な stateid の I/O も、その向きを拒む open があれば LOCKED(knfsd と同じ)*/
+        if (n4s_share_conflict(&k, want, 0, NULL)) return NFS4ERR_LOCKED;
+        return 0;
+    }
+    n4_client_t *cl = sess_client(c);
+    n4_state_t *ss;
+    st = n4s_state_find(s, cl ? cl->clientid : 0, &ss);
+    if (st) return st;
+    if (ss->key.fsid != k.fsid || ss->key.ino != k.ino) return NFS4ERR_BAD_STATEID;
+    if (ss->kind == N4S_DELEG) {
+        if (ss->revoked) return NFS4ERR_DELEG_REVOKED;
+        if (want == OPEN4_SHARE_ACCESS_WRITE && ss->dtype != 2u) return NFS4ERR_OPENMODE;
+        return 0;
+    }
+    const n4_state_t *open = ss->kind == N4S_OPEN ? ss : &g_n4_state[ss->open];
+    if (want == OPEN4_SHARE_ACCESS_WRITE && !(open->access & OPEN4_SHARE_ACCESS_WRITE)) return NFS4ERR_OPENMODE;
+    if (want == OPEN4_SHARE_ACCESS_READ && !(open->access & OPEN4_SHARE_ACCESS_BOTH)) return NFS4ERR_OPENMODE;
+    return 0;
+}
+
+/* ---- 属性を返す: GETATTR / READDIR / VERIFY が使う ---- */
+static void encode_attrs(n4c_t *c, const n4fh_t *f, const vfs_attr_t *a, const uint32_t req[FATTR4_WORDS])
+{
+    uint8_t fh[NFS_FH_SIZE];
+    fh_bytes(f, fh);
+    const n4_attrsrc_t src = { a, c->have_fsst ? &c->fsst : NULL, fh, NFS_FH_SIZE, f->pseudo, 0,
+                               c->have_acl ? (const vfs_ace_t *)c->call->scratch : NULL, c->nacl };
+    n4a_encode(E(c), req, &src);
+}
+
+/* ================================================================
+ * セッション・client の操作
+ * ================================================================ */
+enum { EXCHGID4_FLAG_SUPP_MOVED_REFER = 1u, EXCHGID4_FLAG_SUPP_MOVED_MIGR = 2u, EXCHGID4_FLAG_BIND_PRINC_STATEID = 0x100u,
+       EXCHGID4_FLAG_USE_NON_PNFS = 0x10000u, EXCHGID4_FLAG_USE_PNFS_MDS = 0x20000u, EXCHGID4_FLAG_USE_PNFS_DS = 0x40000u,
+       EXCHGID4_FLAG_MASK_PNFS = 0x70000u, EXCHGID4_FLAG_UPD_CONFIRMED_REC_A = 0x40000000u,
+       EXCHGID4_FLAG_CONFIRMED_R = 0x80000000u };
+#define EXCHGID4_FLAG_MASK_A (EXCHGID4_FLAG_SUPP_MOVED_REFER | EXCHGID4_FLAG_SUPP_MOVED_MIGR | \
+                              EXCHGID4_FLAG_BIND_PRINC_STATEID | EXCHGID4_FLAG_MASK_PNFS | EXCHGID4_FLAG_UPD_CONFIRMED_REC_A)
+
+static const char s_major[] = "ufs-nfs4-server";
+
+static int op_exchange_id(n4c_t *c)
+{
+    xdr_dec_t *d = &c->d;
+    const uint8_t *verf = xdr_get_fixed(d, NFS4_VERIFIER);
+    const uint8_t *own;
+    const uint32_t olen = xdr_get_opaque(d, &own, NFS4_OPAQUE_LIMIT);
+    const uint32_t flags = xdr_get_u32(d);
+    const uint32_t how = xdr_get_u32(d);
+    if (how == 1u) {   /* SP4_MACH_CRED: must_enforce, must_allow */
+        uint32_t b[FATTR4_WORDS];
+        n4a_get_bitmap(d, b);
+        n4a_get_bitmap(d, b);
+    } else if (how == 2u) {
+        return done_err(c, NFS4ERR_ENCR_ALG_UNSUPP);
+    } else if (how != 0u) {
+        return done_err(c, NFS4ERR_BADXDR);
+    }
+    const uint32_t nimpl = xdr_get_u32(d);
+    if (nimpl > 1u) return done_err(c, NFS4ERR_BADXDR);
+    for (uint32_t i = 0; i < nimpl; i++) {
+        const uint8_t *s;
+        (void)xdr_get_opaque(d, &s, NFS4_OPAQUE_LIMIT);
+        (void)xdr_get_opaque(d, &s, NFS4_OPAQUE_LIMIT);
+        (void)xdr_get_u64(d);
+        (void)xdr_get_u32(d);
+    }
+    if (d->err || verf == NULL) return done_err(c, NFS4ERR_BADXDR);
+    if (flags & ~EXCHGID4_FLAG_MASK_A) return done_err(c, NFS4ERR_INVAL);
+    if (how == 1u) return done_err(c, NFS4ERR_INVAL);   /* MACH_CRED は RPCSEC_GSS だけ(AUTH_SYS では受けない)*/
+    const rpc_cred_t *rc = &c->call->ctx.cred;
+    const uint32_t uid = rc->flavor == RPC_AUTH_SYS ? rc->uid : 65534u;
+    n4_client_t *conf = n4s_client_by_owner(own, olen, 1);
+    n4_client_t *unconf = n4s_client_by_owner(own, olen, 0);
+    n4_client_t *cl = NULL;
+    if (flags & EXCHGID4_FLAG_UPD_CONFIRMED_REC_A) {
+        if (conf == NULL) return done_err(c, NFS4ERR_NOENT);
+        if (kmemcmp(conf->verf, verf, NFS4_VERIFIER) != 0) return done_err(c, NFS4ERR_NOT_SAME);
+        if (conf->uid != uid) return done_err(c, NFS4ERR_PERM);
+        cl = conf;
+    } else if (conf && kmemcmp(conf->verf, verf, NFS4_VERIFIER) == 0 && conf->uid == uid) {
+        cl = conf;   /* 同じ client の繰り返し */
+    } else {
+        if (conf && conf->uid != uid && n4s_client_has_state(conf)) return done_err(c, NFS4ERR_CLID_INUSE);
+        if (conf && conf->uid != uid) n4s_client_free(conf);   /* 別の principal で状態が無い: 古い記録を捨てる(case 3)*/
+        if (unconf) n4s_client_free(unconf);
+        cl = n4s_client_new();
+        if (cl == NULL) return done_err(c, NFS4ERR_RESOURCE);
+        kmemcpy(cl->verf, verf, NFS4_VERIFIER);
+        cl->ownerlen = olen;
+        kmemcpy(cl->owner, own, olen);
+        cl->uid = uid;
+        cl->gid = rc->flavor == RPC_AUTH_SYS ? rc->gid : 65534u;
+        cl->reclaim_ok = n4s_in_grace() && n4s_reclaimable(own, olen);
+    }
+    xdr_enc_t *e = E(c);
+    xdr_put_u64(e, cl->clientid);
+    xdr_put_u32(e, cl->seq);
+    xdr_put_u32(e, EXCHGID4_FLAG_USE_NON_PNFS | (cl->confirmed ? EXCHGID4_FLAG_CONFIRMED_R : 0u));
+    xdr_put_u32(e, 0);                         /* state_protect4_r: SP4_NONE */
+    xdr_put_u64(e, 0);                         /* server_owner4.so_minor_id */
+    xdr_put_opaque(e, s_major, sizeof(s_major) - 1u);
+    xdr_put_opaque(e, s_major, sizeof(s_major) - 1u);   /* server_scope */
+    xdr_put_u32(e, 0);                         /* eir_server_impl_id<1>: 無し */
+    return done(c, NFS4_OK);
+}
+
+/* callback_sec_parms4<> を読み、最初の AUTH_NONE / AUTH_SYS を覚える(RPCSEC_GSS は読み飛ばす)*/
+typedef struct {
+    uint32_t flavor, stamp, uid, gid, ngids, gids[16];
+    char     machine[64];
+    int      have;
+} cbsec_t;
+
+static int get_cb_sec(xdr_dec_t *d, cbsec_t *o)
+{
+    kmemset(o, 0, sizeof(*o));
+    const uint32_t nsec = xdr_get_u32(d);
+    if (nsec > 16u) return -1;
+    for (uint32_t i = 0; i < nsec && !d->err; i++) {
+        const uint32_t fl = xdr_get_u32(d);
+        const uint8_t *s;
+        if (fl == RPC_AUTH_SYS) {
+            const uint32_t stamp = xdr_get_u32(d);
+            const uint32_t ml = xdr_get_opaque(d, &s, 255u);
+            const uint32_t uid = xdr_get_u32(d), gid = xdr_get_u32(d);
+            const uint32_t ng = xdr_get_u32(d);
+            if (ng > 16u) return -1;
+            uint32_t g[16];
+            for (uint32_t k = 0; k < ng; k++) g[k] = xdr_get_u32(d);
+            if (!o->have && !d->err) {
+                o->have = 1; o->flavor = RPC_AUTH_SYS; o->stamp = stamp; o->uid = uid; o->gid = gid; o->ngids = ng;
+                for (uint32_t k = 0; k < ng; k++) o->gids[k] = g[k];
+                const uint32_t n = ml < sizeof(o->machine) - 1u ? ml : (uint32_t)sizeof(o->machine) - 1u;
+                kmemcpy(o->machine, s, n);
+                o->machine[n] = 0;
+            }
+        } else if (fl == 6u) {   /* RPCSEC_GSS */
+            (void)xdr_get_u32(d);
+            (void)xdr_get_opaque(d, &s, NFS4_OPAQUE_LIMIT);
+            (void)xdr_get_opaque(d, &s, NFS4_OPAQUE_LIMIT);
+        } else if (fl == RPC_AUTH_NONE) {
+            if (!o->have) { o->have = 1; o->flavor = RPC_AUTH_NONE; }
+        } else return -1;
+    }
+    return d->err ? -1 : 0;
+}
+
+static void set_cb_sec(n4_session_t *s, const cbsec_t *o)
+{
+    s->cb_flavor = o->have ? o->flavor : RPC_AUTH_NONE;
+    s->cb_stamp = o->stamp; s->cb_uid = o->uid; s->cb_gid = o->gid; s->cb_ngids = o->ngids;
+    for (uint32_t k = 0; k < o->ngids; k++) s->cb_gids[k] = o->gids[k];
+    kstrlcpy(s->cb_machine, o->machine, sizeof(s->cb_machine));
+}
+
+typedef struct { uint32_t pad, maxreq, maxresp, maxresp_cached, maxops, maxreqs; } chattr_t;
+
+static int get_chattr(xdr_dec_t *d, chattr_t *a)
+{
+    a->pad = xdr_get_u32(d);
+    a->maxreq = xdr_get_u32(d);
+    a->maxresp = xdr_get_u32(d);
+    a->maxresp_cached = xdr_get_u32(d);
+    a->maxops = xdr_get_u32(d);
+    a->maxreqs = xdr_get_u32(d);
+    const uint32_t nird = xdr_get_u32(d);
+    if (nird > 1u) { d->err = 1; return -1; }
+    if (nird) (void)xdr_get_u32(d);
+    return d->err ? -1 : 0;
+}
+
+static void put_chattr(xdr_enc_t *e, const chattr_t *a)
+{
+    xdr_put_u32(e, a->pad);
+    xdr_put_u32(e, a->maxreq);
+    xdr_put_u32(e, a->maxresp);
+    xdr_put_u32(e, a->maxresp_cached);
+    xdr_put_u32(e, a->maxops);
+    xdr_put_u32(e, a->maxreqs);
+    xdr_put_u32(e, 0);   /* rdma_ird: 無し */
+}
+
+static uint32_t umin(uint32_t a, uint32_t b) { return a < b ? a : b; }
+
+static int op_create_session(n4c_t *c)
+{
+    xdr_dec_t *d = &c->d;
+    const uint64_t clid = xdr_get_u64(d);
+    const uint32_t seq = xdr_get_u32(d);
+    uint32_t flags = xdr_get_u32(d);
+    chattr_t fore, back;
+    if (get_chattr(d, &fore) || get_chattr(d, &back)) return done_err(c, NFS4ERR_BADXDR);
+    const uint32_t cbprog = xdr_get_u32(d);
+    cbsec_t cbs;
+    if (get_cb_sec(d, &cbs) || d->err) return done_err(c, NFS4ERR_BADXDR);
+    n4_client_t *cl = n4s_client_by_id(clid);
+    if (cl == NULL) return done_err(c, NFS4ERR_STALE_CLIENTID);
+    const rpc_cred_t *rc = &c->call->ctx.cred;
+    const uint32_t uid = rc->flavor == RPC_AUTH_SYS ? rc->uid : 65534u;
+    if (!cl->confirmed && cl->uid != uid) return done_err(c, NFS4ERR_CLID_INUSE);   /* 確認の後は principal が変わってよい */
+    xdr_enc_t *e = E(c);
+    if (seq + 1u == cl->seq && cl->cs_len) {   /* 再送: 前の応答を返す */
+        if (e->len + cl->cs_len > e->cap) return done_err(c, NFS4ERR_SERVERFAULT);
+        kmemcpy(e->p + e->len, cl->cs_reply, cl->cs_len);
+        e->len += cl->cs_len;
+        return done(c, NFS4_OK);
+    }
+    if (seq != cl->seq) return done_err(c, NFS4ERR_SEQ_MISORDERED);
+    if (flags & ~7u) return done_err(c, NFS4ERR_INVAL);   /* PERSIST / CONN_BACK_CHAN / CONN_RDMA のほかは無い */
+    if (fore.maxreq < 128u || fore.maxresp < 96u) return done_err(c, NFS4ERR_TOOSMALL);
+    if ((flags & 2u) || back.maxreqs) {
+        /* back channel で CB_SEQUENCE + CB_RECALL が入らない大きさは TOOSMALL(knfsd の check_backchannel_attrs)*/
+        if (back.maxreq < 256u || back.maxresp < 64u || back.maxops < 2u || back.maxreqs == 0) return done_err(c, NFS4ERR_TOOSMALL);
+    }
+    n4_session_t *s = n4s_session_new(n4s_client_index(cl));
+    if (s == NULL) return done_err(c, NFS4ERR_NOSPC);
+    if (!cl->confirmed) {
+        /* 同じ持ち主の前の確認済みの記録(客が起動し直した)は、ここで捨てる */
+        n4_client_t *old = n4s_client_by_owner(cl->owner, cl->ownerlen, 1);
+        if (old && old != cl) n4s_client_free(old);
+        cl->confirmed = 1;
+    }
+    chattr_t f;
+    f.pad = 0;
+    f.maxreq = umin(fore.maxreq, NFS4_MAX_REQ);
+    f.maxresp = umin(fore.maxresp, NFS4_MAX_RESP);
+    f.maxresp_cached = umin(fore.maxresp_cached, NFS4_CACHE_MAX);
+    f.maxops = umin(fore.maxops, NFS4_MAX_OPS);
+    f.maxreqs = umin(fore.maxreqs == 0 ? 1u : fore.maxreqs, NFS4_SLOTS);
+    chattr_t b = back;
+    b.pad = 0;
+    if (b.maxreqs == 0) b.maxreqs = 1;
+    s->nslots = f.maxreqs;
+    s->maxops = f.maxops;
+    s->maxreq = f.maxreq;
+    s->maxresp = f.maxresp;
+    s->maxresp_cached = f.maxresp_cached;
+    flags &= 2u;   /* PERSIST / CONN_RDMA は無し、CONN_BACK_CHAN はそのまま */
+    s->flags = flags;
+    s->cb_prog = cbprog;
+    s->minor = c->minor;
+    set_cb_sec(s, &cbs);
+    if (flags & 2u) s->back_conn = c->call->ctx.conn_id;   /* この接続を back channel にする */
+    const uint32_t start = e->len;
+    xdr_put_fixed(e, s->id, NFS4_SESSIONID);
+    xdr_put_u32(e, seq);
+    xdr_put_u32(e, flags);
+    put_chattr(e, &f);
+    put_chattr(e, &b);
+    const uint32_t n = e->len - start;
+    if (n <= sizeof(cl->cs_reply)) { kmemcpy(cl->cs_reply, e->p + start, n); cl->cs_len = n; }
+    cl->seq++;
+    n4s_renew(cl);
+    return done(c, NFS4_OK);
+}
+
+static int op_destroy_session(n4c_t *c)
+{
+    const uint8_t *id = xdr_get_fixed(&c->d, NFS4_SESSIONID);
+    if (c->d.err || id == NULL) return done_err(c, NFS4ERR_BADXDR);
+    n4_session_t *s = n4s_session_by_id(id);
+    if (s == NULL) return done_err(c, NFS4ERR_BADSESSION);
+    if (c->sess >= 0 && s == &g_n4_session[c->sess]) {
+        /* 自分の session を壊すのは COMPOUND の最後の操作だけ(RFC 8881 18.37.3)*/
+        if (c->opi != c->nops) return done_err(c, NFS4ERR_NOT_ONLY_OP);
+        c->sess = -1;
+    }
+    n4s_session_free(s);
+    return done(c, NFS4_OK);
+}
+
+static int op_destroy_clientid(n4c_t *c)
+{
+    const uint64_t id = xdr_get_u64(&c->d);
+    if (c->d.err) return done_err(c, NFS4ERR_BADXDR);
+    n4_client_t *cl = n4s_client_by_id(id);
+    if (cl == NULL) return done_err(c, NFS4ERR_STALE_CLIENTID);
+    if (n4s_client_sessions(cl) || n4s_client_has_state(cl)) return done_err(c, NFS4ERR_CLIENTID_BUSY);
+    n4s_client_free(cl);
+    return done(c, NFS4_OK);
+}
+
+static int op_bind_conn(n4c_t *c)
+{
+    const uint8_t *id = xdr_get_fixed(&c->d, NFS4_SESSIONID);
+    uint32_t dir = xdr_get_u32(&c->d);
+    (void)xdr_get_bool(&c->d);
+    if (c->d.err || id == NULL) return done_err(c, NFS4ERR_BADXDR);
+    n4_session_t *s = n4s_session_by_id(id);
+    if (s == NULL) return done_err(c, NFS4ERR_BADSESSION);
+    /* CDFC4_FORE 1 / BACK 2 / FORE_OR_BOTH 3 / BACK_OR_BOTH 7 -> CDFS4_FORE 1 / BACK 2 / BOTH 3 */
+    if (dir == 3u || dir == 7u) dir = 3u;
+    else if (dir != 1u && dir != 2u) return done_err(c, NFS4ERR_INVAL);
+    if (dir & 2u) s->back_conn = c->call->ctx.conn_id;
+    xdr_put_fixed(E(c), s->id, NFS4_SESSIONID);
+    xdr_put_u32(E(c), dir);
+    xdr_put_bool(E(c), 0);
+    return done(c, NFS4_OK);
+}
+
+static int op_reclaim_complete(n4c_t *c)
+{
+    const int one_fs = xdr_get_bool(&c->d);
+    if (c->d.err) return done_err(c, NFS4ERR_BADXDR);
+    n4_client_t *cl = sess_client(c);
+    if (cl == NULL) return done_err(c, NFS4ERR_OP_NOT_IN_SESSION);
+    if (one_fs) return done(c, c->cur.valid ? NFS4_OK : NFS4ERR_NOFILEHANDLE);   /* FS ごとの完了は扱わない(knfsd と同じ)*/
+    if (cl->reclaim_done) return done_err(c, NFS4ERR_COMPLETE_ALREADY);
+    cl->reclaim_done = 1;
+    return done(c, NFS4_OK);
+}
+
+static int op_sequence(n4c_t *c)
+{
+    xdr_dec_t *d = &c->d;
+    const uint8_t *id = xdr_get_fixed(d, NFS4_SESSIONID);
+    const uint32_t seq = xdr_get_u32(d);
+    const uint32_t slot = xdr_get_u32(d);
+    (void)xdr_get_u32(d);   /* highest_slotid */
+    const int cachethis = xdr_get_bool(d);
+    if (d->err || id == NULL) return done_err(c, NFS4ERR_BADXDR);
+    if (c->opi != 1u) return done_err(c, NFS4ERR_SEQUENCE_POS);
+    n4_session_t *s = n4s_session_by_id(id);
+    if (s == NULL) return done_err(c, NFS4ERR_BADSESSION);
+    if (slot >= s->nslots) return done_err(c, NFS4ERR_BADSLOT);
+    n4_slot_t *sl = &s->slot[slot];
+    n4_client_t *cl = &g_n4_client[s->client];
+    xdr_enc_t *e = E(c);
+    if (seq == sl->seqid && sl->seqid != 0) {   /* 再送 */
+        if (sl->busy) return done_err(c, NFS4ERR_DELAY);
+        if (sl->cached == 2u) {
+            /* 前の応答をそのまま(COMPOUND の頭から)返す */
+            s_st.replays++;
+            if (c->st_pos + sl->len > e->cap) return done_err(c, NFS4ERR_SERVERFAULT);
+            kmemcpy(e->p + c->st_pos, sl->data, sl->len);
+            e->len = c->st_pos + sl->len;
+            c->replayed = 1;
+            return N4_DONE;
+        }
+        s_st.uncached_replays++;
+        c->sess = -1;   /* キャッシュに触らない */
+        xdr_put_fixed(e, s->id, NFS4_SESSIONID);
+        xdr_put_u32(e, seq);
+        xdr_put_u32(e, slot);
+        xdr_put_u32(e, s->nslots - 1u);
+        xdr_put_u32(e, s->nslots - 1u);
+        xdr_put_u32(e, 0);
+        done(c, NFS4_OK);
+        /* 次の操作を RETRY_UNCACHED_REP で終える */
+        if (c->opi < c->nops) {
+            xdr_put_u32(e, xdr_get_u32(d));
+            c->op_pos = xdr_reserve_u32(e);
+            c->opi++;
+            return done(c, NFS4ERR_RETRY_UNCACHED_REP);
+        }
+        return N4_DONE;
+    }
+    if (seq != sl->seqid + 1u) return done_err(c, NFS4ERR_SEQ_MISORDERED);
+    /* cachethis なのに、COMPOUND の頭と SEQUENCE の結果さえ入らない(knfsd の nfsd4_sequence と同じ)*/
+    if (cachethis && s->maxresp_cached < (c->op_pos - c->st_pos) + 4u + 44u) return done_err(c, NFS4ERR_REP_TOO_BIG_TO_CACHE);
+    if (c->nops > s->maxops) return done_err(c, NFS4ERR_TOO_MANY_OPS);
+    if (c->reqlen > s->maxreq) return done_err(c, NFS4ERR_REQ_TOO_BIG);
+    sl->busy = 1;
+    sl->cached = 0;
+    sl->seqid = seq;
+    c->sess = (int)(s - g_n4_session);
+    c->slot = (int)slot;
+    c->cachethis = cachethis;
+    c->maxresp = s->maxresp;
+    c->maxresp_cached = s->maxresp_cached;
+    n4s_renew(cl);
+    xdr_put_fixed(e, s->id, NFS4_SESSIONID);
+    xdr_put_u32(e, seq);
+    xdr_put_u32(e, slot);
+    xdr_put_u32(e, s->nslots - 1u);
+    xdr_put_u32(e, s->nslots - 1u);
+    xdr_put_u32(e, cl->revoked ? 0x40u : 0u);   /* sr_status_flags: SEQ4_STATUS_RECALLABLE_STATE_REVOKED */
+    return done(c, NFS4_OK);
+}
+
+static int op_free_stateid(n4c_t *c)
+{
+    nfs4_stateid_t sid;
+    get_stateid(&c->d, &sid);
+    if (c->d.err) return done_err(c, NFS4ERR_BADXDR);
+    uint32_t st = use_current(c, &sid);
+    if (st) return done_err(c, st);
+    n4_client_t *cl = sess_client(c);
+    n4_state_t *s;
+    sid.seqid = 0;
+    st = n4s_state_find(&sid, cl ? cl->clientid : 0, &s);
+    if (st) return done_err(c, st);
+    if (s->kind == N4S_OPEN) return done_err(c, NFS4ERR_LOCKS_HELD);
+    if (s->kind == N4S_DELEG) {
+        if (!s->revoked) return done_err(c, NFS4ERR_LOCKS_HELD);   /* 生きている delegation は DELEGRETURN で */
+        if (cl && cl->revoked) cl->revoked--;
+        n4s_state_free(s);
+        return done(c, NFS4_OK);
+    }
+    if (vfs_lock_owner_has(&s->key, n4s_lock_owner_id(s->owner))) return done_err(c, NFS4ERR_LOCKS_HELD);
+    n4s_state_free(s);
+    return done(c, NFS4_OK);
+}
+
+static int op_test_stateid(n4c_t *c)
+{
+    const uint32_t n = xdr_get_u32(&c->d);
+    if (c->d.err || n > 1024u) return done_err(c, NFS4ERR_BADXDR);
+    xdr_enc_t *e = E(c);
+    xdr_put_u32(e, n);
+    n4_client_t *cl = sess_client(c);
+    for (uint32_t i = 0; i < n; i++) {
+        nfs4_stateid_t sid;
+        get_stateid(&c->d, &sid);
+        n4_state_t *s;
+        int bypass;
+        uint32_t st;
+        if (n4s_is_special(&sid, &bypass)) st = NFS4ERR_BAD_STATEID;
+        else st = n4s_state_find(&sid, cl ? cl->clientid : 0, &s);
+        if (st == 0 && s->kind == N4S_DELEG && s->revoked) st = NFS4ERR_DELEG_REVOKED;
+        xdr_put_u32(e, st);
+    }
+    if (c->d.err) return done_err(c, NFS4ERR_BADXDR);
+    return done(c, NFS4_OK);
+}
+
+/* ================================================================
+ * ハンドル
+ * ================================================================ */
+static int op_putrootfh(n4c_t *c)
+{
+    kmemset(&c->cur, 0, sizeof(c->cur));
+    c->cur.valid = 1;
+    c->cur.pseudo = 1;
+    return done(c, NFS4_OK);
+}
+
+static int op_putfh(n4c_t *c)
+{
+    const uint8_t *p;
+    const uint32_t n = xdr_get_opaque(&c->d, &p, NFS4_FHSIZE);
+    if (c->d.err) return done_err(c, NFS4ERR_BADXDR);
+    n4fh_t f;
+    const uint32_t st = fh_parse(c, p, n, &f);
+    if (st) return done_err(c, st);
+    c->cur = f;
+    return done(c, NFS4_OK);
+}
+
+static int op_getfh(n4c_t *c)
+{
+    if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    uint8_t fh[NFS_FH_SIZE];
+    fh_bytes(&c->cur, fh);
+    xdr_put_opaque(E(c), fh, NFS_FH_SIZE);
+    return done(c, NFS4_OK);
+}
+
+static int op_savefh(n4c_t *c)
+{
+    if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    c->saved = c->cur;
+    c->saved_sid = c->cur_sid;
+    c->saved_sid_valid = c->cur_sid_valid;
+    return done(c, NFS4_OK);
+}
+
+static int op_restorefh(n4c_t *c)
+{
+    if (!c->saved.valid) return done_err(c, NFS4ERR_RESTOREFH);
+    c->cur = c->saved;
+    c->cur_sid = c->saved_sid;
+    c->cur_sid_valid = c->saved_sid_valid;
+    return done(c, NFS4_OK);
+}
+
+/* LOOKUP / LOOKUPP / SECINFO の名前を引いた後 */
+static int lookup_done(n4c_t *c)
+{
+    if (c->phase == 1)   /* 引こうとしたディレクトリの種類で SYMLINK / NOTDIR を分けた */
+        return done_err(c, c->op.status == VFS_OK && c->op.attr.type == VFS_LNK ? NFS4ERR_SYMLINK : NFS4ERR_NOTDIR);
+    if (c->op.status != VFS_OK) {
+        if (c->op.status == VFS_ENOTDIR) {
+            c->phase = 1;
+            const vfs_fh_t dir = c->op.fh;
+            op_reset(c);
+            c->op.fh = dir;
+            return submit(c, VFS_OP_GETATTR, lookup_done);
+        }
+        return done_err(c, err4(c->op.status));
+    }
+    c->cur.fh = c->op.out_fh;
+    if (c->opnum == OP_SECINFO) {
+        kmemset(&c->cur, 0, sizeof(c->cur));   /* SECINFO はいまのハンドルを使い切る */
+        xdr_put_u32(E(c), 1);
+        xdr_put_u32(E(c), RPC_AUTH_SYS);
+    }
+    return done(c, NFS4_OK);
+}
+
+static int op_lookup(n4c_t *c)
+{
+    const uint32_t st = get_name(&c->d, c->name);
+    if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    if (st) return done_err(c, st);
+    if (c->cur.pseudo) {
+        /* 擬似の根: エクスポートのパスの最初の段と比べる */
+        for (uint32_t id = 1; id <= NFS_EXPORTS; id++) {
+            const nfs_export_t *x = nfs_export_get(id);
+            if (x == NULL) continue;
+            const char *p = x->path[0] == '/' ? x->path + 1 : x->path;
+            if (kstrnlen(p, NFS_EXPORT_PATH) != kstrnlen(c->name, 256) || kmemcmp(p, c->name, kstrnlen(c->name, 256)) != 0) continue;
+            if (!nfs_export_client_ok(x, &c->call->ctx.remote)) continue;
+            c->cur.pseudo = 0;
+            c->cur.exp_id = x->id;
+            c->cur.fh = x->root;
+            if (c->opnum == OP_SECINFO) {
+                kmemset(&c->cur, 0, sizeof(c->cur));
+                xdr_put_u32(E(c), 1);
+                xdr_put_u32(E(c), RPC_AUTH_SYS);
+            }
+            return done(c, NFS4_OK);
+        }
+        return done_err(c, NFS4ERR_NOENT);
+    }
+    make_cred(c, exp_of(&c->cur));
+    op_reset(c);
+    c->op.fh = c->cur.fh;
+    c->op.name = c->name;
+    c->phase = 0;
+    return submit(c, VFS_OP_LOOKUP, lookup_done);
+}
+
+static int op_lookupp(n4c_t *c)
+{
+    if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    if (c->cur.pseudo) return done_err(c, NFS4ERR_NOENT);
+    const nfs_export_t *x = exp_of(&c->cur);
+    if (x && c->cur.fh.ino == x->root.ino) {   /* エクスポートの根の親 = 擬似の根 */
+        kmemset(&c->cur, 0, sizeof(c->cur));
+        c->cur.valid = 1;
+        c->cur.pseudo = 1;
+        return done(c, NFS4_OK);
+    }
+    make_cred(c, x);
+    op_reset(c);
+    c->op.fh = c->cur.fh;
+    kstrlcpy(c->name, "..", sizeof(c->name));
+    c->op.name = c->name;
+    c->phase = 0;
+    return submit(c, VFS_OP_LOOKUP, lookup_done);
+}
+
+static int op_secinfo(n4c_t *c)
+{
+    if (c->opnum == OP_SECINFO_NO_NAME) {
+        const uint32_t style = xdr_get_u32(&c->d);
+        if (c->d.err || style > 1u) return done_err(c, NFS4ERR_BADXDR);
+        if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+        if (style == 1u && c->cur.pseudo) return done_err(c, NFS4ERR_NOENT);   /* 親: 擬似の根に親は無い */
+        kmemset(&c->cur, 0, sizeof(c->cur));
+        xdr_put_u32(E(c), 1);
+        xdr_put_u32(E(c), RPC_AUTH_SYS);
+        return done(c, NFS4_OK);
+    }
+    return op_lookup(c);
+}
+
+/* ================================================================
+ * 属性
+ * ================================================================ */
+static int getattr_fsstat_done(n4c_t *c)
+{
+    if (c->op.status == VFS_OK) { c->fsst = c->op.st; c->have_fsst = 1; }
+    encode_attrs(c, &c->cur, &c->attr, c->bm);
+    return done(c, NFS4_OK);
+}
+
+static void cb_getattr_done(void *ctx, int ok, uint64_t change, uint64_t size)
+{
+    n4c_t *c = (n4c_t *)ctx;
+    n4_state_t *d = c->u32d < N4_STATES ? &g_n4_state[c->u32d] : NULL;
+    /* 持ち主が書き換えていれば(change が渡したときと違えば)、大きさは持ち主のもの、change は 1 進める(RFC 8881 10.4.3)*/
+    if (ok && d && d->in_use && change != d->d_change) {
+        c->attr.size = size;
+        c->attr.change = c->attr.change + 1u;
+    }
+    if (c->cont(c) == N4_DONE) run(c);
+}
+
+/* 残りを引いて返す: ACL(持っていて求められたら。scratch に引く)→ 空き → 組み立て */
+static int getattr_acl_done(n4c_t *c);
+static int getattr_encode(n4c_t *c)
+{
+    if (bm_has(c->bm, FATTR4_ACL) && c->attr.has_acl && !c->have_acl) {
+        op_reset(c);
+        c->op.fh = c->cur.fh;
+        c->op.buf = c->call->scratch;
+        c->op.len = VFS_ACL_MAX;
+        return submit(c, VFS_OP_GETACL, getattr_acl_done);
+    }
+    if (n4a_needs_fsstat(c->bm) && !c->have_fsst) {
+        op_reset(c);
+        c->op.fh = c->cur.fh;
+        return submit(c, VFS_OP_FSSTAT, getattr_fsstat_done);
+    }
+    encode_attrs(c, &c->cur, &c->attr, c->bm);
+    return done(c, NFS4_OK);
+}
+
+static int getattr_acl_done(n4c_t *c)
+{
+    if (c->op.status == VFS_OK) { c->nacl = (uint32_t)c->op.count; c->have_acl = 1; }
+    else if (c->op.status == VFS_ENODATA) c->attr.has_acl = 0;   /* 間に捨てられた: mode から */
+    else return done_err(c, err4(c->op.status));
+    return getattr_encode(c);
+}
+
+static int getattr_done(n4c_t *c)
+{
+    if (c->op.status != VFS_OK) return done_err(c, err4(c->op.status));
+    c->attr = c->op.attr;
+    if (bm_has(c->bm, FATTR4_CHANGE) || bm_has(c->bm, FATTR4_SIZE)) {
+        n4_client_t *me = sess_client(c);
+        const uint32_t mi = me ? n4s_client_index(me) : N4_CLIENTS;
+        for (uint32_t i = 0; i < N4_STATES; i++) {
+            n4_state_t *d = &g_n4_state[i];
+            if (!d->in_use || d->kind != N4S_DELEG || d->dtype != 2u || d->revoked || d->client == mi) continue;
+            if (d->key.fsid != c->cur.fh.fsid || d->key.ino != c->cur.fh.ino) continue;
+            c->u32d = i;
+            c->cont = getattr_encode;
+            if (n4cb_getattr(d, cb_getattr_done, c) == 0) return N4_ASYNC;
+            break;
+        }
+    }
+    return getattr_encode(c);
+}
+
+static int op_getattr(n4c_t *c)
+{
+    n4a_get_bitmap(&c->d, c->bm);
+    if (c->d.err) return done_err(c, NFS4ERR_BADXDR);
+    if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    if (c->cur.pseudo) {
+        pseudo_attr(&c->attr);
+        encode_attrs(c, &c->cur, &c->attr, c->bm);
+        return done(c, NFS4_OK);
+    }
+    make_cred(c, exp_of(&c->cur));
+    op_reset(c);
+    c->op.fh = c->cur.fh;
+    return submit(c, VFS_OP_GETATTR, getattr_done);
+}
+
+/* VERIFY / NVERIFY: 渡された fattr4 と、同じビットで組み立てた自分の fattr4 を比べる */
+static int verify_done(n4c_t *c)
+{
+    if (c->op.status != VFS_OK) return done_err(c, err4(c->op.status));
+    c->attr = c->op.attr;
+    if (n4a_needs_fsstat(c->bm) && !c->have_fsst && c->phase == 0) {
+        c->phase = 1;
+        op_reset(c);
+        c->op.fh = c->cur.fh;
+        return submit(c, VFS_OP_FSSTAT, verify_done);
+    }
+    if (c->phase == 1 && c->op.status == VFS_OK && c->op.type == VFS_OP_FSSTAT) { c->fsst = c->op.st; c->have_fsst = 1; }
+    /* 自分の attrlist を一度応答の後ろに書いて比べ、消す */
+    xdr_enc_t *e = E(c);
+    const uint32_t at = e->len;
+    encode_attrs(c, &c->cur, &c->attr, c->bm);
+    const uint8_t *mine = e->p + at;
+    const uint32_t blen = 4u + 4u * kld_be32(mine);
+    const uint32_t mlen = kld_be32(mine + blen);
+    const int same = !e->err && mlen == c->u32b && kmemcmp(mine + blen + 4u, c->d.p + c->u32a, mlen) == 0;
+    e->len = at;
+    if (c->opnum == OP_VERIFY) return done(c, same ? NFS4_OK : NFS4ERR_NOT_SAME);
+    return done(c, same ? NFS4ERR_SAME : NFS4_OK);
+}
+
+static int op_verify(n4c_t *c)
+{
+    n4a_get_bitmap(&c->d, c->bm);
+    const uint8_t *p;
+    c->u32b = xdr_get_opaque(&c->d, &p, 65536u);
+    if (c->d.err) return done_err(c, NFS4ERR_BADXDR);
+    c->u32a = (uint32_t)(p - c->d.p);
+    if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    uint32_t sup[FATTR4_WORDS];
+    n4a_supported(sup);
+    for (uint32_t i = 0; i < FATTR4_WORDS; i++) if (c->bm[i] & ~sup[i]) return done_err(c, NFS4ERR_ATTRNOTSUPP);
+    if (bm_has(c->bm, FATTR4_RDATTR_ERROR)) return done_err(c, NFS4ERR_INVAL);
+    if (c->cur.pseudo) {
+        pseudo_attr(&c->op.attr);
+        c->op.status = VFS_OK;
+        c->phase = 1;
+        return verify_done(c);
+    }
+    make_cred(c, exp_of(&c->cur));
+    op_reset(c);
+    c->op.fh = c->cur.fh;
+    c->phase = 0;
+    return submit(c, VFS_OP_GETATTR, verify_done);
+}
+
+enum { ACCESS4_XAREAD = 0x40u, ACCESS4_XAWRITE = 0x80u, ACCESS4_XALIST = 0x100u };
+
+static int access_done(n4c_t *c)
+{
+    if (c->op.status != VFS_OK) return done_err(c, err4(c->op.status));
+    uint32_t ok = (uint32_t)c->op.count & 0x3Fu;
+    /* 拡張属性: 読み・並べるは読める、書くは書ける(ファイルとディレクトリだけ)*/
+    if (c->attr.type == VFS_REG || c->attr.type == VFS_DIR) {
+        if (c->op.count & VFS_ACC_READ) ok |= ACCESS4_XAREAD | ACCESS4_XALIST;
+        if (c->op.count & VFS_ACC_MODIFY) ok |= ACCESS4_XAWRITE;
+    }
+    xdr_put_u32(E(c), c->u32a);
+    xdr_put_u32(E(c), ok & c->u32a);
+    return done(c, NFS4_OK);
+}
+
+static int access_getattr_done(n4c_t *c)
+{
+    if (c->op.status != VFS_OK) return done_err(c, err4(c->op.status));
+    c->attr = c->op.attr;
+    op_reset(c);
+    c->op.fh = c->cur.fh;
+    c->op.len = (c->u32a & 0x3Fu) | ((c->u32a & (ACCESS4_XAREAD | ACCESS4_XALIST)) ? VFS_ACC_READ : 0u) |
+                ((c->u32a & ACCESS4_XAWRITE) ? VFS_ACC_MODIFY : 0u);
+    return submit(c, VFS_OP_ACCESS, access_done);
+}
+
+static int op_access(n4c_t *c)
+{
+    const uint32_t req = xdr_get_u32(&c->d);
+    if (c->d.err) return done_err(c, NFS4ERR_BADXDR);
+    if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    c->u32a = req & (c->minor >= 2u ? 0x1FFu : 0x3Fu);   /* READ / LOOKUP / MODIFY / EXTEND / DELETE / EXECUTE(+ 4.2 の xattr)*/
+    if (c->cur.pseudo) {
+        xdr_put_u32(E(c), c->u32a);
+        xdr_put_u32(E(c), c->u32a & (VFS_ACC_READ | VFS_ACC_LOOKUP | VFS_ACC_EXECUTE));
+        return done(c, NFS4_OK);
+    }
+    make_cred(c, exp_of(&c->cur));
+    op_reset(c);
+    c->op.fh = c->cur.fh;
+    return submit(c, VFS_OP_GETATTR, access_getattr_done);
+}
+
+/* ================================================================
+ * 読み書き
+ * ================================================================ */
+static uint32_t room(n4c_t *c)
+{
+    const uint32_t used = E(c)->len - c->st_pos;
+    uint32_t lim = E(c)->cap - c->st_pos;
+    if (c->sess >= 0 && c->maxresp && c->maxresp < lim) lim = c->maxresp;
+    return used + 128u >= lim ? 0u : lim - used - 128u;
+}
+
+static int read_done(n4c_t *c)
+{
+    if (c->op.status != VFS_OK) return done_err(c, err4(c->op.status));
+    xdr_enc_t *e = E(c);
+    const uint32_t n = (uint32_t)c->op.count;
+    xdr_patch_u32(e, c->data_pos - 8u, c->op.eof ? 1u : 0u);
+    xdr_patch_u32(e, c->data_pos - 4u, n);
+    e->len = c->data_pos + n;
+    while (e->len & 3u) e->p[e->len++] = 0;
+    return done(c, NFS4_OK);
+}
+
+static int op_read(n4c_t *c)
+{
+    get_stateid(&c->d, &c->sid);
+    const uint64_t off = xdr_get_u64(&c->d);
+    uint32_t cnt = xdr_get_u32(&c->d);
+    if (c->d.err) return done_err(c, NFS4ERR_BADXDR);
+    if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    if (c->cur.pseudo) return done_err(c, NFS4ERR_ISDIR);
+    const uint32_t st = check_stateid(c, &c->sid, OPEN4_SHARE_ACCESS_READ);
+    if (st) return done_err(c, st);
+    if (cnt > NFS4_IO_MAX) cnt = NFS4_IO_MAX;
+    const uint32_t r = room(c) & ~3u;
+    if (cnt > r) cnt = r;
+    xdr_enc_t *e = E(c);
+    (void)xdr_reserve_u32(e);   /* eof */
+    (void)xdr_reserve_u32(e);   /* 長さ */
+    c->data_pos = e->len;
+    if (c->data_pos + cnt + 4u > e->cap) return done_err(c, NFS4ERR_RESOURCE);
+    make_cred(c, exp_of(&c->cur));
+    op_reset(c);
+    c->op.fh = c->cur.fh;
+    c->op.off = off;
+    c->op.len = cnt;
+    c->op.buf = e->p + c->data_pos;
+    return submit(c, VFS_OP_READ, read_done);
+}
+
+static int write_done(n4c_t *c)
+{
+    if (c->op.status != VFS_OK) return done_err(c, err4(c->op.status));
+    xdr_put_u32(E(c), (uint32_t)c->op.count);
+    xdr_put_u32(E(c), 2u);   /* FILE_SYNC4(D3)*/
+    xdr_put_fixed(E(c), g_n4_write_verf, NFS4_VERIFIER);
+    return done(c, NFS4_OK);
+}
+
+static int op_write(n4c_t *c)
+{
+    get_stateid(&c->d, &c->sid);
+    const uint64_t off = xdr_get_u64(&c->d);
+    (void)xdr_get_u32(&c->d);   /* stable: どれでも FILE_SYNC で答える */
+    const uint8_t *p;
+    const uint32_t n = xdr_get_opaque(&c->d, &p, NFS4_IO_MAX);
+    if (c->d.err) return done_err(c, NFS4ERR_BADXDR);
+    if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    if (c->cur.pseudo) return done_err(c, NFS4ERR_ISDIR);
+    const nfs_export_t *x = exp_of(&c->cur);
+    const uint32_t st = check_stateid(c, &c->sid, OPEN4_SHARE_ACCESS_WRITE);
+    if (st) return done_err(c, st);
+    if (x->ro) return done_err(c, NFS4ERR_ROFS);
+    make_cred(c, x);
+    op_reset(c);
+    c->op.fh = c->cur.fh;
+    c->op.off = off;
+    c->op.len = n;
+    c->op.buf = (void *)(uintptr_t)p;
+    return submit(c, VFS_OP_WRITE, write_done);
+}
+
+static int commit_done(n4c_t *c)
+{
+    if (c->op.status != VFS_OK) return done_err(c, err4(c->op.status));
+    if (c->op.attr.type == VFS_DIR) return done_err(c, NFS4ERR_ISDIR);
+    if (c->op.attr.type == VFS_LNK) return done_err(c, NFS4ERR_SYMLINK);
+    if (c->op.attr.type != VFS_REG) return done_err(c, NFS4ERR_WRONG_TYPE);
+    xdr_put_fixed(E(c), g_n4_write_verf, NFS4_VERIFIER);
+    return done(c, NFS4_OK);
+}
+
+static int op_commit(n4c_t *c)
+{
+    (void)xdr_get_u64(&c->d);
+    (void)xdr_get_u32(&c->d);
+    if (c->d.err) return done_err(c, NFS4ERR_BADXDR);
+    if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    if (c->cur.pseudo) return done_err(c, NFS4ERR_ISDIR);
+    make_cred(c, exp_of(&c->cur));
+    op_reset(c);
+    c->op.fh = c->cur.fh;
+    return submit(c, VFS_OP_GETATTR, commit_done);
+}
+
+static int readlink_done(n4c_t *c)
+{
+    if (c->op.status != VFS_OK) return done_err(c, err4(c->op.status));
+    xdr_put_opaque(E(c), c->call->scratch, (uint32_t)c->op.count);
+    return done(c, NFS4_OK);
+}
+
+static int op_readlink(n4c_t *c)
+{
+    if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    if (c->cur.pseudo) return done_err(c, NFS4ERR_INVAL);
+    make_cred(c, exp_of(&c->cur));
+    op_reset(c);
+    c->op.fh = c->cur.fh;
+    c->op.buf = c->call->scratch;
+    c->op.len = c->call->scratch_cap < 4097u ? c->call->scratch_cap : 4097u;
+    return submit(c, VFS_OP_READLINK, readlink_done);
+}
+
+static int allocate_done(n4c_t *c)
+{
+    if (c->op.status != VFS_OK) return done_err(c, err4(c->op.status));
+    return done(c, NFS4_OK);
+}
+
+static uint32_t check_writable(n4c_t *c);
+
+/* DEALLOCATE(穴あけ)/ SEEK(4.2)*/
+static int dealloc_done(n4c_t *c)
+{
+    if (c->op.status != VFS_OK) return done_err(c, err4(c->op.status));
+    return done(c, NFS4_OK);
+}
+
+static int op_deallocate(n4c_t *c)
+{
+    get_stateid(&c->d, &c->sid);
+    const uint64_t off = xdr_get_u64(&c->d);
+    const uint64_t len = xdr_get_u64(&c->d);
+    if (c->d.err) return done_err(c, NFS4ERR_BADXDR);
+    if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    if (c->cur.pseudo) return done_err(c, NFS4ERR_ISDIR);
+    if (len == 0 || off + len < off) return done_err(c, NFS4ERR_INVAL);
+    uint32_t st = check_writable(c);
+    if (st) return done_err(c, st);
+    st = check_stateid(c, &c->sid, OPEN4_SHARE_ACCESS_WRITE);
+    if (st) return done_err(c, st);
+    make_cred(c, exp_of(&c->cur));
+    op_reset(c);
+    c->op.fh = c->cur.fh;
+    c->op.off = off;
+    c->op.len = len;
+    return submit(c, VFS_OP_PUNCH, dealloc_done);
+}
+
+static int seek_done(n4c_t *c)
+{
+    if (c->op.status != VFS_OK) return done_err(c, err4(c->op.status));
+    xdr_put_bool(E(c), c->op.eof);
+    xdr_put_u64(E(c), c->op.off);
+    return done(c, NFS4_OK);
+}
+
+static int op_seek(n4c_t *c)
+{
+    get_stateid(&c->d, &c->sid);
+    const uint64_t off = xdr_get_u64(&c->d);
+    const uint32_t what = xdr_get_u32(&c->d);
+    if (c->d.err) return done_err(c, NFS4ERR_BADXDR);
+    if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    if (c->cur.pseudo) return done_err(c, NFS4ERR_ISDIR);
+    if (what > 1u) return done_err(c, NFS4ERR_UNION_NOTSUPP);
+    const uint32_t st = check_stateid(c, &c->sid, OPEN4_SHARE_ACCESS_READ);
+    if (st) return done_err(c, st);
+    make_cred(c, exp_of(&c->cur));
+    op_reset(c);
+    c->op.fh = c->cur.fh;
+    c->op.off = off;
+    c->op.flags = what;
+    return submit(c, VFS_OP_SEEK, seek_done);
+}
+
+static int op_allocate(n4c_t *c)
+{
+    get_stateid(&c->d, &c->sid);
+    const uint64_t off = xdr_get_u64(&c->d);
+    const uint64_t len = xdr_get_u64(&c->d);
+    if (c->d.err) return done_err(c, NFS4ERR_BADXDR);
+    if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    if (c->cur.pseudo) return done_err(c, NFS4ERR_ISDIR);
+    if (len == 0 || off + len < off) return done_err(c, NFS4ERR_INVAL);
+    const uint32_t st = check_stateid(c, &c->sid, OPEN4_SHARE_ACCESS_WRITE);
+    if (st) return done_err(c, st);
+    make_cred(c, exp_of(&c->cur));
+    op_reset(c);
+    c->op.fh = c->cur.fh;
+    c->op.off = off;
+    c->op.len = len;
+    return submit(c, VFS_OP_ALLOCATE, allocate_done);
+}
+
+/* ================================================================
+ * READDIR
+ * ================================================================ */
+static int readdir_step(n4c_t *c);
+
+static int readdir_fs_done(n4c_t *c)
+{
+    vfs_op_t *op = &c->op;
+    xdr_enc_t *e = E(c);
+    if (op->status != VFS_OK) {
+        if (c->u32c == 0) return done_err(c, err4(op->status));
+        op->eof = 0;
+        op->count = 0;
+    }
+    const uint32_t limit = c->data_pos + c->u32b;   /* maxcount の終わり(最後の 8 バイトを除く)*/
+    const uint8_t *p = (const uint8_t *)c->call->scratch;
+    int full = 0;
+    for (uint64_t i = 0; i < op->count; i++) {
+        const vfs_direntp_t *ep = (const vfs_direntp_t *)(const void *)p;
+        p += VFS_DIRENTP_SIZE(ep->namelen);
+        c->u64a = ep->cookie;
+        if ((ep->namelen == 1 && ep->name[0] == '.') || (ep->namelen == 2 && ep->name[0] == '.' && ep->name[1] == '.')) continue;
+        if (!ep->has_attr) continue;   /* 引いている間に消えた */
+        const uint32_t at = e->len;
+        xdr_put_bool(e, 1);
+        xdr_put_u64(e, ep->cookie);
+        xdr_put_opaque(e, ep->name, ep->namelen);
+        const n4fh_t f = { 1, 0, c->cur.exp_id, { ep->attr.fsid, ep->ino, ep->gen } };
+        encode_attrs(c, &f, &ep->attr, c->bm);
+        if (e->err || e->len + 8u > limit) {   /* 入らない: この項目で切る */
+            e->len = at;
+            e->err = 0;
+            full = 1;
+            break;
+        }
+        c->u32c++;
+        c->u64b = ep->cookie;
+    }
+    if (!full && !op->eof && op->status == VFS_OK && op->count > 0) {
+        const uint64_t ck = c->u64a;
+        op_reset(c);
+        c->op.fh = c->cur.fh;
+        c->op.off = ck;
+        c->op.buf = c->call->scratch;
+        c->op.len = c->call->scratch_cap;
+        c->op.flags = VFS_RDF_PLUS;
+        return submit(c, VFS_OP_READDIR, readdir_fs_done);
+    }
+    if (c->u32c == 0 && full) return done_err(c, NFS4ERR_TOOSMALL);
+    xdr_put_bool(e, 0);
+    xdr_put_bool(e, !full && op->eof && op->status == VFS_OK);
+    return done(c, NFS4_OK);
+}
+
+static int readdir_fsstat_done(n4c_t *c)
+{
+    if (c->op.status == VFS_OK) { c->fsst = c->op.st; c->have_fsst = 1; }
+    return readdir_step(c);
+}
+
+static int readdir_step(n4c_t *c)
+{
+    op_reset(c);
+    c->op.fh = c->cur.fh;
+    c->op.off = c->u64a;
+    c->op.buf = c->call->scratch;
+    c->op.len = c->call->scratch_cap;
+    c->op.flags = VFS_RDF_PLUS;
+    return submit(c, VFS_OP_READDIR, readdir_fs_done);
+}
+
+/* 擬似の根の READDIR: エクスポートの根の属性を 1 つずつ引いて並べる */
+static int pseudo_readdir_done(n4c_t *c)
+{
+    xdr_enc_t *e = E(c);
+    const uint32_t limit = c->data_pos + c->u32b;
+    if (c->phase > 0 && c->op.status == VFS_OK) {
+        const nfs_export_t *x = nfs_export_get(c->u32d);
+        const char *nm = x->path[0] == '/' ? x->path + 1 : x->path;
+        const uint32_t at = e->len;
+        xdr_put_bool(e, 1);
+        xdr_put_u64(e, 2u + c->u32d);
+        xdr_put_string(e, nm);
+        const n4fh_t f = { 1, 0, x->id, x->root };
+        encode_attrs(c, &f, &c->op.attr, c->bm);
+        if (e->err || e->len + 8u > limit) {
+            e->len = at;
+            e->err = 0;
+            if (c->u32c == 0) return done_err(c, NFS4ERR_TOOSMALL);
+            xdr_put_bool(e, 0);
+            xdr_put_bool(e, 0);
+            return done(c, NFS4_OK);
+        }
+        c->u32c++;
+    }
+    c->phase = 1;
+    for (uint32_t id = c->u32d + 1u; id <= NFS_EXPORTS; id++) {
+        const nfs_export_t *x = nfs_export_get(id);
+        if (x == NULL || 2u + id <= c->u64a || !nfs_export_client_ok(x, &c->call->ctx.remote)) continue;
+        c->u32d = id;
+        make_cred(c, x);
+        op_reset(c);
+        c->op.fh = x->root;
+        c->op.type = VFS_OP_GETATTR;
+        c->op.cred = &c->cred;
+        c->op.done = op_done;
+        c->op.ctx = c;
+        c->cont = pseudo_readdir_done;
+        if (vfs_submit(x->fs, &c->op) != 0) return done_err(c, NFS4ERR_DELAY);
+        return N4_ASYNC;
+    }
+    xdr_put_bool(e, 0);
+    xdr_put_bool(e, 1);
+    return done(c, NFS4_OK);
+}
+
+static int op_readdir(n4c_t *c)
+{
+    xdr_dec_t *d = &c->d;
+    c->u64a = xdr_get_u64(d);   /* cookie */
+    (void)xdr_get_fixed(d, NFS4_VERIFIER);
+    (void)xdr_get_u32(d);       /* dircount(knfsd と同じく maxcount だけで切る)*/
+    uint32_t maxcount = xdr_get_u32(d);
+    n4a_get_bitmap(d, c->bm);
+    if (d->err) return done_err(c, NFS4ERR_BADXDR);
+    if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    if (c->u64a == 1u || c->u64a == 2u) return done_err(c, NFS4ERR_BAD_COOKIE);
+    const uint32_t r = room(c);
+    if (maxcount > r) maxcount = r;
+    if (maxcount < 16u) return done_err(c, NFS4ERR_TOOSMALL);
+    xdr_enc_t *e = E(c);
+    xdr_put_u64(e, 0);          /* cookieverf */
+    c->data_pos = e->len;
+    c->u32b = maxcount - 16u;   /* 項目にあてる分(cookieverf と終わりの 8 バイトを除く)*/
+    c->u32c = 0;
+    c->u32d = 0;
+    if (c->cur.pseudo) { c->phase = 0; return pseudo_readdir_done(c); }
+    make_cred(c, exp_of(&c->cur));
+    if (n4a_needs_fsstat(c->bm)) {
+        op_reset(c);
+        c->op.fh = c->cur.fh;
+        return submit(c, VFS_OP_FSSTAT, readdir_fsstat_done);
+    }
+    return readdir_step(c);
+}
+
+/* ================================================================
+ * 名前空間を変える操作
+ * ================================================================ */
+static uint32_t check_writable(n4c_t *c)
+{
+    if (!c->cur.valid) return NFS4ERR_NOFILEHANDLE;
+    if (c->cur.pseudo) return NFS4ERR_ROFS;
+    const nfs_export_t *x = exp_of(&c->cur);
+    if (x == NULL) return NFS4ERR_STALE;
+    if (x->ro) return NFS4ERR_ROFS;
+    return 0;
+}
+
+/* 作った後に大きさ・時刻を置く SETATTR(knfsd と同じ 2 段)*/
+static int create_finish(n4c_t *c)
+{
+    xdr_enc_t *e = E(c);
+    put_cinfo(e, c->pre.change, c->dattr.change);
+    n4a_put_bitmap(e, c->sset);
+    return done(c, NFS4_OK);
+}
+
+static int create_setattr_done(n4c_t *c)
+{
+    if (c->op.status != VFS_OK) return done_err(c, err4(c->op.status));
+    return create_finish(c);
+}
+
+static int create_done(n4c_t *c)
+{
+    vfs_op_t *op = &c->op;
+    if (op->status != VFS_OK) return done_err(c, err4(op->status));
+    c->pre = op->pre;
+    c->dattr = op->dir_attr;
+    c->cur.fh = op->out_fh;
+    const uint32_t later = c->sa.mask & (VFS_SA_SIZE | VFS_SA_ATIME | VFS_SA_MTIME | VFS_SA_ATIME_NOW | VFS_SA_MTIME_NOW);
+    if (later) {
+        const vfs_fh_t fh = op->out_fh;
+        vfs_sattr_t sa = c->sa;
+        sa.mask = later;
+        op_reset(c);
+        c->op.fh = fh;
+        c->op.sattr = sa;
+        return submit(c, VFS_OP_SETATTR, create_setattr_done);
+    }
+    return create_finish(c);
+}
+
+static int op_create(n4c_t *c)
+{
+    xdr_dec_t *d = &c->d;
+    const uint32_t type = xdr_get_u32(d);
+    uint32_t major = 0, minor = 0, ll = 0;
+    const uint8_t *lp = NULL;
+    if (type == NF4LNK) ll = xdr_get_opaque(d, &lp, 4096u);
+    else if (type == NF4BLK || type == NF4CHR) { major = xdr_get_u32(d); minor = xdr_get_u32(d); }
+    uint32_t st = get_name(d, c->name);
+    if (d->err) return done_err(c, NFS4ERR_BADXDR);
+    const uint32_t sst = n4a_decode_sattr(d, &c->sa, c->sset, NULL);
+    if (d->err) return done_err(c, NFS4ERR_BADXDR);
+    if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    if (st) return done_err(c, st);
+    if (sst) return done_err(c, sst);
+    if (type == NF4REG || type == NF4ATTRDIR || type == NF4NAMEDATTR || type < NF4REG || type > NF4NAMEDATTR)
+        return done_err(c, NFS4ERR_BADTYPE);
+    if (type == NF4LNK && ll == 0) return done_err(c, NFS4ERR_INVAL);
+    st = check_writable(c);
+    if (st) return done_err(c, st);
+    make_cred(c, exp_of(&c->cur));
+    op_reset(c);
+    c->op.fh = c->cur.fh;
+    c->op.name = c->name;
+    c->op.sattr = c->sa;
+    c->op.sattr.mask &= VFS_SA_MODE | VFS_SA_UID | VFS_SA_GID;
+    int vt;
+    if (type == NF4DIR) vt = VFS_OP_MKDIR;
+    else if (type == NF4LNK) {
+        char *t = (char *)c->call->scratch;
+        kmemcpy(t, lp, ll);
+        t[ll] = 0;
+        c->op.name2 = t;
+        vt = VFS_OP_SYMLINK;
+    } else {
+        vt = VFS_OP_MKNOD;
+        c->op.mknod_type = type == NF4BLK ? VFS_BLK : type == NF4CHR ? VFS_CHR : type == NF4SOCK ? VFS_SOCK : VFS_FIFO;
+        c->op.rdev_major = major;
+        c->op.rdev_minor = minor;
+    }
+    return submit(c, vt, create_done);
+}
+
+static int remove_done(n4c_t *c)
+{
+    vfs_op_t *op = &c->op;
+    if (op->status == VFS_EISDIR && op->type == VFS_OP_REMOVE) {   /* ディレクトリ: RMDIR で */
+        op_reset(c);
+        c->op.fh = c->cur.fh;
+        c->op.name = c->name;
+        return submit(c, VFS_OP_RMDIR, remove_done);
+    }
+    if (op->status != VFS_OK) return done_err(c, err4(op->status));
+    put_cinfo(E(c), op->pre.change, op->dir_attr.change);
+    return done(c, NFS4_OK);
+}
+
+static int op_remove(n4c_t *c)
+{
+    uint32_t st = get_name(&c->d, c->name);
+    if (c->d.err) return done_err(c, NFS4ERR_BADXDR);
+    if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    if (st) return done_err(c, st);
+    st = check_writable(c);
+    if (st) return done_err(c, st);
+    make_cred(c, exp_of(&c->cur));
+    op_reset(c);
+    c->op.fh = c->cur.fh;
+    c->op.name = c->name;
+    return submit(c, VFS_OP_REMOVE, remove_done);
+}
+
+static int rename_done(n4c_t *c)
+{
+    vfs_op_t *op = &c->op;
+    if (op->status != VFS_OK) return done_err(c, err4(op->status));
+    put_cinfo(E(c), op->pre.change, op->dir_attr.change);
+    put_cinfo(E(c), op->pre2.valid ? op->pre2.change : op->pre.change, op->dir2_attr.change);
+    return done(c, NFS4_OK);
+}
+
+static int op_rename(n4c_t *c)
+{
+    uint32_t st = get_name(&c->d, c->name);
+    const uint32_t st2 = get_name(&c->d, c->name2);
+    if (c->d.err) return done_err(c, NFS4ERR_BADXDR);
+    if (!c->cur.valid || !c->saved.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    if (st || st2) return done_err(c, st ? st : st2);
+    if (c->saved.pseudo != c->cur.pseudo || c->saved.exp_id != c->cur.exp_id) return done_err(c, NFS4ERR_XDEV);
+    st = check_writable(c);
+    if (st) return done_err(c, st);
+    make_cred(c, exp_of(&c->cur));
+    op_reset(c);
+    c->op.fh = c->saved.fh;
+    c->op.name = c->name;
+    c->op.fh2 = c->cur.fh;
+    c->op.name2 = c->name2;
+    return submit(c, VFS_OP_RENAME, rename_done);
+}
+
+static int link_done(n4c_t *c)
+{
+    vfs_op_t *op = &c->op;
+    if (op->status != VFS_OK) return done_err(c, err4(op->status));
+    put_cinfo(E(c), op->pre2.change, op->dir_attr.change);
+    return done(c, NFS4_OK);
+}
+
+static int op_link(n4c_t *c)
+{
+    uint32_t st = get_name(&c->d, c->name);
+    if (c->d.err) return done_err(c, NFS4ERR_BADXDR);
+    if (!c->cur.valid || !c->saved.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    if (st) return done_err(c, st);
+    if (c->saved.pseudo || c->saved.exp_id != c->cur.exp_id) return done_err(c, NFS4ERR_XDEV);
+    st = check_writable(c);
+    if (st) return done_err(c, st);
+    make_cred(c, exp_of(&c->cur));
+    op_reset(c);
+    c->op.fh = c->saved.fh;
+    c->op.fh2 = c->cur.fh;
+    c->op.name = c->name;
+    return submit(c, VFS_OP_LINK, link_done);
+}
+
+/* SETATTR: 結果はいつも attrsset のビットを持つ(失敗なら空)*/
+static int setattr_fail(n4c_t *c, uint32_t st)
+{
+    E(c)->len = c->op_pos + 4u;
+    const uint32_t z[FATTR4_WORDS] = { 0, 0, 0 };
+    n4a_put_bitmap(E(c), z);
+    return done(c, st);
+}
+
+static int setacl_done(n4c_t *c)
+{
+    if (c->op.status != VFS_OK) return setattr_fail(c, err4(c->op.status));
+    n4a_put_bitmap(E(c), c->sset);
+    return done(c, NFS4_OK);
+}
+
+/* ACL(段階 5、D7): ほかの属性の後に置く(mode を一緒に変えたら、mode で捨てた後に置き、mode は ACL から決め直す)*/
+static int setattr_acl(n4c_t *c)
+{
+    op_reset(c);
+    c->op.fh = c->cur.fh;
+    c->op.buf = c->call->scratch;
+    c->op.len = c->nacl;
+    return submit(c, VFS_OP_SETACL, setacl_done);
+}
+
+static int setattr_done(n4c_t *c)
+{
+    if (c->op.status != VFS_OK) return setattr_fail(c, err4(c->op.status));
+    if (c->have_acl) return setattr_acl(c);
+    n4a_put_bitmap(E(c), c->sset);
+    return done(c, NFS4_OK);
+}
+
+static int op_setattr(n4c_t *c)
+{
+    get_stateid(&c->d, &c->sid);
+    if (c->d.err) return setattr_fail(c, NFS4ERR_BADXDR);
+    n4_aclin_t ai = { (vfs_ace_t *)c->call->scratch, VFS_ACL_MAX, 0, 0 };
+    if (c->call->scratch_cap < VFS_ACL_MAX * sizeof(vfs_ace_t)) return setattr_fail(c, NFS4ERR_SERVERFAULT);
+    const uint32_t sst = n4a_decode_sattr(&c->d, &c->sa, c->sset, &ai);
+    c->have_acl = ai.present;
+    c->nacl = ai.n;
+    if (c->d.err) return setattr_fail(c, NFS4ERR_BADXDR);
+    if (!c->cur.valid) return setattr_fail(c, NFS4ERR_NOFILEHANDLE);
+    if (sst) return setattr_fail(c, sst);
+    uint32_t st = check_writable(c);
+    if (st) return setattr_fail(c, st);
+    if (c->sa.mask & VFS_SA_SIZE) {
+        st = check_stateid(c, &c->sid, OPEN4_SHARE_ACCESS_WRITE);
+        if (st) return setattr_fail(c, st);
+    }
+    make_cred(c, exp_of(&c->cur));
+    if (c->sa.mask == 0 && c->have_acl) return setattr_acl(c);
+    op_reset(c);
+    c->op.fh = c->cur.fh;
+    c->op.sattr = c->sa;
+    return submit(c, VFS_OP_SETATTR, setattr_done);
+}
+
+/* ================================================================
+ * OPEN / CLOSE / OPEN_DOWNGRADE
+ * ================================================================ */
+enum { OPEN4_NOCREATE = 0, OPEN4_CREATE = 1 };
+enum { UNCHECKED4 = 0, GUARDED4 = 1, EXCLUSIVE4 = 2, EXCLUSIVE4_1 = 3 };
+enum { CLAIM_NULL = 0, CLAIM_PREVIOUS = 1, CLAIM_DELEGATE_CUR = 2, CLAIM_DELEGATE_PREV = 3, CLAIM_FH = 4,
+       CLAIM_DELEG_CUR_FH = 5, CLAIM_DELEG_PREV_FH = 6 };
+#define OPEN4_RESULT_LOCKTYPE_POSIX 4u
+
+/* ---- delegation(段階 5)----
+ * 渡すのは客が求めたときだけ(WANT_READ / WANT_WRITE / WANT_ANY。Linux の客は求めないので渡さない)。
+ * 渡す条件: 普通の OPEN(CLAIM_PREVIOUS でない)、客に back channel がある、ほかの客の衝突する open / delegation が無い。
+ * ほかの OPEN が衝突したら(読みの delegation に書きの OPEN、書きの delegation に何でも)CB_RECALL を送り DELAY で答える。
+ * lease の間に DELEGRETURN が来なければ取り消す(revoked。その stateid の READ / TEST_STATEID は DELEG_REVOKED、
+ * SEQUENCE の旗 RECALLABLE_STATE_REVOKED は FREE_STATEID まで立てる)。*/
+static uint32_t deleg_conflict(n4c_t *c, const vfs_lkey_t *k, uint32_t access, uint32_t client)
+{
+    (void)c;
+    uint32_t st = 0;
+    for (uint32_t i = 0; i < N4_STATES; i++) {
+        n4_state_t *d = &g_n4_state[i];
+        if (!d->in_use || d->kind != N4S_DELEG || d->revoked || d->key.fsid != k->fsid || d->key.ino != k->ino) continue;
+        /* 自分の delegation と自分の OPEN は衝突しない(DELEG23)。読みの delegation には書きの OPEN、書きには何でも */
+        const int conflict = d->client != client && (d->dtype == 2u || (access & OPEN4_SHARE_ACCESS_WRITE) != 0);
+        if (!conflict) continue;
+        if (!d->recalled) {
+            d->recalled = 1;
+            d->recall_t = timer_now();
+            if (n4cb_recall(d) != 0) d->recall_t = 0;   /* back channel が無い: すぐ取り消す */
+        }
+        if (d->recall_t == 0 || get_us_from(d->recall_t) >= (uint64_t)NFS4_LEASE_S * 1000000ull) {
+            d->revoked = 1;
+            g_n4_client[d->client].revoked++;
+            osal_log(OSAL_LOG_INFO, "nfs4: 返らない delegation を取り消した(client %llx)\n",
+                     (unsigned long long)g_n4_client[d->client].clientid);
+            continue;
+        }
+        st = NFS4ERR_DELAY;
+    }
+    return st;
+}
+
+static n4_state_t *deleg_grant(n4c_t *c, const vfs_lkey_t *k, uint32_t client, uint32_t want)
+{
+    if (want != 0x100u && want != 0x200u && want != 0x300u) return NULL;
+    if (c->o_claim == CLAIM_PREVIOUS || n4cb_session_of(client) == N4_SESSIONS) return NULL;
+    const int wr = (want == 0x200u || want == 0x300u) && (c->o_access & OPEN4_SHARE_ACCESS_WRITE);
+    if (want == 0x200u && !wr) return NULL;
+    for (uint32_t i = 0; i < N4_STATES; i++) {
+        n4_state_t *t = &g_n4_state[i];
+        if (!t->in_use || t->closed || t->key.fsid != k->fsid || t->key.ino != k->ino) continue;
+        if (t->kind == N4S_DELEG) {
+            if (t->revoked || t->recalled) return NULL;
+            if (t->client == client && t->dtype == (wr ? 2u : 1u)) return t;   /* もう持っている */
+            return NULL;
+        }
+        if (t->kind == N4S_OPEN && t->client != client && (wr || (t->access & OPEN4_SHARE_ACCESS_WRITE))) return NULL;
+    }
+    n4_state_t *d = n4s_state_new(N4S_DELEG);
+    if (d == NULL) return NULL;
+    d->client = client;
+    d->owner = N4_OWNERS;
+    d->key = *k;
+    d->fh = c->cur.fh;
+    d->exp_id = c->cur.exp_id;
+    d->dtype = wr ? 2u : 1u;
+    d->d_change = c->attr.change;
+    return d;
+}
+
+static int open_finish(n4c_t *c)
+{
+    n4_client_t *cl = sess_client(c);
+    if (cl == NULL) return done_err(c, NFS4ERR_BADSESSION);
+    const vfs_lkey_t k = { c->cur.fh.fsid, c->cur.fh.ino };
+    const uint32_t ci = n4s_client_index(cl);
+    const uint32_t oi = n4s_owner_get(ci, N4O_OPEN, c->o_owner, c->o_ownerlen, 1);
+    if (oi == N4_OWNERS) return done_err(c, NFS4ERR_RESOURCE);
+    /* 同じ持ち主の open があれば広げる */
+    n4_state_t *s = NULL;
+    for (uint32_t i = 0; i < N4_STATES; i++) {
+        n4_state_t *t = &g_n4_state[i];
+        if (t->in_use && !t->closed && t->kind == N4S_OPEN && t->owner == oi && t->key.fsid == k.fsid && t->key.ino == k.ino) { s = t; break; }
+    }
+    const uint32_t dst = deleg_conflict(c, &k, c->o_access, ci);
+    if (dst) return done_err(c, dst);
+    if (n4s_share_conflict(&k, c->o_access, c->o_deny, s)) return done_err(c, NFS4ERR_SHARE_DENIED);
+    if (s) {
+        s->access |= c->o_access;
+        s->deny |= c->o_deny;
+        if (++s->seqid == 0) s->seqid = 1;
+    } else {
+        s = n4s_state_new(N4S_OPEN);
+        if (s == NULL) return done_err(c, NFS4ERR_RESOURCE);
+        s->client = ci;
+        s->owner = oi;
+        s->key = k;
+        s->fh = c->cur.fh;
+        s->exp_id = c->cur.exp_id;
+        s->access = c->o_access;
+        s->deny = c->o_deny;
+    }
+    cl->had_state = 1;
+    nfs4_stateid_t sid;
+    n4s_stateid_of(s, &sid);
+    set_current(c, &sid);
+    xdr_enc_t *e = E(c);
+    put_stateid(e, &sid);
+    put_cinfo(e, c->pre.change, c->dattr.change);
+    xdr_put_u32(e, OPEN4_RESULT_LOCKTYPE_POSIX);
+    n4a_put_bitmap(e, c->sset);
+    const uint32_t want = c->u32e & 0xFF00u;
+    n4_state_t *dl = deleg_grant(c, &k, ci, want);
+    if (dl) {
+        nfs4_stateid_t ds;
+        n4s_stateid_of(dl, &ds);
+        xdr_put_u32(e, dl->dtype);   /* OPEN_DELEGATE_READ / WRITE */
+        put_stateid(e, &ds);
+        xdr_put_bool(e, 0);          /* recall */
+        if (dl->dtype == 2u) { xdr_put_u32(e, 1u); xdr_put_u64(e, ~0ull); }   /* space_limit: NFS_LIMIT_SIZE、上限なし */
+        xdr_put_u32(e, 0);           /* nfsace4 permissions: ALLOW、flag 0、mask 0、who "" */
+        xdr_put_u32(e, 0);
+        xdr_put_u32(e, 0);
+        xdr_put_opaque(e, NULL, 0);
+    } else if (want) {   /* OPEN_DELEGATE_NONE_EXT: 渡さない理由 */
+        xdr_put_u32(e, 3u);
+        xdr_put_u32(e, want == 0x400u ? 0u : 1u);   /* WND4_NOT_WANTED / WND4_CONTENTION */
+        if (want != 0x400u) xdr_put_bool(e, 0);     /* ond_server_will_push_deleg */
+    } else {
+        xdr_put_u32(e, 0);   /* OPEN_DELEGATE_NONE */
+    }
+    return done(c, NFS4_OK);
+}
+
+static int open_access_done(n4c_t *c)
+{
+    if (c->op.status != VFS_OK) return done_err(c, err4(c->op.status));
+    /* knfsd の do_open_permission と同じ: 読みは「読めるか、実行できる」(NFSD_MAY_READ_IF_EXEC)、書きは書ける。
+     * 持ち主を特別扱いするのは作ったばかりのときだけ(そこはこの判定に来ない)*/
+    const uint32_t ok = (uint32_t)c->op.count;
+    if ((c->o_access & OPEN4_SHARE_ACCESS_READ) && !(ok & (VFS_ACC_READ | VFS_ACC_EXECUTE))) return done_err(c, NFS4ERR_ACCESS);
+    if ((c->o_access & OPEN4_SHARE_ACCESS_WRITE) && !(ok & VFS_ACC_MODIFY)) return done_err(c, NFS4ERR_ACCESS);
+    return open_finish(c);
+}
+
+static int open_setattr_done(n4c_t *c)
+{
+    if (c->op.status != VFS_OK) return done_err(c, err4(c->op.status));
+    if (c->o_created) return open_finish(c);
+    op_reset(c);
+    c->op.fh = c->cur.fh;
+    c->op.len = VFS_ACC_READ | VFS_ACC_MODIFY | VFS_ACC_EXECUTE;
+    return submit(c, VFS_OP_ACCESS, open_access_done);
+}
+
+/* ファイルが分かった後(LOOKUP / CREATE / GETATTR の結果)*/
+static int open_have_file(n4c_t *c, const vfs_attr_t *a, const vfs_fh_t *fh)
+{
+    c->attr = *a;
+    if (a->type == VFS_DIR) return done_err(c, NFS4ERR_ISDIR);
+    if (a->type == VFS_LNK) return done_err(c, NFS4ERR_SYMLINK);
+    if (a->type != VFS_REG) return done_err(c, NFS4ERR_WRONG_TYPE);
+    c->cur.fh = *fh;
+    /* 作ったら大きさ・時刻を後から置く。UNCHECKED であったものには大きさだけ(knfsd と同じ)*/
+    uint32_t later = 0;
+    if (c->o_type == OPEN4_CREATE) {
+        if (c->o_created) later = c->sa.mask & (VFS_SA_SIZE | VFS_SA_ATIME | VFS_SA_MTIME | VFS_SA_ATIME_NOW | VFS_SA_MTIME_NOW);
+        else if (c->o_how == UNCHECKED4) later = c->sa.mask & VFS_SA_SIZE;
+    }
+    if (later) {
+        vfs_sattr_t sa = c->sa;
+        sa.mask = later;
+        op_reset(c);
+        c->op.fh = *fh;
+        c->op.sattr = sa;
+        return submit(c, VFS_OP_SETATTR, open_setattr_done);
+    }
+    if (c->o_created) return open_finish(c);
+    op_reset(c);
+    c->op.fh = *fh;
+    c->op.len = VFS_ACC_READ | VFS_ACC_MODIFY | VFS_ACC_EXECUTE;
+    return submit(c, VFS_OP_ACCESS, open_access_done);
+}
+
+static int open_lookup_done(n4c_t *c)
+{
+    vfs_op_t *op = &c->op;
+    if (op->status != VFS_OK) return done_err(c, err4(op->status));
+    if (c->phase == 2) { c->pre.change = op->dir_attr.change; c->dattr = op->dir_attr; }   /* LOOKUP: 変わっていない */
+    if (c->phase == 3) { c->pre.change = 0; c->dattr.change = 0; }                          /* CLAIM_FH / PREVIOUS */
+    const vfs_attr_t a = op->attr;
+    const vfs_fh_t fh = c->phase == 3 ? c->cur.fh : op->out_fh;
+    return open_have_file(c, &a, &fh);
+}
+
+static int open_create_done(n4c_t *c)
+{
+    vfs_op_t *op = &c->op;
+    if (op->status == VFS_EEXIST && c->o_how == UNCHECKED4) {
+        /* あるのは普通のファイルでない(UNCHECKED の普通のファイルは FS が返す): 種類を引いて ISDIR などにする */
+        c->phase = 2;
+        op_reset(c);
+        c->op.fh = c->o_dir;
+        c->op.name = c->name;
+        return submit(c, VFS_OP_LOOKUP, open_lookup_done);
+    }
+    if (op->status != VFS_OK) return done_err(c, err4(op->status));
+    c->o_created = !op->existed;
+    c->pre = op->pre;
+    c->dattr = op->dir_attr;
+    if (!c->o_created) { kmemset(c->sset, 0, sizeof(c->sset)); c->pre.change = op->dir_attr.change; }
+    const vfs_attr_t a = op->attr;
+    const vfs_fh_t fh = op->out_fh;
+    return open_have_file(c, &a, &fh);
+}
+
+static int op_open(n4c_t *c)
+{
+    xdr_dec_t *d = &c->d;
+    (void)xdr_get_u32(d);                   /* seqid(4.1 では使わない)*/
+    const uint32_t acc = xdr_get_u32(d);
+    c->o_deny = xdr_get_u32(d);
+    (void)xdr_get_u64(d);                   /* open_owner の clientid(4.1 では session の client)*/
+    c->o_ownerlen = xdr_get_opaque(d, &c->o_owner, NFS4_OPAQUE_LIMIT);
+    c->o_type = xdr_get_u32(d);
+    kmemset(&c->sa, 0, sizeof(c->sa));
+    kmemset(c->sset, 0, sizeof(c->sset));
+    uint32_t sst = 0;
+    if (c->o_type == OPEN4_CREATE) {
+        c->o_how = xdr_get_u32(d);
+        if (c->o_how == UNCHECKED4 || c->o_how == GUARDED4) sst = n4a_decode_sattr(d, &c->sa, c->sset, NULL);
+        else if (c->o_how == EXCLUSIVE4) { const uint8_t *v = xdr_get_fixed(d, NFS4_VERIFIER); if (v) kmemcpy(c->o_verf, v, NFS4_VERIFIER); }
+        else if (c->o_how == EXCLUSIVE4_1) {
+            const uint8_t *v = xdr_get_fixed(d, NFS4_VERIFIER);
+            if (v) kmemcpy(c->o_verf, v, NFS4_VERIFIER);
+            sst = n4a_decode_sattr(d, &c->sa, c->sset, NULL);
+        } else d->err = 1;
+    } else if (c->o_type != OPEN4_NOCREATE) d->err = 1;
+    c->o_claim = xdr_get_u32(d);
+    uint32_t nst = 0;
+    nfs4_stateid_t dsid;
+    switch (c->o_claim) {
+    case CLAIM_NULL: case CLAIM_DELEGATE_PREV: nst = get_name(d, c->name); break;
+    case CLAIM_PREVIOUS: (void)xdr_get_u32(d); break;
+    case CLAIM_DELEGATE_CUR: get_stateid(d, &dsid); nst = get_name(d, c->name); break;
+    case CLAIM_DELEG_CUR_FH: get_stateid(d, &dsid); break;
+    case CLAIM_FH: case CLAIM_DELEG_PREV_FH: break;
+    default: d->err = 1; break;
+    }
+    if (d->err) return done_err(c, NFS4ERR_BADXDR);
+    if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    c->u32e = acc;
+    c->o_access = acc & 0xFFu;
+    /* 旗: WANT_* と SIGNAL / PUSH(0x10000 / 0x20000)、RFC 9754 の DELEG_TIMESTAMPS / OPEN_XOR(0x100000 / 0x200000。受けて使わない)*/
+    if (c->o_access == 0 || c->o_access > 3u || c->o_deny > 3u || (acc & ~0x31FFFFu)) return done_err(c, NFS4ERR_INVAL);
+    if (nst) return done_err(c, nst);
+    if (sst) return done_err(c, sst);
+    if (c->o_claim == CLAIM_DELEGATE_CUR || c->o_claim == CLAIM_DELEG_CUR_FH) return done_err(c, NFS4ERR_BAD_STATEID);
+    if (c->o_claim == CLAIM_DELEGATE_PREV || c->o_claim == CLAIM_DELEG_PREV_FH) return done_err(c, NFS4ERR_NOTSUPP);
+    n4_client_t *cl = sess_client(c);
+    if (cl == NULL) return done_err(c, NFS4ERR_OP_NOT_IN_SESSION);
+    const int grace = n4s_in_grace();
+    if (c->o_claim == CLAIM_PREVIOUS) {
+        if (!grace || cl->reclaim_done) return done_err(c, NFS4ERR_NO_GRACE);
+        if (!cl->reclaim_ok) return done_err(c, NFS4ERR_RECLAIM_BAD);
+    } else if (grace || !cl->reclaim_done) {
+        /* grace の間、または RECLAIM_COMPLETE の前の普通の OPEN は GRACE(RFC 8881 18.51.3、knfsd と同じ)*/
+        return done_err(c, NFS4ERR_GRACE);
+    }
+    c->o_created = 0;
+    kmemset(&c->pre, 0, sizeof(c->pre));
+    kmemset(&c->dattr, 0, sizeof(c->dattr));
+    if (c->o_claim == CLAIM_NULL) {
+        if (c->cur.pseudo) return done_err(c, c->o_type == OPEN4_CREATE ? NFS4ERR_ROFS : NFS4ERR_ISDIR);
+        const nfs_export_t *x = exp_of(&c->cur);
+        if (c->o_type == OPEN4_CREATE && x->ro) return done_err(c, NFS4ERR_ROFS);
+        if ((c->o_access & OPEN4_SHARE_ACCESS_WRITE) && x->ro) return done_err(c, NFS4ERR_ROFS);
+        make_cred(c, x);
+        c->o_dir = c->cur.fh;
+        op_reset(c);
+        c->op.fh = c->cur.fh;
+        c->op.name = c->name;
+        if (c->o_type == OPEN4_CREATE) {
+            c->op.sattr = c->sa;
+            c->op.sattr.mask &= VFS_SA_MODE | VFS_SA_UID | VFS_SA_GID;
+            if (!(c->op.sattr.mask & VFS_SA_MODE)) { c->op.sattr.mask |= VFS_SA_MODE; c->op.sattr.mode = 0666u; }
+            if (c->o_how == GUARDED4) c->op.flags = VFS_CF_EXCL;
+            if (c->o_how == EXCLUSIVE4 || c->o_how == EXCLUSIVE4_1) {
+                c->op.flags = VFS_CF_VERF;
+                uint64_t v = 0;
+                for (uint32_t i = 0; i < NFS4_VERIFIER; i++) v = (v << 8) | c->o_verf[i];
+                c->op.verf = v;
+            }
+            return submit(c, VFS_OP_CREATE, open_create_done);
+        }
+        c->phase = 2;
+        return submit(c, VFS_OP_LOOKUP, open_lookup_done);
+    }
+    /* CLAIM_FH / CLAIM_PREVIOUS: いまのハンドルのファイル */
+    if (c->cur.pseudo) return done_err(c, NFS4ERR_ISDIR);
+    make_cred(c, exp_of(&c->cur));
+    c->phase = 3;
+    op_reset(c);
+    c->op.fh = c->cur.fh;
+    return submit(c, VFS_OP_GETATTR, open_lookup_done);
+}
+
+static const nfs4_stateid_t s_invalid_sid = { 0xFFFFFFFFu, { 0 } };
+
+static int op_close(n4c_t *c)
+{
+    (void)xdr_get_u32(&c->d);
+    nfs4_stateid_t sid;
+    get_stateid(&c->d, &sid);
+    if (c->d.err) return done_err(c, NFS4ERR_BADXDR);
+    if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    uint32_t st = use_current(c, &sid);
+    if (st) return done_err(c, st);
+    n4_client_t *cl = sess_client(c);
+    n4_state_t *s;
+    st = n4s_state_find(&sid, cl ? cl->clientid : 0, &s);
+    if (st) return done_err(c, st);
+    if (s->kind != N4S_OPEN || s->key.ino != c->cur.fh.ino || s->key.fsid != c->cur.fh.fsid) return done_err(c, NFS4ERR_BAD_STATEID);
+    if (n4s_open_has_locks(s)) return done_err(c, NFS4ERR_LOCKS_HELD);
+    const uint32_t oi = n4s_state_index(s);
+    for (uint32_t i = 0; i < N4_STATES; i++) if (g_n4_state[i].in_use && g_n4_state[i].kind == N4S_LOCK && g_n4_state[i].open == oi) n4s_state_free(&g_n4_state[i]);
+    n4s_state_free(s);
+    put_stateid(E(c), &s_invalid_sid);
+    c->cur_sid_valid = 0;
+    return done(c, NFS4_OK);
+}
+
+static int op_open_downgrade(n4c_t *c)
+{
+    nfs4_stateid_t sid;
+    get_stateid(&c->d, &sid);
+    (void)xdr_get_u32(&c->d);
+    const uint32_t acc = xdr_get_u32(&c->d) & 0xFFu;
+    const uint32_t deny = xdr_get_u32(&c->d);
+    if (c->d.err) return done_err(c, NFS4ERR_BADXDR);
+    if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    uint32_t st = use_current(c, &sid);
+    if (st) return done_err(c, st);
+    n4_client_t *cl = sess_client(c);
+    n4_state_t *s;
+    st = n4s_state_find(&sid, cl ? cl->clientid : 0, &s);
+    if (st) return done_err(c, st);
+    if (s->kind != N4S_OPEN || s->key.ino != c->cur.fh.ino) return done_err(c, NFS4ERR_BAD_STATEID);
+    if (acc == 0 || acc > 3u || deny > 3u || (acc & ~s->access) || (deny & ~s->deny)) return done_err(c, NFS4ERR_INVAL);
+    s->access = acc;
+    s->deny = deny;
+    if (++s->seqid == 0) s->seqid = 1;
+    n4s_stateid_of(s, &sid);
+    set_current(c, &sid);
+    put_stateid(E(c), &sid);
+    return done(c, NFS4_OK);
+}
+
+/* ================================================================
+ * 拡張属性(4.2、RFC 8276)
+ * ================================================================ */
+enum { SETXATTR4_EITHER = 0, SETXATTR4_CREATE = 1, SETXATTR4_REPLACE = 2 };
+
+static int getxattr_done(n4c_t *c)
+{
+    if (c->op.status != VFS_OK) return done_err(c, err4(c->op.status));
+    xdr_enc_t *e = E(c);
+    const uint32_t n = (uint32_t)c->op.count;
+    xdr_patch_u32(e, c->data_pos - 4u, n);
+    e->len = c->data_pos + n;
+    while (e->len & 3u) e->p[e->len++] = 0;
+    return done(c, NFS4_OK);
+}
+
+/* xattrkey4: 長さ 1〜255、0 を含まない('/' や "." も受ける。knfsd と同じ)*/
+static uint32_t get_xname(xdr_dec_t *d, char *out)
+{
+    const uint8_t *p;
+    const uint32_t n = xdr_get_opaque(d, &p, 8192u);
+    if (d->err) return NFS4ERR_BADXDR;
+    if (n == 0) return NFS4ERR_INVAL;
+    if (n > 255u) return NFS4ERR_NAMETOOLONG;
+    for (uint32_t i = 0; i < n; i++) if (p[i] == 0) return NFS4ERR_BADCHAR;
+    kmemcpy(out, p, n);
+    out[n] = 0;
+    return 0;
+}
+
+static int op_getxattr(n4c_t *c)
+{
+    const uint32_t st = get_xname(&c->d, c->name);
+    if (c->d.err) return done_err(c, NFS4ERR_BADXDR);
+    if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    if (st) return done_err(c, st);
+    if (c->cur.pseudo) return done_err(c, NFS4ERR_NOXATTR);
+    xdr_enc_t *e = E(c);
+    (void)xdr_reserve_u32(e);
+    c->data_pos = e->len;
+    uint32_t cap = room(c) & ~3u;
+    if (cap > 65536u) cap = 65536u;
+    if (c->data_pos + cap + 4u > e->cap) cap = e->cap > c->data_pos + 4u ? (e->cap - c->data_pos - 4u) & ~3u : 0;
+    make_cred(c, exp_of(&c->cur));
+    op_reset(c);
+    c->op.fh = c->cur.fh;
+    c->op.name = c->name;
+    c->op.buf = e->p + c->data_pos;
+    c->op.len = cap;
+    return submit(c, VFS_OP_GETXATTR, getxattr_done);
+}
+
+static int setxattr_done(n4c_t *c)
+{
+    if (c->op.status != VFS_OK) return done_err(c, err4(c->op.status));
+    put_cinfo(E(c), c->op.pre.change, c->op.attr.change);
+    return done(c, NFS4_OK);
+}
+
+/* SETXATTR / REMOVEXATTR */
+static int op_setxattr(n4c_t *c)
+{
+    uint32_t opt = 0, vlen = 0;
+    const uint8_t *val = NULL;
+    if (c->opnum == OP_SETXATTR) opt = xdr_get_u32(&c->d);
+    const uint32_t st = get_xname(&c->d, c->name);
+    if (c->opnum == OP_SETXATTR) vlen = xdr_get_opaque(&c->d, &val, 65536u);
+    if (c->d.err) return done_err(c, NFS4ERR_BADXDR);
+    if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    if (st) return done_err(c, st);
+    if (opt > SETXATTR4_REPLACE) return done_err(c, NFS4ERR_INVAL);
+    const uint32_t wst = check_writable(c);
+    if (wst) return done_err(c, wst);
+    make_cred(c, exp_of(&c->cur));
+    op_reset(c);
+    c->op.fh = c->cur.fh;
+    c->op.name = c->name;
+    if (c->opnum == OP_SETXATTR) {
+        c->op.buf = (void *)(uintptr_t)val;
+        c->op.len = vlen;
+        c->op.flags = opt == SETXATTR4_CREATE ? VFS_XA_CREATE : opt == SETXATTR4_REPLACE ? VFS_XA_REPLACE : 0u;
+        return submit(c, VFS_OP_SETXATTR, setxattr_done);
+    }
+    return submit(c, VFS_OP_REMOVEXATTR, setxattr_done);
+}
+
+static int listxattrs_done(n4c_t *c)
+{
+    if (c->op.status != VFS_OK) return done_err(c, err4(c->op.status));
+    xdr_enc_t *e = E(c);
+    const uint8_t *p = (const uint8_t *)c->call->scratch;
+    const uint32_t n = (uint32_t)c->op.count;
+    if (n == 0 && !c->op.eof) return done_err(c, NFS4ERR_TOOSMALL);
+    xdr_put_u64(e, c->u64a + n);   /* 次の cookie = 名前の番号 */
+    xdr_put_u32(e, n);
+    for (uint32_t i = 0; i < n; i++) {
+        xdr_put_opaque(e, p + 1, p[0]);
+        p += 1u + p[0];
+    }
+    xdr_put_bool(e, c->op.eof);
+    return done(c, NFS4_OK);
+}
+
+static int op_listxattrs(n4c_t *c)
+{
+    c->u64a = xdr_get_u64(&c->d);
+    const uint32_t maxcount = xdr_get_u32(&c->d);
+    if (c->d.err) return done_err(c, NFS4ERR_BADXDR);
+    if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    if (c->cur.pseudo) {
+        xdr_put_u64(E(c), 0);
+        xdr_put_u32(E(c), 0);
+        xdr_put_bool(E(c), 1);
+        return done(c, NFS4_OK);
+    }
+    /* maxcount は cookie(8)+ 数(4)+ 名前(4 + 詰め物)+ eof(4)。名前 1 つの [長さ][名前] は XDR で 4 + 詰め物になる */
+    uint32_t cap = maxcount > 16u ? maxcount - 16u : 0u;
+    if (cap > c->call->scratch_cap) cap = c->call->scratch_cap;
+    make_cred(c, exp_of(&c->cur));
+    op_reset(c);
+    c->op.fh = c->cur.fh;
+    c->op.off = c->u64a;
+    c->op.buf = c->call->scratch;
+    c->op.len = cap / 4u * 3u;   /* 詰め物の分を見込む(名前の XDR は 1 + 長さ より大きい)*/
+    return submit(c, VFS_OP_LISTXATTR, listxattrs_done);
+}
+
+/* ================================================================
+ * LOCK / LOCKT / LOCKU(範囲ロックの表は NLM と共有)
+ * ================================================================ */
+enum { READ_LT = 1, WRITE_LT = 2, READW_LT = 3, WRITEW_LT = 4 };
+#define N4_LEN_ALL 0xFFFFFFFFFFFFFFFFull
+
+/* 0 / NFS4ERR_INVAL。長さ 0 は INVAL、全部 1 は終わりまで、あふれる範囲は INVAL(RFC 8881 18.10.3)*/
+static uint32_t lock_range(uint64_t off, uint64_t len, uint64_t *s, uint64_t *e)
+{
+    if (len == 0) return NFS4ERR_INVAL;
+    *s = off;
+    if (len == N4_LEN_ALL) { *e = VFS_LEND; return 0; }
+    if (off + len < off || off + len - 1u < off) return NFS4ERR_INVAL;
+    *e = off + len - 1u;
+    return 0;
+}
+
+static void put_denied(n4c_t *c, const vfs_lconf_t *k)
+{
+    xdr_enc_t *e = E(c);
+    xdr_put_u64(e, k->start);
+    xdr_put_u64(e, k->end == VFS_LEND ? N4_LEN_ALL : k->end - k->start + 1u);
+    xdr_put_u32(e, k->type == VFS_LK_WRITE ? WRITE_LT : READ_LT);
+    if ((k->owner >> 56) == (VFS_LOWN_NFS4 >> 56) && (uint32_t)k->owner < N4_OWNERS && g_n4_owner[(uint32_t)k->owner].in_use) {
+        const n4_owner_t *o = &g_n4_owner[(uint32_t)k->owner];
+        xdr_put_u64(e, g_n4_client[o->client].clientid);
+        xdr_put_opaque(e, o->data, o->len);
+    } else {   /* NLM などほかのプロトコルの持ち主 */
+        xdr_put_u64(e, 0);
+        xdr_put_opaque(e, NULL, 0);
+    }
+}
+
+static int op_lock(n4c_t *c)
+{
+    xdr_dec_t *d = &c->d;
+    const uint32_t lt = xdr_get_u32(d);
+    const int reclaim = xdr_get_bool(d);
+    const uint64_t off = xdr_get_u64(d), len = xdr_get_u64(d);
+    const int newo = xdr_get_bool(d);
+    nfs4_stateid_t osid, lsid;
+    const uint8_t *own = NULL;
+    uint32_t olen = 0;
+    if (newo) {
+        (void)xdr_get_u32(d);
+        get_stateid(d, &osid);
+        (void)xdr_get_u32(d);
+        (void)xdr_get_u64(d);
+        olen = xdr_get_opaque(d, &own, NFS4_OPAQUE_LIMIT);
+    } else {
+        get_stateid(d, &lsid);
+        (void)xdr_get_u32(d);
+    }
+    if (d->err) return done_err(c, NFS4ERR_BADXDR);
+    if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    if (lt < READ_LT || lt > WRITEW_LT) return done_err(c, NFS4ERR_INVAL);
+    uint64_t s, e;
+    uint32_t st = lock_range(off, len, &s, &e);
+    if (st) return done_err(c, st);
+    n4_client_t *cl = sess_client(c);
+    if (cl == NULL) return done_err(c, NFS4ERR_OP_NOT_IN_SESSION);
+    const int grace = n4s_in_grace();
+    if (reclaim) {
+        if (!grace || cl->reclaim_done) return done_err(c, NFS4ERR_NO_GRACE);
+        if (!cl->reclaim_ok) return done_err(c, NFS4ERR_RECLAIM_BAD);
+    } else if (grace) {
+        return done_err(c, NFS4ERR_GRACE);
+    }
+    n4_state_t *ls = NULL, *open = NULL;
+    if (newo) {
+        st = use_current(c, &osid);
+        if (st) return done_err(c, st);
+        st = n4s_state_find(&osid, cl->clientid, &open);
+        if (st) return done_err(c, st);
+        if (open->kind != N4S_OPEN) return done_err(c, NFS4ERR_BAD_STATEID);
+        const uint32_t oi = n4s_owner_get(n4s_client_index(cl), N4O_LOCK, own, olen, 1);
+        if (oi == N4_OWNERS) return done_err(c, NFS4ERR_RESOURCE);
+        for (uint32_t i = 0; i < N4_STATES; i++) {
+            n4_state_t *t = &g_n4_state[i];
+            if (t->in_use && t->kind == N4S_LOCK && t->owner == oi && t->key.fsid == open->key.fsid && t->key.ino == open->key.ino) { ls = t; break; }
+        }
+        if (ls == NULL) {
+            ls = n4s_state_new(N4S_LOCK);
+            if (ls == NULL) return done_err(c, NFS4ERR_RESOURCE);
+            ls->client = n4s_client_index(cl);
+            ls->owner = oi;
+            ls->key = open->key;
+            ls->fh = open->fh;
+            ls->exp_id = open->exp_id;
+            ls->open = n4s_state_index(open);
+            ls->seqid = 0;   /* 下で 1 にする */
+        }
+    } else {
+        st = use_current(c, &lsid);
+        if (st) return done_err(c, st);
+        st = n4s_state_find(&lsid, cl->clientid, &ls);
+        if (st) return done_err(c, st);
+        if (ls->kind != N4S_LOCK) return done_err(c, NFS4ERR_BAD_STATEID);
+        open = &g_n4_state[ls->open];
+    }
+    if (ls->key.ino != c->cur.fh.ino || ls->key.fsid != c->cur.fh.fsid) return done_err(c, NFS4ERR_BAD_STATEID);
+    const int wr = lt == WRITE_LT || lt == WRITEW_LT;
+    if (wr && !(open->access & OPEN4_SHARE_ACCESS_WRITE)) return done_err(c, NFS4ERR_OPENMODE);
+    if (!wr && !(open->access & OPEN4_SHARE_ACCESS_BOTH)) return done_err(c, NFS4ERR_OPENMODE);
+    vfs_lconf_t k;
+    int r = vfs_lock_set(&ls->key, n4s_lock_owner_id(ls->owner), wr ? VFS_LK_WRITE : VFS_LK_READ, s, e, &k);
+    /* courteous: 衝突の相手が lease の切れた client なら捨てて置き直す(相手が何人いても)*/
+    for (uint32_t pass = 0; r > 0 && pass < N4_CLIENTS; pass++) {
+        if ((k.owner >> 56) != (VFS_LOWN_NFS4 >> 56) || (uint32_t)k.owner >= N4_OWNERS) break;
+        const uint32_t who = g_n4_owner[(uint32_t)k.owner].client;
+        if (who == ls->client || !n4s_courtesy_expire(who)) break;
+        r = vfs_lock_set(&ls->key, n4s_lock_owner_id(ls->owner), wr ? VFS_LK_WRITE : VFS_LK_READ, s, e, &k);
+    }
+    if (r > 0) {
+        if (ls->seqid == 0) n4s_state_free(ls);   /* 作ったばかりの stateid は捨てる */
+        E(c)->len = c->op_pos + 4u;
+        put_denied(c, &k);
+        return done(c, NFS4ERR_DENIED);
+    }
+    if (r < 0) { if (ls->seqid == 0) n4s_state_free(ls); return done_err(c, NFS4ERR_RESOURCE); }
+    if (++ls->seqid == 0) ls->seqid = 1;
+    cl->had_state = 1;
+    nfs4_stateid_t sid;
+    n4s_stateid_of(ls, &sid);
+    set_current(c, &sid);
+    put_stateid(E(c), &sid);
+    return done(c, NFS4_OK);
+}
+
+static int op_lockt(n4c_t *c)
+{
+    xdr_dec_t *d = &c->d;
+    const uint32_t lt = xdr_get_u32(d);
+    const uint64_t off = xdr_get_u64(d), len = xdr_get_u64(d);
+    (void)xdr_get_u64(d);
+    const uint8_t *own;
+    const uint32_t olen = xdr_get_opaque(d, &own, NFS4_OPAQUE_LIMIT);
+    if (d->err) return done_err(c, NFS4ERR_BADXDR);
+    if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    if (c->cur.pseudo) return done_err(c, NFS4ERR_ISDIR);
+    if (lt < READ_LT || lt > WRITEW_LT) return done_err(c, NFS4ERR_INVAL);
+    uint64_t s, e;
+    uint32_t st = lock_range(off, len, &s, &e);
+    if (st) return done_err(c, st);
+    if (n4s_in_grace()) return done_err(c, NFS4ERR_GRACE);
+    n4_client_t *cl = sess_client(c);
+    const uint32_t oi = cl ? n4s_owner_get(n4s_client_index(cl), N4O_LOCK, own, olen, 0) : N4_OWNERS;
+    const uint64_t ow = oi == N4_OWNERS ? (VFS_LOWN_NFS4 | 0xFFFFFFFFull) : n4s_lock_owner_id(oi);
+    const vfs_lkey_t key = { c->cur.fh.fsid, c->cur.fh.ino };
+    vfs_lconf_t k;
+    const int wr = lt == WRITE_LT || lt == WRITEW_LT;
+    if (vfs_lock_test(&key, ow, wr ? VFS_LK_WRITE : VFS_LK_READ, s, e, &k)) {
+        put_denied(c, &k);
+        return done(c, NFS4ERR_DENIED);
+    }
+    return done(c, NFS4_OK);
+}
+
+static int op_locku(n4c_t *c)
+{
+    xdr_dec_t *d = &c->d;
+    const uint32_t lt = xdr_get_u32(d);
+    (void)xdr_get_u32(d);
+    nfs4_stateid_t sid;
+    get_stateid(d, &sid);
+    const uint64_t off = xdr_get_u64(d), len = xdr_get_u64(d);
+    if (d->err) return done_err(c, NFS4ERR_BADXDR);
+    if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    if (lt < READ_LT || lt > WRITEW_LT) return done_err(c, NFS4ERR_INVAL);
+    uint64_t s, e;
+    uint32_t st = lock_range(off, len, &s, &e);
+    if (st) return done_err(c, st);
+    st = use_current(c, &sid);
+    if (st) return done_err(c, st);
+    n4_client_t *cl = sess_client(c);
+    n4_state_t *ls;
+    st = n4s_state_find(&sid, cl ? cl->clientid : 0, &ls);
+    if (st) return done_err(c, st);
+    if (ls->kind != N4S_LOCK || ls->key.ino != c->cur.fh.ino) return done_err(c, NFS4ERR_BAD_STATEID);
+    if (vfs_lock_unlock(&ls->key, n4s_lock_owner_id(ls->owner), s, e) < 0) return done_err(c, NFS4ERR_RESOURCE);
+    if (++ls->seqid == 0) ls->seqid = 1;
+    n4s_stateid_of(ls, &sid);
+    set_current(c, &sid);
+    put_stateid(E(c), &sid);
+    return done(c, NFS4_OK);
+}
+
+/* ================================================================
+ * そのほか
+ * ================================================================ */
+static int op_backchannel_ctl(n4c_t *c)
+{
+    const uint32_t prog = xdr_get_u32(&c->d);
+    cbsec_t cbs;
+    if (get_cb_sec(&c->d, &cbs) || c->d.err) return done_err(c, NFS4ERR_BADXDR);
+    if (c->sess >= 0) {
+        n4_session_t *s = &g_n4_session[c->sess];
+        s->cb_prog = prog;
+        set_cb_sec(s, &cbs);
+    }
+    return done(c, NFS4_OK);
+}
+
+static int op_delegreturn(n4c_t *c)
+{
+    nfs4_stateid_t sid;
+    get_stateid(&c->d, &sid);
+    if (c->d.err) return done_err(c, NFS4ERR_BADXDR);
+    if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    uint32_t st = use_current(c, &sid);
+    if (st) return done_err(c, st);
+    n4_client_t *cl = sess_client(c);
+    n4_state_t *s;
+    st = n4s_state_find(&sid, cl ? cl->clientid : 0, &s);
+    if (st) return done_err(c, st);
+    if (s->kind != N4S_DELEG || s->key.ino != c->cur.fh.ino || s->key.fsid != c->cur.fh.fsid) return done_err(c, NFS4ERR_BAD_STATEID);
+    if (s->revoked) return done_err(c, NFS4ERR_DELEG_REVOKED);
+    n4s_state_free(s);
+    return done(c, NFS4_OK);
+}
+
+/* ================================================================
+ * COMPOUND の進行
+ * ================================================================ */
+static int first_ok(uint32_t op)
+{
+    return op == OP_EXCHANGE_ID || op == OP_CREATE_SESSION || op == OP_DESTROY_SESSION || op == OP_DESTROY_CLIENTID ||
+           op == OP_BIND_CONN_TO_SESSION;
+}
+
+/* 1 つの操作を行う。N4_DONE / N4_ASYNC */
+static int do_op(n4c_t *c, uint32_t op)
+{
+    switch (op) {
+    case OP_ACCESS: return op_access(c);
+    case OP_CLOSE: return op_close(c);
+    case OP_COMMIT: return op_commit(c);
+    case OP_CREATE: return op_create(c);
+    case OP_DELEGPURGE: return done_err(c, NFS4ERR_NOTSUPP);
+    case OP_DELEGRETURN: return op_delegreturn(c);
+    case OP_GETATTR: return op_getattr(c);
+    case OP_GETFH: return op_getfh(c);
+    case OP_LINK: return op_link(c);
+    case OP_LOCK: return op_lock(c);
+    case OP_LOCKT: return op_lockt(c);
+    case OP_LOCKU: return op_locku(c);
+    case OP_LOOKUP: return op_lookup(c);
+    case OP_LOOKUPP: return op_lookupp(c);
+    case OP_NVERIFY: case OP_VERIFY: return op_verify(c);
+    case OP_OPEN: return op_open(c);
+    case OP_OPENATTR: return done_err(c, NFS4ERR_NOTSUPP);
+    case OP_OPEN_DOWNGRADE: return op_open_downgrade(c);
+    case OP_PUTFH: return op_putfh(c);
+    case OP_PUTPUBFH: case OP_PUTROOTFH: return op_putrootfh(c);
+    case OP_READ: return op_read(c);
+    case OP_READDIR: return op_readdir(c);
+    case OP_READLINK: return op_readlink(c);
+    case OP_REMOVE: return op_remove(c);
+    case OP_RENAME: return op_rename(c);
+    case OP_RESTOREFH: return op_restorefh(c);
+    case OP_SAVEFH: return op_savefh(c);
+    case OP_SECINFO: case OP_SECINFO_NO_NAME: return op_secinfo(c);
+    case OP_SETATTR: return op_setattr(c);
+    case OP_WRITE: return op_write(c);
+    case OP_OPEN_CONFIRM: case OP_RENEW: case OP_SETCLIENTID: case OP_SETCLIENTID_CONFIRM: case OP_RELEASE_LOCKOWNER:
+        return done_err(c, NFS4ERR_NOTSUPP);   /* 4.0 だけの操作 */
+    case OP_BACKCHANNEL_CTL: return op_backchannel_ctl(c);
+    case OP_BIND_CONN_TO_SESSION: return op_bind_conn(c);
+    case OP_EXCHANGE_ID: return op_exchange_id(c);
+    case OP_CREATE_SESSION: return op_create_session(c);
+    case OP_DESTROY_SESSION: return op_destroy_session(c);
+    case OP_FREE_STATEID: return op_free_stateid(c);
+    case OP_SEQUENCE: return op_sequence(c);
+    case OP_TEST_STATEID: return op_test_stateid(c);
+    case OP_DESTROY_CLIENTID: return op_destroy_clientid(c);
+    case OP_RECLAIM_COMPLETE: return op_reclaim_complete(c);
+    case OP_ALLOCATE: return op_allocate(c);
+    case OP_DEALLOCATE: return op_deallocate(c);
+    case OP_SEEK: return op_seek(c);
+    case OP_GETXATTR: return op_getxattr(c);
+    case OP_SETXATTR: case OP_REMOVEXATTR: return op_setxattr(c);
+    case OP_LISTXATTRS: return op_listxattrs(c);
+    default: return done_err(c, NFS4ERR_NOTSUPP);   /* pNFS / delegation / SSV / 4.2 の残り */
+    }
+}
+
+static void finish(n4c_t *c)
+{
+    xdr_enc_t *e = E(c);
+    if (!c->replayed) {
+        xdr_patch_u32(e, c->st_pos, c->opst);
+        xdr_patch_u32(e, c->cnt_pos, c->opi);
+    }
+    if (c->sess >= 0 && c->slot >= 0) {
+        n4_session_t *s = &g_n4_session[c->sess];
+        if (s->in_use && (uint32_t)c->slot < s->nslots) {
+            n4_slot_t *sl = &s->slot[c->slot];
+            const uint32_t n = e->len - c->st_pos;
+            if (c->cachethis && !e->err && n <= NFS4_CACHE_MAX && n <= c->maxresp_cached) {
+                kmemcpy(sl->data, e->p + c->st_pos, n);
+                sl->len = (uint16_t)n;
+                sl->cached = 2;
+            } else {
+                if (c->cachethis) s_st.cache_too_big++;
+                sl->cached = 1;
+            }
+            sl->busy = 0;
+        }
+    }
+    c->finished = 1;
+    if (!c->in_dispatch) rpc_call_finish(c->call, RPC_SUCCESS);
+}
+
+/* 応答の大きさの見積もり(cachethis なら maxresponsesize_cached、なければ maxresponsesize を超えないか)*/
+static uint32_t estimate(uint32_t op)
+{
+    switch (op) {
+    case OP_READ: case OP_READDIR: return 0;   /* 操作の中で切る */
+    case OP_GETATTR: return 512u;
+    default: return 64u;
+    }
+}
+
+static void run(n4c_t *c)
+{
+    xdr_enc_t *e = E(c);
+    while (c->opst == NFS4_OK && !c->replayed && c->opi < c->nops) {
+        const uint32_t opn = xdr_get_u32(&c->d);
+        if (c->d.err) { c->opst = NFS4ERR_BADXDR; break; }
+        c->opi++;
+        const int legal = (opn >= OP_ACCESS && opn < OP_MAX_ && !(c->minor < 2u && opn >= OP_ALLOCATE));
+        c->opnum = legal ? opn : OP_ILLEGAL;
+        xdr_put_u32(e, c->opnum);
+        c->op_pos = xdr_reserve_u32(e);
+        c->phase = 0;
+        c->have_fsst = 0;
+        c->have_acl = 0;
+        if (!legal) { done_err(c, NFS4ERR_OP_ILLEGAL); break; }
+        s_st.ops[opn]++;
+        if (c->opi == 1u && opn != OP_SEQUENCE) {
+            if (!first_ok(opn)) { done_err(c, NFS4ERR_OP_NOT_IN_SESSION); break; }
+            if (c->nops > 1u) { done_err(c, NFS4ERR_NOT_ONLY_OP); break; }
+        }
+        if (c->opi > 1u && opn == OP_SEQUENCE) { done_err(c, NFS4ERR_SEQUENCE_POS); break; }
+        if (c->sess >= 0) {
+            const uint32_t lim = c->cachethis ? c->maxresp_cached : c->maxresp;
+            if (e->len - c->st_pos + estimate(opn) > lim) {
+                done_err(c, c->cachethis ? NFS4ERR_REP_TOO_BIG_TO_CACHE : NFS4ERR_REP_TOO_BIG);
+                break;
+            }
+        }
+        /* ハンドルを変える操作(OPEN のほか)は、いまの stateid を無効にする(RFC 8881 16.2.3.1.2)*/
+        if (opn == OP_PUTFH || opn == OP_PUTROOTFH || opn == OP_PUTPUBFH || opn == OP_LOOKUP || opn == OP_LOOKUPP ||
+            opn == OP_CREATE)
+            c->cur_sid_valid = 0;
+        if (do_op(c, opn) == N4_ASYNC) return;
+        if (c->opst != NFS4_OK) { s_st.errs[opn]++; s_st.last_err[opn] = c->opst; }
+    }
+    finish(c);
+}
+
+int nfs4_dispatch(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r)
+{
+    (void)r;
+    if (ctx->proc == 0u) return RPC_SUCCESS;
+    if (ctx->proc != 1u) return RPC_PROC_UNAVAIL;
+    if (ctx->call == NULL) return RPC_SYSTEM_ERR;   /* NFSv4 は TCP だけ */
+    n4c_t *c = (n4c_t *)(void *)ctx->call->proc;
+    kmemset(c, 0, offsetof(n4c_t, name));
+    c->call = ctx->call;
+    c->sess = -1;
+    c->slot = -1;
+    const uint8_t *tag;
+    const uint32_t tl = xdr_get_opaque(a, &tag, NFS4_OPAQUE_LIMIT);
+    c->minor = xdr_get_u32(a);
+    c->nops = xdr_get_u32(a);
+    if (a->err) return RPC_GARBAGE_ARGS;
+    s_st.compounds++;
+    xdr_enc_t *e = &ctx->call->enc;
+    c->st_pos = xdr_reserve_u32(e);
+    xdr_put_opaque(e, tag, tl);
+    c->cnt_pos = xdr_reserve_u32(e);
+    c->d = *a;
+    c->reqlen = a->len;
+    if (c->minor != 1u && c->minor != 2u) {
+        s_st.minor_mismatch++;
+        xdr_patch_u32(e, c->st_pos, NFS4ERR_MINOR_VERS_MISMATCH);
+        xdr_patch_u32(e, c->cnt_pos, 0);
+        return RPC_SUCCESS;
+    }
+    c->opst = NFS4_OK;
+    g_n4_minor = c->minor;
+    c->in_dispatch = 1;
+    run(c);
+    c->in_dispatch = 0;
+    return c->finished ? RPC_SUCCESS : RPC_ASYNC;
+}
+
+/* ---- ジョブ: lease ---- */
+static job_result_t nfs4_step(job_t *self)
+{
+    static uint64_t last;
+    (void)self;
+    if (last == 0 || get_us_from(last) >= 200000ull) {
+        last = timer_now();
+        n4s_tick();
+        n4cb_tick();
+    }
+    return JOB_WAITING;
+}
+
+
+
+int nfs4_init(void)
+{
+    n4s_init();
+    n4cb_init();
+    g_nfs3_program.vers_hi = 4u;   /* 100003 の版 3 と 4 を同じ口で */
+    int rc = rpcb_add(NFS_PROG, 4u, RPC_XPRT_TCP, NFS_PORT, "superuser");
+    if (s_job == NULL) s_job = job_spawn(nfs4_step, NULL, "nfs4");
+    return rc | (s_job == NULL);
+}
+
+void nfs4_restart(void) { n4s_restart(); }
+void nfs4_set_grace(uint32_t sec) { n4s_set_grace(sec); }
+
+static const char *op_name(uint32_t op)
+{
+    static const char *const n[OP_MAX_] = {
+        [OP_ACCESS] = "ACCESS", [OP_CLOSE] = "CLOSE", [OP_COMMIT] = "COMMIT", [OP_CREATE] = "CREATE",
+        [OP_DELEGRETURN] = "DELEGRETURN", [OP_GETATTR] = "GETATTR", [OP_GETFH] = "GETFH", [OP_LINK] = "LINK",
+        [OP_LOCK] = "LOCK", [OP_LOCKT] = "LOCKT", [OP_LOCKU] = "LOCKU", [OP_LOOKUP] = "LOOKUP", [OP_LOOKUPP] = "LOOKUPP",
+        [OP_NVERIFY] = "NVERIFY", [OP_OPEN] = "OPEN", [OP_OPEN_DOWNGRADE] = "OPEN_DOWNGRADE", [OP_PUTFH] = "PUTFH",
+        [OP_PUTPUBFH] = "PUTPUBFH", [OP_PUTROOTFH] = "PUTROOTFH", [OP_READ] = "READ", [OP_READDIR] = "READDIR",
+        [OP_READLINK] = "READLINK", [OP_REMOVE] = "REMOVE", [OP_RENAME] = "RENAME", [OP_RESTOREFH] = "RESTOREFH",
+        [OP_SAVEFH] = "SAVEFH", [OP_SECINFO] = "SECINFO", [OP_SETATTR] = "SETATTR", [OP_VERIFY] = "VERIFY",
+        [OP_WRITE] = "WRITE", [OP_BACKCHANNEL_CTL] = "BACKCHANNEL_CTL", [OP_BIND_CONN_TO_SESSION] = "BIND_CONN",
+        [OP_EXCHANGE_ID] = "EXCHANGE_ID", [OP_CREATE_SESSION] = "CREATE_SESSION", [OP_DESTROY_SESSION] = "DESTROY_SESSION",
+        [OP_FREE_STATEID] = "FREE_STATEID", [OP_SECINFO_NO_NAME] = "SECINFO_NO_NAME", [OP_SEQUENCE] = "SEQUENCE",
+        [OP_TEST_STATEID] = "TEST_STATEID", [OP_DESTROY_CLIENTID] = "DESTROY_CLIENTID",
+        [OP_RECLAIM_COMPLETE] = "RECLAIM_COMPLETE", [OP_ALLOCATE] = "ALLOCATE", [OP_DEALLOCATE] = "DEALLOCATE", [OP_SEEK] = "SEEK", [OP_GETXATTR] = "GETXATTR",
+        [OP_SETXATTR] = "SETXATTR", [OP_LISTXATTRS] = "LISTXATTRS", [OP_REMOVEXATTR] = "REMOVEXATTR",
+    };
+    return op < OP_MAX_ && n[op] ? n[op] : "?";
+}
+
+void nfs4_show(void)
+{
+    n4s_show();
+    n4cb_show();
+    osal_log(OSAL_LOG_INFO, "nfs4: COMPOUND %llu、再送に前の応答 %llu(キャッシュ無し %llu)、版違い %llu、FS に出せない %llu、"
+             "キャッシュに入らない %llu\n", (unsigned long long)s_st.compounds, (unsigned long long)s_st.replays,
+             (unsigned long long)s_st.uncached_replays, (unsigned long long)s_st.minor_mismatch,
+             (unsigned long long)s_st.submit_fail, (unsigned long long)s_st.cache_too_big);
+    char line[1024];
+    uint32_t o = 0;
+    for (uint32_t i = 0; i < OP_MAX_ && o + 64u < sizeof(line); i++) {
+        if (!s_st.ops[i]) continue;
+        o += (uint32_t)ksnprintf(line + o, sizeof(line) - o, " %s(%u) %llu", op_name(i), i, (unsigned long long)s_st.ops[i]);
+        if (s_st.errs[i]) o += (uint32_t)ksnprintf(line + o, sizeof(line) - o, "(誤り %llu、最後 %llu)", (unsigned long long)s_st.errs[i],
+                                                   (unsigned long long)s_st.last_err[i]);
+    }
+    osal_log(OSAL_LOG_INFO, "nfs4: 操作%s\n", line);
+}
+
+void nfs4_stat_clear(void) { kmemset(&s_st, 0, sizeof(s_st)); }
