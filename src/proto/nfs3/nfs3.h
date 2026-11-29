@@ -28,7 +28,7 @@
 
 #define NFS3_IO_MAX     (64u * 1024u)   /* rtmax / wtmax(RPC の枠の大きさで決まる)*/
 #define NFS3_DTPREF     (32u * 1024u)
-#define NFS3_PATH_MAX   1024u
+#define NFS3_PATH_MAX   4096u   /* knfsd の NFS3_MAXPATHLEN(= PATH_MAX)。行き先は call の scratch に置く */
 
 extern const rpc_program_t g_nfs3_program;
 extern const rpc_program_t g_mount3_program;

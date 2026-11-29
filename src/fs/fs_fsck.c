@@ -261,6 +261,14 @@ int fs_fsck(const blk_ops_t *ops, blk_vol_t vol, fs_fsck_t *r)
             walk(f->root, 0, -1, FS_TREE_EXTENT, (uint16_t)sizeof(fs_ext_t), f->ino, zero, zero, 1, ext_cb, &a, NULL);
         } else if (f->type == FS_IT_DIR) {
             walk(f->root, 0, -1, FS_TREE_DIR, (uint16_t)sizeof(fs_dent_t), f->ino, zero, zero, 1, dir_cb, f, NULL);
+        } else if (f->type == FS_IT_LNK && (f->flags & FS_IF_LONGLNK)) {
+            static uint8_t lb[FS_BLOCK];
+            if (mark(f->root, "シンボリックリンクの行き先") != 0) continue;
+            if (rd(f->root, lb, FS_MAGIC_SYMLINK, "シンボリックリンクの行き先") != 0) continue;
+            const uint32_t n = (uint32_t)kstrnlen((const char *)lb + sizeof(fs_hdr_t), FS_SYMLINK_LONG_MAX + 1u);
+            if (n != f->size || n <= FS_SYMLINK_MAX || f->blocks != 1u)
+                err("fsck: シンボリックリンク %llu の行き先の長さ %u が大きさ %llu と合わない\n", (unsigned long long)f->ino, n,
+                    (unsigned long long)f->size);
         } else {
             err("fsck: シンボリックリンク %llu が木を持つ\n", (unsigned long long)f->ino);
         }

@@ -59,7 +59,6 @@ typedef struct {
     int           have_dattr;
     char          name[NFS3_NAME_MAX + 1u];
     char          name2[NFS3_NAME_MAX + 1u];
-    char          path[NFS3_PATH_MAX + 1u];
 } nfs_call_t;
 _Static_assert(sizeof(nfs_call_t) <= RPC_CALL_PROC_BYTES, "nfs_call_t は rpc_call_t の proc に入ること");
 
@@ -354,8 +353,8 @@ static int start(nfs_call_t *nc, xdr_dec_t *d)
     case NFSPROC3_READLINK:
         FH(&op->fh);
         make_cred(nc);
-        op->buf = nc->path;
-        op->len = sizeof(nc->path);
+        op->buf = nc->call->scratch;   /* 行き先(NFS3_PATH_MAX + 1 まで)*/
+        op->len = nc->call->scratch_cap < NFS3_PATH_MAX + 1u ? nc->call->scratch_cap : NFS3_PATH_MAX + 1u;
         return submit(nc, VFS_OP_READLINK);
     case NFSPROC3_READ: {
         FH(&op->fh);
@@ -413,11 +412,12 @@ static int start(nfs_call_t *nc, xdr_dec_t *d)
             const uint8_t *p;
             const uint32_t n = xdr_get_opaque(d, &p, 65536u);
             if (d->err) return RPC_GARBAGE_ARGS;
-            if (n > NFS3_PATH_MAX) { reply_fail(nc, NFS3ERR_NAMETOOLONG); return RPC_SUCCESS; }
-            kmemcpy(nc->path, p, n);
-            nc->path[n] = 0;
-            if (kstrnlen(nc->path, n) != n || n == 0) { reply_fail(nc, NFS3ERR_INVAL); return RPC_SUCCESS; }
-            op->name2 = nc->path;
+            if (n > NFS3_PATH_MAX || n + 1u > nc->call->scratch_cap) { reply_fail(nc, NFS3ERR_NAMETOOLONG); return RPC_SUCCESS; }
+            char *path = (char *)nc->call->scratch;   /* SYMLINK は scratch を他に使わない */
+            kmemcpy(path, p, n);
+            path[n] = 0;
+            if (kstrnlen(path, n) != n || n == 0) { reply_fail(nc, NFS3ERR_INVAL); return RPC_SUCCESS; }
+            op->name2 = path;
         } else {
             type = VFS_OP_MKNOD;
             const uint32_t t = xdr_get_u32(d);
@@ -607,7 +607,7 @@ static void op_done(vfs_op_t *op)
         if (st != VFS_OK) { reply_fail(nc, ns); break; }
         reply_begin(nc, ns);
         put_post(e, 1, &op->attr);
-        xdr_put_opaque(e, nc->path, (uint32_t)op->count);
+        xdr_put_opaque(e, nc->call->scratch, (uint32_t)op->count);
         break;
     case NFSPROC3_READ: {
         if (st != VFS_OK) { reply_fail(nc, ns); break; }

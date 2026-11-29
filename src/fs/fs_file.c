@@ -632,6 +632,19 @@ int fs_reap_step(fs_t *fs, vfs_op_t *op)
         orphan_remove(fs, ino);   /* reap_busy は op が本当に終わったとき(fs_ops.c の reap_done)に下ろす */
         FAIL(op, VFS_OK);
     }
+    if ((ip->flags & FS_IF_LONGLNK) && ip->root != 0) {   /* 長いシンボリックリンクの行き先のブロック */
+        TRY(fs, op, fs_txn_begin(fs, op, 8));
+        if (fs_iget(fs, ino, &ip, &icb, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+        fs_dirty(fs, icb);
+        const uint64_t blk = ip->root;
+        ip->root = 0;
+        ip->blocks = 0;
+        ip->flags &= ~FS_IF_LONGLNK;
+        fs_txn_free(fs, blk, 1, 1);
+        fs_bforget(fs, blk);
+        fs_txn_end(fs, op);
+        WAIT_EVENT(fs, op);
+    }
     if (ip->root != 0) {
         fs_bt_t bt;
         fs_extent_bt(fs, &bt, ip, icb);

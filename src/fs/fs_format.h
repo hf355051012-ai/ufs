@@ -46,6 +46,7 @@ enum {
     FS_MAGIC_JCOMMIT = 0x554A434Du,
     FS_MAGIC_BT_LEAF = 0x5542544Cu,
     FS_MAGIC_BT_NODE = 0x5542544Eu,
+    FS_MAGIC_SYMLINK = 0x55534C4Bu,   /* 長いシンボリックリンクの行き先(頭の後ろに 0 で終える文字列。段階 3)*/
 };
 
 /* ---- スーパーブロック ---- */
@@ -140,8 +141,10 @@ enum { FS_TREE_INODE = 1, FS_TREE_EXTENT = 2, FS_TREE_DIR = 3 };
 enum { FS_IT_REG = 1, FS_IT_DIR = 2, FS_IT_LNK = 3, FS_IT_CHR = 4, FS_IT_BLK = 5, FS_IT_FIFO = 6, FS_IT_SOCK = 7 };
 #define FS_IT_MAX 7u
 enum { FS_IF_ORPHAN = 1u,     /* nlink 0 で、中身の解放がまだ(mount が続きをする) */
-       FS_IF_VERF = 2u };     /* 排他の作成の verifier を持つ(SETATTR で消す)*/
-#define FS_SYMLINK_MAX 255u
+       FS_IF_VERF = 2u,       /* 排他の作成の verifier を持つ(SETATTR で消す)*/
+       FS_IF_LONGLNK = 4u };  /* シンボリックリンクの行き先を root のブロック(FS_MAGIC_SYMLINK)に持つ */
+#define FS_SYMLINK_MAX 255u   /* inode に直に持つ長さ。これより長い行き先はメタデータのブロック 1 つに持つ(段階 3)*/
+#define FS_SYMLINK_LONG_MAX (FS_BLOCK - 32u - 1u)   /* 4,063 バイト(頭 32 バイトと終わりの 0 の残り)*/
 typedef struct {
     uint64_t ino;
     uint64_t gen;

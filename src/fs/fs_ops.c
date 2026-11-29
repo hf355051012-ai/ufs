@@ -353,6 +353,23 @@ static int op_readlink(fs_t *fs, vfs_op_t *op)
     uint32_t cb;
     TRY(fs, op, iget_fh(fs, &op->fh, &ip, &cb, op));
     if (ip->type != FS_IT_LNK) FAIL(op, VFS_EINVAL);
+    if (ip->flags & FS_IF_LONGLNK) {
+        /* 長い行き先: root のブロックから。先に inode の欄を写す(ブロックを読むと inode の入れ物が追い出されうる)*/
+        const uint64_t blk = ip->root;
+        const uint32_t n = (uint32_t)ip->size;
+        if (blk == 0 || n > FS_SYMLINK_LONG_MAX) { fs->ro = 1; FAIL(op, VFS_EIO); }
+        if (op->buf == NULL || op->len < n + 1u) FAIL(op, VFS_EINVAL);
+        const int bcb = fs_bget(fs, blk, op);
+        TRY(fs, op, bcb);
+        const uint8_t *src = fs_bdata(fs, (uint32_t)bcb);
+        if (((const fs_hdr_t *)(const void *)src)->magic != FS_MAGIC_SYMLINK) { fs->ro = 1; FAIL(op, VFS_EIO); }
+        kmemcpy(op->buf, src + sizeof(fs_hdr_t), n);
+        ((char *)op->buf)[n] = 0;
+        op->count = n;
+        TRY(fs, op, iget_fh(fs, &op->fh, &ip, &cb, op));
+        fs_attr_of(fs, ip, &op->attr);
+        FAIL(op, VFS_OK);
+    }
     const uint32_t n = (uint32_t)kstrnlen((const char *)ip->symlink, FS_SYMLINK_MAX);
     if (op->buf == NULL || op->len < n + 1u) FAIL(op, VFS_EINVAL);
     kmemcpy(op->buf, ip->symlink, n);
@@ -406,8 +423,9 @@ static int op_make(fs_t *fs, vfs_op_t *op)
     fs_wcc_of(dp, &op->pre);
     TRY(fs, op, name_ok(op->name, &len));
     if (is_dot(op->name, len)) FAIL(op, VFS_EEXIST);
-    if (type == FS_IT_LNK && (op->name2 == NULL || kstrnlen(op->name2, FS_SYMLINK_MAX + 1u) > FS_SYMLINK_MAX))
+    if (type == FS_IT_LNK && (op->name2 == NULL || kstrnlen(op->name2, FS_SYMLINK_LONG_MAX + 1u) > FS_SYMLINK_LONG_MAX))
         FAIL(op, VFS_ENAMETOOLONG);
+    const uint32_t lnk_len = type == FS_IT_LNK ? (uint32_t)kstrnlen(op->name2, FS_SYMLINK_LONG_MAX) : 0u;
     fs_bt_t dbt;
     fs_cur_t c;
     fs_dent_t *d;
@@ -457,7 +475,7 @@ static int op_make(fs_t *fs, vfs_op_t *op)
     TRY(fs, op, fs_bt_prepare(&fs->itree, ik, op));
     const fs_key_t dk = { cookie, 0 };
     TRY(fs, op, fs_bt_prepare(&dbt, dk, op));
-    TRY(fs, op, fs_txn_begin(fs, op, 40));
+    TRY(fs, op, fs_txn_begin(fs, op, lnk_len > FS_SYMLINK_MAX ? 41 : 40));
     /* ---- 変える(ここから先は待たない)---- */
     (void)fs_tok_acquire(fs, TOK_DIR, dp->ino, TOK_WRITE, op);
     uint64_t ino;
@@ -489,10 +507,28 @@ static int op_make(fs_t *fs, vfs_op_t *op)
     ni.atime_ns = ni.mtime_ns = ni.ctime_ns = ni.btime_ns = now;
     ni.change = 1;
     ni.parent = dp->ino;
-    if (type == FS_IT_LNK) {
-        const uint32_t n = (uint32_t)kstrnlen(op->name2, FS_SYMLINK_MAX);
-        kmemcpy(ni.symlink, op->name2, n);
-        ni.size = n;
+    if (type == FS_IT_LNK && lnk_len <= FS_SYMLINK_MAX) {
+        kmemcpy(ni.symlink, op->name2, lnk_len);
+        ni.size = lnk_len;
+    } else if (type == FS_IT_LNK) {
+        /* 長い行き先: メタデータのブロックを 1 つ取り、ジャーナルを通して書く(ext4 の長いシンボリックリンクと同じ扱い)*/
+        uint64_t pblk;
+        uint32_t got;
+        if (fs_alloc(fs, 0, 1, &pblk, &got, 1) != 0) { fs->ro = 1; FAIL(op, VFS_EIO); }   /* 32 ブロックの余裕は見てある */
+        const int lcb = fs_bnew(fs, pblk);
+        if (lcb < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }   /* txn_begin で場所を見てある */
+        fs_dirty(fs, (uint32_t)lcb);
+        uint8_t *bd = fs_bdata(fs, (uint32_t)lcb);
+        fs_hdr_t *bh = (fs_hdr_t *)(void *)bd;
+        bh->magic = FS_MAGIC_SYMLINK;
+        bh->blkno = pblk;
+        bh->owner = ino;
+        kmemcpy(bd + sizeof(fs_hdr_t), op->name2, lnk_len);
+        bd[sizeof(fs_hdr_t) + lnk_len] = 0;
+        ni.root = pblk;
+        ni.blocks = 1;
+        ni.flags |= FS_IF_LONGLNK;
+        ni.size = lnk_len;
     }
     const uint64_t dino = dp->ino;
     int r = fs_bt_insert(&fs->itree, ik, &ni, op);

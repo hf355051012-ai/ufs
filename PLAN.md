@@ -612,7 +612,7 @@ handle もこれで作れる)のを製品の段階 6e として 6c の後に作�
 | 0 準備 | **完了**(D15 の数字だけ未受領) | 2026-11-29 | 下の「段階 0 の記録」 |
 | 1 ONC RPC / XDR | **完了**(閉じる経路の 50 us 超は直した。ポーリングの中の 50 us 超は段階 10) | 2026-11-29 | 下の「段階 1 の記録」 |
 | 2 FS の芯 | **完了**(残したことは記録の末尾) | 2026-11-29 | 下の「段階 2 の記録」 |
-| 3 NFSv3 | **進行中**(読み出し・読み書きの区切りまで。試験道具の導入の判断待ち) | 2026-11-29〜 | 下の「段階 3 の記録」 |
+| 3 NFSv3 | **済み**(knfsd との差 0。1 step 50 us は長い負荷で外れ値が残る) | 2026-11-29 | 下の「段階 3 の記録」 |
 | 4 NLM / NSM | 未着手 | | |
 | 5 NFSv4.1 | 未着手 | | |
 | 6 落ちて戻る(1 コントローラ) | 未着手 | | |
@@ -848,7 +848,7 @@ PLAN 3 章の範囲の中で次のように決めた(3 章が選択肢を挙げ�
   - 権限は FS が判定する(cred を `vfs_op_t` で渡す。NULL = root で、段階 2 の試験はそのまま)。**knfsd(と Linux の VFS)に合わせた**:
     generic_permission(持ち主 → グループ → ほか)、root は読み書きいつも可・実行は x がどこかにあるときだけ、READ / WRITE / 切り詰めは
     持ち主ならいつも可(NFSD_MAY_OWNER_OVERRIDE)、READ は x だけでも可、ディレクトリの ACCESS の MODIFY / EXTEND / DELETE は w + x、
-    作るときの書き込みの判定は**無いときだけ**(nfsd3_create_file)、sticky(EPERM)、protected_hardlinks(EPERM)、ディレクトリを別の親へ
+    作るときの書き込みの判定は**無いときだけ**(nfsd3_create_file)、sticky(EPERM)、protected_hardlinks(EPERM。**区切り 4 で外した**: knfsd は判定しない)、ディレクトリを別の親へ
     動かすときはそのディレクトリへの w、SETATTR の uid は root だけ・gid は持ち主で属するグループだけ・mode と時刻の指定は持ち主・
     サーバの時刻は持ち主か w、chown で suid と(グループ実行つきの)sgid を落とす、root でない人の WRITE / 切り詰めで同じく落とす、
     sgid のディレクトリの中ではグループを受け継ぎ子のディレクトリは sgid も受け継ぐ、作るときの uid / gid は root だけが指せる。
@@ -892,9 +892,69 @@ PLAN 3 章の範囲の中で次のように決めた(3 章が選択肢を挙げ�
   - 試験道具(cthon04 / fsx / xfstests)と knfsd での同じ試験、knfsd との差を 0 にすること(パッケージの導入の判断待ち)。
   - READ は「照合しながら PI を飛ばして応答の場所へ写す」(中間の写しは 1 回減らした)+「TCP の短経路の枠へ写す」の 2 回。5.6 の
     1 回(PI を飛ばしながら TCP の再送の枠へ直に)は TCP の口が要るので段階 10。
-  - シンボリックリンクの行き先は 255 バイトまで(FS の inode に直に持つ。knfsd + ext4 は 4,095)。
+  - シンボリックリンクの行き先は 255 バイトまで(FS の inode に直に持つ。knfsd + ext4 は 4,095)。 → 区切り 4 で 4,063 まで。
   - ボリュームはプロセスのメモリなので、プロセスを起動し直すと消える(ハンドルが変わらないことは FS の mount し直しで確かめた)。
   - SB の写しの書きを出せなかったときは写しを飛ばす(主は書く)。
+
+#### 区切り 3・4: 試験道具 → knfsd との差を 0 に(2026-11-29)
+
+- **入れたもの**(利用者の許可を得てから): Precision に `nfs-kernel-server`(1:2.8.5-1ubuntu1)。OptiPlex に cthon04(git `86a4501`)と
+  xfstests-dev(git `d07dca7`、fsx を含む)を `~/nfstools/` に取ってきてビルドし、apt で `xfslibs-dev libtool-bin liburing-dev libgdbm-dev
+  libgdbm-compat-dev quota sqlite3 dbench dump indent`、試験用のユーザ `fsgqa` / `fsgqa2` / `123456-fsgqa`。道具とユーザはそのまま残す。
+- **基準(knfsd)**: Precision の brd(2 GiB、`rd_nr=1 rd_size=2097152`)に ext4、`/srv/knfs` を `rw,sync,no_root_squash,no_subtree_check` で
+  192.168.101.20(ens1f1np1、カーネルの mlx5_core)からエクスポート。ufs は 2 GiB のボリューム・`squash off`。客はどちらも OptiPlex の
+  `vers=3,proto=tcp,nolock`。ufs と knfsd は同じ ConnectX を使うので順に動かした。
+- **試験の束**(OptiPlex の `~/nfstools/suite.sh` と `xfst.sh`、比べるのは `xcmp.py`。写しは作業用の場所で、リポジトリには入れていない):
+  cthon04 basic / general / special(`runtests -b|-g|-s -t`)、fsx 5 通り(seed 1〜3 の既定・O_DIRECT・mmap なし、各 2〜3 万操作、8 MiB)、
+  `fio --verify=crc32c` 3 通り(4〜64 KiB のランダム書き 4 本 × direct / buffered、1 MiB の順の書き)、xfstests `-g quick`
+  (TEST = `<export>/test`、SCRATCH = `<export>/scratch`、`FSTYP=nfs`)、`tools/nfs3_probe.py --compare`。
+- **結果**:
+
+  | 試験 | knfsd + ext4 | ufs(直す前) | ufs(直した後) |
+  |---|---|---|---|
+  | cthon04 basic / general / special | 全部通る | special の telldir で落ちる | 全部通る |
+  | fsx 5 通り・fio の verify 3 通り | 全部通る | 全部通る | 全部通る |
+  | nfs3_probe(90 項目) | 基準 | 差 11 | 差 0(knfsd で試せない 1 項目は飛ばす)|
+  | xfstests quick(651 件) | 通る 118 / 落ちる 6 / 走らない 527 | knfsd が通って落ちるもの 1(generic/360)| 通る 119 / 落ちる 5 / 走らない 527、**knfsd が通って落ちる・走らないもの 0** |
+
+  両方で落ちる 5 件: generic/193・597(Linux の客の側の権限の想定)、306・309(SCRATCH を ro で mount し直すと同じサーバの FS の
+  TEST の mount も ro になる。NFS の客がスーパーブロックを共有する)、634(2038 年を越える時刻を touch が読めない)。generic/478 は
+  knfsd だけ落ちた(`nolock` で客の中のロック。順番の揺れ)。走らない 527 件は NFSv3 に無い機能(fallocate・reflink・shutdown など)で、両方同じ。
+- **knfsd に合わせて直したもの**(解釈が分かれるところは knfsd):
+  1. **LINK の protected_hardlinks を外した**。Linux では `linkat(2)` の入口(`may_linkat`)にあり、knfsd が呼ぶ `vfs_link` には無い
+     (knfsd + ext4 で他人の読めないファイルへのリンクが通った)。SMB で要るなら段階 9 で口を分ける。同じ所で、ディレクトリを引いた
+     後に古い inode の入れ物を見ていたのを、先に写した値を使うよう直した。
+  2. 255 バイトを超える名前と、count がデータより大きい WRITE は **GARBAGE_ARGS**(knfsd は XDR の復号で落とす)。
+  3. READDIR / READDIRPLUS の count は**項目と終わりの 8 バイトだけ**にあて、小さすぎても TOOSMALL にせず 0 項目・eof 偽で答える
+     (count を 8〜200 で変えて knfsd と同じ項目数になることを確かめた)。
+  4. PATHCONF の no_trunc は 0(knfsd)。
+  5. MOUNT の MNT が**エクスポートの下のディレクトリ**も渡す(mountd と同じ。xfstests の TEST / SCRATCH)。FS の LOOKUP を 1 段ずつ
+     root で出して辿ってから答える(TCP だけ、UDP は NOENT)。`..` の段は ACCES、無ければ NOENT、ディレクトリでなければ NOTDIR。
+  6. **ディレクトリのクッキーを 63 ビットに収めた**(名前のハッシュを 48 → 47 ビット)。Linux の客はクッキーをそのまま符号付きの
+     telldir の位置に使い、最上位ビットが立つと seekdir できない(cthon04 special の telldir)。ディスクの形が変わるが版は 1 のまま
+     (前に作ったボリュームは残っていない)。
+  7. **長いシンボリックリンク**(generic/360 の 1,019 バイト): 255 バイトを超える行き先はメタデータのブロック 1 つ(`FS_MAGIC_SYMLINK`、
+     inode の root、`FS_IF_LONGLNK`、blocks = 1)に置き、ジャーナルを通して書く。READLINK・orphan の解放・fsck(印・頭・長さ)も足した。
+     NFS の行き先は呼び出しの作業の場所に置き、上限は knfsd と同じ 4,096。**FS の上限は 4,063 バイト**(頭 32 バイトの分だけ ext4 の
+     4,095 より短い。4,064〜4,095 は ufs だけが ENAMETOOLONG)。実機で 1〜4,063 バイトを作って読め(キャッシュを落としても)、4,064 / 4,096 は断る。
+  - `tools/nfs3_probe.py`: mountd のポートを rpcbind(portmap v2 の GETPORT)で聞く、root なら特権ポートから繋ぐ(knfsd の `secure`)、
+    片方で試せなかった項目は比べない。
+- **50 us**(xfstests の quick 1 周 + cthon04 の負荷、FS の step 490 万回、RPC の周回 4.4 億回):
+  - FS: 最大 106 us(jnl 104・WRITE 80)、50 us 超 71 回(100 us 以上 2 回)。仕事をした RPC の step: 2049 が 423 万回で最大 142 us・
+    50 us 超 16 回(送信 141、受信 66)、111 / 20048 は 50 us 超 0。仕事の無い周回の accept の確認(段階 1 から残している NIC の受信の
+    処理)が最大 237 us。
+  - 短い負荷(区切り 1・2)より外れ値が多く大きい。何もしない accept の確認が 237 us まで延びるので Linux の揺れ(横取り・割り込み)が
+    混ざっているのは確かだが、**FS / 送信の外れ値のうちどれだけが自分の処理かは分けられていない**。段階 10(性能)で、コアを
+    分ける(isolcpus など)か step の中の区間の時刻を取って切り分ける。
+- **片付け**: OptiPlex の一時的な IP(.21)と mount 先を外した。Precision の knfsd のエクスポート(`/etc/exports.d/ufs-knfsd-test.exports`)を
+  消し、`/srv/knfs` を外し、nfs-server を止めて自動起動を切り(入れる前は無かった)、brd を元の大きさ(`rd_nr=1 rd_size=65536`)に戻した。
+  ufs を止め、ConnectX の 2 ポートは mlx5_core。
+- **残したこと**:
+  - 1 step 50 us の外れ値(上)。
+  - tshark での全欄の読みは区切り 1・2 で行った。この区切りの直し(READDIR の数え方・MNT の下のディレクトリ・長い行き先)の後には
+    tshark をかけ直していない(nfs3_probe と客の試験は通る)。
+  - xfstests は `-g quick` だけ(`auto` の長い試験は回していない)。NLM が無いので客は `nolock`(ロックの試験は段階 4)。
+  - 前の区切りから: READ の写しが 2 回(段階 10)、ボリュームはプロセスのメモリ。
 
 ---
 
