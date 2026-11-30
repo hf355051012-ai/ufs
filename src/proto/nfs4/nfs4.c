@@ -201,6 +201,9 @@ static uint32_t fh_parse(n4c_t *c, const uint8_t *p, uint32_t n, n4fh_t *f)
     if (r == -1) return NFS4ERR_BADHANDLE;
     if (r != 0) return NFS4ERR_STALE;
     if (!nfs_export_client_ok(x, &c->call->ctx.remote)) return NFS4ERR_ACCESS;
+    /* xprtsec=tls のエクスポートのハンドルを TLS でない接続から: NFS4ERR_WRONGSEC(段階 8)。
+     * RFC 8881 2.6.3.1.1 の「PUTFH の次が SECINFO なら PUTFH では断らない」はまだ見ていない(記録の残り)*/
+    if (!nfs_export_tls_ok(x, c->call->ctx.tls)) return NFS4ERR_WRONGSEC;
     f->valid = 1;
     f->pseudo = 0;
     f->exp_id = x->id;
@@ -799,6 +802,9 @@ static int op_lookup(n4c_t *c)
             const char *p = x->path[0] == '/' ? x->path + 1 : x->path;
             if (kstrnlen(p, NFS_EXPORT_PATH) != kstrnlen(c->name, 256) || kmemcmp(p, c->name, kstrnlen(c->name, 256)) != 0) continue;
             if (!nfs_export_client_ok(x, &c->call->ctx.remote)) continue;
+            /* 擬似の根から xprtsec=tls のエクスポートへ、TLS でない接続から入る: knfsd と同じく NFS4ERR_WRONGSEC。
+             * SECINFO はふつうに答える(客は答えを見て、それでも入れないので EPERM で mount を諦める)。段階 8 */
+            if (c->opnum != OP_SECINFO && !nfs_export_tls_ok(x, c->call->ctx.tls)) return done_err(c, NFS4ERR_WRONGSEC);
             c->cur.pseudo = 0;
             c->cur.exp_id = x->id;
             c->cur.fh = x->root;

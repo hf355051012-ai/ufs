@@ -88,6 +88,15 @@ int nfs_export_client_ok(const nfs_export_t *e, const netaddr_t *remote)
     return 0;
 }
 
+uint32_t g_nfs_xprtsec_denied;
+
+int nfs_export_tls_ok(const nfs_export_t *e, int tls)
+{
+    if (e == NULL || !e->xprtsec_tls || tls) return 1;
+    g_nfs_xprtsec_denied++;
+    return 0;
+}
+
 static void st64(uint8_t *p, uint64_t v) { kst_be32(p, (uint32_t)(v >> 32)); kst_be32(p + 4, (uint32_t)v); }
 static uint64_t ld64(const uint8_t *p) { return ((uint64_t)kld_be32(p) << 32) | kld_be32(p + 4); }
 
@@ -121,9 +130,11 @@ void nfs_export_show(void)
     for (unsigned i = 0; i < NFS_EXPORTS; i++) {
         const nfs_export_t *e = &s_exp[i];
         if (!e->in_use) continue;
-        osal_log(OSAL_LOG_INFO, "nfs: エクスポート %u: %s(FS %u、fsid %llx、%s、%s、anon %u:%u)、許す接続元 %u 件\n", e->id,
+        osal_log(OSAL_LOG_INFO, "nfs: エクスポート %u: %s(FS %u、fsid %llx、%s、%s、anon %u:%u、xprtsec=%s)、許す接続元 %u 件"
+                 "(TLS でないので断った %u)\n", e->id,
                  e->path, e->fs, (unsigned long long)e->root.fsid, e->ro ? "ro" : "rw",
-                 e->root_squash ? "root_squash" : "no_root_squash", e->anon_uid, e->anon_gid, e->nclients);
+                 e->root_squash ? "root_squash" : "no_root_squash", e->anon_uid, e->anon_gid,
+                 e->xprtsec_tls ? "tls" : "none", e->nclients, g_nfs_xprtsec_denied);
         for (uint32_t k = 0; k < e->nclients; k++) {
             const nfs_client_rule_t *r = &e->clients[k];
             if (r->prefix == 0) osal_log(OSAL_LOG_INFO, "nfs:   *\n");

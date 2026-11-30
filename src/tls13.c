@@ -20,8 +20,10 @@
 enum {
     CT_CCS = 20, CT_ALERT = 21, CT_HANDSHAKE = 22, CT_APPDATA = 23,
     HS_CLIENT_HELLO = 1, HS_SERVER_HELLO = 2, HS_NEW_SESSION_TICKET = 4,
-    HS_ENCRYPTED_EXTENSIONS = 8, HS_FINISHED = 20, HS_KEY_UPDATE = 24, HS_MESSAGE_HASH = 254,
-    EXT_SUPPORTED_GROUPS = 10, EXT_PRE_SHARED_KEY = 41, EXT_EARLY_DATA = 42,
+    HS_ENCRYPTED_EXTENSIONS = 8, HS_CERTIFICATE = 11, HS_CERTIFICATE_VERIFY = 15,
+    HS_FINISHED = 20, HS_KEY_UPDATE = 24, HS_MESSAGE_HASH = 254,
+    EXT_SUPPORTED_GROUPS = 10, EXT_SIGNATURE_ALGORITHMS = 13, EXT_PRE_SHARED_KEY = 41, EXT_EARLY_DATA = 42,
+    SIG_ECDSA_P256_SHA256 = 0x0403,
     EXT_SUPPORTED_VERSIONS = 43, EXT_COOKIE = 44, EXT_PSK_KEX_MODES = 45, EXT_KEY_SHARE = 51,
     GROUP_X25519 = 0x001D, GROUP_MLKEM1024 = 0x0202,
     SUITE_AES128_GCM_SHA256 = 0x1301, SUITE_AES256_GCM_SHA384 = 0x1302,
@@ -403,6 +405,40 @@ static int send_hrr(tls13_t *t, const uint8_t *msg, size_t mlen, const uint8_t *
     return o->over ? fail(t, o, TLS13_ALERT_INTERNAL_ERROR, "送信バッファが足りない") : 0;
 }
 
+/* サーバの握手の終わり: fl[0..fn) の握手メッセージ(EncryptedExtensions、証明書なら CertificateVerify)に
+ * Finished を続けて 1 レコードで送り、相手の Finished の期待値とアプリの鍵を作る。fl は fn + 4 + hl まで使う */
+static int server_finish(tls13_t *t, obuf_t *o, uint8_t *fl, size_t fn, size_t cap) {
+    if (fn + 4u + t->hl > cap) return fail(t, o, TLS13_ALERT_INTERNAL_ERROR, "握手の作業域が足りない");
+    crypto_hash_update(&t->th, fl, fn);
+    uint8_t th[HMAX], sfk[HMAX];
+    transcript(t, th);
+    expand_label(t, t->s_hs, "finished", NULL, 0, sfk, t->hl);
+    fl[fn] = HS_FINISHED;
+    wr24(fl + fn + 1, t->hl);
+    crypto_hmac(t->hid, sfk, t->hl, th, t->hl, fl + fn + 4);
+    crypto_hash_update(&t->th, fl + fn, 4 + t->hl);
+    fn += 4 + t->hl;
+    put_enc(o, &t->tx, CT_HANDSHAKE, fl, fn);
+
+    /* 相手の Finished の期待値と、アプリの秘密(どちらも CH..サーバ Finished の transcript)*/
+    uint8_t cfk[HMAX], c_ap[HMAX], s_ap[HMAX];
+    transcript(t, th);
+    expand_label(t, t->c_hs, "finished", NULL, 0, cfk, t->hl);
+    crypto_hmac(t->hid, cfk, t->hl, th, t->hl, t->cfin);
+    derive_secret(t, t->master, "c ap traffic", th, c_ap);
+    derive_secret(t, t->master, "s ap traffic", th, s_ap);
+    keylog(t, "CLIENT_TRAFFIC_SECRET_0", c_ap);
+    keylog(t, "SERVER_TRAFFIC_SECRET_0", s_ap);
+    dir_install(t, &t->tx, s_ap);
+    memcpy(t->master, c_ap, t->hl);   /* 相手の Finished を確かめたら rx に入れる(master はもう要らない)*/
+    t->state = TLS13_ST_WAIT_CFIN;
+    crypto_wipe(s_ap, sizeof(s_ap)); crypto_wipe(c_ap, sizeof(c_ap)); crypto_wipe(sfk, sizeof(sfk));
+    return o->over ? fail(t, o, TLS13_ALERT_INTERNAL_ERROR, "送信バッファが足りない") : 0;
+}
+
+static int send_certificate(tls13_t *t, obuf_t *o);
+static int server_flight(tls13_t *t, obuf_t *o, const uint8_t *spub, size_t spublen, const uint8_t shared[32]);
+
 static int on_client_hello(tls13_t *t, const uint8_t *msg, size_t mlen, obuf_t *o) {
     const uint8_t *p = msg + 4, *end = msg + mlen;
 #define NEED(n) do { if ((size_t)(end - p) < (size_t)(n)) return fail(t, o, TLS13_ALERT_DECODE_ERROR, "ClientHello が短い"); } while (0)
@@ -437,7 +473,7 @@ static int on_client_hello(tls13_t *t, const uint8_t *msg, size_t mlen, obuf_t *
     p += 2;
     if ((size_t)(end - p) != extlen) return fail(t, o, TLS13_ALERT_DECODE_ERROR, "拡張の長さが合わない");
 
-    int v13 = 0, dhe = 0, kexm = 0, early_ext = 0;
+    int v13 = 0, dhe = 0, kexm = 0, early_ext = 0, sigalg = 0, ecdsa = 0;
     const uint8_t *ks = NULL, *sg = NULL, *psk_ext = NULL;
     size_t kslen = 0, sglen = 0, psk_len = 0;
     while (p < end) {
@@ -468,6 +504,11 @@ static int on_client_hello(tls13_t *t, const uint8_t *msg, size_t mlen, obuf_t *
             sg = e + 2;
             sglen = rd16(e);
             break;
+        case EXT_SIGNATURE_ALGORITHMS:
+            if (el < 2 || 2u + rd16(e) > el) return fail(t, o, TLS13_ALERT_DECODE_ERROR, "signature_algorithms の長さ");
+            sigalg = 1;
+            for (unsigned i = 0; i + 1u < rd16(e); i += 2) ecdsa |= (rd16(e + 2 + i) == SIG_ECDSA_P256_SHA256);
+            break;
         case EXT_PRE_SHARED_KEY:
             if (p != end) return fail(t, o, TLS13_ALERT_ILLEGAL_PARAMETER, "pre_shared_key が最後の拡張でない");
             psk_ext = e;
@@ -482,11 +523,23 @@ static int on_client_hello(tls13_t *t, const uint8_t *msg, size_t mlen, obuf_t *
      * それ以外は illegal_parameter で断る(MUST)。以前は長さだけ読み飛ばしていた。 */
     if (cmlen != 1 || cm[0] != 0)
         return fail(t, o, TLS13_ALERT_ILLEGAL_PARAMETER, "legacy_compression_methods が 0 の 1 バイトでない");
-    if (!psk_ext) return fail(t, o, TLS13_ALERT_MISSING_EXTENSION, "pre_shared_key が無い(証明書は使えない)");
-    /* 4.2.9: pre_shared_key を出して psk_key_exchange_modes を出さないクライアントは断る(MUST)。
-     * 9.2 の決まりで alert は missing_extension(以前は psk_dhe_ke が無いのと同じ handshake_failure)。 */
-    if (!kexm) return fail(t, o, TLS13_ALERT_MISSING_EXTENSION, "psk_key_exchange_modes が無い");
-    if (!dhe) return fail(t, o, TLS13_ALERT_HANDSHAKE_FAILURE, "psk_dhe_ke を出していない");
+    /* 証明書の握手(ufs の段階 8): pre_shared_key が無く、証明書を設定してあるとき */
+    const int cert = (psk_ext == NULL);
+    if (cert) {
+        if (t->cert == NULL) return fail(t, o, TLS13_ALERT_MISSING_EXTENSION, "pre_shared_key が無い(証明書を設定していない)");
+        if (t->cnsa) return fail(t, o, TLS13_ALERT_HANDSHAKE_FAILURE, "CNSA 2.0 専用: 証明書(P-256)では握手しない");
+        /* 9.2: pre_shared_key の無い ClientHello は signature_algorithms・supported_groups・key_share を持つ(MUST)*/
+        if (!sigalg || sg == NULL || ks == NULL)
+            return fail(t, o, TLS13_ALERT_MISSING_EXTENSION, "signature_algorithms / supported_groups / key_share が無い");
+        if (!ecdsa) return fail(t, o, TLS13_ALERT_HANDSHAKE_FAILURE, "ecdsa_secp256r1_sha256 を出していない");
+        if (t->hrr && !t->cert_mode) return fail(t, o, TLS13_ALERT_ILLEGAL_PARAMETER, "1 回目と 2 回目の ClientHello で認証の方法が違う");
+    } else {
+        if (t->hrr && t->cert_mode) return fail(t, o, TLS13_ALERT_ILLEGAL_PARAMETER, "1 回目と 2 回目の ClientHello で認証の方法が違う");
+        /* 4.2.9: pre_shared_key を出して psk_key_exchange_modes を出さないクライアントは断る(MUST)。
+         * 9.2 の決まりで alert は missing_extension(以前は psk_dhe_ke が無いのと同じ handshake_failure)。 */
+        if (!kexm) return fail(t, o, TLS13_ALERT_MISSING_EXTENSION, "psk_key_exchange_modes が無い");
+        if (!dhe) return fail(t, o, TLS13_ALERT_HANDSHAKE_FAILURE, "psk_dhe_ke を出していない");
+    }
     /* 9.2: supported_groups と key_share は両方あるか両方無いか。片方だけなら missing_extension。
      * 以前は supported_groups だけのときに HelloRetryRequest で key_share を求め直していた。 */
     if ((sg != NULL) != (ks != NULL))
@@ -504,11 +557,23 @@ static int on_client_hello(tls13_t *t, const uint8_t *msg, size_t mlen, obuf_t *
 
     /* pre_shared_key: 識別子のリスト → binder のリスト。PSK のハッシュの暗号スイートを相手が出していて、
      * (CNSA 2.0 専用なら)SHA-384 のものだけを選ぶ。HRR の後は 1 回目と同じハッシュに限る。 */
+    int chosen = -1;
+    unsigned sel = 0;
+    const uint8_t *ids_end = NULL;
+    if (cert) {
+        /* 暗号スイートは SHA-256 のものを先に(PSK のハッシュの縛りが無い)*/
+        if (!have128 && !have256) return fail(t, o, TLS13_ALERT_HANDSHAKE_FAILURE, "使える暗号スイートを出していない");
+        const crypto_hash_id_t h = have128 ? CRYPTO_SHA256 : CRYPTO_SHA384;
+        if (t->hrr && h != t->hid) return fail(t, o, TLS13_ALERT_ILLEGAL_PARAMETER, "2 回目の ClientHello の暗号スイートが 1 回目と違う");
+        set_hash(t, h);
+        t->cert_mode = 1;
+    } else {
     if (psk_len < 2) return fail(t, o, TLS13_ALERT_DECODE_ERROR, "pre_shared_key の長さ");
-    const uint8_t *q = psk_ext + 2, *ids_end = psk_ext + 2 + rd16(psk_ext);
+    const uint8_t *q = psk_ext + 2;
+    ids_end = psk_ext + 2 + rd16(psk_ext);
     if (ids_end + 2 > psk_ext + psk_len) return fail(t, o, TLS13_ALERT_DECODE_ERROR, "pre_shared_key の長さ");
-    int chosen = -1, known = 0;
-    unsigned idx = 0, sel = 0;
+    int known = 0;
+    unsigned idx = 0;
     while (q + 2 <= ids_end) {
         const uint16_t il = rd16(q);
         if (q + 2 + il + 4 > ids_end) return fail(t, o, TLS13_ALERT_DECODE_ERROR, "PSK 身元の長さ");
@@ -534,6 +599,7 @@ static int on_client_hello(tls13_t *t, const uint8_t *msg, size_t mlen, obuf_t *
                             : "PSK のハッシュに合う暗号スイートを出していない");
     }
     set_hash(t, psk_hash(&t->psks[chosen]));
+    }
 
     /* 鍵共有: 使える群の key_share が無ければ HelloRetryRequest で求め直す(1 回だけ)*/
     const unsigned allow = allowed_groups(t);
@@ -554,6 +620,12 @@ static int on_client_hello(tls13_t *t, const uint8_t *msg, size_t mlen, obuf_t *
     }
     if (t->hrr && grp != t->group) return fail(t, o, TLS13_ALERT_ILLEGAL_PARAMETER, "求めた群と違う key_share");
 
+    uint8_t early[HMAX], eh[HMAX];
+    empty_hash(t, eh);
+    if (cert) {
+        static const uint8_t zpsk[HMAX];   /* PSK が無いときの early secret = HKDF-Extract(0, 0)(7.1)*/
+        crypto_hkdf_extract(t->hid, NULL, 0, zpsk, t->hl, early);
+    } else {
     /* binder: 選んだ身元と同じ位置のもの */
     const uint8_t *binders = ids_end;   /* 2 バイトの長さから */
     const uint8_t *b = binders + 2, *bend = binders + 2 + rd16(binders);
@@ -568,15 +640,23 @@ static int on_client_hello(tls13_t *t, const uint8_t *msg, size_t mlen, obuf_t *
                                  : "binder が 32 バイトでない(相手は SHA-256 の PSK を別のハッシュで扱っている)");
 
     const tls13_psk_t *ps = &t->psks[chosen];
-    uint8_t early[HMAX], want[HMAX], eh[HMAX];
+    uint8_t want[HMAX];
     crypto_hkdf_extract(t->hid, NULL, 0, ps->psk, t->hl, early);
-    empty_hash(t, eh);
     binder_value(t, early, msg, (size_t)(binders - msg), want);
     if (!crypto_equal(want, b + 1, t->hl)) return fail(t, o, TLS13_ALERT_DECRYPT_ERROR, "binder が合わない(PSK が違う)");
     t->psk_index = chosen;
     t->selected_identity = (uint16_t)sel;
+    }
     if (!t->hrr) crypto_hash_init(&t->th, t->hid);
     crypto_hash_update(&t->th, msg, mlen);
+
+    /* ServerHello から先で使うもの */
+    memcpy(t->sid, sid, sidlen);
+    t->sidlen = sidlen;
+    t->selected_identity = (uint16_t)sel;
+    t->group = grp;
+    memcpy(t->early, early, t->hl);
+    crypto_wipe(early, sizeof(early));
 
     /* 鍵共有: x25519 なら公開値、ML-KEM-1024 なら相手のカプセル化鍵でカプセル化した暗号文を返す */
     static const uint8_t base[32] = { 9 };
@@ -585,6 +665,17 @@ static int on_client_hello(tls13_t *t, const uint8_t *msg, size_t mlen, obuf_t *
     if (grp == GROUP_X25519) {
         if (t->test_priv) memcpy(priv, t->test_priv, 32);
         else if (crypto_random(priv, 32) != 0) return fail(t, o, TLS13_ALERT_INTERNAL_ERROR, "乱数が取れない");
+        if (cert) {
+            /* 証明書の握手(ufs の段階 8)は x25519 を区切って進める(tls13_work、1 step 50 us)。
+             * 自分の公開値 → 共有の値 → ServerHello から Certificate まで → CertificateVerify の署名 */
+            memcpy(t->kx_priv, priv, 32);
+            memcpy(t->kx_peer, share, 32);
+            crypto_x25519_begin(&t->kx, priv, base);
+            crypto_wipe(priv, sizeof(priv));
+            t->kx_phase = 0;
+            t->state = TLS13_ST_KX;
+            return 0;
+        }
         crypto_x25519(spub, priv, base);
         spublen = 32;
         if (crypto_x25519(shared, priv, share) != 0) return fail(t, o, TLS13_ALERT_ILLEGAL_PARAMETER, "x25519 の公開値が小位数の点");
@@ -594,8 +685,16 @@ static int on_client_hello(tls13_t *t, const uint8_t *msg, size_t mlen, obuf_t *
             return fail(t, o, TLS13_ALERT_ILLEGAL_PARAMETER, "ML-KEM-1024 のカプセル化鍵が不正(係数が q 以上)");
         spublen = CRYPTO_MLKEM1024_CT_LEN;
     }
-    t->group = grp;
+    const int rc = server_flight(t, o, spub, spublen, shared);
+    crypto_wipe(shared, sizeof(shared));
+    return rc;
+#undef NEED
+}
 
+/* ServerHello(鍵共有の計算が済んだ後)から: 握手の鍵を作り、PSK なら EncryptedExtensions と Finished、
+ * 証明書なら EncryptedExtensions と Certificate を送って CertificateVerify の署名を始める */
+static int server_flight(tls13_t *t, obuf_t *o, const uint8_t *spub, size_t spublen, const uint8_t shared[32]) {
+    const int cert = t->cert_mode;
     /* ServerHello(拡張の並びは RFC 8448 と同じ: pre_shared_key, key_share, supported_versions)*/
     uint8_t sh[128 + CRYPTO_MLKEM1024_CT_LEN];
     size_t n = 0;
@@ -605,15 +704,15 @@ static int on_client_hello(tls13_t *t, const uint8_t *msg, size_t mlen, obuf_t *
     if (t->test_random) memcpy(sh + n, t->test_random, 32);
     else if (crypto_random(sh + n, 32) != 0) return fail(t, o, TLS13_ALERT_INTERNAL_ERROR, "乱数が取れない");
     n += 32;
-    sh[n++] = sidlen;
-    memcpy(sh + n, sid, sidlen);
-    n += sidlen;
+    sh[n++] = t->sidlen;
+    memcpy(sh + n, t->sid, t->sidlen);
+    n += t->sidlen;
     wr16(sh + n, t->suite); n += 2;
     sh[n++] = 0;
     const size_t extpos = n;
     n += 2;
-    wr16(sh + n, EXT_PRE_SHARED_KEY); wr16(sh + n + 2, 2); wr16(sh + n + 4, sel); n += 6;
-    wr16(sh + n, EXT_KEY_SHARE); wr16(sh + n + 2, (unsigned)(4 + spublen)); wr16(sh + n + 4, grp);
+    if (!cert) { wr16(sh + n, EXT_PRE_SHARED_KEY); wr16(sh + n + 2, 2); wr16(sh + n + 4, t->selected_identity); n += 6; }
+    wr16(sh + n, EXT_KEY_SHARE); wr16(sh + n + 2, (unsigned)(4 + spublen)); wr16(sh + n + 4, t->group);
     wr16(sh + n + 6, (unsigned)spublen);
     memcpy(sh + n + 8, spub, spublen); n += 8 + spublen;
     wr16(sh + n, EXT_SUPPORTED_VERSIONS); wr16(sh + n + 2, 2); wr16(sh + n + 4, 0x0304); n += 6;
@@ -623,11 +722,12 @@ static int on_client_hello(tls13_t *t, const uint8_t *msg, size_t mlen, obuf_t *
     put_plain(o, CT_HANDSHAKE, sh, n);
     /* セッション ID を返す互換モードなら ChangeCipherSpec を 1 個挟む(RFC 8446 D.4。
      * GnuTLS もそうしている)。HelloRetryRequest の直後に送っていれば 2 回目は要らない。 */
-    if (sidlen && !t->hrr) put_ccs(o);
+    if (t->sidlen && !t->hrr) put_ccs(o);
 
     /* 握手の秘密 */
-    uint8_t derived[HMAX], hs[HMAX], th1[HMAX];
-    derive_secret(t, early, "derived", eh, derived);
+    uint8_t derived[HMAX], hs[HMAX], th1[HMAX], eh[HMAX];
+    empty_hash(t, eh);
+    derive_secret(t, t->early, "derived", eh, derived);
     crypto_hkdf_extract(t->hid, derived, t->hl, shared, 32, hs);
     transcript(t, th1);
     derive_secret(t, hs, "c hs traffic", th1, t->c_hs);
@@ -639,6 +739,8 @@ static int on_client_hello(tls13_t *t, const uint8_t *msg, size_t mlen, obuf_t *
     keylog(t, "SERVER_HANDSHAKE_TRAFFIC_SECRET", t->s_hs);
     dir_install(t, &t->tx, t->s_hs);
     dir_install(t, &t->rx, t->c_hs);
+    crypto_wipe(t->early, sizeof(t->early)); crypto_wipe(hs, sizeof(hs));
+    if (cert) return send_certificate(t, o);
 
     /* EncryptedExtensions(空)+ Finished を 1 レコードで */
     uint8_t fl[256];
@@ -651,34 +753,107 @@ static int on_client_hello(tls13_t *t, const uint8_t *msg, size_t mlen, obuf_t *
         memcpy(fl, ee, sizeof(ee));
         fn = sizeof(ee);
     }
-    crypto_hash_update(&t->th, fl, fn);
-    uint8_t th[HMAX], sfk[HMAX];
-    transcript(t, th);
-    expand_label(t, t->s_hs, "finished", NULL, 0, sfk, t->hl);
-    fl[fn] = HS_FINISHED;
-    wr24(fl + fn + 1, t->hl);
-    crypto_hmac(t->hid, sfk, t->hl, th, t->hl, fl + fn + 4);
-    crypto_hash_update(&t->th, fl + fn, 4 + t->hl);
-    fn += 4 + t->hl;
-    put_enc(o, &t->tx, CT_HANDSHAKE, fl, fn);
+    return server_finish(t, o, fl, fn, sizeof(fl));
+}
 
-    /* 相手の Finished の期待値と、アプリの秘密(どちらも CH..サーバ Finished の transcript)*/
-    uint8_t cfk[HMAX], c_ap[HMAX], s_ap[HMAX];
-    transcript(t, th);
-    expand_label(t, t->c_hs, "finished", NULL, 0, cfk, t->hl);
-    crypto_hmac(t->hid, cfk, t->hl, th, t->hl, t->cfin);
-    derive_secret(t, t->master, "c ap traffic", th, c_ap);
-    derive_secret(t, t->master, "s ap traffic", th, s_ap);
-    keylog(t, "CLIENT_TRAFFIC_SECRET_0", c_ap);
-    keylog(t, "SERVER_TRAFFIC_SECRET_0", s_ap);
-    dir_install(t, &t->tx, s_ap);
-    memcpy(t->master, c_ap, t->hl);   /* 相手の Finished を確かめたら rx に入れる(master はもう要らない)*/
-    t->state = TLS13_ST_WAIT_CFIN;
+/* ---- 証明書の握手(ufs の段階 8)---- */
+void tls13_server_set_cert(tls13_t *t, const tls13_cert_t *cert) { t->cert = cert; }
+int  tls13_busy(const tls13_t *t) { return t->state == TLS13_ST_SIGNING || t->state == TLS13_ST_KX; }
 
-    crypto_wipe(early, sizeof(early)); crypto_wipe(shared, sizeof(shared));
-    crypto_wipe(hs, sizeof(hs)); crypto_wipe(s_ap, sizeof(s_ap)); crypto_wipe(c_ap, sizeof(c_ap));
-    return o->over ? fail(t, o, TLS13_ALERT_INTERNAL_ERROR, "送信バッファが足りない") : 0;
-#undef NEED
+/* CertificateVerify の作業: 64 個の 0x20 || "TLS 1.3, server CertificateVerify" || 0 || Transcript-Hash(CH..Certificate)
+ * を SHA-256(ecdsa_secp256r1_sha256)で畳む(RFC 8446 4.4.3)*/
+static void cv_hash(const tls13_t *t, uint8_t out[32])
+{
+    static const char ctx[] = "TLS 1.3, server CertificateVerify";
+    uint8_t sp[64], th[HMAX];
+    memset(sp, 0x20, sizeof(sp));
+    transcript(t, th);
+    crypto_hash_ctx_t c;
+    crypto_hash_init(&c, CRYPTO_SHA256);
+    crypto_hash_update(&c, sp, sizeof(sp));
+    crypto_hash_update(&c, ctx, sizeof(ctx));   /* 終わりの 0 まで */
+    crypto_hash_update(&c, th, t->hl);
+    crypto_hash_final(&c, out);
+}
+
+/* EncryptedExtensions(空)+ Certificate を 1 レコードで送り、CertificateVerify の署名を始める。
+ * 平文は送信バッファのレコードの場所へ直に組み、transcript に入れてからその場で暗号化する */
+static int send_certificate(tls13_t *t, obuf_t *o)
+{
+    const tls13_cert_t *c = t->cert;
+    size_t clist = 0;
+    for (unsigned i = 0; i < c->n; i++) clist += 3u + c->lens[i] + 2u;
+    const size_t n = 6u + 4u + 1u + 3u + clist;
+    if (c->n == 0 || n > TLS13_PLAIN_MAX) return fail(t, o, TLS13_ALERT_INTERNAL_ERROR, "証明書の鎖が無い / 大きすぎる");
+    uint8_t *r = ob_take(o, 5u + n + 1u + 16u);
+    if (!r) return fail(t, o, TLS13_ALERT_INTERNAL_ERROR, "送信バッファが足りない");
+    uint8_t *p = r + 5;
+    static const uint8_t ee[6] = { HS_ENCRYPTED_EXTENSIONS, 0, 0, 2, 0, 0 };
+    memcpy(p, ee, sizeof(ee));
+    p += sizeof(ee);
+    p[0] = HS_CERTIFICATE;
+    wr24(p + 1, (unsigned)(1u + 3u + clist));
+    p[4] = 0;                          /* certificate_request_context(空)*/
+    wr24(p + 5, (unsigned)clist);
+    p += 8;
+    const uint8_t *der = c->chain;
+    for (unsigned i = 0; i < c->n; i++) {
+        wr24(p, c->lens[i]);
+        memcpy(p + 3, der, c->lens[i]);
+        wr16(p + 3 + c->lens[i], 0);   /* extensions(空)*/
+        p += 3u + c->lens[i] + 2u;
+        der += c->lens[i];
+    }
+    crypto_hash_update(&t->th, r + 5, n);
+    seal_record(&t->tx, CT_HANDSHAKE, r + 5, n, r);
+    uint8_t h[32];
+    cv_hash(t, h);
+    if (crypto_p256_sign_begin(&t->sign, c->key, h) != 0) return fail(t, o, TLS13_ALERT_INTERNAL_ERROR, "証明書の秘密鍵が範囲外");
+    t->state = TLS13_ST_SIGNING;
+    return 0;
+}
+
+int tls13_work(tls13_t *t, uint8_t *out, size_t cap, size_t *outlen)
+{
+    obuf_t o = { out, cap, *outlen, 0 };
+    int rc = 0;
+    const unsigned budget = t->sign_budget ? t->sign_budget : 2u;
+    if (t->state == TLS13_ST_KX) {
+        uint8_t v[32];
+        const int st = crypto_x25519_step(&t->kx, budget, v);
+        if (st < 0) {
+            rc = fail(t, &o, TLS13_ALERT_ILLEGAL_PARAMETER, "x25519 の公開値が小位数の点");
+        } else if (st == 1 && t->kx_phase == 0) {
+            memcpy(t->kx_pub, v, 32);   /* 自分の公開値。次は共有の値 */
+            crypto_x25519_begin(&t->kx, t->kx_priv, t->kx_peer);
+            crypto_wipe(t->kx_priv, sizeof(t->kx_priv));
+            t->kx_phase = 1;
+        } else if (st == 1) {
+            rc = server_flight(t, &o, t->kx_pub, 32, v);   /* ServerHello .. Certificate を送り、SIGNING へ */
+        }
+        crypto_wipe(v, sizeof(v));
+        *outlen = o.len;
+        return o.over ? -1 : rc;
+    }
+    if (t->state == TLS13_ST_SIGNING) {
+        const int st = crypto_p256_sign_step(&t->sign, t->sign_budget ? t->sign_budget : 2u);
+        if (st < 0) {
+            rc = fail(t, &o, TLS13_ALERT_INTERNAL_ERROR, "CertificateVerify の署名に失敗");
+        } else if (st == 1) {
+            if (t->test_bad_sig) t->sign.s[31] ^= 1u;
+            uint8_t der[72], fl[8 + 72 + 4 + HMAX];
+            const size_t dl = crypto_p256_sig_der(t->sign.r, t->sign.s, der);
+            fl[0] = HS_CERTIFICATE_VERIFY;
+            wr24(fl + 1, (unsigned)(4u + dl));
+            wr16(fl + 4, SIG_ECDSA_P256_SHA256);
+            wr16(fl + 6, (unsigned)dl);
+            memcpy(fl + 8, der, dl);
+            rc = server_finish(t, &o, fl, 8u + dl, sizeof(fl));
+        }
+    }
+    *outlen = o.len;
+    if (o.over) return -1;
+    return rc;
 }
 
 /* ---- クライアント(段階 F)---- */
@@ -1019,6 +1194,9 @@ static int on_handshake(tls13_t *t, const uint8_t *msg, size_t mlen, obuf_t *o) 
         crypto_wipe(t->master, sizeof(t->master));
         t->state = TLS13_ST_OPEN;
         return 0;
+    case TLS13_ST_KX:
+    case TLS13_ST_SIGNING:
+        return fail(t, o, TLS13_ALERT_UNEXPECTED_MESSAGE, "こちらの Finished の前の握手メッセージ");
     case TLS13_ST_WAIT_SH:
         if (msg[0] != HS_SERVER_HELLO) return fail(t, o, TLS13_ALERT_UNEXPECTED_MESSAGE, "ServerHello でない");
         return on_server_hello(t, msg, mlen, o);
@@ -1106,6 +1284,15 @@ static int on_record(tls13_t *t, uint8_t *rec, size_t rlen, obuf_t *o,
         if (n == 1 && d[0] == 1 && t->state != TLS13_ST_OPEN && !before_ch && t->hlen == 0) return 0;
         return fail(t, o, TLS13_ALERT_UNEXPECTED_MESSAGE, "想定外の ChangeCipherSpec");
     }
+    if (t->rx.on && type == CT_ALERT && n == 2 && !t->is_client &&
+        (t->state == TLS13_ST_KX || t->state == TLS13_ST_SIGNING || t->state == TLS13_ST_WAIT_CFIN)) {
+        /* 握手の途中の客は、自分の Finished を送るまで書く鍵が無いので、断るときの alert は平文で来る
+         * (OpenSSL は証明書を断ったときにそうする。ufs の段階 8)。受けた alert として扱う */
+        t->alert_recv = d[1];
+        t->state = TLS13_ST_FAILED;
+        t->why = "相手から alert(握手の途中の平文)";
+        return -1;
+    }
     if (t->rx.on) {
         if (type != CT_APPDATA) return fail(t, o, TLS13_ALERT_UNEXPECTED_MESSAGE, "暗号化されていないレコード");
         if (n < 17) return fail(t, o, TLS13_ALERT_DECODE_ERROR, "暗号文が短い");
@@ -1124,7 +1311,7 @@ static int on_record(tls13_t *t, uint8_t *rec, size_t rlen, obuf_t *o,
              * max_early_data_size まで読み飛ばす(RFC 8446 4.2.10)。早期データは early secret の鍵なので
              * 開けないのが正しい。順序番号は進めない(早期データは握手の鍵の列に入らない)。
              * 相手が early_data を出していなければ、または上限を超えたら従来どおり断る。 */
-            if (t->early_left && t->state == TLS13_ST_WAIT_CFIN) {
+            if (t->early_left && (t->state == TLS13_ST_WAIT_CFIN || t->state == TLS13_ST_SIGNING || t->state == TLS13_ST_KX)) {
                 if (n > t->early_left)
                     return fail(t, o, TLS13_ALERT_UNEXPECTED_MESSAGE, "早期データが max_early_data_size を超える");
                 t->early_left -= (uint32_t)n;

@@ -34,6 +34,7 @@
 #include "klib_test.h"
 #include "rpc_test.h"
 #include "fs_test.h"
+#include "tls_test.h"
 #include "fs_tool.h"
 #include "rpc.h"
 #include "rpc_svc.h"
@@ -104,6 +105,9 @@ static int selftest_all(void)
     uart_printf("[selftest] crypto(SHA-2 / SHA-3 / HMAC / HKDF / AES-GCM / X25519 / ML-KEM)-> %s%s\n",
                 c == 0 ? "OK" : "NG ", c == 0 ? "" : err);
     rc |= c;
+    const int pc = crypto_p256_selftest(err, sizeof(err));
+    uart_printf("[selftest] ECDSA P-256(RFC 6979、参照実装と OpenSSL で確かめた値)-> %s%s\n", pc == 0 ? "OK" : "NG ", pc == 0 ? "" : err);
+    rc |= pc;
     const int t = tls13_selftest(err, sizeof(err));
     uart_printf("[selftest] TLS 1.3(RFC 8448)-> %s%s\n", t == 0 ? "OK" : "NG ", t == 0 ? "" : err);
     rc |= t;
@@ -299,6 +303,15 @@ static void nfs_cmd(const char *arg)
         nfs_export_show();
     } else if (!strcmp(a1, "clear")) {
         nfs3_stat_clear();
+    } else if (!strcmp(a1, "tls")) {
+        tls_nfs_cmd(a2, a3);   /* 段階 8: RPC-with-TLS(tls_test.c)*/
+    } else if (!strcmp(a1, "xprtsec")) {
+        /* nfs xprtsec tls|none(段階 8: TLS でない要求を断る。knfsd の xprtsec=tls)*/
+        nfs_export_t *x = s_nfs_export > 0 ? nfs_export_mut((uint32_t)s_nfs_export) : NULL;
+        if (x == NULL) { uart_printf("nfs: 先に nfs start\n"); return; }
+        if (strcmp(a2, "tls") != 0 && strcmp(a2, "none") != 0) { uart_printf("nfs: xprtsec tls|none\n"); return; }
+        x->xprtsec_tls = !strcmp(a2, "tls");
+        nfs_export_show();
     } else {
         nfs3_show();
         mount3_show();
@@ -456,6 +469,10 @@ static void dispatch(char *line)
         fs_cmd(arg);
     } else if (!strcmp(line, "fsacl")) {
         (void)fs_acl_test();
+    } else if (!strcmp(line, "p256")) {
+        p256_cmd(arg);   /* 段階 8: ECDSA P-256 の検算 */
+    } else if (!strcmp(line, "tlssrv")) {
+        tlssrv_cmd(arg);   /* 段階 8: 証明書の握手を Python の ssl と */
     } else if (!strcmp(line, "fsbusy")) {
         /* fsbusy [nowake](段階 7: ブロック側に断られた読みが止まらない)*/
         (void)fs_busy_test(!strcmp(arg, "nowake"));

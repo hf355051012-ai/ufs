@@ -617,7 +617,7 @@ handle もこれで作れる)のを製品の段階 6e として 6c の後に作�
 | 5 NFSv4.1 | **済み**(pynfs 4.1・xfstests quick v4.1 / v4.2 で knfsd との差 0。delegation・xattr・4.2 の穴あけ / SEEK・ACL も。ACL の継承などは記録) | 2026-11-29 | 下の「段階 5 の記録」 |
 | 6 落ちて戻る(1 コントローラ) | **済み**(kill -9 を 100 回で NG 0。陰性対照 (1)(2) とも欠けを出す。grace は 90 秒が要る) | 2026-11-30 | 下の「段階 6 の記録」 |
 | 7 スナップショット | **済み**(fssnap の像は全部 clean・再生不要でモデルと一致。客から 10 回 NG 0。陰性対照 3 つとも出す。以前のバージョンは段階 9) | 2026-11-30 | 下の「段階 7 の記録」 |
-| 8 NFS の守り | 未着手 | | |
+| 8 NFS の守り | **済み**(RPC-with-TLS: `xprtsec=tls` の mount、tshark の復号、エクスポートで TLS を求める断り方を knfsd と同じに。Kerberos・mtls は利用者の判断で後へ) | 2026-12-01 | 下の「段階 8 の記録」 |
 | 9 SMB 3.1.1 | 未着手 | | |
 | 10 性能 | 未着手 | | |
 | 11 移植の予行 | 未着手 | | |
@@ -1372,6 +1372,108 @@ PLAN 3 章の範囲の中で次のように決めた(3 章が選択肢を挙げ�
 - knfsd はスナップショットを持たないので、knfsd との差は取れない。
 - `nfs snap del` は、unmount が終わらなくてもボリュームを消す(検査のコマンドの作り。今回の止まりでは -1 を返した)。
   製品の管理の経路では、unmount が終わるまで消さないこと。
+
+### 段階 8 の記録(2026-12-01〜)
+
+範囲(利用者の判断、2026-12-01): **RPC-with-TLS だけ**。RPCSEC_GSS(Kerberos)は後へ(D14 は AUTH_SYS のまま。作るなら KDC を
+入れる)。サーバの証明書の署名は **ECDSA P-256**。客の証明書を確かめる相互認証(`xprtsec=mtls`)は後へ。
+
+#### 作ったもの
+
+- **ECDSA P-256**(`src/crypto_p256.c`、新しく書いた。vfio_nvme には無い):
+  - 体の演算は 64 ビット 4 桁のモンゴメリ(CIOS)。R^2 と -m^-1 は起動の後に求める(手で写した定数を持たない)。
+  - 点の足し算は Renes-Costello-Batina の完全な式(a = -3)。倍算も同じ式で、場合分けが要らない。
+  - スカラー倍は 4 ビットの固定窓で、表引きは定数時間。署名の k は RFC 6979(乱数を使わず、検算できる)。
+  - **署名は区切って進める**(`crypto_p256_sign_begin` / `_step`): 表 14 回・窓 64 個・逆元 2 回(法 p と法 n、32 ビットずつ)。
+  - 検証・公開鍵・DER の出し入れ。起動時の自己検査に、参照実装と OpenSSL で確かめた 2 組を入れた。
+- **x25519 の区切り版**(`crypto_x25519_begin` / `_step`、vfio_nvme から写した `crypto_x25519.c` に足した): 梯子を 64 ビットずつ、
+  最後の逆元を 128 ビットずつ。
+- **TLS 1.3 の証明書の握手**(`src/tls13.c` のサーバ側):
+  - ClientHello に `pre_shared_key` が無く、証明書を設定してあれば証明書で握手する。`signature_algorithms` に
+    `ecdsa_secp256r1_sha256` が要る。early secret は HKDF-Extract(0, 0)。暗号スイートは SHA-256 を先に選ぶ。
+  - EncryptedExtensions と Certificate を 1 レコードで送り、CertificateVerify(64 個の 0x20 + 文脈 + transcript を
+    SHA-256 で畳んで署名)、Finished。ServerHello から先は PSK と共通の `server_flight()` / `server_finish()` にした。
+  - **1 step 50 us のため状態を 2 つ足した**: `KX`(x25519 の自分の公開値 → 共有の値)と `SIGNING`(署名)。
+    `tls13_busy()` の間、呼び出し側が step ごとに `tls13_work()` を呼ぶ。ML-KEM-1024 の群(tlshd は出さない)はまだ一度に計算する。
+  - 握手の途中の客は書く鍵が無いので、断るときの alert は平文で来る(OpenSSL はそうする)。受けた alert として扱うようにした
+    (前は「暗号化されていないレコード」と記録していた)。
+  - 陰性対照のつまみ `test_bad_sig`(CertificateVerify の署名を 1 ビット壊す)。
+- **RPC-with-TLS**(RFC 9289):
+  - `rpc.c`: 資格の種類 AUTH_TLS(7、本体は空)の NULL に、トランスポートが切り替えられるなら検証子 AUTH_NONE の本体
+    "STARTTLS" で答える。切り替えられないとき(UDP、証明書が無い、もう TLS)は普通の NULL として答える。
+  - `rpc_svc.c`: 接続ごとの TLS の状態(暗号文・平文・握手の送るもの・暗号化した応答のレコード)。
+    - 受信は STARTTLS を答えた時点で TLS にする。送信は STARTTLS の応答を平文で送り終えてから TLS にする。
+    - 応答は 16 KiB までずつ 1 レコードに暗号化し、MSS ずつ送る。受信は 1 回に 8 KiB まで復号する。
+    - 握手の計算は接続の step ごとに `tls13_work` を 1 回。失敗 / close_notify は alert を送り終えてから閉じる。
+  - **層の決まり**: `tls13_*` を freestanding の許すシンボルに足した(TCP と同じく運び手の部品。`rpc_svc.c` だけが呼ぶ)。
+    ただし `tls13.c` と `crypto.c` 自身はまだ libc(stdio / string)と getrandom を使っている。移植(段階 11)の前に
+    osal(`osal_random`)と klib へ寄せる。
+  - 検査のコマンド: `nfs tls on | off | keylog <file>`(証明書は `UFS_CONF_DIR` の `tls.chain` / `tls.key`)、`nfs tls`(数)、
+    `p256 sign | verify | bench`、`tlssrv new | in | go | send`。
+- 道具:
+  - `tools/p256_check.py`: Python の参照実装(アフィン座標の教科書どおりの計算 + RFC 6979)と OpenSSL に突き合わせる。
+  - `tools/tls_check.py`: 試験用の CA とサーバの証明書(P-256、SAN = IP:192.168.101.11 / DNS:ufs.test)を `~/ufs_tls` に作り、
+    Python の ssl(OpenSSL 3.5)をメモリの上の客にして握手する。
+
+#### 確かめ
+
+- **P-256**(`p256_check.py 500`): 署名 505 件が参照実装と一致し、OpenSSL が全部受けた。検証 255 件(OpenSSL の署名・h を変えたもの・
+  範囲外・曲線の外)で誤り 0。署名 1 回は約 320 us。区切った 1 回(窓 4 個)は最大 21〜32 us、最後の 1 回は 10〜18 us。
+  x25519 は一度に 55〜71 us、区切り版は 1 回最大 13 us で、結果は一度に計算したものと全部同じ。
+- **TLS の握手**(`tls_check.py`、OpenSSL 3.5 の客): 陽性 20 回で NG 0。名前(IP と DNS)と鎖が確かめられ、application_data が
+  両向きに流れ、**ufs の鍵の書き出しが OpenSSL の書き出し(4 つの秘密)と同じ**。陰性 3 つ(署名を壊す・別の CA を信じる・
+  別の名前で繋ぐ)はどれも客が断った。
+- **客から**(OptiPlex の Linux 7.0 の客、tlshd = ktls-utils 1.3.0 / GnuTLS):
+  - 陰性対照: tlshd が試験用の CA を信じていないと「Certificate signer not found」で mount が失敗した(rc 32)。
+  - 客の `/etc/tlshd/config` の `[authenticate.client]` に `x509.truststore` を足すと、**`mount -o vers=4.1,xprtsec=tls` が通った**。
+    32 MiB を書いて mount し直して読み、cmp で一致。`vers=3,xprtsec=tls` も通った。
+  - mount / umount を 20 回繰り返して 20 回とも成功(握手 22 回、失敗 0、umount のたびに close_notify)。
+  - fio(O_DIRECT、verify=crc32c): v4.1 の 64 KiB の randrw を 60 秒で `err= 0`(読み書きそれぞれ約 94 MiB/s)、
+    v3 の 16 KiB の randwrite を 20 秒で `err= 0`。
+  - **tshark**(p5820、4.6.4): 客で取ったパケットを `-d tcp.port==2049,tls -o tls.keylog_file:<ufs の書き出し>` で読むと、
+    暗号化した握手(EncryptedExtensions・Certificate・CertificateVerify・Finished)が読め、NFS の EXCHANGE_ID〜WRITE が
+    1,096 フレーム解析できた。書いた印の文字列は生のパケットに 0 回、復号した NFS の中に 1 回。壊れた解析 0。
+    - 2 本目の接続は、客の送り元ポートが 993(IMAPS)だったため、tshark が復号した中身を IMAP として読んだ(復号は全部の
+      タグが合っている)。tlshd は ALPN を出さない(RFC 9289 の "sunrpc" は MUST だが付いてこない)ので、tshark はポートで決める。
+    - Ubuntu の tshark は AppArmor で、`/tmp` の自分のファイルしか読めない(root のファイルや `~` の鍵ファイルは断られた)。
+- **1 step 50 us**(負荷の下、RPC 2049 の仕事をした step 114 万回): `tls13_work` は最大 47〜50 us、受信の復号は最大 51〜58 us、
+  50 us 超は 11〜12 回。仕事の無い周回(accept の確認)も 88〜92 us まで延びるので、段階 3 の記録と同じ Linux の揺れが混ざっている。
+  分けた計算は熱い CPU で 1 回 13〜21 us。切り分けは段階 10 に残す。
+- freestanding の検査は通った。起動時の自己検査に P-256 を足し、全部合格した。
+
+#### 踏んだこと
+
+- 握手の計算を区切る前は、ClientHello の処理が約 500 us(x25519 2 回)、最後の署名の step が約 200 us だった。
+  - `tlssrv` の試験ではそれぞれの `go` の前に Python を待って CPU が冷えるので、常駐(ポーリング)の 3〜4 倍に見えた。
+  - 鍵の行を時間を測る中で書くと、出力の管の待ちが入って延びた。
+- tlshd は試験用の CA を信じないと断る。客の設定を変えずに済ませるには、CA を客の既定の信頼の置き場へ入れる必要がある。
+
+#### エクスポートで TLS を求める(knfsd の `xprtsec=tls`、2026-12-01)
+
+- **knfsd の断り方を先に確かめた**(p5820 の knfsd、tmpfs を `xprtsec=tls` でエクスポート、p5820 の tlshd にサーバの証明書
+  (SAN = IP:192.168.101.20)を設定。客は TLS なし / ありの v4.1 / v3 で mount し、パケットを読んだ):
+  - v4.1 の平文: 擬似の根(/、/srv)は平文でも辿れる。`xprtsec=tls` のエクスポートへ入る LOOKUP が **NFS4ERR_WRONGSEC**、
+    SECINFO はふつうに AUTH_SYS を答える。客は LOOKUP をもう 1 回試してから諦める(mount は「Operation not permitted」)。
+  - v3 の平文: **MOUNT の MNT は OK**(AUTH_UNIX。rpc.mountd は TLS かどうかを見ない)。NFS の手続き(FSINFO)が
+    **NFS3ERR_ACCES**(mount は「access denied by server」)。
+  - TLS の v4.1 / v3 は通って書ける。TLS の NULL の答えは検証子の本体が "STARTTLS" の 102 バイト。
+- **ufs も同じにした**: `nfs_export_t` に `xprtsec_tls`、`nfs_export_tls_ok()`、シェルの `nfs xprtsec tls|none`。
+  - v3: ハンドルを読むところ(接続元の検査の後)で NFS3ERR_ACCES。MOUNT は変えない(OK を返す)。
+  - v4: 擬似の根からエクスポートへ入る LOOKUP と、PUTFH のハンドルの検査で NFS4ERR_WRONGSEC。SECINFO はふつうに答える。
+- **比べた結果**: 4 通り(v4.1 / v3 × 平文 / TLS)とも knfsd と同じ。mount の失敗の文言も同じで、パケットの流れも同じ
+  (v4.1: SECINFO_NO_NAME → LOOKUP が WRONGSEC → SECINFO → LOOKUP が WRONGSEC → DESTROY_SESSION / v3: MNT が OK →
+  FSINFO が NFS3ERR_ACCES を 2 回)。TLS の NULL の答えも同じ 102 バイト。`nfs xprtsec none` に戻すと平文も通る。
+- RPC の自己検査に AUTH_TLS の 4 通りを足した(STARTTLS で答える、切り替えられなければ普通の NULL、NULL でない手続き・
+  本体ありは AUTH_BADCRED)。
+
+#### 残したこと(この段階の続き)
+
+- RFC 8881 2.6.3.1.1(PUTFH の次が SECINFO なら PUTFH では WRONGSEC にしない): 今は PUTFH で断る。Linux の客は擬似の根から
+  入るので出会わない。knfsd と比べていない。
+- ALPN "sunrpc"(RFC 9289 の MUST): 客が出せば選んで返す。今の tlshd は出さないので確かめられない。
+- `record_size_limit`(客が出す)は読んでいない。今の客は 16,385 で、こちらの上限と同じ。
+- AUTH_TLS の NULL では版の検査を飛ばしている(PROG_MISMATCH にならない)。
+- 後へ: RPCSEC_GSS(Kerberos)、`xprtsec=mtls`(X.509 の読み解きと鎖の検証が要る)。
 
 ## 付録 A. 製品でデュアルコントローラにするときの段階(この試作の外)
 

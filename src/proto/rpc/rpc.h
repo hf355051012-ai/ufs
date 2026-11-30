@@ -38,7 +38,7 @@ enum {
     RPC_AUTH_OK = 0, RPC_AUTH_BADCRED = 1, RPC_AUTH_REJECTEDCRED = 2, RPC_AUTH_BADVERF = 3,
     RPC_AUTH_REJECTEDVERF = 4, RPC_AUTH_TOOWEAK = 5,
 };
-enum { RPC_AUTH_NONE = 0, RPC_AUTH_SYS = 1 };
+enum { RPC_AUTH_NONE = 0, RPC_AUTH_SYS = 1, RPC_AUTH_TLS = 7 };   /* AUTH_TLS: RFC 9289 の STARTTLS の問い合わせ(段階 8)*/
 
 #define RPC_AUTH_BODY_MAX   400u
 #define RPC_AUTH_SYS_NAME_MAX 255u
@@ -69,6 +69,10 @@ typedef struct {
     uint16_t   remote_port;
     struct rpc_call *call;    /* 後で答えられる呼び出し(TCP)。NULL = その場で答える(UDP)*/
     uint64_t   conn_id;       /* 受けた接続(TCP。0 = 無い)。back channel で呼び返すのに使う(段階 5、rpc_svc_conn_call)*/
+    /* RPC-with-TLS(段階 8、RFC 9289)*/
+    uint8_t    tls_capable;   /* トランスポートが TLS へ切り替えられる(TCP、証明書がある、まだ TLS でない)*/
+    uint8_t    tls;           /* この呼び出しは TLS の上で来た */
+    uint8_t    starttls;      /* rpc_process が STARTTLS を答えた(トランスポートはこの応答の後で TLS へ切り替える)*/
 } rpc_ctx_t;
 
 /* 手続きの戻り値: RPC_SUCCESS(res に結果を書いた)/ RPC_PROC_UNAVAIL / RPC_GARBAGE_ARGS / RPC_SYSTEM_ERR /
@@ -121,6 +125,7 @@ typedef struct {
     uint32_t rpc_mismatch, auth_badcred, auth_badverf;
     uint32_t prog_unavail, prog_mismatch, proc_unavail, garbage_args, system_err, success;
     uint32_t reply_too_big;
+    uint32_t starttls;        /* AUTH_TLS の問い合わせに STARTTLS で答えた(段階 8)*/
 } rpc_stat_t;
 extern rpc_stat_t g_rpc_stat;
 

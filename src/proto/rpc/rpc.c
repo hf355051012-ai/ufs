@@ -120,6 +120,33 @@ uint32_t rpc_process(const uint8_t *msg, uint32_t len, rpc_ctx_t *ctx, uint8_t *
             g_rpc_stat.auth_badcred++;
             return reply_denied_auth(&e, xid, RPC_AUTH_BADCRED);
         }
+    } else if (cfl == RPC_AUTH_TLS && clen == 0 && ctx->proc == 0) {
+        /* RFC 9289 4.1: AUTH_TLS は NULL の手続きで「TLS に切り替えられるか」を問うだけ。本体は空。
+         * 応じられるなら検証子 AUTH_NONE の本体に "STARTTLS" を入れて答え、この応答の後で TLS へ切り替える。
+         * 応じられないとき(UDP・証明書が無い・もう TLS)は普通の NULL として答える(knfsd と同じ)。 */
+        const uint32_t vfl0 = xdr_get_u32(&d);
+        const uint8_t *vb0;
+        (void)xdr_get_opaque(&d, &vb0, RPC_AUTH_BODY_MAX);
+        if (d.err || vfl0 != RPC_AUTH_NONE) { g_rpc_stat.auth_badverf++; return reply_denied_auth(&e, xid, RPC_AUTH_BADVERF); }
+        if (rpc_find_program(ctx->prog) == NULL) {
+            g_rpc_stat.prog_unavail++;
+            put_accepted(&e, xid, RPC_PROG_UNAVAIL);
+            return e.err ? 0 : e.len;
+        }
+        put_reply_head(&e, xid, RPC_MSG_ACCEPTED);
+        if (ctx->tls_capable) {
+            static const uint8_t st[8] = { 'S', 'T', 'A', 'R', 'T', 'T', 'L', 'S' };
+            xdr_put_u32(&e, RPC_AUTH_NONE);
+            xdr_put_opaque(&e, st, sizeof(st));
+            ctx->starttls = 1;
+            g_rpc_stat.starttls++;
+        } else {
+            xdr_put_u32(&e, RPC_AUTH_NONE);
+            xdr_put_u32(&e, 0);
+        }
+        xdr_put_u32(&e, RPC_SUCCESS);
+        g_rpc_stat.success++;
+        return e.err ? 0 : e.len;
     } else {
         g_rpc_stat.auth_badcred++;
         return reply_denied_auth(&e, xid, RPC_AUTH_BADCRED);

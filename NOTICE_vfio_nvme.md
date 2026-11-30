@@ -94,7 +94,7 @@ sha256 は**写した時点の vfio_nvme 側のファイル**の先頭 12 桁。
 | `src/ipsec.c` / `ipsec.h` / `ike.c` / `ike.h` | **写さない。`src/ipsec.h` を ufs 独自の空の版にした**(`g_ipsec_npol` を定数 0、呼ばれる 5 つの関数を何もしない inline にする) | iSCSI 用の ESP / IKEv2 でファイル側には要らない。`tcp.c` / `ip.c` / `netif.c` を vfio_nvme と同じ中身に保ち、不具合の取り込みの差分がそのまま当たるようにした。要るようになったら写して空の版を置き換える |
 | `src/platform/x86-linux/main.c`(9,781 行) | **写さず新しく書いた**(ufs 用の小さい常駐シェル) | NVMe-oF / iSCSI / RFC の試験のコマンドが大半。bring-up(`bringup_pf()`)と終了の手順・致命的なシグナルで DMA を止めるところは同じ考え方で書き直した |
 | `rfctest_*.c`、`rdma_cm.c`、`rdma_short.c`、`nvme*.c`、`nvmet*.c`、`iscsi*.c`、`scsi.c` | 写さない | ブロックのプロトコル。必要になったら(NFS over RDMA で RC QP の CM が要るなど)写してここに記録する |
-| `nvmet_tls.c` | 写さない | NVMe/TCP の TLS の口。RPC-with-TLS(段階 8)で TLS 1.3 を使うときに、`tls13.c` の上に ufs 用の口を書く |
+| `nvmet_tls.c` | 写さない | NVMe/TCP の TLS の口。RPC-with-TLS(段階 8)は `tls13.c` の上に ufs 用の口を書いた(`src/proto/rpc/rpc_svc.c`)|
 
 ## ufs 側で変えたもの(写した後)
 
@@ -106,6 +106,9 @@ vfio_nvme 側は変えていない。vfio_nvme から不具合の直しを取り
 | 2026-11-29 | `src/tcp.c` / `src/tcp.h` | **ポーリングしない受信 `tcp_recv_nopoll()` を足した**: `tcp_recv_internal()` を `tcp_recv_internal2()`(引数 `do_poll` を足しただけ)の薄い包みにし、`do_poll = 0` で `tcp_poll_once_ex()` を呼ばない口を足した。ACK の出し方は `tcp_recv_no_ack()` と同じ。**既存の関数の振る舞いは変えていない** | RPC の協調ジョブ(段階 3)の受信の中で NIC の受信の束まで処理すると、1 step が最大 57 us になった(64 KiB の WRITE)。ufs の主ループは別に `tcp_poll()` を回している |
 | 2026-11-29 | `src/ipsec.h` | 空の版(写していない ipsec.c の代わり) | 「写さなかったもの・置き換えたもの」の表 |
 | 2026-11-29 | `src/mlx5.c` / `src/timestamp.c` | NVMe-oF の include を外した | 上の「写したファイル」の表 |
+| 2026-12-01 | `src/tls13.c` / `src/tls13.h` | **サーバの証明書の握手を足した**(段階 8): ClientHello に `pre_shared_key` が無く証明書を設定してあれば、`signature_algorithms` の `ecdsa_secp256r1_sha256` で EncryptedExtensions + Certificate + CertificateVerify + Finished。状態 `TLS13_ST_KX` / `TLS13_ST_SIGNING` と `tls13_server_set_cert()` / `tls13_busy()` / `tls13_work()`(x25519 と署名を区切って進める)。ServerHello から先を `server_flight()` / `server_finish()` に括り出した(PSK の握手は同じ順で同じバイト列。RFC 8448 の自己検査が通る)。握手の途中の客の平文の alert を受けた alert として扱う。`tls13_t` の `early` をサーバも使う | RPC-with-TLS(RFC 9289)は証明書で認証する。1 step 50 us のため重い計算を区切る |
+| 2026-12-01 | `src/crypto_x25519.c` / `src/crypto.h` | **区切って進める x25519 を足した**: `crypto_x25519_begin()` / `crypto_x25519_step()`(梯子と最後の逆元を予算ずつ)。**既存の `crypto_x25519()` は変えていない** | 一度に 55〜71 us で 1 step 50 us を超える(段階 8)|
+| 2026-12-01 | `src/crypto.h` | ECDSA P-256 の宣言を足した(本体は新しく書いた `src/crypto_p256.c`。写したものではない) | 段階 8 |
 
 ## 取り込み(vfio_nvme 側で直った不具合)
 

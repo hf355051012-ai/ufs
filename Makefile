@@ -30,10 +30,10 @@ endif
 TARGET := $(BUILD_DIR)/ufs
 
 # x86-linux のプラットフォーム(HAL・osal・ブロック側の模擬・入口)
-PLATFORM_OBJS := console hal_timer hal_smp hal_dma vfio osal_linux blk_emul klib_test rpc_test fs_test lock_test main
+PLATFORM_OBJS := console hal_timer hal_smp hal_dma vfio osal_linux blk_emul klib_test rpc_test fs_test lock_test tls_test main
 
 # vfio_nvme から写した部品(NOTICE_vfio_nvme.md)
-CORE_OBJS := crc32c crc16t10 dif crypto crypto_dh crypto_aes crypto_aes_x86 crypto_x25519 crypto_mlkem tls13 \
+CORE_OBJS := crc32c crc16t10 dif crypto crypto_dh crypto_aes crypto_aes_x86 crypto_x25519 crypto_mlkem crypto_p256 tls13 \
              timer timestamp job net_buf netif mlx5 mlx5_qp mlx5_net \
              tcp ip ipv6 ipfrag udp arp icmp pmtu
 

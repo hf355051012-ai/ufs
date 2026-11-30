@@ -16,6 +16,7 @@
 #include "udp.h"
 #include "rpc_clnt.h"
 #include "vfs_stable.h"
+#include "tls13.h"
 
 /* SC_CLOSING: tcp_close_begin() の後、tcp_close_done() が 1 になるまで。**この間は tcp_conn_t を使い回さない**
  * (TCP の表がまだ指している。受け皿にすると閉じかけの接続の状態を壊す)。 */
@@ -29,6 +30,7 @@ typedef struct svc_slot {
     int              st;
     struct svc_conn *conn;       /* NULL = 持ち主の接続が閉じた(手続きの完了で捨てる)*/
     uint32_t         reply_len;  /* レコードマーク 4 バイトを含む */
+    uint8_t          starttls;   /* STARTTLS の応答: 送り終えたら、この接続の送信を TLS にする(段階 8)*/
     struct svc_slot *qnext;
     uint8_t          req[RPC_SVC_MAX_RECORD];
     uint8_t          rep[4u + RPC_SVC_REPLY_MAX];
@@ -36,6 +38,19 @@ typedef struct svc_slot {
 } __attribute__((aligned(64))) svc_slot_t;
 
 typedef struct svc_tcp svc_tcp_t;
+
+/* RPC-with-TLS(段階 8、RFC 9289)の接続ごとの状態。TLS の上では RPC の記録(レコードマーク込み)を TLS の
+ * application_data として運ぶ。受信: 暗号文(ct)→ tls13_input → 平文(plain)→ rpc_rm。
+ * 送信: 握手 / alert(hs)を先に、応答は 16 KiB までずつ 1 レコードに暗号化(rec)して MSS ずつ送る */
+typedef struct {
+    tls13_t  t;
+    uint8_t  ct[RPC_SVC_RX];
+    uint8_t  plain[RPC_SVC_RX + TLS13_REC_MAX];   /* 前の呼び出しで途中まで来たレコードの分も入る */
+    uint8_t  hs[8192];
+    uint32_t hs_len, hs_off;
+    uint8_t  rec[TLS13_REC_MAX];
+    uint32_t rec_len, rec_off;
+} svc_tls_t;
 
 typedef struct svc_conn {
     tcp_conn_t  tcp;          /* 先頭(64 バイト揃え) */
@@ -49,6 +64,10 @@ typedef struct svc_conn {
     uint32_t    nslots;       /* この接続が持っている枠 */
     uint32_t    records, replies;
     uint32_t    gen;          /* accept ごとに 1 進める(接続の ID に入れて、使い回しを見分ける)*/
+    /* TLS(段階 8)。tls_rx: STARTTLS を答えた後の受信は TLS(rx_len / rx_off は平文の位置)。
+     * tls_tx: STARTTLS の応答を送り終えた後の送信は TLS。tls_end: 失敗 / close_notify。送るものを送ったら閉じる */
+    uint8_t     tls_rx, tls_tx, tls_end, tls_open;
+    svc_tls_t  *x;
     uint8_t     rx[RPC_SVC_RX];
 } __attribute__((aligned(64))) svc_conn_t;
 
@@ -82,6 +101,29 @@ static uint32_t   s_max_record = RPC_SVC_MAX_RECORD;
  * 既定 0 = tcp_close_begin()(待たない)。 */
 static int        s_sync_close;
 
+/* TLS(段階 8)*/
+static svc_tls_t s_tlsx[RPC_SVC_MAX_TCP * RPC_SVC_CONNS];
+static const tls13_cert_t *s_tls_cert;
+static void (*s_tls_keylog)(void *arg, const char *line);
+static void *s_tls_keylog_arg;
+static uint32_t s_tls_starts, s_tls_open, s_tls_fail, s_tls_close_notify;
+static uint64_t s_tls_work_max_us, s_tls_feed_max_us, s_tls_work_calls;
+
+void rpc_svc_tls_set(const void *cert, void (*keylog)(void *arg, const char *line), void *keylog_arg)
+{
+    s_tls_cert = (const tls13_cert_t *)cert;
+    s_tls_keylog = keylog;
+    s_tls_keylog_arg = keylog_arg;
+}
+
+void rpc_svc_tls_show(void)
+{
+    osal_log(OSAL_LOG_INFO, "rpc: TLS %s: STARTTLS %u、握手が済んだ %u、失敗 %u、close_notify %u、"
+             "握手の計算(tls13_work)%llu 回 最大 %llu us、受信の復号(tls13_input)最大 %llu us\n",
+             s_tls_cert ? "あり" : "なし", s_tls_starts, s_tls_open, s_tls_fail, s_tls_close_notify,
+             (unsigned long long)s_tls_work_calls, (unsigned long long)s_tls_work_max_us, (unsigned long long)s_tls_feed_max_us);
+}
+
 void rpc_svc_set_sync_close(int on) { s_sync_close = on ? 1 : 0; }
 int  rpc_svc_sync_close(void) { return s_sync_close; }
 
@@ -100,6 +142,7 @@ static svc_slot_t *slot_get(svc_conn_t *c)
         s->conn = c;
         s->qnext = NULL;
         s->reply_len = 0;
+        s->starttls = 0;
         c->nslots++;
         if (++s_slots_used > s_slots_max) s_slots_max = s_slots_used;
         return s;
@@ -154,6 +197,69 @@ static void conn_close(svc_tcp_t *s, svc_conn_t *c, uint32_t *why)
     c->rx_slot = NULL;
     c->txq_head = c->txq_tail = NULL;
     c->tx_off = 0;
+    if (c->x) {
+        if (c->tls_rx && !c->tls_open) s_tls_fail++;
+        kmemset(&c->x->t, 0, sizeof(c->x->t));   /* 鍵を残さない */
+        c->x = NULL;
+    }
+    c->tls_rx = c->tls_tx = c->tls_end = c->tls_open = 0;
+}
+
+/* ---- TLS(段階 8)---- */
+static svc_tls_t *tls_of(svc_tcp_t *s, svc_conn_t *c)
+{
+    return &s_tlsx[(uint32_t)(s - s_tcp) * RPC_SVC_CONNS + (uint32_t)(c - s->conns)];
+}
+
+/* 暗号文を食わせ、平文を plain へ(rx_len / rx_off を平文の位置にする)。握手 / alert は hs に溜まる。
+ * 戻り値: 平文のバイト数(0 = まだ無い)。失敗 / close_notify なら tls_end を立てる */
+static uint32_t tls_feed(svc_conn_t *c, const uint8_t *ct, uint32_t n)
+{
+    svc_tls_t *x = c->x;
+    size_t outlen = x->hs_len, applen = 0;
+    const uint64_t tf = timer_now();
+    const int rc = tls13_input(&x->t, ct, n, x->hs, sizeof(x->hs), &outlen, x->plain, sizeof(x->plain), &applen);
+    const uint64_t uf = get_us_from(tf);
+    if (uf > s_tls_feed_max_us) s_tls_feed_max_us = uf;
+    x->hs_len = (uint32_t)outlen;
+    if (!c->tls_open && x->t.state == TLS13_ST_OPEN) { c->tls_open = 1; s_tls_open++; }
+    if (rc < 0 || x->t.state == TLS13_ST_FAILED) {
+        if (!c->tls_end) {
+            osal_log(OSAL_LOG_WARN, "rpc: TLS が失敗した(%s、送った alert %u / 受けた alert %u)。接続を閉じる\n",
+                     x->t.why ? x->t.why : "?", x->t.alert_sent, x->t.alert_recv);
+        }
+        c->tls_end = 1;
+    } else if (x->t.state == TLS13_ST_CLOSED) {
+        if (!c->tls_end) s_tls_close_notify++;
+        c->tls_end = 1;
+    }
+    c->rx_off = 0;
+    c->rx_len = (uint32_t)applen;
+    return (uint32_t)applen;
+}
+
+/* STARTTLS を答えた: 受信を今から TLS にする(送信は応答を送り終えてから)。受けて残っているバイト列は
+ * もう TLS(客は応答を受けてから ClientHello を送るので、ふつうは無い)*/
+static void tls_begin(svc_tcp_t *s, svc_conn_t *c)
+{
+    svc_tls_t *x = tls_of(s, c);
+    tls13_server_init(&x->t, NULL, 0);
+    tls13_server_set_cert(&x->t, s_tls_cert);
+    x->t.keylog = s_tls_keylog;
+    x->t.keylog_arg = s_tls_keylog_arg;
+    x->hs_len = x->hs_off = 0;
+    x->rec_len = x->rec_off = 0;
+    c->x = x;
+    c->tls_rx = 1;
+    c->tls_tx = c->tls_end = c->tls_open = 0;
+    s_tls_starts++;
+    const uint32_t left = c->rx_len - c->rx_off;
+    if (left) {
+        kmemcpy(x->ct, c->rx + c->rx_off, left);
+        (void)tls_feed(c, x->ct, left);
+    } else {
+        c->rx_off = c->rx_len = 0;
+    }
 }
 
 void rpc_svc_set_reply_handler(rpc_svc_reply_fn fn) { s_reply_fn = fn; }
@@ -195,27 +301,64 @@ uint32_t rpc_svc_tcp_drop(uint16_t port)
     return n;
 }
 
-/* 並んだ応答を短経路で送る。0 = 送り切った、1 = まだ(次の step)、-1 = 失敗 */
+/* p[*off..len) を短経路で MSS ずつ送る。0 = 送り切った、1 = まだ(次の step)、-1 = 失敗 */
+static int send_bytes(svc_tcp_t *s, svc_conn_t *c, const uint8_t *p, uint32_t len, uint32_t *off, uint64_t t0)
+{
+    while (*off < len) {
+        /* 送る前に時間を見る(1 区切りの送信は約 10 us。送った後に見ると step が 40 us を超えた)*/
+        if (get_us_from(t0) >= RPC_SVC_STEP_US - 10u) return 1;
+        uint32_t mss = c->tcp.snd_mss ? c->tcp.snd_mss : 1400u;
+        if (mss > TCP_ASYNC_SHORT_SLOT_BYTES) mss = TCP_ASYNC_SHORT_SLOT_BYTES;
+        uint32_t chunk = len - *off;
+        if (chunk > mss) chunk = mss;
+        uint32_t usable = 0;
+        (void)tcp_send_room(&c->tcp, &usable);
+        if (tcp_send_short_free(&c->tcp, NULL) == 0 || usable < chunk) { s->tx_wait++; return 1; }
+        if (tcp_send_async3(&c->tcp, p + *off, (uint16_t)chunk, NULL, 0, NULL, 0) < 0) return -1;
+        *off += chunk;
+    }
+    return 0;
+}
+
+/* 並んだ応答を短経路で送る。TLS なら握手 / alert を先に、応答は 16 KiB までずつ暗号化して送る。
+ * 0 = 送り切った、1 = まだ(次の step)、-1 = 失敗 */
 static int conn_flush(svc_tcp_t *s, svc_conn_t *c, uint64_t t0)
 {
+    svc_tls_t *x = c->x;
+    if (x && x->hs_off < x->hs_len) {
+        const int r = send_bytes(s, c, x->hs, x->hs_len, &x->hs_off, t0);
+        if (r != 0) return r;
+        x->hs_off = x->hs_len = 0;
+    }
     while (c->txq_head) {
         svc_slot_t *sl = c->txq_head;
-        while (c->tx_off < sl->reply_len) {
-            /* 送る前に時間を見る(1 区切りの送信は約 10 us。送った後に見ると step が 40 us を超えた)*/
-            if (get_us_from(t0) >= RPC_SVC_STEP_US - 10u) return 1;
-            uint32_t mss = c->tcp.snd_mss ? c->tcp.snd_mss : 1400u;
-            if (mss > TCP_ASYNC_SHORT_SLOT_BYTES) mss = TCP_ASYNC_SHORT_SLOT_BYTES;
-            uint32_t chunk = sl->reply_len - c->tx_off;
-            if (chunk > mss) chunk = mss;
-            uint32_t usable = 0;
-            (void)tcp_send_room(&c->tcp, &usable);
-            if (tcp_send_short_free(&c->tcp, NULL) == 0 || usable < chunk) { s->tx_wait++; return 1; }
-            if (tcp_send_async3(&c->tcp, sl->rep + c->tx_off, (uint16_t)chunk, NULL, 0, NULL, 0) < 0) return -1;
-            c->tx_off += chunk;
+        if (!c->tls_tx) {
+            const int r = send_bytes(s, c, sl->rep, sl->reply_len, &c->tx_off, t0);
+            if (r != 0) return r;
+        } else {
+            for (;;) {
+                if (x->rec_off < x->rec_len) {
+                    const int r = send_bytes(s, c, x->rec, x->rec_len, &x->rec_off, t0);
+                    if (r != 0) return r;
+                    x->rec_off = x->rec_len = 0;
+                }
+                if (c->tx_off >= sl->reply_len) break;
+                if (x->t.state != TLS13_ST_OPEN) return c->tls_end ? -1 : 1;   /* 握手の前に応答は出さない */
+                /* 16 KiB の暗号化は約 10 us。始める前に時間を見る */
+                if (get_us_from(t0) >= RPC_SVC_STEP_US - 15u) return 1;
+                uint32_t chunk = sl->reply_len - c->tx_off;
+                if (chunk > TLS13_PLAIN_MAX) chunk = TLS13_PLAIN_MAX;
+                const size_t rl = tls13_seal(&x->t, sl->rep + c->tx_off, chunk, x->rec);
+                if (rl == 0) return -1;
+                x->rec_len = (uint32_t)rl;
+                x->rec_off = 0;
+                c->tx_off += chunk;
+            }
         }
         c->txq_head = sl->qnext;
         if (c->txq_head == NULL) c->txq_tail = NULL;
         c->tx_off = 0;
+        if (sl->starttls && c->tls_rx) c->tls_tx = 1;   /* STARTTLS の応答を送り終えた: 以後の送信は TLS */
         slot_put(sl);
     }
     return 0;
@@ -225,15 +368,29 @@ static int conn_flush(svc_tcp_t *s, svc_conn_t *c, uint64_t t0)
  * 戻り値 = 処理した記録の数 + 送った応答(-1 = 閉じた) */
 static int conn_step(svc_tcp_t *s, svc_conn_t *c, uint64_t t0)
 {
-    int worked = c->txq_head != NULL;
-    if (c->txq_head) {
+    /* TLS の握手の重い計算(CertificateVerify の署名)を 1 区切り進める(段階 8)*/
+    if (c->x && tls13_busy(&c->x->t)) {
+        size_t ol = c->x->hs_len;
+        const uint64_t tw = timer_now();
+        if (tls13_work(&c->x->t, c->x->hs, sizeof(c->x->hs), &ol) < 0) c->tls_end = 1;
+        const uint64_t uw = get_us_from(tw);
+        if (uw > s_tls_work_max_us) s_tls_work_max_us = uw;
+        s_tls_work_calls++;
+        c->x->hs_len = (uint32_t)ol;
+    }
+    const int hs_pending = c->x != NULL && c->x->hs_off < c->x->hs_len;
+    int worked = c->txq_head != NULL || hs_pending || (c->x != NULL && tls13_busy(&c->x->t));
+    if (c->txq_head || hs_pending) {
         const uint64_t ts = timer_now();
         const int f = conn_flush(s, c, t0);
         const uint64_t us = get_us_from(ts);
         if (us > s->max_send_us) s->max_send_us = us;
         if (f < 0) { conn_close(s, c, &s->closed_err); return -1; }
     }
+    /* TLS が失敗した / close_notify: alert を送り終えたら閉じる */
+    if (c->tls_end && (c->x == NULL || c->x->hs_off >= c->x->hs_len)) { conn_close(s, c, &s->closed_err); return -1; }
     if (c->tcp.state == TCP_CLOSED || c->tcp.state == TCP_TIME_WAIT) { conn_close(s, c, &s->closed_rst); return -1; }
+    if (c->x && tls13_busy(&c->x->t)) return worked;   /* 署名の途中: 受けるものは無い(客はこちらの Finished を待つ)*/
     if (get_us_from(t0) >= RPC_SVC_STEP_US) return worked;
     int done = 0;
     while (done < 4 && get_us_from(t0) < RPC_SVC_STEP_US) {
@@ -246,16 +403,29 @@ static int conn_step(svc_tcp_t *s, svc_conn_t *c, uint64_t t0)
         }
         if (c->rx_off >= c->rx_len) {
             const uint64_t tr = timer_now();
-            const int n = tcp_recv_nopoll(&c->tcp, c->rx, RPC_SVC_RX);   /* NIC のポーリングは主ループ(段階 3)*/
-            const uint64_t ur = get_us_from(tr);
-            if (ur > s->max_recv_us) s->max_recv_us = ur;
+            uint8_t *dst = c->tls_rx ? c->x->ct : c->rx;
+            /* TLS は 1 回に 8 KiB まで受けて復号する(16 KiB を一度に開けると 50 us に届いた。段階 8)*/
+            const int n = tcp_recv_nopoll(&c->tcp, dst, c->tls_rx ? RPC_SVC_RX / 2u : RPC_SVC_RX);   /* NIC のポーリングは主ループ(段階 3)*/
             if (n == 0) { conn_close(s, c, &s->closed_fin); return -1; }
             if (n < 0) break;
-            c->rx_len = (uint32_t)n;
-            c->rx_off = 0;
+            if (c->tls_rx) {
+                /* 暗号文 → 平文(握手のメッセージなら平文は 0、送るものは hs に)*/
+                worked = 1;
+                const uint32_t got = tls_feed(c, c->x->ct, (uint32_t)n);
+                const uint64_t ur = get_us_from(tr);
+                if (ur > s->max_recv_us) s->max_recv_us = ur;
+                if (c->tls_end || tls13_busy(&c->x->t) || (c->x->hs_len > c->x->hs_off)) break;   /* 送るものを先に */
+                if (got == 0) continue;
+            } else {
+                const uint64_t ur = get_us_from(tr);
+                if (ur > s->max_recv_us) s->max_recv_us = ur;
+                c->rx_len = (uint32_t)n;
+                c->rx_off = 0;
+            }
         }
+        const uint8_t *src = c->tls_rx ? c->x->plain : c->rx;
         uint32_t used = 0;
-        const int r = rpc_rm_feed(&c->rm, c->rx + c->rx_off, c->rx_len - c->rx_off, &used);
+        const int r = rpc_rm_feed(&c->rm, src + c->rx_off, c->rx_len - c->rx_off, &used);
         c->rx_off += used;
         if (r == RPC_RM_TOO_BIG) {
             osal_log(OSAL_LOG_WARN, "rpc: port %u 記録が上限 %u を超える。接続を閉じる\n", s->port, c->rm.max_record);
@@ -290,11 +460,20 @@ static int conn_step(svc_tcp_t *s, svc_conn_t *c, uint64_t t0)
         call->scratch_cap = RPC_SVC_SCRATCH;
         call->on_done = slot_on_done;
         call->owner = sl;
+        call->ctx.tls_capable = s_tls_cert != NULL && !c->tls_rx;
+        call->ctx.tls = c->tls_open;
         sl->st = SL_PROC;
         const uint64_t tp = timer_now();
         const uint32_t n = rpc_process(sl->req, mlen, &call->ctx, sl->rep + 4, RPC_SVC_REPLY_MAX);
         const uint64_t up = get_us_from(tp);
         if (up > s->max_proc_us) s->max_proc_us = up;
+        if (call->ctx.starttls && n != 0 && n != RPC_REPLY_PENDING) {
+            /* STARTTLS(段階 8): この応答を平文で送り終えたら送信を TLS に。受信は今から TLS */
+            sl->starttls = 1;
+            slot_reply(sl, n);
+            tls_begin(s, c);
+            break;
+        }
         if (n != RPC_REPLY_PENDING) slot_reply(sl, n);
     }
     return worked + done;
@@ -341,6 +520,8 @@ static job_result_t svc_tcp_step(job_t *self)
         c->tx_off = 0;
         c->nslots = 0;
         c->records = c->replies = 0;
+        c->tls_rx = c->tls_tx = c->tls_end = c->tls_open = 0;
+        c->x = NULL;
         rpc_rm_init(&c->rm, s_slots[0].req, RPC_SVC_MAX_RECORD, s_max_record);   /* msg は記録ごとに枠へ向け直す */
         s->accepted++;
         worked = 1;

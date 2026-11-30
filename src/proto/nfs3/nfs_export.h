@@ -47,6 +47,10 @@ typedef struct {
     int       root_squash;   /* 1 = uid 0 を anon に(knfsd の既定と同じ)*/
     int       ro;
     uint32_t  anon_uid, anon_gid;
+    /* 段階 8: 1 = TLS(RPC-with-TLS)で来た要求だけを受ける(knfsd の xprtsec=tls)。
+     * 断り方は knfsd と同じ: v3 は MOUNT は通し、NFS の手続きで NFS3ERR_ACCES。v4 は擬似の根からエクスポートへ
+     * 入るところ(LOOKUP)と PUTFH で NFS4ERR_WRONGSEC(SECINFO はふつうに答える)*/
+    uint8_t   xprtsec_tls;
 } nfs_export_t;
 
 /* 登録(起動時 / シェル)。戻り値 = 番号(負 = 失敗)。clients が 0 個のエクスポートは誰にも見せない */
@@ -57,6 +61,9 @@ const nfs_export_t *nfs_export_get(uint32_t id);
 const nfs_export_t *nfs_export_find(const char *path);
 /* 接続元が許されているか。1 = 許す */
 int  nfs_export_client_ok(const nfs_export_t *e, const netaddr_t *remote);
+/* 運び手の守りが足りているか(xprtsec)。tls = 要求が TLS の上で来た(rpc_ctx_t の tls)。1 = 許す。断った数を数える */
+int  nfs_export_tls_ok(const nfs_export_t *e, int tls);
+extern uint32_t g_nfs_xprtsec_denied;
 nfs_export_t *nfs_export_mut(uint32_t id);
 
 /* ハンドル */

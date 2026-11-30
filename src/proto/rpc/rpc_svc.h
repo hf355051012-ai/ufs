@@ -44,6 +44,13 @@ int  rpc_svc_conn_call(uint64_t conn_id, const void *msg, uint32_t len);
 int  rpc_svc_conn_alive(uint64_t conn_id);
 void rpc_svc_stat_clear(void);
 
+/* RPC-with-TLS(段階 8、RFC 9289): 証明書を渡すと、TCP の接続で AUTH_TLS の問い合わせに STARTTLS で答え、
+ * その応答の後を TLS 1.3 にする(証明書の握手。tls13.c)。cert = NULL で切る(以後の新しい問い合わせだけ)。
+ * keylog は SSLKEYLOGFILE の形の 1 行を受け取る(NULL = 書き出さない。tshark で復号するため)。
+ * cert は tls13_cert_t *(tls13.h。ここでは include しない)。rpc_svc_tls_show: 握手が済んだ / 失敗した接続の数 */
+void rpc_svc_tls_set(const void *cert, void (*keylog)(void *arg, const char *line), void *keylog_arg);
+void rpc_svc_tls_show(void);
+
 /* 試験用: TCP の記録の上限を一時的に下げる(0 = 既定に戻す)。 */
 void rpc_svc_set_max_record(uint32_t bytes);
 

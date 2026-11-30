@@ -45,3 +45,8 @@ arp_send_request
 netif_find_by_ip
 netif_activate
 g_netif_active_slots
+
+# TLS 1.3(tls13.h、段階 8 の RPC-with-TLS)。TCP と同じく運び手の部品として rpc_svc.c だけが呼ぶ
+# (STARTTLS の後の暗号化と握手)。tls13.c 自身はまだ libc(stdio / string)と getrandom を使っているので、
+# 移植の前に osal(osal_random)と klib へ寄せる(PLAN.md 段階 8 の記録)。
+tls13_[a-z0-9_]+

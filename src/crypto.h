@@ -179,6 +179,12 @@ int  crypto_aesgcm_open(const crypto_aesgcm_t *c, const uint8_t iv[12],
  * 結果が全 0(相手が小位数の点を送ってきた)なら -1。 */
 int crypto_x25519(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]);
 int crypto_x25519_keygen(uint8_t priv[32], uint8_t pub[32]);
+/* 区切って進める版(ufs の段階 8。1 step 50 us のため。vfio_nvme には無い)。begin の後に step を 0 以外を返すまで呼ぶ。
+ * 1 回の step は梯子を budget * 32 ビット(約 7 us)、最後の逆元を budget * 64 ビット進める。
+ * 戻り値: 0 = まだ、1 = 済み(out に結果)、-1 = 済んだが全 0(小位数の点。拒否する)*/
+typedef struct { uint64_t st[48]; } crypto_x25519_ctx_t;
+void crypto_x25519_begin(crypto_x25519_ctx_t *c, const uint8_t scalar[32], const uint8_t point[32]);
+int  crypto_x25519_step(crypto_x25519_ctx_t *c, unsigned budget, uint8_t out[32]);
 
 /* ---- ML-KEM-1024(crypto_mlkem.c、FIPS 203)。CNSA 2.0 の鍵共有(PLAN_cnsa2.md)----
  * ek = カプセル化鍵(公開)、dk = 復号鍵(秘密)、ct = 暗号文、共有秘密は 32 バイト。 */
@@ -195,6 +201,48 @@ int crypto_mlkem1024_encaps(const uint8_t *ek, uint8_t *ct, uint8_t ss[32]);
 /* dk の中のハッシュが合わなければ -1。暗号文が壊れていても 0 を返し、ss は暗黙の拒否の値になる
  * (呼び出し側は失敗を知らない。その後の鍵の確認で相手と食い違う)。 */
 int crypto_mlkem1024_decaps(const uint8_t *dk, const uint8_t *ct, uint8_t ss[32]);
+
+/* ---- ECDSA P-256(crypto_p256.c、FIPS 186-5 / SEC 1、k は RFC 6979 の決定的な作り方)----
+ * ufs で足した(段階 8、RPC-with-TLS のサーバの証明書の署名。vfio_nvme から写したものではない)。
+ * 秘密鍵 d・ハッシュ・r / s・座標は 32 バイトのビッグエンディアン。公開鍵は 65 バイトの非圧縮形(04 || X || Y)。
+ * **署名は区切って進める**(1 step 50 us、PLAN.md 4.3): sign_begin の後に sign_step を 1 を返すまで呼ぶ。
+ * 1 回の sign_step はスカラー倍の窓(4 ビット)を budget 個だけ進める(窓 1 個は約 2〜3 us)。 */
+typedef struct { uint64_t x[4], y[4], z[4]; } crypto_p256_pt_t;   /* 射影座標、モンゴメリ形 */
+typedef struct {
+    crypto_p256_pt_t tab[16];    /* 0..15 倍 */
+    crypto_p256_pt_t acc;
+    uint8_t  k[32];
+    int      win;                /* 次に処理する窓(0..64、64 = 終わり)*/
+    int      ntab;               /* 表を作り終えた数(区切って作る)*/
+} crypto_p256_mul_t;
+typedef struct {
+    crypto_p256_mul_t m;
+    int      phase;              /* 0 = スカラー倍、1 = Z の逆元(法 p)、2 = k の逆元(法 n)、3 = 済み */
+    int      err;
+    uint8_t  d[32];
+    uint64_t z[4], k[4];         /* ハッシュ(mod n)と k(素の形)*/
+    uint64_t rr[4];              /* r(素の形)*/
+    uint64_t pw_acc[4], pw_base[4];   /* 区切って進める逆元(フェルマーの冪)*/
+    int      pw_i;
+    uint8_t  r[32], s[32];
+} crypto_p256_sign_t;
+
+/* d が 1..n-1 でなければ -1 */
+int  crypto_p256_sign_begin(crypto_p256_sign_t *c, const uint8_t d[32], const uint8_t hash[32]);
+/* 1 = 済み(c->r / c->s)、0 = まだ、-1 = 失敗(確率 2^-256 の r = 0 / s = 0)*/
+int  crypto_p256_sign_step(crypto_p256_sign_t *c, unsigned budget);
+/* 一度に全部(検算・自己検査用)*/
+int  crypto_p256_sign(const uint8_t d[32], const uint8_t hash[32], uint8_t r[32], uint8_t s[32]);
+/* 1 = 正しい署名、0 = 違う(公開鍵が曲線に乗らない・範囲外を含む)*/
+int  crypto_p256_verify(const uint8_t pub[65], const uint8_t hash[32], const uint8_t r[32], const uint8_t s[32]);
+/* d が範囲外なら -1 */
+int  crypto_p256_pubkey(const uint8_t d[32], uint8_t pub[65]);
+/* 署名を DER(SEQUENCE { INTEGER r, INTEGER s })へ。長さを返す(最大 72)*/
+size_t crypto_p256_sig_der(const uint8_t r[32], const uint8_t s[32], uint8_t out[72]);
+/* DER から r / s へ。形が違えば -1 */
+int  crypto_p256_sig_from_der(const uint8_t *in, size_t n, uint8_t r[32], uint8_t s[32]);
+/* 既知の値(RFC 6979 の k、参照実装と OpenSSL で確かめた)との照合 */
+int  crypto_p256_selftest(char *err, size_t errlen);
 
 /* 既知の値との照合。0=全部一致。err に最初に食い違った項目名を入れる。 */
 int crypto_selftest(char *err, size_t errlen);

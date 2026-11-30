@@ -173,3 +173,81 @@ int crypto_x25519_keygen(uint8_t priv[32], uint8_t pub[32]) {
     if (crypto_random(priv, 32) != 0) return -1;
     return crypto_x25519(pub, priv, base);
 }
+
+/* ---- 区切って進める版(ufs の段階 8。1 step 50 us のため)----
+ * 梯子(255 ビット)を budget * 32 ビットずつ、最後の逆元(255 ビットの冪)を budget * 64 ビットずつ進める。
+ * 計算の中身は crypto_x25519() と同じ。 */
+typedef struct {
+    fe x1, x2, z2, x3, z3, r, zz;
+    uint8_t k[32];
+    uint64_t swap;
+    int t;        /* 梯子の次のビット(254..0、-1 = 済み)*/
+    int i;        /* 逆元の次のビット(254..0、-1 = 済み)*/
+} x25519_run_t;
+_Static_assert(sizeof(x25519_run_t) <= sizeof(((crypto_x25519_ctx_t *)0)->st), "crypto_x25519_ctx_t が小さい");
+
+void crypto_x25519_begin(crypto_x25519_ctx_t *c, const uint8_t scalar[32], const uint8_t point[32]) {
+    x25519_run_t *s = (x25519_run_t *)(void *)c->st;
+    memset(s, 0, sizeof(*s));
+    memcpy(s->k, scalar, 32);
+    s->k[0] &= 248u; s->k[31] &= 127u; s->k[31] |= 64u;
+    fe_frombytes(s->x1, point);
+    s->x2[0] = 1;
+    memcpy(s->x3, s->x1, sizeof(fe));
+    s->z3[0] = 1;
+    s->t = 254;
+    s->i = 254;
+}
+
+int crypto_x25519_step(crypto_x25519_ctx_t *c, unsigned budget, uint8_t out[32]) {
+    x25519_run_t *s = (x25519_run_t *)(void *)c->st;
+    if (budget == 0) budget = 1;
+    int bits = (int)budget * 32;
+    while (bits > 0 && s->t >= 0) {
+        const int t = s->t;
+        const uint64_t kt = (s->k[t >> 3] >> (t & 7)) & 1u;
+        s->swap ^= kt;
+        fe_cswap(s->x2, s->x3, s->swap);
+        fe_cswap(s->z2, s->z3, s->swap);
+        s->swap = kt;
+        fe a, aa, b, bb, e, cc, d, da, cb, tmp;
+        fe_add(a, s->x2, s->z2);   fe_mul(aa, a, a);
+        fe_sub(b, s->x2, s->z2);   fe_mul(bb, b, b);
+        fe_sub(e, aa, bb);
+        fe_add(cc, s->x3, s->z3);  fe_sub(d, s->x3, s->z3);
+        fe_mul(da, d, a);          fe_mul(cb, cc, b);
+        fe_add(tmp, da, cb);       fe_mul(s->x3, tmp, tmp);
+        fe_sub(tmp, da, cb);       fe_mul(tmp, tmp, tmp); fe_mul(s->z3, s->x1, tmp);
+        fe_mul(s->x2, aa, bb);
+        fe_mul_small(tmp, e, 121665u); fe_add(tmp, aa, tmp); fe_mul(s->z2, e, tmp);
+        s->t--;
+        bits--;
+        if (s->t < 0) {
+            fe_cswap(s->x2, s->x3, s->swap);
+            fe_cswap(s->z2, s->z3, s->swap);
+            memset(s->r, 0, sizeof(fe));
+            s->r[0] = 1;
+            memcpy(s->zz, s->z2, sizeof(fe));
+            return 0;   /* 逆元は次の呼び出しから */
+        }
+    }
+    if (s->t >= 0) return 0;
+    static const uint8_t e[32] = {
+        0xEB, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F,
+    };
+    int ib = (int)budget * 64;
+    while (ib > 0 && s->i >= 0) {
+        fe_mul(s->r, s->r, s->r);
+        if ((e[s->i >> 3] >> (s->i & 7)) & 1) fe_mul(s->r, s->r, s->zz);
+        s->i--;
+        ib--;
+    }
+    if (s->i >= 0) return 0;
+    fe_mul(s->x2, s->x2, s->r);
+    fe_tobytes(out, s->x2);
+    crypto_wipe(s, sizeof(*s));
+    uint8_t acc = 0;
+    for (int i = 0; i < 32; i++) acc |= out[i];
+    return acc ? 1 : -1;
+}

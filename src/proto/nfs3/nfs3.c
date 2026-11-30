@@ -248,6 +248,8 @@ static int get_fh(nfs_call_t *nc, xdr_dec_t *d, vfs_fh_t *fh)
     if (r != 0) { reply_fail(nc, NFS3ERR_STALE); return 1; }
     if (nc->exp != NULL && nc->exp != x) { reply_fail(nc, NFS3ERR_XDEV); return 1; }
     if (!nfs_export_client_ok(x, &nc->call->ctx.remote)) { reply_fail(nc, NFS3ERR_ACCES); return 1; }
+    /* xprtsec=tls のエクスポートを TLS でない接続から: knfsd と同じく NFS3ERR_ACCES(段階 8)*/
+    if (!nfs_export_tls_ok(x, nc->call->ctx.tls)) { reply_fail(nc, NFS3ERR_ACCES); return 1; }
     nc->exp = x;
     return 0;
 }

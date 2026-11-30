@@ -57,7 +57,20 @@ typedef enum {
     TLS13_ST_WAIT_SH,       /* ClientHello を送った。ServerHello(か HelloRetryRequest)待ち */
     TLS13_ST_WAIT_EE,       /* EncryptedExtensions 待ち */
     TLS13_ST_WAIT_SFIN,     /* サーバの Finished 待ち */
+    /* サーバ、証明書の握手(ufs の段階 8)*/
+    TLS13_ST_SIGNING,       /* Certificate まで送った。CertificateVerify の署名を区切って計算している(tls13_work)*/
+    TLS13_ST_KX,            /* ClientHello を受けた。x25519(自分の公開値 → 共有の値)を区切って計算している(tls13_work)*/
 } tls13_state_t;
+
+/* サーバの証明書と鍵(ufs の段階 8、RPC-with-TLS)。署名は ecdsa_secp256r1_sha256 だけ。
+ * chain は DER の証明書を葉から順に並べたもの(lens[i] がそれぞれの長さ)。X.509 は読み解かず、そのまま送る。 */
+#define TLS13_CERTS_MAX 4u
+typedef struct {
+    const uint8_t *chain;
+    uint16_t lens[TLS13_CERTS_MAX];
+    unsigned n;
+    uint8_t  key[32];              /* P-256 の秘密鍵 d */
+} tls13_cert_t;
 
 /* alert の description(RFC 8446 6)*/
 enum {
@@ -130,7 +143,7 @@ typedef struct {
     int      is_client;
     uint8_t  sid[32];             /* 互換モードのセッション ID(クライアントが作る / サーバは 2 回目の照合用)*/
     uint8_t  sidlen;
-    uint8_t  early[TLS13_HASH_MAX];   /* クライアント: early secret(ServerHello まで持つ)*/
+    uint8_t  early[TLS13_HASH_MAX];   /* early secret(クライアント / サーバとも ServerHello の鍵を作るまで持つ)*/
     uint8_t  cpriv[32];           /* クライアント: x25519 の秘密鍵(ServerHello まで持つ)*/
     uint8_t  ml_dk[CRYPTO_MLKEM1024_DK_LEN];   /* クライアント: ML-KEM の復号鍵(ServerHello まで持つ)*/
     unsigned sent;                /* クライアント: key_share を付けた群 */
@@ -143,6 +156,17 @@ typedef struct {
     uint8_t  cfin[TLS13_HASH_MAX];   /* 相手の Finished の期待値 */
 
     tls13_dir_t rx, tx;
+
+    /* 証明書の握手(ufs の段階 8)*/
+    const tls13_cert_t *cert;     /* NULL = 証明書を使わない(PSK だけ)*/
+    int      cert_mode;           /* この握手は証明書で認証する(ClientHello に pre_shared_key が無かった)*/
+    unsigned sign_budget;         /* 1 回の tls13_work で進める量(0 = 2。署名の窓 1 個 / x25519 の 32 ビットが約 4〜8 us)*/
+    int      test_bad_sig;        /* 陰性対照: CertificateVerify の署名を 1 ビット壊す */
+    crypto_p256_sign_t sign;
+    crypto_x25519_ctx_t kx;       /* 区切って進める x25519 */
+    uint8_t  kx_priv[32], kx_peer[32], kx_pub[32];
+    int      kx_phase;            /* 0 = 自分の公開値、1 = 共有の値 */
+    uint64_t work_max_us;         /* 呼び出し側が測った tls13_work の最長(表示用)*/
 
     uint8_t  rbuf[TLS13_REC_MAX]; /* レコードの組み立て */
     size_t   rlen;
@@ -165,6 +189,13 @@ int tls13_nvme_generated_psk(tls13_psk_t *out, const uint8_t *psk, size_t len,
                              const char *hostnqn, const char *subnqn);
 
 void tls13_server_init(tls13_t *t, const tls13_psk_t *psks, unsigned npsk);
+/* 証明書を使えるようにする(ufs の段階 8)。ClientHello に pre_shared_key が無ければ証明書で握手する。
+ * 証明書の握手では tls13_input が Certificate まで出して TLS13_ST_SIGNING になる。tls13_busy が 1 の間、
+ * step ごとに tls13_work を呼ぶ(CertificateVerify と Finished が out に出る)。 */
+void tls13_server_set_cert(tls13_t *t, const tls13_cert_t *cert);
+int  tls13_busy(const tls13_t *t);
+/* 0 = 続行(まだ / 済み)、-1 = 失敗(out に alert)*/
+int  tls13_work(tls13_t *t, uint8_t *out, size_t cap, size_t *outlen);
 
 /* クライアント(段階 F)。psk は 1 本(身元とその TLS PSK)。
  * tls13_client_hello() が ClientHello のレコードを out へ書き、長さを返す(0 なら失敗)。

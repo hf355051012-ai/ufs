@@ -190,6 +190,42 @@ static void t_auth(void)
               sys_ok && g17 && glen && gfl && gnb && gbig && vbad, d);
 }
 
+/* AUTH_TLS(RFC 9289、段階 8): NULL の問い合わせに、切り替えられるなら検証子 AUTH_NONE の本体 "STARTTLS" で答える */
+static uint32_t run_tls(const buf_t *b, int capable)
+{
+    memset(&s_ctx, 0, sizeof(s_ctx));
+    s_ctx.xprt = RPC_XPRT_TCP;
+    s_ctx.tls_capable = (uint8_t)capable;
+    return rpc_process(b->b, b->n, &s_ctx, s_out, sizeof(s_out));
+}
+
+static void t_tls(void)
+{
+    buf_t b;
+    char d[200];
+    call_head(&b, 0x3101, 2, NFS_PROG, 3, 0, 0);
+    kst_be32(b.b + 24, RPC_AUTH_TLS);
+    uint32_t n = run_tls(&b, 1);
+    const int st = n == 32 && r32(0) == 0x3101 && r32(2) == RPC_MSG_ACCEPTED && r32(3) == RPC_AUTH_NONE && r32(4) == 8 &&
+                   memcmp(s_out + 20, "STARTTLS", 8) == 0 && r32(7) == RPC_SUCCESS && s_ctx.starttls == 1;
+    n = run_tls(&b, 0);   /* 切り替えられない(UDP / 証明書が無い / もう TLS): 普通の NULL */
+    const int plain = n == 24 && accepted_stat(n, 0x3101) == RPC_SUCCESS && s_ctx.starttls == 0;
+    call_head(&b, 0x3102, 2, NFS_PROG, 3, 1, 0);   /* NULL でない手続き */
+    kst_be32(b.b + 24, RPC_AUTH_TLS);
+    n = run_tls(&b, 1);
+#define DENIED_AUTH2(why) (n == 20 && r32(2) == RPC_MSG_DENIED && r32(3) == RPC_AUTH_ERROR && r32(4) == (why))
+    const int notnull = DENIED_AUTH2(RPC_AUTH_BADCRED) && s_ctx.starttls == 0;
+    b.n = 0;                                        /* 本体がある */
+    w32(&b, 0x3103); w32(&b, RPC_CALL); w32(&b, 2); w32(&b, NFS_PROG); w32(&b, 3); w32(&b, 0);
+    w32(&b, RPC_AUTH_TLS); w32(&b, 4); w32(&b, 0); w32(&b, RPC_AUTH_NONE); w32(&b, 0);
+    n = run_tls(&b, 1);
+    const int body = DENIED_AUTH2(RPC_AUTH_BADCRED) && s_ctx.starttls == 0;
+#undef DENIED_AUTH2
+    snprintf(d, sizeof(d), "STARTTLS %d、切り替えられない %d、NULL でない %d、本体あり %d", st, plain, notnull, body);
+    rt_report("AUTH_TLS(陰性: 切り替えられなければ普通の NULL / 陽性: STARTTLS で答える・NULL でない / 本体ありは AUTH_BADCRED)",
+              st && plain && notnull && body, d);
+}
+
 static void t_rpcbind(void)
 {
     buf_t b;
@@ -377,6 +413,7 @@ int rpc_selftest(void)
     t_header();
     t_prog();
     t_auth();
+    t_tls();
     t_rpcbind();
     uart_printf("[rpc selftest] %s(不合格 %d)\n", s_fail ? "不合格" : "合格", s_fail);
     return s_fail ? -1 : 0;
