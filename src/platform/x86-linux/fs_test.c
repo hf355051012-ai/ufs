@@ -25,6 +25,7 @@
 
 /* ---- 同期で動かす ---- */
 static volatile int s_done;
+static vfs_fs_t s_tfs;   /* 操作を出す FS(0 = 本体、スナップショットを比べるときはその番号。段階 7)*/
 static int s_status;
 static void op_cb(vfs_op_t *op) { (void)op; s_done = 1; }
 static void blk_cb(void *arg, int st) { (void)arg; s_status = st; s_done = 1; }
@@ -43,7 +44,7 @@ static int run_op(vfs_op_t *op)
 {
     op->done = op_cb;
     s_done = 0;
-    if (vfs_submit(0, op) != 0) return -1000;
+    if (vfs_submit(s_tfs, op) != 0) return -1000;
     if (wait_done(20000) != 0) {
         uart_printf("[fs] !! %s が 20 秒で終わらない(state %d wait %d)\n", vfs_op_name(op->type), op->p.state, op->p.wait);
         return -1001;
@@ -383,19 +384,19 @@ static void gen_op(const model_t *m, mop_t *o)
 
 static vfs_fh_t fh_of_node(const model_t *m, int x)
 {
-    vfs_fh_t fh = { g_fs[0].sbc.fsid, m->n[x].ino, m->n[x].gen };
+    vfs_fh_t fh = { g_fs[s_tfs].sbc.fsid, m->n[x].ino, m->n[x].gen };
     return fh;
 }
 
 static uint8_t s_iobuf[M_FMAX + 4096];
 static int s_verbose;   /* `fs verbose on`: 操作ごとに表示する */
 
-/* FS に当てる。o->status / ino / gen を埋める */
-static void fs_apply(const model_t *m, mop_t *o)
+/* 操作を組む(WRITE の中身は buf に作る)*/
+static void fs_build(const model_t *m, mop_t *o, vfs_op_t *opp, uint8_t *buf)
 {
-    static vfs_op_t op;
-    memset(&op, 0, sizeof(op));
-    o->w_before = blk_emul_wl_count();
+    vfs_op_t *const p = opp;
+    memset(p, 0, sizeof(*p));
+#define op (*p)
     if (s_verbose) uart_printf("    op %s a=%d b=%d n1=%s n2=%s off=%llu len=%llu\n", s_mkname[o->kind], o->a, o->b, o->n1,
                                o->n2, (unsigned long long)o->off, (unsigned long long)o->len);
     switch (o->kind) {
@@ -411,7 +412,7 @@ static void fs_apply(const model_t *m, mop_t *o)
     case MK_RENAME: op.type = VFS_OP_RENAME; op.fh = fh_of_node(m, o->a); op.name = o->n1; op.fh2 = fh_of_node(m, o->b); op.name2 = o->n2; break;
     case MK_WRITE:
         op.type = VFS_OP_WRITE; op.fh = fh_of_node(m, o->b); op.off = o->off; op.len = o->len;
-        fill_pattern(s_iobuf, o->off, o->len, o->seed); op.buf = s_iobuf;
+        fill_pattern(buf, o->off, o->len, o->seed); op.buf = buf;
         break;
     case MK_TRUNC: op.type = VFS_OP_SETATTR; op.fh = fh_of_node(m, o->b); op.sattr.mask = VFS_SA_SIZE; op.sattr.size = o->off; break;
     case MK_ALLOC: op.type = VFS_OP_ALLOCATE; op.fh = fh_of_node(m, o->b); op.off = o->off; op.len = o->len; break;
@@ -420,12 +421,28 @@ static void fs_apply(const model_t *m, mop_t *o)
     case MK_MODE: op.type = VFS_OP_SETATTR; op.fh = fh_of_node(m, o->b); op.sattr.mask = VFS_SA_MODE; op.sattr.mode = o->mode; break;
     default: break;
     }
-    o->status = run_op(&op);
-    o->res_off = op.off;
-    o->res_eof = op.eof;
-    o->ino = op.attr.ino;
-    o->gen = op.attr.gen;
+#undef op
+}
+
+/* 終わった操作の結果を o へ */
+static void fs_result(mop_t *o, const vfs_op_t *op, int status)
+{
+    o->status = status;
+    o->res_off = op->off;
+    o->res_eof = op->eof;
+    o->ino = op->attr.ino;
+    o->gen = op->attr.gen;
     o->w_ack = blk_emul_wl_count();
+}
+
+/* FS に当てる。o->status / ino / gen を埋める */
+static void fs_apply(const model_t *m, mop_t *o)
+{
+    static vfs_op_t op;
+    o->w_before = blk_emul_wl_count();
+    fs_build(m, o, &op, s_iobuf);
+    const int st = run_op(&op);
+    fs_result(o, &op, st);
 }
 
 /* ---- FS とモデルを全部比べる ---- */
@@ -553,9 +570,9 @@ static int fsck_vol(blk_vol_t v, int quiet, fs_fsck_t *r)
     const int rc = fs_fsck(blk_emul_ops(), v, r);
     if (!quiet || rc != 0)
         uart_printf("  fsck vol %u: %s(誤り %u、注意 %u、inode %u = ディレクトリ %u / ファイル %u / リンク %u / orphan %u、"
-                    "使用 %llu ブロック、CRC 違い %llu)\n", v, rc == 0 ? "誤り無し" : "誤りあり", r->errors, r->warnings, r->inodes,
+                    "使用 %llu ブロック、CRC 違い %llu、SB %s、再生の要る txn %u)\n", v, rc == 0 ? "誤り無し" : "誤りあり", r->errors, r->warnings, r->inodes,
                     r->dirs, r->files, r->symlinks, r->orphans, (unsigned long long)r->used_blocks,
-                    (unsigned long long)r->crc_errors);
+                    (unsigned long long)r->crc_errors, r->sb_clean ? "clean" : "dirty", r->jnl_pending);
     return rc;
 }
 
@@ -1202,6 +1219,278 @@ int fs_order_test(uint32_t seed0, int count, int nops, uint32_t reorder_us)
     uart_printf("[fsorder] %d 回中 %d 回落ちた(最初は %d 回目、古い中身が見えた回 %d)%s\n", count, fails, first_fail, stale_runs,
                 g_fs_test_unordered ? (fails ? " -- 陰性対照どおり" : " -- 陰性対照が効かない") : (fails ? " -- 不合格" : " -- 合格"));
     return g_fs_test_unordered ? (fails ? 0 : 1) : (fails ? 1 : 0);
+}
+
+/* ---- スナップショットの整合(段階 7、PLAN.md 3.5 / 7 章)----
+ * fsmodel と同じ乱数の操作を流し、every 回ごとに 1 つの操作を出したまま(終わりを待たず)、乱数の間の後に
+ * freeze → スナップショット → thaw する。freeze の完了から 2 ms 待って、その操作が終わっていれば「像に入る」、
+ * 終わっていなければ「入らない」(止められて txn に入れない)とモデルから正しい中身を決める。像ごとに:
+ *   fsck が誤り 0、SB が clean、ジャーナルに再生する txn が無い(= 再生が要らない)、
+ *   読み出し専用で mount でき(再生が要る像は断る)、中身がモデルと一致する。
+ * mode 1 = freeze せずに取る、mode 2 = freeze が新しい変更を止めない(陰性対照: 再生が要る像が出る)。*/
+static volatile int s_snap_done;
+static int s_snap_st;
+static void snap_cb(void *arg, int st) { (void)arg; s_snap_st = st; s_snap_done = 1; }
+static volatile int s_bg_done;
+static void bg_cb(vfs_op_t *op) { (void)op; s_bg_done = 1; }
+static int wait_flag(volatile int *f, uint32_t ms)
+{
+    const uint64_t t0 = timer_now();
+    while (!*f) {
+        job_scheduler_tick();
+        if (timeout_ms(t0, ms)) return -1;
+    }
+    return 0;
+}
+static void tick_us(uint32_t us)
+{
+    const uint64_t t0 = timer_now();
+    while (get_us_from(t0) < us) job_scheduler_tick();
+}
+
+int fs_snap_test(uint32_t seed, int nops, int every, int mode)
+{
+    static const char *const s_modename[] = { "", "(陰性対照: freeze せずに取る)", "(陰性対照: freeze が新しい変更を止めない)" };
+    if (every < 2) every = 2;
+    uart_printf("[fssnap] 種 %u、操作 %d 回、%d 回ごとにスナップショット%s\n", seed, nops, every, s_modename[mode & 3]);
+    if (vols_fresh(64) != 0) return -1;
+    if (fs_mkfs(blk_emul_ops(), s_T, &s_mkopt) != 0) { uart_printf("[fssnap] !! mkfs\n"); return -1; }
+    if (do_mount(s_T) != 0) { uart_printf("[fssnap] !! mount\n"); return -1; }
+    ufs_fs_stat_clear(0);
+    model_reset(&s_m);
+    s_rng = seed ? seed : 1u;
+    g_fs_test_freeze_nostop = mode == 2;
+    const blk_ops_t *bo = blk_emul_ops();
+    static vfs_op_t bop;
+    static uint8_t bbuf[M_FMAX + 4096];
+    int fails = 0, rounds = 0, clean = 0, inc = 0, notinc = 0, replay_need = 0, mount_refused = 0, cmp_bad = 0, fsck_bad = 0;
+    int kinds_in[16] = { 0 }, kinds_out[16] = { 0 };
+    for (int i = 0; i < nops && fails < 5; i++) {
+        mop_t o;
+        gen_op(&s_m, &o);
+        if ((i + 1) % every != 0) {
+            fs_apply(&s_m, &o);
+            const int want = model_apply(&s_m, &o);
+            if (o.status != want) { uart_printf("  NG 操作 %d %s: FS %d / モデル %d\n", i, s_mkname[o.kind], o.status, want); fails++; }
+            continue;
+        }
+        /* 1 つ出したまま、乱数の間の後に freeze → スナップショット → thaw */
+        rounds++;
+        o.w_before = blk_emul_wl_count();
+        fs_build(&s_m, &o, &bop, bbuf);
+        bop.done = bg_cb;
+        s_bg_done = 0;
+        /* 半分は出してすぐ(操作が txn に入る前後)、半分は 0〜40 tick(確定を待つところ・終わった後)。
+         * mode 2(止めない)は freeze の完了の後に出す(freeze の後の変更が像に入るのを見る)*/
+        const uint32_t pre = (rnd() & 1u) ? rnd() % 4u : rnd() % 41u;
+        if (mode != 2) {
+            if (vfs_submit(0, &bop) != 0) { uart_printf("  NG 操作 %d を出せない\n", i); fails++; break; }
+            for (uint32_t t = 0; t < pre; t++) job_scheduler_tick();
+        }
+        if (mode != 1) {
+            s_snap_done = 0;
+            if (ufs_freeze(0, snap_cb, NULL) != 0 || wait_flag(&s_snap_done, 20000) != 0 || s_snap_st != 0) {
+                uart_printf("  NG 操作 %d: freeze が終わらない / 失敗(%d)\n", i, s_snap_st);
+                fails++;
+                break;
+            }
+        }
+        if (mode == 2 && vfs_submit(0, &bop) != 0) { uart_printf("  NG 操作 %d を出せない\n", i); fails++; break; }
+        tick_us(2000);
+        const int in = s_bg_done;   /* freeze の後 2 ms で終わっていない = 止められている */
+        memcpy(&s_ma, &s_m, sizeof(s_m));
+        memcpy(&s_mb, &s_m, sizeof(s_m));
+        char name[32];
+        snprintf(name, sizeof(name), "s%d", rounds);
+        s_snap_done = 0;
+        if (bo->snap_create(s_T, name, snap_cb, NULL) != BLK_OK || wait_flag(&s_snap_done, 20000) != 0 || s_snap_st != 0) {
+            uart_printf("  NG 操作 %d: スナップショットを取れない\n", i);
+            fails++;
+            break;
+        }
+        const int still = !s_bg_done;
+        if (mode != 1) {
+            s_snap_done = 0;
+            if (ufs_thaw_ex(0, snap_cb, NULL) != 0 || wait_flag(&s_snap_done, 20000) != 0 || s_snap_st != 0) {
+                uart_printf("  NG 操作 %d: thaw が終わらない\n", i);
+                fails++;
+                break;
+            }
+        }
+        if (wait_flag(&s_bg_done, 20000) != 0) { uart_printf("  NG 操作 %d が thaw の後も終わらない\n", i); fails++; break; }
+        fs_result(&o, &bop, bop.status);
+        const int want = model_apply(&s_m, &o);
+        if (o.status != want) { uart_printf("  NG 操作 %d %s: FS %d / モデル %d\n", i, s_mkname[o.kind], o.status, want); fails++; }
+        /* 正しい中身: 入ったなら操作の後、入らなかったなら前。データの操作(WRITE / 切り詰め / PUNCH / ALLOCATE)は
+         * 何 step にも跨がり(端のブロックを 0 で埋める書きは txn の外、extent は 1 つずつ外す)、途中で止められうるので、
+         * 入らなかったものはブロックごとに前か後のどちらか(落ちたときと同じ。メタデータは txn ごとに整う)*/
+        const int data_op = o.kind == MK_WRITE || o.kind == MK_TRUNC || o.kind == MK_PUNCH || o.kind == MK_ALLOC;
+        if (in) { (void)model_apply(&s_ma, &o); inc++; kinds_in[o.kind]++; }
+        else { (void)model_apply(&s_mb, &o); notinc++; kinds_out[o.kind]++; }
+        if (in && still) { uart_printf("  NG 操作 %d: 終わったはずがまだ\n", i); fails++; }
+        /* 像を見る */
+        blk_snap_t list[8];
+        const int ns = bo->snap_list(s_T, list, 8);
+        blk_vol_t sv = 0;
+        int found = 0;
+        for (int k = 0; k < ns; k++) if (!strcmp(list[k].name, name)) { (void)bo->snap_open(s_T, list[k].id, &sv); found = 1; }
+        if (!found) { uart_printf("  NG スナップショット %s が一覧に無い\n", name); fails++; break; }
+        fs_fsck_t fr;
+        const int fk = fsck_vol(sv, 1, &fr);
+        int ok = fk == 0 && fr.sb_clean && fr.jnl_pending == 0;
+        if (fk != 0) fsck_bad++;
+        if (fr.jnl_pending || !fr.sb_clean) replay_need++;
+        s_done = 0;
+        s_status = -999;
+        ufs_fs_t sid = 0;
+        int ms = ufs_mount_snap(sv, 0, name, g_fs[0].sbc.fsid ^ (0x5300000000000000ull | (uint64_t)rounds), &sid, blk_cb, NULL);
+        if (ms == 0) ms = wait_done(30000) == 0 ? s_status : -2;
+        if (ms != 0) {
+            mount_refused++;
+            ok = 0;
+        } else {
+            s_tfs = sid;
+            const int e = compare_fs(&s_ma, in ? NULL : &s_mb, (!in && data_op) ? o.b : -1, mode != 0);
+            s_tfs = 0;
+            if (e) { cmp_bad++; ok = 0; if (mode == 0) uart_printf("  NG 像 %s(操作 %d %s、%s)の中身がモデルと %d 個違う\n", name, i, s_mkname[o.kind], in ? "入った" : "入らない", e); }
+            s_done = 0;
+            if (ufs_unmount_ex(sid, blk_cb, NULL) != 0 || wait_done(30000) != 0 || s_status != 0) { uart_printf("  NG 像の unmount\n"); fails++; }
+        }
+        if (ok) clean++;
+        else if (mode == 0) {
+            uart_printf("  NG 像 %s(操作 %d %s、%s): fsck %s、SB %s、再生の要る txn %u、mount %d\n", name, i, s_mkname[o.kind],
+                        in ? "入った" : "入らない", fk == 0 ? "誤り無し" : "誤りあり", fr.sb_clean ? "clean" : "dirty", fr.jnl_pending, ms);
+            fails++;
+        }
+        blk_emul_vol_delete(sv);
+    }
+    g_fs_test_freeze_nostop = 0;
+    const int e = compare_fs(&s_m, NULL, -1, 0);
+    if (e) { uart_printf("  NG 最後の比較で差 %d 個\n", e); fails++; }
+    const fs_stat_t *st = &g_fs[0].st;
+    uart_printf("  freeze %llu 回(最長 %llu us)、止めた txn_begin %llu 回\n", (unsigned long long)st->freezes,
+                (unsigned long long)st->freeze_max_us, (unsigned long long)st->freeze_waits);
+    stat_show();
+    const int u = do_unmount();
+    const int fk = fsck_vol(s_T, 0, NULL);
+    uart_printf("  像 %d 個: きれい %d、再生が要る %d、読み出し専用の mount を断った %d、中身が違う %d、fsck の誤り %d、"
+                "操作が像に入った %d / 入らない %d\n", rounds, clean, replay_need, mount_refused, cmp_bad, fsck_bad, inc, notinc);
+    uart_printf("  入った操作:");
+    for (int k = 1; k <= MK_SEEK; k++) if (kinds_in[k]) uart_printf(" %s %d", s_mkname[k], kinds_in[k]);
+    uart_printf("、入らない操作:");
+    for (int k = 1; k <= MK_SEEK; k++) if (kinds_out[k]) uart_printf(" %s %d", s_mkname[k], kinds_out[k]);
+    uart_printf("\n");
+    if (mode == 0) {
+        const int pass = fails == 0 && rounds > 0 && clean == rounds && u == 0 && fk == 0;
+        uart_printf("[fssnap] %s\n", pass ? "合格" : "不合格");
+        return pass ? 0 : -1;
+    }
+    const int det = fails == 0 && u == 0 && fk == 0 && clean < rounds;
+    uart_printf("[fssnap] 像 %d 個のうち %d 個がきれいでない -- %s\n", rounds, rounds - clean, det ? "陰性対照どおり" : "陰性対照にならない");
+    return det ? 0 : -1;
+}
+
+/* ---- (段階 7)ブロック側に断られた読みが止まらないこと ----
+ * 実機で踏んだ止まり: 本体の書きで blk_emul の待ち行列(全部のボリュームで共有)が埋まり、スナップショットの FS の READ が
+ * BLK_EBUSY で断られた。自分の I/O が 1 つも出ていないので誰にも起こされず、NFS の RPC の枠を 32 個とも握ったまま止まり、
+ * 客(Linux)の NFS が丸ごと止まった。ここでは待ち行列の上限を 1 にし、FS の外の読み(ブロック側の別の客の代わり。
+ * 完了しても FS は知らない)で枠を 3 ms 塞いでから、スナップショットの FS に READ を出す。
+ * nowake(陰性対照)は断られた待ちを起こさないので、1 秒で終わらない */
+static volatile int s_raw_done;
+static void raw_cb(void *arg, int st) { (void)arg; (void)st; s_raw_done = 1; }
+int fs_busy_test(int nowake)
+{
+    uart_printf("[fsbusy] ブロック側に断られた読みが止まらないか%s\n", nowake ? "(陰性対照: 断られた待ちを起こさない)" : "");
+    if (vols_fresh(64) != 0) return -1;
+    if (fs_mkfs(blk_emul_ops(), s_T, &s_mkopt) != 0 || do_mount(s_T) != 0) { uart_printf("[fsbusy] !! mkfs / mount\n"); return -1; }
+    const blk_ops_t *bo = blk_emul_ops();
+    static vfs_op_t op;
+    static uint8_t wbuf[65536], rbuf[65536], raw[FS_BLOCK_LBAS * 520u];
+    vfs_fh_t root;
+    (void)vfs_root(0, &root);
+    s_tfs = 0;
+    memset(&op, 0, sizeof(op));
+    op.type = VFS_OP_CREATE; op.fh = root; op.name = "f"; op.sattr.mask = VFS_SA_MODE; op.sattr.mode = 0644;
+    int fails = run_op(&op) != 0;
+    const vfs_fh_t f = { root.fsid, op.attr.ino, op.attr.gen };
+    fill_pattern(wbuf, 0, sizeof(wbuf), 7u);
+    memset(&op, 0, sizeof(op));
+    op.type = VFS_OP_WRITE; op.fh = f; op.off = 0; op.len = sizeof(wbuf); op.buf = wbuf;
+    if (!fails) fails += run_op(&op) != 0;
+    /* freeze → スナップショット → thaw → 読み出し専用で mount */
+    if (!fails) {
+        s_snap_done = 0;
+        fails += ufs_freeze(0, snap_cb, NULL) != 0 || wait_flag(&s_snap_done, 20000) != 0 || s_snap_st != 0;
+    }
+    if (!fails) {
+        s_snap_done = 0;
+        fails += bo->snap_create(s_T, "b", snap_cb, NULL) != BLK_OK || wait_flag(&s_snap_done, 20000) != 0 || s_snap_st != 0;
+        s_snap_done = 0;
+        fails += ufs_thaw_ex(0, snap_cb, NULL) != 0 || wait_flag(&s_snap_done, 20000) != 0 || s_snap_st != 0;
+    }
+    blk_vol_t sv = 0;
+    ufs_fs_t sid = 0;
+    int ms = -1;
+    if (!fails) {
+        blk_snap_t list[8];
+        const int ns = bo->snap_list(s_T, list, 8);
+        for (int k = 0; k < ns; k++) if (!strcmp(list[k].name, "b")) (void)bo->snap_open(s_T, list[k].id, &sv);
+        s_done = 0;
+        s_status = -999;
+        ms = sv ? ufs_mount_snap(sv, 0, "b", root.fsid ^ 0x5300000000000000ull, &sid, blk_cb, NULL) : -1;
+        if (ms == 0) ms = wait_done(30000) == 0 ? s_status : -2;
+        if (ms != 0) { uart_printf("  NG スナップショットを mount できない(%d)\n", ms); fails++; }
+    }
+    int ok_wait = 0, data_ok = 0, rr = -1;
+    uint64_t busy = 0, wakes = 0, us = 0;
+    if (!fails) {
+        const uint64_t busy0 = g_fs[sid].st.blk_busy, wakes0 = g_fs[sid].st.blk_busy_wakes;
+        g_fs_test_busy_nowake = nowake;
+        blk_emul_cmd("busy 1");
+        blk_emul_cmd("delay 3000");
+        blk_sge_t sge = { raw, sizeof(raw) };
+        blk_sgl_t sgl = { &sge, 1 };
+        s_raw_done = 0;
+        rr = bo->read(s_T, 0, FS_BLOCK_LBAS, &sgl, raw_cb, NULL);   /* 唯一の枠を 3 ms 塞ぐ(FS の外)*/
+        blk_emul_cmd("delay 0");
+        memset(&op, 0, sizeof(op));
+        op.type = VFS_OP_READ; op.fh = f; op.fh.fsid = g_fs[sid].sbc.fsid; op.off = 0; op.len = sizeof(rbuf); op.buf = rbuf;
+        op.done = op_cb;
+        memset(rbuf, 0xA5, sizeof(rbuf));
+        s_done = 0;
+        const uint64_t t0 = timer_now();
+        const int sr = vfs_submit(0, &op);
+        ok_wait = sr == 0 && wait_done(1000) == 0;
+        us = get_us_from(t0);
+        busy = g_fs[sid].st.blk_busy - busy0;
+        wakes = g_fs[sid].st.blk_busy_wakes - wakes0;
+        /* 後始末: 起こすのを戻し、上限を戻す(陰性対照で止まっていた READ もここで進む)*/
+        g_fs_test_busy_nowake = 0;
+        blk_emul_cmd("busy 0");
+        if (sr == 0 && !ok_wait && wait_done(5000) != 0) { uart_printf("  NG 陰性対照の READ が戻しても終わらない\n"); fails++; }
+        (void)wait_flag(&s_raw_done, 5000);
+        data_ok = sr == 0 && op.status == VFS_OK && op.count == sizeof(rbuf) && memcmp(rbuf, wbuf, sizeof(rbuf)) == 0;
+        if (!data_ok) { uart_printf("  NG スナップショットの READ: 状態 %d、%llu バイト、中身 %s\n", op.status,
+                                    (unsigned long long)op.count, memcmp(rbuf, wbuf, sizeof(rbuf)) ? "違う" : "合う"); fails++; }
+    }
+    if (ms == 0) {
+        s_done = 0;
+        if (ufs_unmount_ex(sid, blk_cb, NULL) != 0 || wait_done(30000) != 0 || s_status != 0) { uart_printf("  NG 像の unmount\n"); fails++; }
+    }
+    if (sv) blk_emul_vol_delete(sv);
+    const int u = do_unmount();
+    const int fk = fsck_vol(s_T, 1, NULL);
+    uart_printf("  塞いだ読み %d、断られた %llu 回、起こした %llu 回、READ が %s(%llu us)\n", rr, (unsigned long long)busy,
+                (unsigned long long)wakes, ok_wait ? "1 秒の内に終わった" : "1 秒で終わらない", (unsigned long long)us);
+    if (busy == 0) { uart_printf("  NG 断られなかった(試験にならない)\n"); fails++; }
+    if (!nowake) {
+        const int pass = fails == 0 && rr == BLK_OK && ok_wait && u == 0 && fk == 0;
+        uart_printf("[fsbusy] %s\n", pass ? "合格" : "不合格");
+        return pass ? 0 : -1;
+    }
+    const int det = fails == 0 && rr == BLK_OK && !ok_wait && u == 0 && fk == 0;
+    uart_printf("[fsbusy] 断られた READ が止まった -- %s\n", det ? "陰性対照どおり" : "陰性対照にならない");
+    return det ? 0 : -1;
 }
 
 /* ---- シェル ---- */

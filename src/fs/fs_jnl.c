@@ -23,6 +23,7 @@ volatile int g_fs_test_nojournal;
 volatile int g_fs_test_commit_nowait;
 volatile int g_fs_test_unordered;
 volatile int g_fs_test_nounmap;
+volatile int g_fs_test_freeze_nostop;
 
 static uint64_t s_dirty_gen;   /* fs_dirty の回数(操作が何かを変えたかを見る)*/
 
@@ -48,6 +49,8 @@ void fs_dirty(fs_t *fs, uint32_t cb)
 int fs_txn_begin(fs_t *fs, vfs_op_t *op, uint32_t est)
 {
     if (fs->failed || fs->ro) return -VFS_EROFS;
+    /* freeze 中は新しい変更を止める(thaw の fs_wake で起きてやり直す)。freeze / thaw 自身は通す(段階 7)*/
+    if (fs->frozen && op->type != VFS_OP_FREEZE_ && op->type != VFS_OP_THAW_) { fs->st.freeze_waits++; return FS_MISS; }
     fs_txn_t *t = &fs->tx[fs->run];
     const int copying = fs->committing >= 0 && fs->tx[fs->committing].state == TX_COPYING;
     if (fs->ckpt_req || copying || t->nblocks + est > FS_TXN_MAX_BLOCKS || t->nfree + 16u > FS_TXN_FREES ||
@@ -518,6 +521,12 @@ int fs_replay_step(fs_t *fs, vfs_op_t *op)
         if (cm->fsid != fs->sbc.fsid || cm->txn != p->a || cm->count != p->c || cm->data_crc != ~(uint32_t)p->e) {
             p->state = RP_END;   /* 書きかけの txn(確定していない)*/
             return 0;
+        }
+        if (fs->rdonly) {
+            /* 読み出し専用(スナップショット)は書けない: 確定した txn が残っている = freeze せずに取った像(段階 7)*/
+            fs->need_replay = 1;
+            osal_log(OSAL_LOG_WARN, "fs: 読み出し専用で mount しようとした像に再生の要る txn %llu がある\n", (unsigned long long)p->a);
+            return -VFS_EROFS;
         }
         p->d = 0;
         p->state = RP_APPLY;

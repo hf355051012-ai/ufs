@@ -15,7 +15,7 @@
 #include "fs_int.h"
 
 #define FS_MAX_AGS 4096u
-static uint32_t s_bmap_cb[FS_MAX_AGS];
+/* ビットマップのキャッシュの番号は FS ごと(fs->bmap_store。段階 7)。待ちのビットは書ける FS(本体)だけが使う */
 static uint64_t *s_busy_bits;          /* nblocks ビット */
 static uint64_t s_busy_bits_n;
 
@@ -26,7 +26,7 @@ static inline fs_agd_t *agd_of(fs_t *fs, uint32_t ag, uint32_t *cb)
     return (fs_agd_t *)(void *)(fs_bdata(fs, *cb) + sizeof(fs_hdr_t)) + (ag % FS_AGD_PER_BLOCK);
 }
 
-static inline uint8_t *bmap_of(fs_t *fs, uint32_t ag) { return fs_bdata(fs, s_bmap_cb[ag]) + sizeof(fs_hdr_t); }
+static inline uint8_t *bmap_of(fs_t *fs, uint32_t ag) { return fs_bdata(fs, fs->bmap_cb[ag]) + sizeof(fs_hdr_t); }
 
 static inline int bit_get(const uint8_t *m, uint32_t i) { return (m[i >> 3] >> (i & 7u)) & 1u; }
 static inline void bit_set(uint8_t *m, uint32_t i) { m[i >> 3] |= (uint8_t)(1u << (i & 7u)); }
@@ -41,8 +41,10 @@ static inline void busy_set(uint64_t b, int v)
 int fs_alloc_mount(fs_t *fs, const uint32_t *bmap_cb, uint32_t n)
 {
     if (n > FS_MAX_AGS) return -1;
-    for (uint32_t i = 0; i < n; i++) s_bmap_cb[i] = bmap_cb[i];
-    fs->bmap_cb = s_bmap_cb;
+    for (uint32_t i = 0; i < n; i++) fs->bmap_store[i] = bmap_cb[i];
+    fs->bmap_cb = fs->bmap_store;
+    fs->nbusy = 0;
+    if (fs->rdonly) return 0;   /* 読み出し専用(スナップショット)は割り当てない */
     const uint64_t words = (fs->nblocks + 63u) / 64u;
     if (s_busy_bits == NULL || s_busy_bits_n < words) {
         static uint64_t s_bits_store[(1u << 24) / 64u];   /* 16 M ブロック(64 GiB)まで */
@@ -98,7 +100,7 @@ static int alloc_in(fs_t *fs, uint32_t ag, uint32_t goal_off, uint32_t want, uin
             uint32_t len = 1;
             while (len < want && i + len < n && usable(fs, m, ag, i + len)) len++;
             for (uint32_t k = 0; k < len; k++) bit_set(m, i + k);
-            fs_dirty(fs, s_bmap_cb[ag]);
+            fs_dirty(fs, fs->bmap_cb[ag]);
             d = agd_of(fs, ag, &cb);
             d->free -= len;
             fs_dirty(fs, cb);
@@ -161,7 +163,7 @@ void fs_free(fs_t *fs, uint64_t pblk, uint32_t len, int meta)
             busy_set(pblk + k, 1);
             freed++;
         }
-        fs_dirty(fs, s_bmap_cb[ag]);
+        fs_dirty(fs, fs->bmap_cb[ag]);
         uint32_t cb;
         fs_agd_t *d = agd_of(fs, ag, &cb);
         d->free += freed;

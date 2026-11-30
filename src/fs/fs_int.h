@@ -21,7 +21,9 @@
 #include "fs_format.h"
 
 /* ---- 大きさ ---- */
-#define FS_MAX_MOUNTS      1u
+#define FS_SNAP_MOUNTS     3u        /* スナップショットを読み出し専用で mount する枠(段階 7)*/
+#define FS_MAX_MOUNTS      (1u + FS_SNAP_MOUNTS)   /* 0 = 本体 */
+#define FS_SNAP_NCB        1024u     /* スナップショットの FS のキャッシュ(4 MiB)*/
 #define FS_TXN_MAX_BLOCKS  256u      /* 1 txn の写しの上限(ジャーナルの 1 記録)*/
 #define FS_TXN_OP_BLOCKS   48u       /* 1 回の「変える」で汚す上限の見積もり(足りなければ次の txn を待つ)*/
 #define FS_TXN_FREES       512u
@@ -33,8 +35,11 @@
 #define FS_STEP_US         25u
 #define FS_CHUNK_BLOCKS    16u       /* READ / WRITE の 1 回で扱うブロック数(PI の付け外し込みで 50 us に収める)*/
 #define FS_ORPHANS         256u
+#define FS_BLK_BUSY_RETRY_US 200u    /* ブロック側に断られた(BLK_EBUSY)後、どの FS の I/O も終わらなくてもやり直すまでの時間 */
 
-enum { FS_MISS = -1000 };            /* 揃っていない(読みを出した)。ほかの負の値は VFS_E* の符号反転 */
+enum { FS_MISS = -1000 };
+/* 根の .snapshot の inode 番号(本物の inode 番号は (AG << 32) | 通し番号 で、AG は 4,096 未満なのでこの値にならない)*/
+#define FS_SNAPDIR_INO 0xFFFFFFFFFFFFFF00ull            /* 揃っていない(読みを出した)。ほかの負の値は VFS_E* の符号反転 */
 
 /* ---- キャッシュ ---- */
 enum { CB_FREE = 0, CB_READING = 1, CB_VALID = 2, CB_ERROR = 3 };
@@ -121,6 +126,8 @@ typedef struct {
     uint64_t replay_txns, replay_blocks;
     uint64_t reaped;
     uint64_t jnl_retries;    /* ジャーナルの書きを出し直した回数(枠 / 待ち行列が一杯)*/
+    uint64_t freezes, freeze_waits, freeze_max_us;   /* 段階 7: freeze の回数・止めた txn_begin・freeze に掛かった最長 */
+    uint64_t blk_busy, blk_busy_wakes;               /* ブロック側に断られた回数・それで待ちを起こした回数 */
 } fs_stat_t;
 
 /* ---- 試験用の陰性対照(PLAN.md 7 章の段階 2 の (d))---- */
@@ -128,6 +135,13 @@ extern volatile int g_fs_test_nojournal;       /* 1 = ジャーナルを使わ�
 extern volatile int g_fs_test_commit_nowait;   /* 1 = ジャーナルの書き込みの完了を待たずに確定とする */
 extern volatile int g_fs_test_unordered;       /* 1 = データの書き込みの完了を待たずに handle を返す(ordered を破る)*/
 extern volatile int g_fs_test_nounmap;         /* 1 = 解放したデータを UNMAP しない(古い中身が残る。見えたら分かる)*/
+extern volatile int g_fs_test_freeze_nostop;   /* 1 = freeze が新しい変更を止めない(段階 7 の陰性対照)*/
+extern volatile int g_fs_test_busy_nowake;     /* 1 = ブロック側に断られた待ちを起こさない(段階 7 で踏んだ止まりの陰性対照)*/
+
+/* どの FS の I/O でも完了するたびに増える。ブロック側(待ち行列)は全部の FS で共有なので、ほかの FS の完了が
+ * 「断られた FS」の空きの知らせになる(段階 7: 本体の書きで待ち行列が埋まり、I/O を出していないスナップショットの
+ * FS の READ が自分の event_gen を永久に待った)*/
+extern uint64_t g_fs_io_done_gen;
 
 /* ---- FS の実体 ---- */
 typedef struct fs {
@@ -135,6 +149,18 @@ typedef struct fs {
     int             mounted;
     int             ro;              /* 誤りを見つけて読み出し専用に落ちた */
     int             failed;          /* 書き込みが止まった(コントローラが落ちたのと同じ。試験の torn)*/
+    int             rdonly;          /* 読み出し専用で mount した(スナップショット。何も書かない。段階 7)*/
+    int             need_replay;     /* 読み出し専用の mount が、再生の要る像を見つけた */
+    int             frozen;          /* freeze 中: 新しい txn を止める(段階 7)*/
+    uint64_t        fsid_disk;       /* 像に書いてある fsid(スナップショットは sbc.fsid を見せる fsid に置き換える)*/
+    uint64_t        fsid_view;
+    uint64_t        t_freeze;
+    /* スナップショット(rdonly)の側: 親の FS、.snapshot の中の名前、根の属性(mount で引いて覚える)*/
+    uint32_t        parent;
+    char            snap_name[32];
+    vfs_attr_t      root_attr;
+    /* 本体の側: 根の .snapshot(仮想のディレクトリ。名前で引いたときだけ見える)の変わった回数と時刻 */
+    uint64_t        snapdir_change, snapdir_mtime;
     const blk_ops_t *ops;
     blk_vol_t       vol;
     uint64_t        nblocks;
@@ -159,6 +185,9 @@ typedef struct fs {
     fs_io_t         ios[FS_IOS];
     uint32_t        io_free_head;
     uint32_t        io_inflight;
+    /* ブロック側に断られた(BLK_EBUSY): どの FS かの I/O が終わるか、FS_BLK_BUSY_RETRY_US 経ったら fs_wake する */
+    int             blk_busy;
+    uint64_t        blk_busy_gen, blk_busy_t;
     /* ジャーナル */
     uint8_t        *jbuf;            /* (FS_TXN_MAX_BLOCKS + 2) * 4,160 */
     uint64_t        jstart, jlog;    /* ジャーナルの先頭、ログの先頭(= jstart + 2)*/
@@ -192,8 +221,12 @@ typedef struct fs {
     uint32_t        norphan;
     vfs_op_t        reap_op;
     int             reap_busy;
-    /* mount の続き */
+    /* mount / unmount / freeze / thaw の操作と完了の知らせ(段階 7 で FS ごとに)*/
     vfs_op_t       *mount_op;
+    vfs_op_t        ctl_op;
+    blk_done_fn     ctl_cb;
+    void           *ctl_arg;
+    uint32_t        bmap_store[4096];   /* AG ごとのビットマップのキャッシュの番号(fs_alloc.c)*/
     fs_stat_t       st;
     const char     *cur_op_name;
 } fs_t;

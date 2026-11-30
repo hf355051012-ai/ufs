@@ -136,7 +136,7 @@ enum {
      * 最後まで決まらなければ拒む)。見るのは READ_DATA / WRITE_DATA / EXECUTE(r / w / x に当たるもの)だけ */
     VFS_OP_GETACL, VFS_OP_SETACL,
     /* FS の内側で使う(呼び出し側は使わない) */
-    VFS_OP_MOUNT_, VFS_OP_UNMOUNT_, VFS_OP_REAP_,
+    VFS_OP_MOUNT_, VFS_OP_UNMOUNT_, VFS_OP_REAP_, VFS_OP_FREEZE_, VFS_OP_THAW_,
     VFS_OP_MAX_
 };
 
@@ -232,5 +232,9 @@ int vfs_submit(vfs_fs_t fs, vfs_op_t *op);
 /* FS の根のハンドル(mount している間。根は作り直さないので世代はいつも 1)。0 = 成功 */
 int vfs_root(vfs_fs_t fs, vfs_fh_t *fh);
 const char *vfs_op_name(int type);
+/* fsid が FS fs か、その下に読み出し専用で mount したスナップショット(根の .snapshot/<名前>)のものか(段階 7)。
+ * vfs_submit はハンドルの fsid でスナップショットの FS へ振り分ける */
+int vfs_fsid_ok(vfs_fs_t fs, uint64_t fsid);
+#define VFS_SNAPDIR_NAME ".snapshot"
 
 #endif /* VFS_H */

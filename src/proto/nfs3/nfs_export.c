@@ -110,7 +110,8 @@ int nfs_fh_decode(const uint8_t *p, uint32_t len, const nfs_export_t **ep, vfs_f
     fh->fsid = ld64(p + 8);
     fh->ino = ld64(p + 16);
     fh->gen = ld64(p + 24);
-    if (fh->fsid != e->root.fsid) return -2;
+    /* エクスポートの FS か、その下に mount したスナップショット(読み出し専用。段階 7)*/
+    if (fh->fsid != e->root.fsid && !vfs_fsid_ok(e->fs, fh->fsid)) return -2;
     *ep = e;
     return 0;
 }

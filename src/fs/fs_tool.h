@@ -24,6 +24,8 @@ typedef struct {
     uint64_t used_blocks, meta_blocks, data_blocks;
     uint64_t crc_errors;     /* 頭(CRC / 自分の番地)の合わないメタデータのブロック */
     uint64_t pi_errors;
+    uint32_t sb_clean;       /* SB が clean(unmount / freeze で書いた)*/
+    uint32_t jnl_pending;    /* ジャーナルに再生する(確定した)txn が残っている数(0 = 再生が要らない像。段階 7)*/
     uint32_t verbose;        /* 1 = 誤りを全部出す(既定は最初の 16 個)*/
 } fs_fsck_t;
 
@@ -34,6 +36,10 @@ int fs_fsck(const blk_ops_t *ops, blk_vol_t vol, fs_fsck_t *r);
 int  ufs_mount_ex(blk_vol_t v, ufs_fs_t *out, blk_done_fn cb, void *arg);
 int  ufs_unmount_ex(ufs_fs_t id, blk_done_fn cb, void *arg);
 void ufs_abandon(ufs_fs_t id);
+/* 段階 7: スナップショットを読み出し専用で mount する(再生の要る像は VFS_EROFS)。thaw の完了を待つ版、freeze 中か */
+int  ufs_mount_snap(blk_vol_t v, ufs_fs_t parent, const char *name, uint64_t fsid_view, ufs_fs_t *out, blk_done_fn cb, void *arg);
+int  ufs_thaw_ex(ufs_fs_t id, blk_done_fn cb, void *arg);
+int  ufs_frozen(ufs_fs_t id);
 uint64_t ufs_tok_calls(void);
 void ufs_fs_stat_clear(ufs_fs_t id);
 

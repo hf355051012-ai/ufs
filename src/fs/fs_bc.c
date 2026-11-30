@@ -46,40 +46,57 @@ int fs_hdr_check(const void *blk, uint32_t magic, uint64_t blkno)
 /* ---- 初期化 ---- */
 int fs_bc_init(fs_t *fs, uint32_t ncb)
 {
-    static int s_done;
-    static uint8_t *s_cache_mem, *s_io_mem, *s_jbuf;
-    static fs_cb_t *s_cbs;
-    static uint32_t *s_hash, s_ncb, s_nhash;
-    static uint8_t *s_io_used;
-    if (!s_done) {
+    /* FS ごとに 1 度だけ領域を受け取る(0 = 本体は OSAL_REGION_FS_CACHE、スナップショットの枠は全部で
+     * OSAL_REGION_FS_SNAP を 1 度に受け取って FS_SNAP_NCB ずつ分ける。段階 7)*/
+    static struct {
+        int done;
+        uint8_t *cache_mem, *io_mem, *jbuf, *io_used;
+        fs_cb_t *cbs;
+        uint32_t *hash, ncb, nhash;
+    } s_m[FS_MAX_MOUNTS];
+    static uint8_t *s_snap_mem;
+    static size_t s_snap_each;
+    const uint32_t idx = (uint32_t)(fs - g_fs);
+    if (idx >= FS_MAX_MOUNTS) return -1;
+    if (idx > 0) ncb = FS_SNAP_NCB;
+    if (!s_m[idx].done) {
         uint32_t nhash = 1;
         while (nhash < ncb * 2u) nhash <<= 1;
         const size_t need = (size_t)ncb * FS_BLOCK + (size_t)ncb * sizeof(fs_cb_t) + (size_t)nhash * 4u +
                             (size_t)FS_IO_SLOTS * IO_SLOT_BYTES + FS_IO_SLOTS +
                             (size_t)(FS_TXN_MAX_BLOCKS + 2u) * IO_SLOT_BYTES + 3u * 4096u;
-        uint8_t *m = (uint8_t *)osal_region(OSAL_REGION_FS_CACHE, need);
+        uint8_t *m;
+        if (idx == 0) {
+            m = (uint8_t *)osal_region(OSAL_REGION_FS_CACHE, need);
+        } else {
+            if (s_snap_mem == NULL) {
+                s_snap_each = (need + 4095u) & ~(size_t)4095u;
+                s_snap_mem = (uint8_t *)osal_region(OSAL_REGION_FS_SNAP, s_snap_each * FS_SNAP_MOUNTS);
+            }
+            m = s_snap_mem ? s_snap_mem + s_snap_each * (idx - 1u) : NULL;
+        }
         if (m == NULL) return -1;
-        s_cache_mem = m; m += (size_t)ncb * FS_BLOCK;
-        s_cbs = (fs_cb_t *)(void *)m; m += (size_t)ncb * sizeof(fs_cb_t);
+        s_m[idx].cache_mem = m; m += (size_t)ncb * FS_BLOCK;
+        s_m[idx].cbs = (fs_cb_t *)(void *)m; m += (size_t)ncb * sizeof(fs_cb_t);
         m = (uint8_t *)(((uintptr_t)m + 63u) & ~(uintptr_t)63u);
-        s_hash = (uint32_t *)(void *)m; m += (size_t)nhash * 4u;
+        s_m[idx].hash = (uint32_t *)(void *)m; m += (size_t)nhash * 4u;
         m = (uint8_t *)(((uintptr_t)m + 4095u) & ~(uintptr_t)4095u);
-        s_io_mem = m; m += (size_t)FS_IO_SLOTS * IO_SLOT_BYTES;
-        s_io_used = m; m += FS_IO_SLOTS;
+        s_m[idx].io_mem = m; m += (size_t)FS_IO_SLOTS * IO_SLOT_BYTES;
+        s_m[idx].io_used = m; m += FS_IO_SLOTS;
         m = (uint8_t *)(((uintptr_t)m + 4095u) & ~(uintptr_t)4095u);
-        s_jbuf = m;
-        s_ncb = ncb;
-        s_nhash = nhash;
-        s_done = 1;
+        s_m[idx].jbuf = m;
+        s_m[idx].ncb = ncb;
+        s_m[idx].nhash = nhash;
+        s_m[idx].done = 1;
     }
-    fs->cbs = s_cbs;
-    fs->ncb = s_ncb;
-    fs->hash = s_hash;
-    fs->io_mem = s_io_mem;
-    fs->jbuf = s_jbuf;
-    fs->io_used = s_io_used;
-    fs->nhash = s_nhash;
-    for (uint32_t i = 0; i < fs->ncb; i++) fs->cbs[i].data = s_cache_mem + (size_t)i * FS_BLOCK;
+    fs->cbs = s_m[idx].cbs;
+    fs->ncb = s_m[idx].ncb;
+    fs->hash = s_m[idx].hash;
+    fs->io_mem = s_m[idx].io_mem;
+    fs->jbuf = s_m[idx].jbuf;
+    fs->io_used = s_m[idx].io_used;
+    fs->nhash = s_m[idx].nhash;
+    for (uint32_t i = 0; i < fs->ncb; i++) fs->cbs[i].data = s_m[idx].cache_mem + (size_t)i * FS_BLOCK;
     fs_bc_reset(fs);
     return 0;
 }
@@ -99,6 +116,7 @@ void fs_bc_reset(fs_t *fs)
     }
     fs->io_free_head = 0;
     fs->io_inflight = 0;
+    fs->blk_busy = 0;
     fs->clock_hand = 0;
     fs->lru_tick = 1;
     fs->ndirty_ckpt = 0;
@@ -218,11 +236,15 @@ uint8_t *fs_io_buf(fs_t *fs, fs_io_t *io)
 void fs_jnl_io_done(fs_t *fs, fs_io_t *io, int status);   /* fs_jnl.c */
 void fs_file_io_done(fs_t *fs, fs_io_t *io, int status);  /* fs_file.c */
 
+uint64_t g_fs_io_done_gen;
+volatile int g_fs_test_busy_nowake;
+
 static void io_done(void *arg, int status)
 {
     fs_io_t *io = (fs_io_t *)arg;
     fs_t *fs = io->fs;
     fs->io_inflight--;
+    g_fs_io_done_gen++;
     switch (io->kind) {
     case IO_META_READ: {
         fs_cb_t *c = &fs->cbs[io->cb];
@@ -277,7 +299,18 @@ static int io_submit(fs_t *fs, fs_io_t *io, uint64_t blkno, uint32_t nblocks, in
     const int rc = write
         ? fs->ops->write(fs->vol, blkno * FS_BLOCK_LBAS, nblocks * FS_BLOCK_LBAS, &io->sgl, BLK_WF_NONE, io_done, io)
         : fs->ops->read(fs->vol, blkno * FS_BLOCK_LBAS, nblocks * FS_BLOCK_LBAS, &io->sgl, io_done, io);
-    if (rc == BLK_OK) fs->io_inflight++;
+    if (rc == BLK_OK) {
+        fs->io_inflight++;
+    } else if (rc == BLK_EBUSY) {
+        /* 断られた側は FS_MISS / WAIT_EVENT で自分の event_gen を待つ。自分の I/O が 1 つも出ていなければ誰も起こさない
+         * ので、fs_job_step が「どれかの FS の I/O の完了」か「時間」で起こす */
+        fs->st.blk_busy++;
+        if (!fs->blk_busy) {
+            fs->blk_busy = 1;
+            fs->blk_busy_gen = g_fs_io_done_gen;
+            fs->blk_busy_t = timer_now();
+        }
+    }
     return rc;
 }
 

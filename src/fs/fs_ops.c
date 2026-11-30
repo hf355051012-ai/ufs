@@ -23,7 +23,7 @@ int  fs_jsb_write_now(fs_t *fs, int clean);
 static const char *const s_opname[VFS_OP_MAX_] = {
     "?", "LOOKUP", "GETATTR", "SETATTR", "CREATE", "MKDIR", "SYMLINK", "LINK", "REMOVE", "RMDIR", "RENAME",
     "READ", "WRITE", "READDIR", "FSSTAT", "READLINK", "ALLOCATE", "MKNOD", "ACCESS", "GETXATTR", "SETXATTR",
-    "LISTXATTR", "REMOVEXATTR", "PUNCH", "SEEK", "GETACL", "SETACL", "MOUNT", "UNMOUNT", "REAP",
+    "LISTXATTR", "REMOVEXATTR", "PUNCH", "SEEK", "GETACL", "SETACL", "MOUNT", "UNMOUNT", "REAP", "FREEZE", "THAW",
 };
 const char *vfs_op_name(int t) { return (t > 0 && t < VFS_OP_MAX_) ? s_opname[t] : "?"; }
 
@@ -336,6 +336,126 @@ static int op_getattr(fs_t *fs, vfs_op_t *op)
     FAIL(op, VFS_OK);
 }
 
+/* ---- 根の .snapshot(段階 7、PLAN.md 3.5)----
+ * 本体の根の下の仮想のディレクトリ。名前で引いたときだけ見え(ZFS の snapdir=hidden と同じ。READDIR には出さない)、
+ * 中には読み出し専用で mount したスナップショットの根が名前で並ぶ。スナップショットの根は fsid が違うので、
+ * 客(Linux)はそこを mount の境目として扱い、自分で下に mount し直す(v3 / v4 とも)。 */
+static int op_fsstat(fs_t *fs, vfs_op_t *op);
+
+static int snap_child(const fs_t *fs, uint32_t k)
+{
+    const fs_t *c = &g_fs[k];
+    return k > 0 && k < FS_MAX_MOUNTS && c->mounted && c->rdonly && c->parent == (uint32_t)(fs - g_fs);
+}
+
+static void snapdir_attr(const fs_t *fs, vfs_attr_t *a)
+{
+    kmemset(a, 0, sizeof(*a));
+    a->type = VFS_DIR;
+    a->mode = 0555u;
+    a->nlink = 2;
+    a->size = FS_BLOCK;
+    a->used = FS_BLOCK;
+    a->fsid = fs->sbc.fsid;
+    a->ino = FS_SNAPDIR_INO;
+    a->gen = 1;
+    const uint64_t t = fs->snapdir_mtime ? fs->snapdir_mtime : fs->sbc.created_ns;
+    a->atime_ns = a->mtime_ns = a->ctime_ns = a->btime_ns = t;
+    a->change = fs->snapdir_change + 1u;
+}
+
+static void snapdir_fh(const fs_t *fs, vfs_fh_t *fh) { fh->fsid = fs->sbc.fsid; fh->ino = FS_SNAPDIR_INO; fh->gen = 1; }
+
+static int is_snapdir_name(const char *n, uint32_t len) { return len == 9u && kmemcmp(n, VFS_SNAPDIR_NAME, 9) == 0; }
+
+static int snapdir_op(fs_t *fs, vfs_op_t *op)
+{
+    if (op->fh.gen != 1) FAIL(op, VFS_ESTALE);
+    switch (op->type) {
+    case VFS_OP_GETATTR:
+        snapdir_attr(fs, &op->attr);
+        FAIL(op, VFS_OK);
+    case VFS_OP_ACCESS:
+        op->count = (uint32_t)op->len & (VFS_ACC_READ | VFS_ACC_LOOKUP | VFS_ACC_EXECUTE);
+        snapdir_attr(fs, &op->attr);
+        FAIL(op, VFS_OK);
+    case VFS_OP_LOOKUP: {
+        uint32_t len;
+        TRY(fs, op, name_ok(op->name, &len));
+        snapdir_attr(fs, &op->dir_attr);
+        if (len == 1 && op->name[0] == '.') { snapdir_fh(fs, &op->out_fh); snapdir_attr(fs, &op->attr); FAIL(op, VFS_OK); }
+        if (len == 2 && op->name[0] == '.' && op->name[1] == '.') {
+            fs_inode_t *ip;
+            uint32_t icb;
+            TRY(fs, op, fs_iget(fs, fs->sbc.root_ino, &ip, &icb, op));
+            fh_of(fs, ip, &op->out_fh);
+            fs_attr_of(fs, ip, &op->attr);
+            FAIL(op, VFS_OK);
+        }
+        for (uint32_t k = 1; k < FS_MAX_MOUNTS; k++) {
+            const fs_t *c = &g_fs[k];
+            if (!snap_child(fs, k) || kstrnlen(c->snap_name, sizeof(c->snap_name)) != len || kmemcmp(c->snap_name, op->name, len) != 0) continue;
+            op->out_fh.fsid = c->sbc.fsid;
+            op->out_fh.ino = c->sbc.root_ino;
+            op->out_fh.gen = 1;
+            op->attr = c->root_attr;
+            FAIL(op, VFS_OK);
+        }
+        FAIL(op, VFS_ENOENT);
+    }
+    case VFS_OP_READDIR: {
+        /* "."(1)、".."(2)、スナップショット(3 + 枠の番号)*/
+        const int plus = (op->flags & VFS_RDF_PLUS) != 0;
+        uint8_t *out = (uint8_t *)op->buf;
+        uint64_t used = 0, n = 0;
+        for (uint64_t ck = op->off + 1u; ck < 3u + FS_MAX_MOUNTS; ck++) {
+            const char *name;
+            uint64_t ino;
+            const vfs_attr_t *a = NULL;
+            vfs_attr_t self;
+            if (ck == 1) { name = "."; ino = FS_SNAPDIR_INO; snapdir_attr(fs, &self); a = &self; }
+            else if (ck == 2) { name = ".."; ino = fs->sbc.root_ino; }
+            else {
+                const uint32_t k = (uint32_t)(ck - 3u);
+                if (!snap_child(fs, k)) continue;
+                name = g_fs[k].snap_name;
+                ino = g_fs[k].sbc.root_ino;
+                a = &g_fs[k].root_attr;
+            }
+            const uint32_t nl = (uint32_t)kstrnlen(name, 32);
+            const uint32_t sz = plus ? (uint32_t)VFS_DIRENTP_SIZE(nl) : (uint32_t)VFS_DIRENT_SIZE(nl);
+            if (used + sz > op->len || (plus && n >= VFS_RDPLUS_MAX)) { op->eof = 0; goto out; }
+            if (plus) {
+                vfs_direntp_t *e = (vfs_direntp_t *)(void *)(out + used);
+                kmemset(e, 0, sizeof(*e));
+                e->cookie = ck; e->ino = ino; e->type = FS_IT_DIR; e->namelen = (uint8_t)nl;
+                kmemcpy(e->name, name, nl); e->name[nl] = 0;
+                if (a) { e->has_attr = 1; e->gen = 1; e->attr = *a; }
+            } else {
+                vfs_dirent_t *e = (vfs_dirent_t *)(void *)(out + used);
+                e->cookie = ck; e->ino = ino; e->type = FS_IT_DIR; e->namelen = (uint8_t)nl;
+                kmemcpy(e->name, name, nl); e->name[nl] = 0;
+            }
+            used += sz;
+            n++;
+        }
+        op->eof = 1;
+    out:
+        if (n == 0 && !op->eof) FAIL(op, VFS_EINVAL);
+        op->count = n;
+        snapdir_attr(fs, &op->dir_attr);
+        FAIL(op, VFS_OK);
+    }
+    case VFS_OP_FSSTAT:   return op_fsstat(fs, op);
+    case VFS_OP_GETXATTR: FAIL(op, VFS_ENODATA);
+    case VFS_OP_LISTXATTR: op->count = 0; FAIL(op, VFS_OK);
+    case VFS_OP_READ: case VFS_OP_SEEK: FAIL(op, VFS_EISDIR);
+    case VFS_OP_READLINK: case VFS_OP_GETACL: FAIL(op, VFS_EINVAL);
+    default:
+        FAIL(op, VFS_EROFS);   /* 中に作る・消す・名前を変える・属性を変える、は全部断る */
+    }
+}
+
 static int op_lookup(fs_t *fs, vfs_op_t *op)
 {
     fs_inode_t *dp, *ip;
@@ -345,6 +465,21 @@ static int op_lookup(fs_t *fs, vfs_op_t *op)
     TRY(fs, op, fs_may(fs, op->cred, dp, 1));
     TRY(fs, op, name_ok(op->name, &len));
     (void)fs_tok_acquire(fs, TOK_DIR, dp->ino, TOK_READ, op);
+    if (dp->ino == fs->sbc.root_ino) {
+        /* 本体の根の .snapshot / スナップショットの根の ..(= 親の .snapshot)(段階 7)*/
+        if (!fs->rdonly && is_snapdir_name(op->name, len)) {
+            snapdir_fh(fs, &op->out_fh);
+            snapdir_attr(fs, &op->attr);
+            fs_attr_of(fs, dp, &op->dir_attr);
+            FAIL(op, VFS_OK);
+        }
+        if (fs->rdonly && fs->parent < FS_MAX_MOUNTS && len == 2 && op->name[0] == '.' && op->name[1] == '.') {
+            snapdir_fh(&g_fs[fs->parent], &op->out_fh);
+            snapdir_attr(&g_fs[fs->parent], &op->attr);
+            fs_attr_of(fs, dp, &op->dir_attr);
+            FAIL(op, VFS_OK);
+        }
+    }
     uint64_t ino;
     if (len == 1 && op->name[0] == '.') ino = dp->ino;
     else if (len == 2 && op->name[0] == '.' && op->name[1] == '.') ino = dp->parent;
@@ -1271,7 +1406,7 @@ full:
 }
 
 /* ---- mount / unmount ---- */
-enum { MS_SB = 0, MS_REPLAY, MS_LOAD, MS_JSB, MS_ORPHAN, MS_DIRTY, MS_DIRTY_WAIT };
+enum { MS_SB = 0, MS_REPLAY, MS_LOAD, MS_JSB, MS_ORPHAN, MS_DIRTY, MS_DIRTY_WAIT, MS_ROOT };
 
 static int load_static(fs_t *fs, vfs_op_t *op)
 {
@@ -1375,6 +1510,15 @@ static int op_mount(fs_t *fs, vfs_op_t *op)
         fs_jnl_reset(fs);
         fs->committed_seq = fs->txn_seq - 1u;
         fs->ckpt_inflight = 0;
+        if (fs->rdonly) {
+            /* 読み出し専用(スナップショット): 何も書かない。orphan も拾わない(解放は本体の仕事)。
+             * 見せる fsid に置き換える(同じ inode 番号が本体と別の中身を指すので、ファイルハンドルを分ける)*/
+            fs->fsid_disk = fs->sbc.fsid;
+            fs->sbc.fsid = fs->fsid_view;
+            fs->ro = 1;
+            op->off = MS_ROOT;
+            return 0;
+        }
         if (fs_jsb_write_now(fs, 0) != 0) FAIL(op, VFS_EIO);
         op->off = MS_JSB;
         return 0;
@@ -1416,6 +1560,20 @@ static int op_mount(fs_t *fs, vfs_op_t *op)
         if (fs->norphan) osal_log(OSAL_LOG_INFO, "fs: orphan %u 個の解放を続ける\n", fs->norphan);
         FAIL(op, VFS_OK);   /* 確定は fs_op_done の後の待ちで */
     }
+    case MS_ROOT: {
+        /* 読み出し専用(スナップショット): 根の属性を覚えて(親の .snapshot の LOOKUP / READDIR が返す)親に知らせる */
+        fs_inode_t *ip;
+        uint32_t icb;
+        TRY(fs, op, fs_iget(fs, fs->sbc.root_ino, &ip, &icb, op));
+        fs_attr_of(fs, ip, &fs->root_attr);
+        fs->mounted = 1;
+        if (fs->parent < FS_MAX_MOUNTS) {
+            fs_t *pf = &g_fs[fs->parent];
+            pf->snapdir_change++;
+            pf->snapdir_mtime = osal_wallclock_ns();
+        }
+        FAIL(op, VFS_OK);
+    }
     default:
         FAIL(op, VFS_EIO);
     }
@@ -1423,8 +1581,18 @@ static int op_mount(fs_t *fs, vfs_op_t *op)
 
 static int op_unmount(fs_t *fs, vfs_op_t *op)
 {
+    if (fs->rdonly) {   /* 書いていないので、出ている操作と I/O を待つだけ */
+        if (fs->nops > 1 || fs->io_inflight) WAIT_EVENT(fs, op);
+        fs->mounted = 0;
+        if (fs->parent < FS_MAX_MOUNTS) {
+            g_fs[fs->parent].snapdir_change++;
+            g_fs[fs->parent].snapdir_mtime = osal_wallclock_ns();
+        }
+        FAIL(op, VFS_OK);
+    }
     switch (op->off) {
     case 0:
+        if (fs->frozen) FAIL(op, VFS_EBUSY);
         if (fs->nops > 1 || fs->reap_busy || fs->norphan) WAIT_EVENT(fs, op);
         TRY(fs, op, fs_txn_begin(fs, op, 2));
         fs_dirty(fs, fs->sb_cb);
@@ -1446,6 +1614,61 @@ static int op_unmount(fs_t *fs, vfs_op_t *op)
     }
 }
 
+/* ---- freeze / thaw(段階 7、PLAN.md 3.5)----
+ * freeze: 新しい txn を止める → 走っている txn に SB の clean を入れて確定 → checkpoint(キャッシュを本来の場所へ書き、
+ *         ジャーナルを空にする)→ 完了。ここで取った像は再生が要らない(SB が clean、ジャーナルの頭に続きの txn が無い)。
+ *         止めた操作は txn_begin で待つ(読みは止めない)。freeze の間はほかの checkpoint も起きない。
+ * thaw:   SB を dirty に戻す txn を入れてから、止めていた操作を起こす(確定は待たない。後の txn は同じか後ろに入る)。*/
+static int op_freeze(fs_t *fs, vfs_op_t *op)
+{
+    switch (op->off) {
+    case 0:
+        if (fs->frozen) FAIL(op, VFS_EBUSY);
+        fs->t_freeze = timer_now();
+        if (!g_fs_test_freeze_nostop) fs->frozen = 1;
+        op->off = 1;
+        /* fallthrough */
+    case 1: {
+        TRY(fs, op, fs_txn_begin(fs, op, 2));
+        fs_dirty(fs, fs->sb_cb);
+        ((fs_sb_t *)(void *)fs_bdata(fs, fs->sb_cb))->state = FS_SB_CLEAN;
+        fs_txn_end(fs, op);
+        op->off = 2;
+        return 0;
+    }
+    case 2:
+        /* 止める前に入った操作(handle を持ったままデータを書いている WRITE など)が txn を閉じ、確定し終えるまで */
+        if (fs->committing >= 0 || fs->tx[fs->run].nblocks || fs->tx[fs->run].handles) WAIT_EVENT(fs, op);
+        if (fs->committed_seq < op->p.txn) WAIT_EVENT(fs, op);
+        fs->ckpt_req = 1;
+        op->off = 3;
+        WAIT_EVENT(fs, op);
+    case 3:
+        if (fs->ckpt_req || fs->ckpt_state || fs->ckpt_inflight) WAIT_EVENT(fs, op);
+        if (fs->failed) { fs->frozen = 0; fs_wake(fs); FAIL(op, VFS_EIO); }
+        fs->st.freezes++;
+        {
+            const uint64_t u = get_us_from(fs->t_freeze);
+            if (u > fs->st.freeze_max_us) fs->st.freeze_max_us = u;
+        }
+        FAIL(op, VFS_OK);
+    default:
+        FAIL(op, VFS_EIO);
+    }
+}
+
+static int op_thaw(fs_t *fs, vfs_op_t *op)
+{
+    if (!fs->frozen && !g_fs_test_freeze_nostop) FAIL(op, VFS_EINVAL);
+    TRY(fs, op, fs_txn_begin(fs, op, 2));
+    fs_dirty(fs, fs->sb_cb);
+    ((fs_sb_t *)(void *)fs_bdata(fs, fs->sb_cb))->state = FS_SB_DIRTY;
+    fs_txn_end(fs, op);
+    fs->frozen = 0;
+    fs_wake(fs);
+    FAIL(op, VFS_OK);
+}
+
 /* ---- 振り分け ---- */
 static int op_run(fs_t *fs, vfs_op_t *op)
 {
@@ -1455,6 +1678,13 @@ static int op_run(fs_t *fs, vfs_op_t *op)
         op->p.wait = W_COMMIT;
         op->p.wait_txn = op->p.txn;
         return 0;
+    }
+    if (op->type < VFS_OP_MOUNT_ && !fs->rdonly) {   /* 根の .snapshot(段階 7)*/
+        if (op->fh.ino == FS_SNAPDIR_INO) {
+            if (op->fh.fsid != fs->sbc.fsid) FAIL(op, VFS_ESTALE);
+            return snapdir_op(fs, op);
+        }
+        if (op->fh2.ino == FS_SNAPDIR_INO && (op->type == VFS_OP_LINK || op->type == VFS_OP_RENAME)) FAIL(op, VFS_EROFS);
     }
     if ((fs->failed || fs->ro) && op->type != VFS_OP_MOUNT_ && op->type != VFS_OP_UNMOUNT_ &&
         op->type != VFS_OP_GETATTR && op->type != VFS_OP_LOOKUP && op->type != VFS_OP_READ &&
@@ -1490,6 +1720,8 @@ static int op_run(fs_t *fs, vfs_op_t *op)
     case VFS_OP_MOUNT_:   return op_mount(fs, op);
     case VFS_OP_UNMOUNT_: return op_unmount(fs, op);
     case VFS_OP_REAP_:    return fs_reap_step(fs, op);
+    case VFS_OP_FREEZE_:  return op_freeze(fs, op);
+    case VFS_OP_THAW_:    return op_thaw(fs, op);
     default:
         op->status = VFS_ENOTSUP;
         return 1;
@@ -1550,7 +1782,13 @@ static void op_step(fs_t *fs, vfs_op_t *op)
     if (op->done) op->done(op);
 }
 
-static void reap_done(vfs_op_t *op) { (void)op; g_fs[0].reap_busy = 0; fs_wake(&g_fs[0]); }
+static fs_t *fs_of_member(const void *p, size_t off) { return (fs_t *)(void *)((uint8_t *)(uintptr_t)p - off); }
+static void reap_done(vfs_op_t *op)
+{
+    fs_t *fs = fs_of_member(op, __builtin_offsetof(fs_t, reap_op));
+    fs->reap_busy = 0;
+    fs_wake(fs);
+}
 
 static job_result_t fs_job_step(job_t *self)
 {
@@ -1559,6 +1797,14 @@ static job_result_t fs_job_step(job_t *self)
     int worked = 0;
     uint64_t part_max = 0;
     const char *part_name = "jnl";
+    /* ブロック側に断られた待ち: ブロック側の待ち行列は全部の FS で共有なので、どの FS の I/O が終わっても空きの知らせ。
+     * 製品のブロック側は FS 以外(ブロックの客)とも共有で知らせが無いこともあるので、時間でもやり直す */
+    if (fs->blk_busy && !g_fs_test_busy_nowake &&
+        (fs->blk_busy_gen != g_fs_io_done_gen || timeout_us(fs->blk_busy_t, FS_BLK_BUSY_RETRY_US))) {
+        fs->blk_busy = 0;
+        fs->st.blk_busy_wakes++;
+        fs_wake(fs);
+    }
     if (fs->ops_head != NULL) fs->free_est = fs_bc_free_estimate(fs);   /* 4,096 個を見て約 3 us。操作がある step だけ */
     fs_jnl_poll(fs);
     {
@@ -1613,12 +1859,26 @@ static job_result_t fs_job_step(job_t *self)
 }
 
 /* ---- 公開の入口 ---- */
+int vfs_fsid_ok(vfs_fs_t id, uint64_t fsid)
+{
+    if (id >= FS_MAX_MOUNTS || !g_fs[id].mounted) return 0;
+    if (g_fs[id].sbc.fsid == fsid) return 1;
+    for (uint32_t k = 1; k < FS_MAX_MOUNTS; k++)
+        if (snap_child(&g_fs[id], k) && g_fs[k].sbc.fsid == fsid) return 1;
+    return 0;
+}
+
 int vfs_submit(vfs_fs_t id, vfs_op_t *op)
 {
     if (id >= FS_MAX_MOUNTS || op == NULL || op->type <= 0 || op->type >= VFS_OP_MOUNT_) return -VFS_EINVAL;
     fs_t *fs = &g_fs[id];
     if (!fs->in_use || !fs->mounted) return -VFS_EINVAL;
     if (op->p.in_list) return -VFS_EBUSY;
+    /* ハンドルがこの FS の下に mount したスナップショットのものなら、そちらへ(段階 7)*/
+    if (op->fh.fsid != fs->sbc.fsid) {
+        for (uint32_t k = 1; k < FS_MAX_MOUNTS; k++)
+            if (snap_child(fs, k) && g_fs[k].sbc.fsid == op->fh.fsid) { fs = &g_fs[k]; break; }
+    }
     kmemset(&op->p, 0, sizeof(op->p));
     op->status = 0;
     op->count = 0;
@@ -1649,20 +1909,32 @@ int ufs_init(const blk_ops_t *ops, const ufs_config_t *cfg)
 
 void ufs_poll(void) { job_scheduler_tick(); }
 
-typedef struct { blk_done_fn cb; void *arg; } mount_ctx_t;
-static mount_ctx_t s_mctx, s_uctx;
-static vfs_op_t s_mount_op, s_umount_op;
-
-static void mount_done(vfs_op_t *op)
+/* mount / unmount / freeze / thaw は FS ごとの ctl_op で 1 度に 1 つ(段階 7 で FS ごとに)*/
+static void ctl_done(vfs_op_t *op)
 {
-    fs_t *fs = &g_fs[0];
-    if (op->status != VFS_OK) fs->mounted = 0;
-    if (s_mctx.cb) s_mctx.cb(s_mctx.arg, op->status == VFS_OK ? 0 : -op->status);
+    fs_t *fs = fs_of_member(op, __builtin_offsetof(fs_t, ctl_op));
+    if (op->type == VFS_OP_MOUNT_ && op->status != VFS_OK) fs->mounted = 0;
+    blk_done_fn cb = fs->ctl_cb;
+    fs->ctl_cb = NULL;
+    if (cb) cb(fs->ctl_arg, op->status == VFS_OK ? 0 : -op->status);
 }
 
-int ufs_mount_ex(blk_vol_t v, ufs_fs_t *out, blk_done_fn cb, void *arg)
+static int ctl_submit(fs_t *fs, int type, blk_done_fn cb, void *arg)
 {
-    fs_t *fs = &g_fs[0];
+    if (fs->ctl_op.p.in_list) return -VFS_EBUSY;
+    fs->ctl_cb = cb;
+    fs->ctl_arg = arg;
+    kmemset(&fs->ctl_op, 0, sizeof(fs->ctl_op));
+    fs->ctl_op.type = type;
+    fs->ctl_op.done = ctl_done;
+    fs->ctl_op.p.t_submit = timer_now();
+    list_add(fs, &fs->ctl_op);
+    return 0;
+}
+
+static int mount_on(fs_t *fs, blk_vol_t v, int rdonly, uint64_t fsid_view, uint32_t parent, const char *name,
+                    blk_done_fn cb, void *arg)
+{
     if (s_blk_ops == NULL || fs->mounted || (fs->in_use && fs->nops)) return -VFS_EBUSY;
     blk_vol_info_t vi;
     if (s_blk_ops->vol_info(v, &vi) != BLK_OK) return -VFS_EINVAL;
@@ -1670,6 +1942,10 @@ int ufs_mount_ex(blk_vol_t v, ufs_fs_t *out, blk_done_fn cb, void *arg)
     job_t *job = fs->job;
     kmemset(fs, 0, sizeof(*fs));
     fs->job = job;
+    fs->rdonly = rdonly;
+    fs->fsid_view = fsid_view;
+    fs->parent = rdonly ? parent : 0xFFFFFFFFu;
+    if (name) kstrlcpy(fs->snap_name, name, sizeof(fs->snap_name));
     if (fs_bc_init(fs, ncb) != 0) return -VFS_ENOSPC;
     fs->in_use = 1;
     fs->ops = s_blk_ops;
@@ -1683,22 +1959,32 @@ int ufs_mount_ex(blk_vol_t v, ufs_fs_t *out, blk_done_fn cb, void *arg)
         if (fs->job == NULL) return -VFS_ENOSPC;
         job_pin_to_core(fs->job, s_cfg.done_core);
     }
-    s_mctx.cb = cb;
-    s_mctx.arg = arg;
-    kmemset(&s_mount_op, 0, sizeof(s_mount_op));
-    s_mount_op.type = VFS_OP_MOUNT_;
-    s_mount_op.done = mount_done;
-    s_mount_op.p.t_submit = timer_now();
-    list_add(fs, &s_mount_op);
-    if (out) *out = 0;
-    return 0;
+    return ctl_submit(fs, VFS_OP_MOUNT_, cb, arg);
+}
+
+int ufs_mount_ex(blk_vol_t v, ufs_fs_t *out, blk_done_fn cb, void *arg)
+{
+    const int r = mount_on(&g_fs[0], v, 0, 0, 0, NULL, cb, arg);
+    if (r == 0 && out) *out = 0;
+    return r;
 }
 
 int ufs_mount(blk_vol_t v, ufs_fs_t *out, blk_done_fn cb, void *arg) { return ufs_mount_ex(v, out, cb, arg); }
 
-static void umount_done(vfs_op_t *op)
+/* スナップショットのボリュームを読み出し専用で mount する(段階 7)。fsid_view = ファイルハンドルに入れる fsid
+ * (本体と同じ inode 番号が別の中身を指すので、本体の fsid と変える)。再生が要る像(freeze せずに取った)は
+ * VFS_EROFS で断る(書けないので再生できない)*/
+int ufs_mount_snap(blk_vol_t v, ufs_fs_t parent, const char *name, uint64_t fsid_view, ufs_fs_t *out, blk_done_fn cb, void *arg)
 {
-    if (s_uctx.cb) s_uctx.cb(s_uctx.arg, op->status == VFS_OK ? 0 : -op->status);
+    for (uint32_t i = 1; i < FS_MAX_MOUNTS; i++) {
+        fs_t *fs = &g_fs[i];
+        if (fs->mounted || (fs->in_use && fs->nops)) continue;
+        if (parent >= FS_MAX_MOUNTS || !g_fs[parent].mounted || g_fs[parent].rdonly) return -VFS_EINVAL;
+        const int r = mount_on(fs, v, 1, fsid_view, parent, name, cb, arg);
+        if (r == 0 && out) *out = i;
+        return r;
+    }
+    return -VFS_ENOSPC;
 }
 
 int ufs_unmount_ex(ufs_fs_t id, blk_done_fn cb, void *arg)
@@ -1706,13 +1992,7 @@ int ufs_unmount_ex(ufs_fs_t id, blk_done_fn cb, void *arg)
     if (id >= FS_MAX_MOUNTS) return -VFS_EINVAL;
     fs_t *fs = &g_fs[id];
     if (!fs->mounted) return -VFS_EINVAL;
-    s_uctx.cb = cb;
-    s_uctx.arg = arg;
-    kmemset(&s_umount_op, 0, sizeof(s_umount_op));
-    s_umount_op.type = VFS_OP_UNMOUNT_;
-    s_umount_op.done = umount_done;
-    list_add(fs, &s_umount_op);
-    return 0;
+    return ctl_submit(fs, VFS_OP_UNMOUNT_, cb, arg);
 }
 
 int ufs_unmount(ufs_fs_t id) { return ufs_unmount_ex(id, NULL, NULL); }
@@ -1725,13 +2005,27 @@ void ufs_abandon(ufs_fs_t id)
     fs->failed = 1;          /* これ以上は書かない(確定も checkpoint も進めない)*/
     fs->mounted = 0;
     fs->reap_busy = 0;
+    fs->frozen = 0;
     /* 出した I/O の完了を待つ(完了は fs の中の io を指すので、作り直す前に終わらせる)。管理の経路 */
     const uint64_t t0 = timer_now();
     while (fs->io_inflight && !timeout_ms(t0, 10000)) job_scheduler_tick();
 }
 
-int ufs_freeze(ufs_fs_t fs, blk_done_fn cb, void *arg) { (void)fs; (void)cb; (void)arg; return -VFS_ENOTSUP; }
-int ufs_thaw(ufs_fs_t fs) { (void)fs; return -VFS_ENOTSUP; }
+int ufs_freeze(ufs_fs_t id, blk_done_fn cb, void *arg)
+{
+    if (id >= FS_MAX_MOUNTS || !g_fs[id].mounted || g_fs[id].rdonly) return -VFS_EINVAL;
+    return ctl_submit(&g_fs[id], VFS_OP_FREEZE_, cb, arg);
+}
+
+int ufs_thaw_ex(ufs_fs_t id, blk_done_fn cb, void *arg)
+{
+    if (id >= FS_MAX_MOUNTS || !g_fs[id].mounted || g_fs[id].rdonly) return -VFS_EINVAL;
+    return ctl_submit(&g_fs[id], VFS_OP_THAW_, cb, arg);
+}
+
+int ufs_thaw(ufs_fs_t id) { return ufs_thaw_ex(id, NULL, NULL); }
+
+int ufs_frozen(ufs_fs_t id) { return id < FS_MAX_MOUNTS && g_fs[id].frozen; }
 void ufs_event(const ufs_event_t *ev) { (void)ev; }
 void ufs_ic_recv(const void *msg, uint32_t len) { (void)msg; (void)len; }
 

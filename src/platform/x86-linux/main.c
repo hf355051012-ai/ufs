@@ -34,6 +34,7 @@
 #include "klib_test.h"
 #include "rpc_test.h"
 #include "fs_test.h"
+#include "fs_tool.h"
 #include "rpc.h"
 #include "rpc_svc.h"
 #include "rpcbind.h"
@@ -144,6 +145,102 @@ static int rpc_services_start(void)
 #define NFS_VOL 1u
 static int s_nfs_export = -1;
 static int s_boot_fresh;   /* nfs boot で記録を捨てる(mkfs した)*/
+
+/* ---- スナップショット(段階 7、PLAN.md 3.5)----
+ *   nfs snap take <名前> [nofreeze]  freeze → ブロック側のスナップショット → thaw → 読み出し専用で mount して
+ *                                    /ufs/.snapshot/<名前> に見せる(nofreeze は陰性対照: freeze せずに取る)
+ *   nfs snap del <名前>              unmount してボリュームを消す
+ *   nfs snap list
+ * スナップショットのボリュームはメモリの中だけ(落ちたら消える。模擬)。*/
+#define SNAPS 3u
+static struct { int in_use; char name[32]; blk_vol_t vol; ufs_fs_t fs; } s_snaps[SNAPS];
+static volatile int s_sw_done;
+static int s_sw_st;
+static void sw_cb(void *arg, int st) { (void)arg; s_sw_st = st; s_sw_done = 1; }
+static int sw_wait(uint32_t ms)
+{
+    const uint64_t t0 = timer_now();
+    while (!s_sw_done) {
+        job_scheduler_tick();
+        if (timeout_ms(t0, ms)) return -1;
+    }
+    return s_sw_st;
+}
+
+static void snap_cmd(const char *what, const char *name, const char *opt)
+{
+    const blk_ops_t *bo = blk_emul_ops();
+    if (!strcmp(what, "list") || what[0] == 0) {
+        for (unsigned i = 0; i < SNAPS; i++)
+            if (s_snaps[i].in_use) uart_printf("nfs: snap %s(ボリューム %u、FS %u)\n", s_snaps[i].name, s_snaps[i].vol, s_snaps[i].fs);
+        return;
+    }
+    if (name == NULL || name[0] == 0 || strlen(name) >= 32 || strchr(name, '/')) { uart_printf("nfs: snap take|del <名前>\n"); return; }
+    int slot = -1;
+    for (unsigned i = 0; i < SNAPS; i++) if (s_snaps[i].in_use && !strcmp(s_snaps[i].name, name)) slot = (int)i;
+    if (!strcmp(what, "del")) {
+        if (slot < 0) { uart_printf("nfs: snap %s が無い\n", name); return; }
+        s_sw_done = 0;
+        int r = ufs_unmount_ex(s_snaps[slot].fs, sw_cb, NULL);
+        if (r == 0) r = sw_wait(30000);
+        blk_emul_vol_delete(s_snaps[slot].vol);
+        s_snaps[slot].in_use = 0;
+        uart_printf("nfs: snap del %s -> %d\n", name, r);
+        return;
+    }
+    if (strcmp(what, "take") != 0) { uart_printf("nfs: snap take|del|list\n"); return; }
+    if (slot >= 0) { uart_printf("nfs: snap %s はもうある\n", name); return; }
+    for (unsigned i = 0; i < SNAPS && slot < 0; i++) if (!s_snaps[i].in_use) slot = (int)i;
+    if (slot < 0) { uart_printf("nfs: snap の枠が無い(%u 個まで)\n", SNAPS); return; }
+    const int nofreeze = opt && !strcmp(opt, "nofreeze");
+    const uint64_t t0 = timer_now();
+    int r = 0;
+    if (!nofreeze) {
+        s_sw_done = 0;
+        r = ufs_freeze(0, sw_cb, NULL);
+        if (r == 0) r = sw_wait(30000);
+        if (r != 0) { uart_printf("nfs: freeze -> %d\n", r); return; }
+    }
+    const uint64_t t1 = timer_now();
+    s_sw_done = 0;
+    r = bo->snap_create(NFS_VOL, name, sw_cb, NULL);
+    if (r == BLK_OK) r = sw_wait(60000);
+    const uint64_t t2 = timer_now();
+    if (!nofreeze) {
+        s_sw_done = 0;
+        const int tr = ufs_thaw_ex(0, sw_cb, NULL);
+        if (tr != 0 || sw_wait(30000) != 0) uart_printf("nfs: !! thaw -> %d\n", tr);
+    }
+    const uint64_t t3 = timer_now();
+    if (r != 0) { uart_printf("nfs: スナップショットを取れない(%d)\n", r); return; }
+    blk_snap_t list[8];
+    const int ns = bo->snap_list(NFS_VOL, list, 8);
+    blk_vol_t sv = 0;
+    int found = 0;
+    for (int k = 0; k < ns; k++) if (!strcmp(list[k].name, name) && bo->snap_open(NFS_VOL, list[k].id, &sv) == BLK_OK) found = 1;
+    if (!found) { uart_printf("nfs: スナップショット %s が一覧に無い\n", name); return; }
+    vfs_fh_t root;
+    (void)vfs_root(0, &root);
+    ufs_fs_t sid = 0;
+    s_sw_done = 0;
+    r = ufs_mount_snap(sv, 0, name, root.fsid ^ (0x5300000000000000ull | ((uint64_t)sv << 40)), &sid, sw_cb, NULL);
+    if (r == 0) r = sw_wait(30000);
+    const uint64_t f = timer_freq();
+    uart_printf("nfs: snap take %s%s: freeze %llu us、写し %llu us、thaw %llu us(止めた間 %llu us)、読み出し専用の mount -> %d(FS %u)\n",
+                name, nofreeze ? "(freeze しない)" : "", (unsigned long long)((t1 - t0) * 1000000u / f),
+                (unsigned long long)((t2 - t1) * 1000000u / f), (unsigned long long)((t3 - t2) * 1000000u / f),
+                (unsigned long long)((t3 - t0) * 1000000u / f), r, sid);
+    if (r != 0) { blk_emul_vol_delete(sv); return; }
+    s_snaps[slot].in_use = 1;
+    kstrlcpy(s_snaps[slot].name, name, sizeof(s_snaps[slot].name));
+    s_snaps[slot].vol = sv;
+    s_snaps[slot].fs = sid;
+}
+
+static void snap_drop_all(void)
+{
+    for (unsigned i = 0; i < SNAPS; i++) if (s_snaps[i].in_use) snap_cmd("del", s_snaps[i].name, NULL);
+}
 static void nfs_cmd(const char *arg)
 {
     char a1[64] = "", a2[64] = "", a3[64] = "";
@@ -180,7 +277,12 @@ static void nfs_cmd(const char *arg)
         nlm_boot(s_boot_fresh);
         uart_printf("nfs: boot 済み\n");
     } else if (!strcmp(a1, "stop")) {
+        snap_drop_all();
         uart_printf("nfs: unmount -> %d\n", fs_test_umount());
+    } else if (!strcmp(a1, "snap")) {
+        char a4[64] = "";
+        (void)sscanf(arg, "%*s %*s %*s %63s", a4);
+        snap_cmd(a2, a3, a4);
     } else if (!strcmp(a1, "allow")) {
         nfs_export_t *x = s_nfs_export > 0 ? nfs_export_mut((uint32_t)s_nfs_export) : NULL;
         if (x == NULL) { uart_printf("nfs: 先に nfs start\n"); return; }
@@ -354,6 +456,17 @@ static void dispatch(char *line)
         fs_cmd(arg);
     } else if (!strcmp(line, "fsacl")) {
         (void)fs_acl_test();
+    } else if (!strcmp(line, "fsbusy")) {
+        /* fsbusy [nowake](段階 7: ブロック側に断られた読みが止まらない)*/
+        (void)fs_busy_test(!strcmp(arg, "nowake"));
+    } else if (!strcmp(line, "fssnap")) {
+        /* fssnap <種> <回数> <間隔> [nofreeze|nostop](段階 7)*/
+        unsigned long seed = 1;
+        long nops = 400, every = 10;
+        char mode[16] = "";
+        (void)sscanf(arg, "%lu %ld %ld %15s", &seed, &nops, &every, mode);
+        (void)fs_snap_test((uint32_t)seed, nops > 0 ? (int)nops : 400, every > 1 ? (int)every : 10,
+                           !strcmp(mode, "nofreeze") ? 1 : !strcmp(mode, "nostop") ? 2 : 0);
     } else if (!strcmp(line, "fsmodel") || !strcmp(line, "fscrash") || !strcmp(line, "fstorn") || !strcmp(line, "fsconc") || !strcmp(line, "fsdir") || !strcmp(line, "fssb") || !strcmp(line, "fsorder")) {
         char *e1;
         const unsigned long seed = strtoul(arg, &e1, 0);

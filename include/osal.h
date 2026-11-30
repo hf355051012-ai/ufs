@@ -70,6 +70,7 @@ enum {
     OSAL_REGION_FS_OPCTX = 1,   /* op_ctx のプール */
     OSAL_REGION_PROTO    = 2,   /* プロトコル層(接続ごとのバッファ、DRC など) */
     OSAL_REGION_VFS      = 3,   /* VFS の状態(open / lock / lease) */
+    OSAL_REGION_FS_SNAP  = 4,   /* スナップショットを読み出し専用で mount する FS のキャッシュ(段階 7) */
     OSAL_REGION_TEST     = 15,  /* 試験用 */
     OSAL_REGION_MAX      = 16,
 };

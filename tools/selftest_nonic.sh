@@ -7,7 +7,7 @@
 #   2. make freestanding(tools/fs_freestanding_check.sh、陰性対照つき)
 #   3. ./build/ufs を NIC なしで起動し、起動時の自己検査(crc / crypto / TLS / klib + osal / rpc)、
 #      `blkemul selftest`(注入の陽性 / 陰性の対)を REPEAT 回(既定 2)、
-#      FS の短い試験(fsmodel / fscrash / fstorn / fsconc / fsdir / fssb / fsacl)と範囲ロックの模型(locktest)。FS=0 で FS の試験を飛ばす
+#      FS の短い試験(fsmodel / fscrash / fstorn / fsconc / fsdir / fssb / fsacl / fssnap / fsbusy)と範囲ロックの模型(locktest)。FS=0 で FS の試験を飛ばす
 #
 # シェルは 1 行ずつ同期で実行するので、コマンドは並べて流すだけでよい(sleep は要らない)。
 # ConnectX には触らない(vfio_nvme と取り合わない)。終了コード 0 = 全部合格。
@@ -42,12 +42,17 @@ SHM=/tmp/ufs_selftest_shm; rm -rf "$SHM"; mkdir -p "$SHM"
         echo "fsdir 1 100"
         echo "fssb 1 100"
         echo "fsacl"
+        echo "fssnap 1 500 5"
+        echo "fsbusy"
         echo "locktest 1 20000"
         echo "locktest 2 20000"
         echo "fsorder 1 3 100 300"
         echo "fs unordered on"
         echo "fsorder 1 2 100 300"
         echo "fs unordered off"
+        echo "fssnap 1 200 5 nofreeze"
+        echo "fssnap 1 200 5 nostop"
+        echo "fsbusy nowake"
     fi
     echo quit
 } | UFS_CONF_DIR=/tmp/ufs_conf UFS_SHM_DIR="$SHM" timeout -s KILL 600 ./build/ufs >"$LOG" 2>&1
@@ -56,17 +61,21 @@ urc=$?
 POS=/tmp/ufs_selftest_pos.log
 sed '/fs: unordered 1/,$d' "$LOG" > "$POS"
 grep -E '^  NG|PASSED|FAILURES|\] 合格|不合格|\(参考\)|fsstat|終了' "$POS"
-grep -E '^\[fsorder\]' "$LOG"
+grep -E '^\[fsorder\]|^\[fssnap\] 像|^\[fsbusy\] 断られた' "$LOG"
 [ "$urc" = 0 ] || { echo "ufs: 終了コード $urc"; rc=1; }
 grep -q 'self-tests PASSED' "$LOG" || rc=1
 [ "$(grep -c '\[blkemul selftest\] 合格' "$LOG")" = "$REPEAT" ] || rc=1
 grep -q '^  NG ' "$POS" && rc=1
 if [ "$FS" = 1 ]; then
-    for t in fsmodel fscrash fstorn fsconc fsdir fssb fsacl locktest; do
+    for t in fsmodel fscrash fstorn fsconc fsdir fssb fsacl fssnap fsbusy locktest; do
         grep -q "\[$t\] 合格" "$POS" || { echo "$t: 合格の行が無い"; rc=1; }
     done
     grep -q '^\[fsorder\] .* -- 合格' "$LOG" || { echo "fsorder(陽性): 合格の行が無い"; rc=1; }
     grep -q '^\[fsorder\] .* -- 陰性対照どおり' "$LOG" || { echo "fsorder(陰性): 陰性対照どおりの行が無い"; rc=1; }
+    # スナップショット(段階 7): freeze しない / 止めない、の 2 つとも、きれいでない像が出ること
+    [ "$(grep -c '^\[fssnap\] .* -- 陰性対照どおり' "$LOG")" = 2 ] || { echo "fssnap(陰性 2 つ): 陰性対照どおりの行が 2 つ無い"; rc=1; }
+    # ブロック側に断られた待ちを起こさないと、スナップショットの READ が止まること
+    grep -q '^\[fsbusy\] .* -- 陰性対照どおり' "$LOG" || { echo "fsbusy(陰性): 陰性対照どおりの行が無い"; rc=1; }
 fi
 
 if [ "$rc" = 0 ]; then echo "== 全部合格"; else echo "== 不合格あり(全文は $LOG)"; fi

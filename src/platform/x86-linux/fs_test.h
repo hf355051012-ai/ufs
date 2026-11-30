@@ -10,6 +10,8 @@ int  fs_conc_test(uint32_t seed, int nfiles, int rounds);
 int  fs_dir_test(uint32_t seed, int n);
 int  fs_sb_test(uint32_t seed, int nops);
 int  fs_acl_test(void);
+int  fs_snap_test(uint32_t seed, int nops, int every, int mode);   /* 段階 7。mode 0 = 陽性、1 = freeze しない、2 = 止めない */
+int  fs_busy_test(int nowake);   /* 段階 7。ブロック側に断られた読みが止まらない(nowake = 陰性対照)*/
 int  fs_order_test(uint32_t seed0, int count, int nops, uint32_t reorder_us);
 void fs_cmd(const char *args);
 /* NFS の試験用(main の nfs コマンド): ボリューム v を mkfs / mount / unmount する。0 = 成功 */

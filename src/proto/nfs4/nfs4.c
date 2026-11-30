@@ -824,7 +824,8 @@ static int op_lookupp(n4c_t *c)
     if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
     if (c->cur.pseudo) return done_err(c, NFS4ERR_NOENT);
     const nfs_export_t *x = exp_of(&c->cur);
-    if (x && c->cur.fh.ino == x->root.ino) {   /* エクスポートの根の親 = 擬似の根 */
+    /* エクスポートの根の親 = 擬似の根(fsid も見る: スナップショットの根は同じ inode 番号で、親は .snapshot。段階 7)*/
+    if (x && c->cur.fh.ino == x->root.ino && c->cur.fh.fsid == x->root.fsid) {
         kmemset(&c->cur, 0, sizeof(c->cur));
         c->cur.valid = 1;
         c->cur.pseudo = 1;

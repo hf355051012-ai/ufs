@@ -385,14 +385,36 @@ int fs_fsck(const blk_ops_t *ops, blk_vol_t vol, fs_fsck_t *r)
             err("fsck: inode %llu が AG %u の next_ino %llu 以上\n", (unsigned long long)s_in[i].ino, ag, (unsigned long long)s_agd[ag].next_ino);
     }
     /* ジャーナルのスーパーブロック(どちらかの枠が読めること)*/
+    r->sb_clean = s_sb.state == FS_SB_CLEAN;
     for (int j = 0; j < 2; j++) {
         int ok = 0;
+        uint64_t best = 0, tail = 0;
         for (int s = 0; s < 2; s++) {
             const int rr = fs_sync_read(ops, vol, s_sb.jnl[j].start + (uint64_t)s, b);
             if (rr == 0 && fs_hdr_check(b, FS_MAGIC_JSB, s_sb.jnl[j].start + (uint64_t)s) == 0 &&
-                ((const fs_jsb_t *)(const void *)b)->fsid == s_sb.fsid) ok = 1;
+                ((const fs_jsb_t *)(const void *)b)->fsid == s_sb.fsid) {
+                const fs_jsb_t *js = (const fs_jsb_t *)(const void *)b;
+                if (!ok || js->h.gen > best) { best = js->h.gen; tail = js->tail_txn; }
+                ok = 1;
+            }
         }
-        if (!ok) err("fsck: ジャーナル %d のスーパーブロックが 2 枠とも読めない\n", j);
+        if (!ok) { err("fsck: ジャーナル %d のスーパーブロックが 2 枠とも読めない\n", j); continue; }
+        /* 再生が要るか(段階 7): ログの頭から、tail の番号の記述子と確定が続くだけ数える(再生と同じ見方。写しの CRC は見ない)*/
+        const uint64_t log = s_sb.jnl[j].start + 2u, len = s_sb.jnl[j].len - 2u;
+        uint64_t pos = 0;
+        while (pos + 2u <= len) {
+            if (fs_sync_read(ops, vol, log + pos, b) != 0 || fs_hdr_check(b, FS_MAGIC_JDESC, log + pos) != 0) break;
+            const fs_jdesc_t *d = (const fs_jdesc_t *)(const void *)b;
+            if (d->fsid != s_sb.fsid || d->txn != tail || d->count == 0 || d->count > FS_JDESC_MAX || pos + d->count + 2u > len) break;
+            const uint64_t cpos = pos + 1u + d->count;
+            const uint32_t cnt = d->count;
+            if (fs_sync_read(ops, vol, log + cpos, b) != 0 || fs_hdr_check(b, FS_MAGIC_JCOMMIT, log + cpos) != 0) break;
+            const fs_jcommit_t *cm = (const fs_jcommit_t *)(const void *)b;
+            if (cm->fsid != s_sb.fsid || cm->txn != tail || cm->count != cnt) break;
+            r->jnl_pending++;
+            tail++;
+            pos = cpos + 1u;
+        }
     }
     return r->errors ? 1 : 0;
 }
