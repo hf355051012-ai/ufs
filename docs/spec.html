@@ -1093,8 +1093,15 @@ try { var w0 = localStorage.getItem('spec-width2');
   var rail = document.getElementById('rail'), toggle = document.getElementById('toggle');
   if(toggle){
     toggle.addEventListener('click', function(){ rail.classList.toggle('open'); });
+    // リンクの中は <span>(番号と名前)なので、押された要素ではなく近い <a> で見る
+    // (e.target.tagName === 'A' だとスマートフォンで章を選んでも目次が閉じなかった)
     rail.addEventListener('click', function(e){
-      if(e.target.tagName === 'A' && window.innerWidth <= 900) rail.classList.remove('open');
+      if(e.target.closest('a') && window.innerWidth <= 900) rail.classList.remove('open');
+    });
+    // 目次の外(本文)を押しても閉じる
+    document.addEventListener('click', function(e){
+      if(window.innerWidth <= 900 && rail.classList.contains('open') &&
+         !rail.contains(e.target) && !toggle.contains(e.target)) rail.classList.remove('open');
     });
   }
 })();
