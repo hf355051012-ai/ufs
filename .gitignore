@@ -8,3 +8,12 @@ compile_commands.json
 tags
 .claude/settings.local.json
 ufs_conf/
+
+# Markdown のドキュメント一式は公開しない(ローカルには残す。vfio_nvme と同じ、2026-12-01 に利用者が決めた)。
+# docs/spec.html だけを公開する。SPEC.md を直したら
+# tools/build_spec_html.sh で docs/spec.html を作り直してコミットすること。
+# (2026-12-01 より前のコミットには .md と tools/ が入っている)
+*.md
+
+# 開発補助スクリプトも公開しない(ローカルには残す)
+tools/*
