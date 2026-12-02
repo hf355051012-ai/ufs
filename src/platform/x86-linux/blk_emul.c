@@ -699,6 +699,7 @@ static int ev_run(ev_req_t *r, unsigned *budget)
         if (r->prog == 0 && r->scan_prog == 0 && s_crash_after >= 0 && s_crash_after-- == 0) {
             uart_printf("[blkemul] 注入: 書き込み(vol %u lba %llu、%llu LBA)を始める前に落ちる\n", (unsigned)r->vol,
                         (unsigned long long)r->lba, (unsigned long long)n);
+            uart_flush();
             _exit(137);   /* 完了を返していない書き込みと、ダミーリードより後の写しは残らない */
         }
         while (!r->scanned && r->scan_prog < n && ev_more(budget, EV_COST_WRITE, 1)) {
@@ -1008,6 +1009,7 @@ void blk_emul_cmd(const char *args)
         if (ev_word(&p, "after")) { s_crash_after = (int64_t)ev_num(&p); uart_printf("blkemul: 書き込み %lld 個の後に落ちる\n", (long long)s_crash_after); return; }
         if (ev_word(&p, "off")) { s_crash_after = -1; uart_printf("blkemul: 落ちる注入を外した\n"); return; }
         uart_printf("[blkemul] 注入: いま落ちる\n");
+        uart_flush();
         _exit(137);
     }
     if (ev_word(&p, "pistrict")) { s_pistrict = ev_word(&p, "on"); uart_printf("blkemul: pistrict %s\n", s_pistrict ? "on" : "off"); return; }

@@ -1,0 +1,44 @@
+#ifndef SMB2_H
+#define SMB2_H
+/*=================================================================
+ * SMB 3.1.1 のサーバ(段階 9)。仕様は MS-SMB2 / MS-NLMP / MS-SPNG(RFC 4178)/ MS-FSCC / MS-DTYP から書いた
+ * (Samba のコードは GPL なので見ない。PLAN.md 段階 9 の危うさ)。
+ *
+ *   smb_svc.c   運び手: TCP 445(Direct TCP: 4 バイトの頭 = 0x00 + 24 ビットの長さ)。rpc_svc と同じ「枠」の方式で、
+ *               1 本の接続の上で複数の要求が同時に進み、応答は終わった順に送る(SMB2 は MessageId で対応を取る)。
+ *   smb2.c      ヘッダ・複合要求・署名(AES-CMAC)・暗号(AES-128-GCM)・クレジット・NEGOTIATE / SESSION_SETUP /
+ *               LOGOFF / TREE_CONNECT / TREE_DISCONNECT / ECHO
+ *   smb2_ntlm.c SPNEGO と NTLMSSP(NTLMv2)。利用者の表(名前・NT ハッシュ・uid / gid)
+ *
+ * 方言は 3.1.1 だけ(前認証の完全性 SHA-512 が前提)。
+ * freestanding(osal / tcp / job / klib / vfs と crypto の部品)。
+ * ===============================================================*/
+#include <stdint.h>
+#include "vfs.h"
+
+#define SMB_PORT 445u
+
+int  smb_svc_start(uint16_t port);
+void smb_svc_show(void);
+void smb_svc_stat_clear(void);
+/* 接続を全部閉じる。戻り値 = 閉じた数 */
+uint32_t smb_svc_drop(void);
+
+int  smb2_init(void);
+void smb2_show(void);
+
+/* 共有(TREE_CONNECT の \\server\<name>)。IPC$ は初めからある。戻り値 = 番号(負 = 失敗)*/
+int  smb2_share_add(const char *name, vfs_fs_t fs, const vfs_fh_t *root);
+void smb2_share_set_root(int id, const vfs_fh_t *root);
+/* 1 = その共有に繋いだセッションの通信を必ず暗号化する(ShareFlags の ENCRYPT_DATA)*/
+void smb2_share_set_encrypt(int id, int on);
+/* 1 = 全部のセッションを暗号化する(SessionFlags の ENCRYPT_DATA。次の SESSION_SETUP から)*/
+void smb2_set_encrypt_all(int on);
+/* 1 = 署名を必ず求める(NEGOTIATE の SecurityMode の SIGNING_REQUIRED)*/
+void smb2_set_signing_required(int on);
+
+/* 利用者(NTLMv2 の照合に NT ハッシュ = MD4(UTF-16LE のパスワード)を持つ)。同じ名前なら置き換える */
+int  smb2_user_add(const char *name, const char *password, uint32_t uid, uint32_t gid);
+void smb2_user_clear(void);
+
+#endif /* SMB2_H */

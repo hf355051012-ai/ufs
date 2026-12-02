@@ -42,7 +42,8 @@ static void writable(uint32_t bm[FATTR4_WORDS])
 int n4a_needs_fsstat(const uint32_t req[FATTR4_WORDS])
 {
     return bm_has(req, FATTR4_FILES_AVAIL) || bm_has(req, FATTR4_FILES_FREE) || bm_has(req, FATTR4_FILES_TOTAL) ||
-           bm_has(req, FATTR4_SPACE_AVAIL) || bm_has(req, FATTR4_SPACE_FREE) || bm_has(req, FATTR4_SPACE_TOTAL);
+           bm_has(req, FATTR4_SPACE_AVAIL) || bm_has(req, FATTR4_SPACE_FREE) || bm_has(req, FATTR4_SPACE_TOTAL) ||
+           bm_has(req, FATTR4_CASE_INSENSITIVE);   /* 大小文字を区別しない FS かは FS の性質(D6)*/
 }
 
 void n4a_get_bitmap(xdr_dec_t *d, uint32_t bm[FATTR4_WORDS])
@@ -182,7 +183,8 @@ void n4a_encode(xdr_enc_t *e, const uint32_t req_in[FATTR4_WORDS], const n4_attr
         case FATTR4_CASE_PRESERVING: case FATTR4_CHOWN_RESTRICTED: case FATTR4_HOMOGENEOUS: case FATTR4_NO_TRUNC:
             xdr_put_bool(e, 1);
             break;
-        case FATTR4_NAMED_ATTR: case FATTR4_CASE_INSENSITIVE: xdr_put_bool(e, 0); break;
+        case FATTR4_NAMED_ATTR: xdr_put_bool(e, 0); break;
+        case FATTR4_CASE_INSENSITIVE: xdr_put_bool(e, (st->flags & VFS_FS_CASEFOLD) != 0); break;
         case FATTR4_XATTR_SUPPORT: xdr_put_bool(e, !s->pseudo); break;
         case FATTR4_OPEN_ARGUMENTS: {   /* RFC 9754: 受ける OPEN の引数のビットマップ 5 つ */
             const uint32_t acc[1] = { (1u << 1) | (1u << 2) | (1u << 3) };            /* READ / WRITE / BOTH */

@@ -114,7 +114,7 @@ void tcp_copy_stats_get(uint64_t *c2_ns, uint64_t *c2_by,
  * イニシエータ(admin+IO の 2 本)が同時に生きうるので 23 本。余裕を見て 32。
  * **`tcp_priv_t` が rx_buf を抱えているのでここは .bss へ直結する** --
  * 増やす前に TCP_RX_BUF_SIZE の見積もりを確認すること。 */
-#define TCP_MAX_CONNS 32u
+#define TCP_MAX_CONNS 64u   /* ufs: ファイルの客のため 32 → 64(暫定。1,024 本へは PLAN.md の「接続の本数」の計画で)*/
 
 /* **順番どおり届いたデータの置き場(コネクションごと)。**
  * **広告ウィンドウはここではなく `ooo[]` の容量(64 x MSS = 約 589KB)で
@@ -123,7 +123,7 @@ void tcp_copy_stats_get(uint64_t *c2_ns, uint64_t *c2_by,
  * **4 コア x 12 本で約 800MB**を .bss に置くことになり、IO キューを
  * 増やすとそれだけで破綻する。ウィンドウの上限(589KB)の 3.5 倍あれば
  * 「アプリが読み出すのが遅れたぶんの余裕」として十分。 */
-#define TCP_RX_BUF_SIZE (2u * 1024u * 1024u)
+#define TCP_RX_BUF_SIZE (1u * 1024u * 1024u)   /* ufs: 2 → 1 MiB(本数を 64 にしても .bss が 2 GB を超えないように。窓の上限 589KB の 1.7 倍)*/
 
 #define TCP_RECV_NOACK_ACK_THRESHOLD_MSS 2u
 

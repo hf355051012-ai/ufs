@@ -290,3 +290,182 @@ void tls_nfs_cmd(const char *a2, const char *a3)
     }
     rpc_svc_tls_show();
 }
+
+/*=================================================================
+ * 段階 9(SMB)の暗号部品の検算。tools/smbcrypto_check.py が OpenSSL / Python の cryptography と突き合わせる。
+ *   smbcrypto md4 <hex>                          MD4
+ *   smbcrypto rc4 <key> <hex>                    RC4
+ *   smbcrypto cmac <key> <hex>                   AES-CMAC(鍵 16 / 32 バイト)
+ *   smbcrypto cmacgen <key> <長さ> <種> <区切り>  m[i] = (i*167 + 種*13 + (i>>8)) & 0xff を区切りごとに update
+ *   smbcrypto kdf <key> <label> <context> <出力の長さ>  SP800-108(HMAC-SHA256)
+ *   smbcrypto bench                              64 KiB の CMAC の時間
+ * 空の値は "-" と書く。
+ * ===============================================================*/
+static int unhex_var(const char *s, uint8_t *out, size_t cap, size_t *n)
+{
+    if (s == NULL) return -1;
+    if (!strcmp(s, "-")) { *n = 0; return 0; }
+    const size_t l = strlen(s);
+    if ((l & 1u) || l / 2u > cap) return -1;
+    *n = l / 2u;
+    return unhex(s, out, *n);
+}
+
+void smbcrypto_cmd(const char *arg)
+{
+    char buf[512];
+    char *a[6] = { 0 };
+    int na = 0;
+    snprintf(buf, sizeof(buf), "%s", arg ? arg : "");
+    for (char *t = strtok(buf, " "); t && na < 6; t = strtok(NULL, " ")) a[na++] = t;
+    static uint8_t k[64], m[256], c2[256], o[256];
+    size_t kl = 0, ml = 0, cl = 0;
+    if (na == 2 && !strcmp(a[0], "md4") && !unhex_var(a[1], m, sizeof(m), &ml)) {
+        crypto_md4(m, ml, o);
+        uart_printf("smbcrypto:"); phex("out", o, 16); uart_printf("\n");
+    } else if (na == 3 && !strcmp(a[0], "rc4") && !unhex_var(a[1], k, sizeof(k), &kl) && kl > 0 &&
+               !unhex_var(a[2], m, sizeof(m), &ml)) {
+        crypto_rc4(k, kl, m, o, ml);
+        uart_printf("smbcrypto:"); phex("out", o, ml); uart_printf("\n");
+    } else if (na == 3 && !strcmp(a[0], "cmac") && !unhex_var(a[1], k, sizeof(k), &kl) &&
+               !unhex_var(a[2], m, sizeof(m), &ml)) {
+        static crypto_aescmac_t c;
+        if (crypto_aescmac_init(&c, k, kl) != 0) { uart_printf("smbcrypto: 鍵の長さが違う\n"); return; }
+        crypto_aescmac_update(&c, m, ml);
+        crypto_aescmac_final(&c, o);
+        uart_printf("smbcrypto:"); phex("out", o, 16); uart_printf("\n");
+    } else if (na == 5 && !strcmp(a[0], "cmacgen") && !unhex_var(a[1], k, sizeof(k), &kl)) {
+        static crypto_aescmac_t c;
+        static uint8_t big[1u << 20];
+        const size_t len = strtoul(a[2], NULL, 0), seed = strtoul(a[3], NULL, 0);
+        size_t chunk = strtoul(a[4], NULL, 0);
+        if (len > sizeof(big) || chunk == 0) { uart_printf("smbcrypto: 長さが違う\n"); return; }
+        if (crypto_aescmac_init(&c, k, kl) != 0) { uart_printf("smbcrypto: 鍵の長さが違う\n"); return; }
+        for (size_t i = 0; i < len; i++) big[i] = (uint8_t)((i * 167u + seed * 13u + (i >> 8)) & 0xffu);
+        /* 区切りを少しずつ変えて(chunk, chunk+1, ...)半端な位置を通す */
+        size_t off = 0, step = chunk;
+        while (off < len) {
+            const size_t n = (len - off < step) ? len - off : step;
+            crypto_aescmac_update(&c, big + off, n);
+            off += n;
+            step = (step % chunk) + 1u + (chunk > 1u ? chunk / 2u : 0u);
+        }
+        crypto_aescmac_final(&c, o);
+        uart_printf("smbcrypto:"); phex("out", o, 16); uart_printf("\n");
+    } else if (na == 5 && !strcmp(a[0], "kdf") && !unhex_var(a[1], k, sizeof(k), &kl) &&
+               !unhex_var(a[2], m, sizeof(m), &ml) && !unhex_var(a[3], c2, sizeof(c2), &cl)) {
+        const size_t ol = strtoul(a[4], NULL, 0);
+        if (crypto_kdf_ctr_hmac256(k, kl, m, ml, c2, cl, o, ol) != 0) { uart_printf("smbcrypto: kdf 失敗\n"); return; }
+        uart_printf("smbcrypto:"); phex("out", o, ol); uart_printf("\n");
+    } else if (na == 5 && !strcmp(a[0], "gcmstep") && !unhex_var(a[1], k, sizeof(k), &kl)) {
+        /* gcmstep <key> <長さ> <種> <区切り>: m[i] は cmacgen と同じ。IV = 0..11、AAD = "aad" を区切って seal / open し、
+         * 暗号文の SHA-256 とタグ、一度に計算した版との一致、区切って開けたかを出す */
+        static crypto_aesgcm_t g;
+        static crypto_aesgcm_st_t st;
+        static uint8_t big[1u << 20], ct1[1u << 20], ct2[1u << 20], back[1u << 20];
+        const size_t len = strtoul(a[2], NULL, 0), seed = strtoul(a[3], NULL, 0);
+        size_t chunk = strtoul(a[4], NULL, 0);
+        if (len > sizeof(big) || chunk == 0 || crypto_aesgcm_init(&g, k, kl) != 0) { uart_printf("smbcrypto: 値が違う\n"); return; }
+        for (size_t i = 0; i < len; i++) big[i] = (uint8_t)((i * 167u + seed * 13u + (i >> 8)) & 0xffu);
+        uint8_t iv[12], t1[16], t2[16], h[32];
+        for (unsigned i = 0; i < 12; i++) iv[i] = (uint8_t)i;
+        crypto_aesgcm_seal(&g, iv, "aad", 3, big, len, ct1, t1);
+        crypto_aesgcm_seal_begin(&st, &g, iv, "aad", 3);
+        size_t off = 0;
+        while (len - off > chunk) {
+            const size_t n = chunk & ~(size_t)127u;
+            if (n == 0) break;
+            crypto_aesgcm_seal_update(&st, &g, big + off, ct2 + off, n);
+            off += n;
+        }
+        crypto_aesgcm_seal_final(&st, &g, big + off, ct2 + off, len - off, t2);
+        crypto_aesgcm_open_begin(&st, &g, iv, "aad", 3);
+        off = 0;
+        while (len - off > chunk) {
+            const size_t n = chunk & ~(size_t)127u;
+            if (n == 0) break;
+            crypto_aesgcm_open_update(&st, &g, ct2 + off, back + off, n);
+            off += n;
+        }
+        const int okopen = crypto_aesgcm_open_final(&st, &g, ct2 + off, back + off, len - off, t2) == 0 && !memcmp(back, big, len);
+        crypto_hash(CRYPTO_SHA256, ct2, len, h);
+        uart_printf("smbcrypto:"); phex("out", h, 32); phex("tag", t2, 16);
+        uart_printf(" same %d open %d\n", !memcmp(ct1, ct2, len) && !memcmp(t1, t2, 16), okopen);
+    } else if (na == 5 && !strcmp(a[0], "ccmstep") && !unhex_var(a[1], k, sizeof(k), &kl)) {
+        /* ccmstep <key> <長さ> <種> <区切り>: m[i] は cmacgen と同じ。nonce = 0..10(11 バイト)、AAD = 0x20..0x3f(32 バイト)で
+         * 区切って seal / open し、暗号文の SHA-256 とタグ、区切って開けたかを出す */
+        static crypto_aesgcm_t g;
+        static crypto_aesccm_st_t st;
+        static uint8_t big[1u << 20], ct[1u << 20], back[1u << 20];
+        const size_t len = strtoul(a[2], NULL, 0), seed = strtoul(a[3], NULL, 0);
+        size_t chunk = strtoul(a[4], NULL, 0);
+        if (len > sizeof(big) || chunk == 0 || crypto_aesgcm_init(&g, k, kl) != 0) { uart_printf("smbcrypto: 値が違う\n"); return; }
+        for (size_t i = 0; i < len; i++) big[i] = (uint8_t)((i * 167u + seed * 13u + (i >> 8)) & 0xffu);
+        uint8_t nonce[11], aad[32], t[16], h[32];
+        for (unsigned i = 0; i < 11; i++) nonce[i] = (uint8_t)i;
+        for (unsigned i = 0; i < 32; i++) aad[i] = (uint8_t)(0x20u + i);
+        crypto_aesccm_begin(&st, &g, nonce, 11, aad, 32, len);
+        size_t off = 0;
+        while (len - off > chunk) {
+            const size_t n = chunk & ~(size_t)15u;
+            if (n == 0) break;
+            crypto_aesccm_seal_update(&st, &g, big + off, ct + off, n);
+            off += n;
+        }
+        crypto_aesccm_seal_final(&st, &g, big + off, ct + off, len - off, t);
+        crypto_aesccm_begin(&st, &g, nonce, 11, aad, 32, len);
+        off = 0;
+        while (len - off > chunk) {
+            const size_t n = chunk & ~(size_t)15u;
+            if (n == 0) break;
+            crypto_aesccm_open_update(&st, &g, ct + off, back + off, n);
+            off += n;
+        }
+        const int okopen = crypto_aesccm_open_final(&st, &g, ct + off, back + off, len - off, t) == 0 && !memcmp(back, big, len);
+        crypto_hash(CRYPTO_SHA256, ct, len, h);
+        uart_printf("smbcrypto:"); phex("out", h, 32); phex("tag", t, 16);
+        uart_printf(" open %d\n", okopen);
+    } else if (na == 5 && !strcmp(a[0], "gmacstep") && !unhex_var(a[1], k, sizeof(k), &kl)) {
+        /* gmacstep <key> <長さ> <種> <区切り>: m[i] は cmacgen と同じ。IV = 0..11 で m 全部を AAD にした GMAC を区切って計算し、
+         * タグと、一度に計算した版(平文 0 の GCM)との一致を出す */
+        static crypto_aesgcm_t g;
+        static crypto_aesgcm_st_t st;
+        static uint8_t big[1u << 20];
+        const size_t len = strtoul(a[2], NULL, 0), seed = strtoul(a[3], NULL, 0);
+        size_t chunk = strtoul(a[4], NULL, 0);
+        if (len > sizeof(big) || chunk == 0 || crypto_aesgcm_init(&g, k, kl) != 0) { uart_printf("smbcrypto: 値が違う\n"); return; }
+        for (size_t i = 0; i < len; i++) big[i] = (uint8_t)((i * 167u + seed * 13u + (i >> 8)) & 0xffu);
+        uint8_t iv[12], t1[16], t2[16];
+        for (unsigned i = 0; i < 12; i++) iv[i] = (uint8_t)i;
+        crypto_aesgcm_seal(&g, iv, big, len, NULL, 0, NULL, t1);
+        crypto_aesgmac_begin(&st, &g, iv);
+        size_t off = 0;
+        while (len - off > chunk) {
+            const size_t n = chunk & ~(size_t)15u;
+            if (n == 0) break;
+            crypto_aesgmac_update(&st, &g, big + off, n);
+            off += n;
+        }
+        crypto_aesgmac_final(&st, &g, big + off, len - off, t2);
+        uart_printf("smbcrypto:"); phex("out", t2, 16);
+        uart_printf(" same %d\n", !memcmp(t1, t2, 16));
+    } else if (na == 1 && !strcmp(a[0], "bench")) {
+        static crypto_aescmac_t c;
+        static uint8_t big[65536];
+        memset(k, 0x11, 16);
+        crypto_aescmac_init(&c, k, 16);
+        uint64_t best = ~0ull;
+        for (int r = 0; r < 50; r++) {
+            const uint64_t t0 = timer_now();
+            crypto_aescmac_update(&c, big, sizeof(big));
+            crypto_aescmac_final(&c, o);
+            const uint64_t d = get_ns_from(t0);
+            if (d < best) best = d;
+        }
+        uart_printf("smbcrypto: bench cmac 64KiB 最短 %llu us(%llu MB/s)\n", (unsigned long long)(best / 1000u),
+                    (unsigned long long)(65536ull * 1000ull / (best ? best : 1u)));
+    } else {
+        uart_printf("smbcrypto md4 <hex> | rc4 <key> <hex> | cmac <key> <hex> | cmacgen <key> <len> <seed> <chunk> | "
+                    "kdf <key> <label> <ctx> <olen> | bench\n");
+    }
+}

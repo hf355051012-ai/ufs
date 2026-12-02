@@ -9,6 +9,7 @@
  *     1 回の呼び出しで終わるメタデータの操作は、関わる inode が錠を持たれていないことだけを確かめる。
  * トークン: 関わる inode / ディレクトリを変える前に TOK_WRITE、読む前に TOK_READ を取る(この試作は常に許す)。
  * ===============================================================*/
+#include "vfs_acl.h"
 #include "fs_int.h"
 
 fs_t g_fs[FS_MAX_MOUNTS];
@@ -544,6 +545,7 @@ static int op_fsstat(fs_t *fs, vfs_op_t *op)
     op->st.total_files = 0xFFFFFFFFull;
     op->st.free_files = 0xFFFFFFFFull;
     op->st.name_max = FS_NAME_MAX;
+    op->st.flags = (fs->sbc.flags & FS_SBF_CASEFOLD) ? VFS_FS_CASEFOLD : 0u;
     FAIL(op, VFS_OK);
 }
 
@@ -783,6 +785,41 @@ static uint32_t acl_mode(const uint8_t *b, uint32_t old)
     return (old & 07000u) | (o << 6) | (g << 3) | t;
 }
 
+/* ACL のブロックの中身を作る */
+static void acl_fill(uint8_t *d, uint64_t blkno, uint64_t ino, const vfs_ace_t *in, uint32_t nace)
+{
+    kmemset(d, 0, FS_BLOCK);
+    fs_hdr_t *h = (fs_hdr_t *)(void *)d;
+    h->magic = FS_MAGIC_ACL;
+    h->blkno = blkno;
+    h->owner = ino;
+    kst_be16(d + sizeof(fs_hdr_t), (uint16_t)nace);
+    for (uint32_t i = 0; i < nace; i++) {
+        uint8_t *e = d + ACL_HDR + i * ACE_SZ;
+        e[0] = in[i].type;
+        e[1] = in[i].flag;
+        e[2] = in[i].who;
+        kst_be32(e + 4, in[i].mask);
+        kst_be32(e + 8, in[i].who == VFS_ACE_WHO_ID ? in[i].id : 0u);
+    }
+}
+
+/* ブロックの ACE を vfs_ace_t の並びへ(数を返す)*/
+static uint32_t acl_read(const uint8_t *b, vfs_ace_t *out)
+{
+    const uint32_t n = kld_be16(b + sizeof(fs_hdr_t));
+    for (uint32_t i = 0; i < n && i < VFS_ACL_MAX; i++) {
+        const uint8_t *e = b + ACL_HDR + i * ACE_SZ;
+        out[i].type = e[0];
+        out[i].flag = e[1];
+        out[i].who = e[2];
+        out[i].rsv = 0;
+        out[i].mask = kld_be32(e + 4);
+        out[i].id = kld_be32(e + 8);
+    }
+    return n < VFS_ACL_MAX ? n : VFS_ACL_MAX;
+}
+
 static int op_acl(fs_t *fs, vfs_op_t *op)
 {
     fs_inode_t *ip;
@@ -797,17 +834,7 @@ static int op_acl(fs_t *fs, vfs_op_t *op)
         const uint32_t n = kld_be16(b + sizeof(fs_hdr_t));
         if (((const fs_hdr_t *)(const void *)b)->magic != FS_MAGIC_ACL || n > VFS_ACL_MAX) { fs->ro = 1; FAIL(op, VFS_EIO); }
         if (n > op->len) FAIL(op, VFS_ERANGE);
-        vfs_ace_t *out = (vfs_ace_t *)op->buf;
-        for (uint32_t i = 0; i < n; i++) {
-            const uint8_t *e = b + ACL_HDR + i * ACE_SZ;
-            out[i].type = e[0];
-            out[i].flag = e[1];
-            out[i].who = e[2];
-            out[i].rsv = 0;
-            out[i].mask = kld_be32(e + 4);
-            out[i].id = kld_be32(e + 8);
-        }
-        op->count = n;
+        op->count = acl_read(b, (vfs_ace_t *)op->buf);
         fs_attr_of(fs, ip, &op->attr);
         FAIL(op, VFS_OK);
     }
@@ -848,20 +875,7 @@ static int op_acl(fs_t *fs, vfs_op_t *op)
         if (fs_iget(fs, ino, &ip, &icb, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
     }
     uint8_t *d = fs_bdata(fs, (uint32_t)bcb);
-    kmemset(d, 0, FS_BLOCK);
-    fs_hdr_t *h = (fs_hdr_t *)(void *)d;
-    h->magic = FS_MAGIC_ACL;
-    h->blkno = ip->acl_blk;
-    h->owner = ino;
-    kst_be16(d + sizeof(fs_hdr_t), (uint16_t)nace);
-    for (uint32_t i = 0; i < nace; i++) {
-        uint8_t *e = d + ACL_HDR + i * ACE_SZ;
-        e[0] = in[i].type;
-        e[1] = in[i].flag;
-        e[2] = in[i].who;
-        kst_be32(e + 4, in[i].mask);
-        kst_be32(e + 8, in[i].who == VFS_ACE_WHO_ID ? in[i].id : 0u);
-    }
+    acl_fill(d, ip->acl_blk, ino, in, nace);
     fs_dirty(fs, (uint32_t)bcb);
     fs_dirty(fs, icb);
     ip->mode = acl_mode(d, ip->mode);
@@ -910,6 +924,20 @@ static int op_make(fs_t *fs, vfs_op_t *op)
     }
     TRY(fs, op, fs_may(fs, op->cred, dp, 3));   /* 無いときだけ書き込みを見る(knfsd の nfsd3_create_file)*/
     if ((type == FS_IT_CHR || type == FS_IT_BLK) && !fs_cred_root(op->cred)) FAIL(op, VFS_EPERM);
+    /* ACL の継承(段階 9、RFC 8881 6.4.3 / NT): 親の ACL に受け継ぐ ACE があれば、子はそれを ACL として持ち、mode は
+     * その ACL から決める(作るときの mode は使わない)。計算はこの step の中で済ませ、待ってやり直したら計算し直す */
+    static vfs_ace_t s_par[VFS_ACL_MAX], s_inh[VFS_ACL_MAX];
+    uint32_t n_inh = 0;
+    if ((type == FS_IT_REG || type == FS_IT_DIR) && dp->acl_blk != 0) {
+        const int r = fs_bget(fs, dp->acl_blk, op);
+        TRY(fs, op, r);
+        const uint8_t *pb = fs_bdata(fs, (uint32_t)r);
+        if (((const fs_hdr_t *)(const void *)pb)->magic != FS_MAGIC_ACL) { fs->ro = 1; FAIL(op, VFS_EIO); }
+        const uint32_t np = acl_read(pb, s_par);
+        n_inh = vfs_acl_inherit(s_par, np, type == FS_IT_DIR, s_inh, VFS_ACL_MAX);
+        TRY(fs, op, iget_fh(fs, &op->fh, &dp, &dcb, op));
+        fs_extent_bt(fs, &dbt, dp, dcb);
+    }
     const uint64_t me[1] = { dp->ino };
     TRY(fs, op, lock_check(fs, op, me, 1, 0));
     if (fs_free_blocks(fs) < 32u) FAIL(op, VFS_ENOSPC);
@@ -936,7 +964,7 @@ static int op_make(fs_t *fs, vfs_op_t *op)
     TRY(fs, op, fs_bt_prepare(&fs->itree, ik, op));
     const fs_key_t dk = { cookie, 0 };
     TRY(fs, op, fs_bt_prepare(&dbt, dk, op));
-    TRY(fs, op, fs_txn_begin(fs, op, lnk_len > FS_SYMLINK_MAX ? 41 : 40));
+    TRY(fs, op, fs_txn_begin(fs, op, (lnk_len > FS_SYMLINK_MAX ? 41 : 40) + (n_inh ? 1 : 0)));
     /* ---- 変える(ここから先は待たない)---- */
     (void)fs_tok_acquire(fs, TOK_DIR, dp->ino, TOK_WRITE, op);
     uint64_t ino;
@@ -963,6 +991,19 @@ static int op_make(fs_t *fs, vfs_op_t *op)
         ni.mode = mode;
         if (type == FS_IT_CHR || type == FS_IT_BLK) { ni.rdev_major = op->rdev_major; ni.rdev_minor = op->rdev_minor; }
         if (op->type == VFS_OP_CREATE && (op->flags & VFS_CF_VERF)) { ni.flags |= FS_IF_VERF; ni.verf = op->verf; }
+    }
+    if (n_inh) {
+        /* 受け継いだ ACL のブロック(txn_begin で 1 ブロック分の余裕を足してある)*/
+        uint64_t pblk;
+        uint32_t got;
+        if (fs_alloc(fs, 0, 1, &pblk, &got, 1) != 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+        const int acb = fs_bnew(fs, pblk);
+        if (acb < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+        uint8_t *ad = fs_bdata(fs, (uint32_t)acb);
+        acl_fill(ad, pblk, ino, s_inh, n_inh);
+        fs_dirty(fs, (uint32_t)acb);
+        ni.acl_blk = pblk;
+        ni.mode = acl_mode(ad, ni.mode);
     }
     ni.nlink = type == FS_IT_DIR ? 2u : 1u;
     ni.atime_ns = ni.mtime_ns = ni.ctime_ns = ni.btime_ns = now;

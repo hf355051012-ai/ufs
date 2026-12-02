@@ -12,7 +12,7 @@
 
 CC      := gcc
 CFLAGS  := -Wall -Wextra -O2 -ffunction-sections -fdata-sections -MMD -MP \
-           -Iinclude -Isrc -Isrc/klib -Isrc/proto/rpc -Isrc/proto/nfs3 -Isrc/proto/nfs4 -Isrc/fs -Isrc/vfs -Isrc/platform/x86-linux -msse4.2 -mpclmul -pthread -D_GNU_SOURCE
+           -Iinclude -Isrc -Isrc/klib -Isrc/proto/rpc -Isrc/proto/nfs3 -Isrc/proto/nfs4 -Isrc/proto/smb -Isrc/fs -Isrc/vfs -Isrc/platform/x86-linux -msse4.2 -mpclmul -pthread -D_GNU_SOURCE
 HARDEN_CFLAGS  := -fstack-protector-strong -fstack-clash-protection -fcf-protection=full -fPIE \
                   -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3
 HARDEN_LDFLAGS := -pie -Wl,-z,relro,-z,now -Wl,-z,noexecstack
@@ -33,14 +33,15 @@ TARGET := $(BUILD_DIR)/ufs
 PLATFORM_OBJS := console hal_timer hal_smp hal_dma vfio osal_linux blk_emul klib_test rpc_test fs_test lock_test tls_test main
 
 # vfio_nvme から写した部品(NOTICE_vfio_nvme.md)
-CORE_OBJS := crc32c crc16t10 dif crypto crypto_dh crypto_aes crypto_aes_x86 crypto_x25519 crypto_mlkem crypto_p256 tls13 \
+CORE_OBJS := crc32c crc16t10 dif crypto crypto_dh crypto_aes crypto_aes_x86 crypto_x25519 crypto_mlkem crypto_p256 crypto_smb tls13 \
              timer timestamp job net_buf netif mlx5 mlx5_qp mlx5_net \
              tcp ip ipv6 ipfrag udp arp icmp pmtu
 
 # ファイル側(freestanding)。段階が進むと src/fs / src/vfs / src/proto が増える
 KLIB_OBJS := kmem kfmt kpi ksort
-PROTO_OBJS := xdr rpc_rm rpc rpcbind rpc_svc rpc_clnt nfs_export nfs3 mount3 nlm4 nfs4 nfs4_state nfs4_attr nfs4_cb
-VFS_OBJS   := vfs_lock vfs_stable
+PROTO_OBJS := xdr rpc_rm rpc rpcbind rpc_svc rpc_clnt nfs_export nfs3 mount3 nlm4 nfs4 nfs4_state nfs4_attr nfs4_cb \
+              smb_svc smb2 smb2_ntlm smb2_file smb2_sec
+VFS_OBJS   := vfs_lock vfs_stable vfs_acl
 FS_OBJS    := fs_bc fs_bt fs_alloc fs_jnl fs_ops fs_file fs_mkfs fs_fsck
 
 OBJS := $(addprefix $(BUILD_DIR)/,$(addsuffix .o,$(PLATFORM_OBJS) $(CORE_OBJS) $(KLIB_OBJS) $(PROTO_OBJS) $(VFS_OBJS) $(FS_OBJS)))
@@ -62,6 +63,9 @@ $(BUILD_DIR)/%.o: src/proto/nfs3/%.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/%.o: src/proto/nfs4/%.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/%.o: src/proto/smb/%.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/%.o: src/fs/%.c | $(BUILD_DIR)

@@ -1,0 +1,1913 @@
+/*=================================================================
+ * SMB2 / 3.1.1 のプロトコル(段階 9)。説明は smb2.h。
+ *
+ * 要求 1 つ(複合なら全部)を 1 つの枠で処理する。run() が複合の要求を先頭から順に dispatch() へ渡し、
+ * FS を待つものは cont に続きを置いて SMB_PENDING を返す(FS の完了で op_done() が続きを呼び、run() に戻る)。
+ * 応答は 8 バイト揃えで並べ、最後に finish() が各応答の頭(クレジット・NextCommand)を仕上げてから、
+ * 前認証のハッシュ・署名・暗号を掛ける(署名は複合の各応答ごと、暗号は全体を 1 つに)。
+ *
+ * 前認証の完全性(MS-SMB2 3.3.5.4 / 3.3.5.5): 接続の値 = SHA-512(0^64 || NEGOTIATE の要求 || その応答)。
+ * セッションの値 = 接続の値から、SESSION_SETUP の要求と MORE_PROCESSING_REQUIRED の応答を順に足す。
+ * 最後の要求を足した値を Context にして SP800-108 で鍵を作る(最後の応答は足さず、作った鍵で署名する)。
+ * ===============================================================*/
+#include "smb2.h"
+#include "smb_int.h"
+#include "osal.h"
+#include "klib.h"
+
+/* ---- 定数(MS-SMB2 2.2)---- */
+enum {
+    CMD_NEGOTIATE = 0, CMD_SESSION_SETUP = 1, CMD_LOGOFF = 2, CMD_TREE_CONNECT = 3, CMD_TREE_DISCONNECT = 4,
+    CMD_CREATE = 5, CMD_CLOSE = 6, CMD_FLUSH = 7, CMD_READ = 8, CMD_WRITE = 9, CMD_LOCK = 10, CMD_IOCTL = 11,
+    CMD_CANCEL = 12, CMD_ECHO = 13, CMD_QUERY_DIRECTORY = 14, CMD_CHANGE_NOTIFY = 15, CMD_QUERY_INFO = 16,
+    CMD_SET_INFO = 17, CMD_OPLOCK_BREAK = 18, CMD_MAX_ = 19,
+};
+enum {
+    FL_SERVER_TO_REDIR = 0x1u, FL_ASYNC = 0x2u, FL_RELATED = 0x4u, FL_SIGNED = 0x8u, FL_PRIORITY = 0x70u,
+    FL_DFS = 0x10000000u, FL_REPLAY = 0x20000000u,
+};
+/* 状態の値は smb_int.h */
+
+enum { NC_PREAUTH = 1, NC_ENCRYPTION = 2, NC_COMPRESSION = 3, NC_NETNAME = 5, NC_TRANSPORT = 6, NC_RDMA = 7, NC_SIGNING = 8 };
+enum { CIPHER_AES128_CCM = 1, CIPHER_AES128_GCM = 2, CIPHER_AES256_CCM = 3, CIPHER_AES256_GCM = 4 };
+enum { SIGN_HMAC_SHA256 = 0, SIGN_AES_CMAC = 1, SIGN_AES_GMAC = 2 };
+enum { SECMODE_SIGNING_ENABLED = 1u, SECMODE_SIGNING_REQUIRED = 2u };
+enum { SESSF_IS_GUEST = 1u, SESSF_IS_NULL = 2u, SESSF_ENCRYPT_DATA = 4u };
+enum { SHAREF_ENCRYPT_DATA = 0x8000u };
+
+#define DIALECT_311 0x0311u
+#define SMB_SESSIONS 32u
+#define SMB_TREES    64u
+#define SMB_SHARES   4u
+#define SMB_CREDITS_MAX 512u
+#define SMB_COMPOUND_MAX 32u
+#define DONE  0
+#define ASYNC 1
+
+typedef struct {
+    int      in_use;
+    uint32_t gen;
+    int      negotiated;
+    uint16_t dialect;
+    uint16_t cipher;           /* 0 = 暗号なし */
+    uint16_t sign_alg;
+    uint16_t cli_secmode;
+    uint32_t cli_caps;
+    uint8_t  client_guid[16];
+    uint8_t  preauth[64];
+    uint32_t credits;          /* 客が持っているクレジット */
+    uint32_t ip;
+} conn_t;
+
+/* 署名の鍵(セッションの最初のチャネルと、結び付けた各チャネルが持つ。方式は接続ごとに交渉する)*/
+typedef struct {
+    uint16_t alg;              /* SIGN_* */
+    uint8_t  key[16];
+    crypto_aescmac_t cmac;
+    crypto_aesgcm_t gmac;
+} signk_t;
+
+enum { SS_FREE = 0, SS_IN_PROGRESS = 1, SS_VALID = 2, SS_DYING = 3 };   /* DYING = 消したが、待つ要求の答えに鍵が要る */
+typedef struct {
+    int      st;
+    uint64_t id;
+    uint32_t ci, cgen;
+    uint8_t  reauth;
+    uint8_t  anonymous;
+    uint8_t  signing_required;
+    uint8_t  encrypt_data;
+    uint8_t  has_keys;
+    uint32_t uid, gid;
+    char     user[64];
+    smb_ntlm_t ntlm;
+    uint8_t  preauth[64];
+    uint8_t  reauth_key[16];   /* 認証のやり直しの間、元の ExportedSessionKey を持っておく */
+    signk_t  sk;               /* 最初のチャネル(セッションを作った接続)の署名の鍵 */
+    crypto_aesgcm_t enc, dec;  /* enc = サーバ → 客、dec = 客 → サーバ(GCM と CCM の両方の鍵の展開)*/
+    uint16_t cipher;           /* CIPHER_*(0 = 暗号なし)*/
+    uint8_t  nonce_pfx[4];
+    uint64_t nonce_ctr;
+    uint64_t t_created;
+} sess_t;
+
+typedef struct {
+    int      in_use;
+    uint32_t id;
+    uint32_t si;               /* セッションの番号 */
+    uint64_t sess_id;
+    int      share;
+} tree_t;
+
+typedef struct {
+    int      in_use;
+    char     name[32];
+    int      ipc;
+    vfs_fs_t fs;
+    vfs_fh_t root;
+    uint8_t  encrypt;
+} share_t;
+
+static conn_t  s_conn[SMB_CONNS];
+static sess_t  s_sess[SMB_SESSIONS];
+static tree_t  s_tree[SMB_TREES];
+static share_t s_share[SMB_SHARES];
+
+/* マルチチャネル(MS-SMB2 3.3.5.5.2): 既にあるセッションに別の接続を結び付けたもの。セッションの最初の接続は sess_t が持ち、
+ * 2 本目からをここに持つ。署名の鍵はチャネルごと(結び付けの交換の前認証のハッシュから導く)、暗号の鍵はセッションで共通 */
+#define SMB_CHANS 64u
+#define SMB_CHANS_PER_SESS 32u   /* 1 セッションのチャネル(最初の接続を含む)。Windows Server 2012 R2 / 2016 と同じ上限 */
+enum { CH_FREE = 0, CH_BINDING = 1, CH_VALID = 2 };
+typedef struct {
+    int      st;
+    uint32_t si;
+    uint64_t sid;
+    uint32_t ci, cgen;
+    uint8_t  preauth[64];
+    smb_ntlm_t ntlm;
+    signk_t  sk;
+} chan_t;
+static chan_t s_chan[SMB_CHANS];
+static struct { uint64_t binds, bind_fail, moved; } s_mc;
+static void chan_free(chan_t *c);
+static uint8_t s_server_guid[16];
+static uint64_t s_sess_ctr;
+static uint32_t s_tree_ctr;
+static int     s_encrypt_all, s_sign_required;
+static uint64_t s_boot_ft;
+
+static struct {
+    uint64_t msgs, cmds[CMD_MAX_ + 1], errs[CMD_MAX_ + 1];
+    uint64_t encrypted_in, decrypt_fail, sign_ok, sign_bad, unsigned_denied, enc_denied;
+    uint64_t sessions, logons_ok, logons_fail, trees;
+    uint64_t not_smb2, bad_hdr, neg_again, before_neg;
+} s_st;
+
+/* 応答 1 つの後始末の情報(finish で使う)*/
+enum { PA_NONE = 0, PA_CONN = 1, PA_SESS = 2, PA_CHAN = 3 };
+typedef struct {
+    uint32_t off;
+    uint32_t si;               /* 署名に使うセッション(~0 = 署名しない)*/
+    uint8_t  sign;
+    uint8_t  preauth;          /* PA_* */
+    uint16_t credit_req, charge;
+    uint8_t  nocredit;         /* クレジットを渡さない(待った要求の最後の答え・ブレークの知らせ)*/
+    uint8_t  chan;             /* PA_CHAN の前認証を足すチャネル(表の番号)*/
+} chunk_t;
+
+/* 枠ごとの複合の情報。枠と同じ番号で持つ(smb_req_t を大きくしないため)*/
+static struct {
+    chunk_t  ch[SMB_COMPOUND_MAX];
+    uint32_t n;
+    uint32_t destroy_si;       /* LOGOFF: 応答に署名した後で消すセッション(~0 = 無い)*/
+} s_fin[SMB_SLOTS];
+
+static uint32_t slot_no(smb_slot_t *sl);
+
+/* ---- 小物 ---- */
+uint64_t smb_filetime(uint64_t unix_ns) { return unix_ns / 100u + 116444736000000000ull; }
+uint64_t smb_now_filetime(void) { return smb_filetime(osal_wallclock_ns()); }
+
+int smb_utf16_to_utf8(const uint8_t *in, uint32_t inlen, char *out, uint32_t cap)
+{
+    uint32_t o = 0;
+    if (inlen & 1u) return -1;
+    for (uint32_t i = 0; i < inlen; i += 2u) {
+        uint32_t c = kld_le16(in + i);
+        if (c >= 0xD800u && c <= 0xDBFFu) {
+            if (i + 3u >= inlen) return -1;
+            const uint32_t d = kld_le16(in + i + 2);
+            if (d < 0xDC00u || d > 0xDFFFu) return -1;
+            c = 0x10000u + ((c - 0xD800u) << 10) + (d - 0xDC00u);
+            i += 2u;
+        } else if (c >= 0xDC00u && c <= 0xDFFFu) {
+            return -1;
+        }
+        if (c == 0) return -1;
+        uint32_t need = c < 0x80u ? 1u : c < 0x800u ? 2u : c < 0x10000u ? 3u : 4u;
+        if (o + need + 1u > cap) return -1;
+        if (need == 1u) out[o++] = (char)c;
+        else if (need == 2u) { out[o++] = (char)(0xC0u | (c >> 6)); out[o++] = (char)(0x80u | (c & 0x3Fu)); }
+        else if (need == 3u) {
+            out[o++] = (char)(0xE0u | (c >> 12)); out[o++] = (char)(0x80u | ((c >> 6) & 0x3Fu));
+            out[o++] = (char)(0x80u | (c & 0x3Fu));
+        } else {
+            out[o++] = (char)(0xF0u | (c >> 18)); out[o++] = (char)(0x80u | ((c >> 12) & 0x3Fu));
+            out[o++] = (char)(0x80u | ((c >> 6) & 0x3Fu)); out[o++] = (char)(0x80u | (c & 0x3Fu));
+        }
+    }
+    out[o] = 0;
+    return (int)o;
+}
+
+int smb_utf8_to_utf16(const char *in, uint8_t *out, uint32_t cap)
+{
+    const uint8_t *p = (const uint8_t *)in;
+    uint32_t o = 0;
+    while (*p) {
+        uint32_t c, n;
+        if (p[0] < 0x80u) { c = p[0]; n = 1; }
+        else if ((p[0] & 0xE0u) == 0xC0u) { c = p[0] & 0x1Fu; n = 2; }
+        else if ((p[0] & 0xF0u) == 0xE0u) { c = p[0] & 0x0Fu; n = 3; }
+        else if ((p[0] & 0xF8u) == 0xF0u) { c = p[0] & 0x07u; n = 4; }
+        else return -1;
+        for (uint32_t k = 1; k < n; k++) {
+            if ((p[k] & 0xC0u) != 0x80u) return -1;
+            c = (c << 6) | (p[k] & 0x3Fu);
+        }
+        p += n;
+        if (c >= 0x10000u) {
+            if (o + 4u > cap) return -1;
+            c -= 0x10000u;
+            kst_le16(out + o, (uint16_t)(0xD800u + (c >> 10)));
+            kst_le16(out + o + 2, (uint16_t)(0xDC00u + (c & 0x3FFu)));
+            o += 4u;
+        } else {
+            if (o + 2u > cap) return -1;
+            kst_le16(out + o, (uint16_t)c);
+            o += 2u;
+        }
+    }
+    return (int)o;
+}
+
+static void sha512_2(uint8_t h[64], const uint8_t *m, uint32_t n)
+{
+    crypto_hash_ctx_t c;
+    crypto_hash_init(&c, CRYPTO_SHA512);
+    crypto_hash_update(&c, h, 64);
+    crypto_hash_update(&c, m, n);
+    crypto_hash_final(&c, h);
+}
+
+static uint32_t align8(uint32_t v) { return (v + 7u) & ~7u; }
+
+/* ---- 要求と応答の場所 ---- */
+static const uint8_t *qh(smb_slot_t *sl) { return sl->msg + sl->r.in_off; }
+static const uint8_t *qb(smb_slot_t *sl) { return sl->msg + sl->r.in_off + SMB_HDR; }
+static uint32_t qblen(smb_slot_t *sl) { return sl->r.in_len - SMB_HDR; }
+static uint8_t *body(smb_slot_t *sl) { return sl->rep + SMB_REP_BODY; }
+static uint8_t *rh(smb_slot_t *sl) { return body(sl) + sl->r.out_off; }
+static uint8_t *rb(smb_slot_t *sl) { return body(sl) + sl->r.out_off + SMB_HDR; }
+static uint32_t rcap(smb_slot_t *sl) { return SMB_REP_MAX - sl->r.out_off - SMB_HDR; }
+static void set_blen(smb_slot_t *sl, uint32_t n) { sl->r.out_len = sl->r.out_off + SMB_HDR + n; }
+
+/* 要求の中の (off, len) が要求の体に入っているか。off はヘッダの先頭から */
+static int in_range(smb_slot_t *sl, uint32_t off, uint32_t len)
+{
+    return off >= SMB_HDR && off <= sl->r.in_len && len <= sl->r.in_len - off;
+}
+
+static int err(smb_slot_t *sl, uint32_t st)
+{
+    uint8_t *b = rb(sl);
+    kmemset(b, 0, 9);
+    kst_le16(b, 9);
+    set_blen(sl, 9);
+    sl->r.status = st;
+    return DONE;
+}
+
+/* ---- 共有・セッション・ツリー ---- */
+int smb2_share_add(const char *name, vfs_fs_t fs, const vfs_fh_t *root)
+{
+    for (unsigned i = 0; i < SMB_SHARES; i++) {
+        share_t *s = &s_share[i];
+        if (s->in_use) continue;
+        kmemset(s, 0, sizeof(*s));
+        kstrlcpy(s->name, name, sizeof(s->name));
+        s->fs = fs;
+        if (root) s->root = *root;
+        s->in_use = 1;
+        return (int)i;
+    }
+    return -1;
+}
+
+void smb2_share_set_root(int id, const vfs_fh_t *root) { if (id >= 0 && id < (int)SMB_SHARES) s_share[id].root = *root; }
+void smb2_share_set_encrypt(int id, int on) { if (id >= 0 && id < (int)SMB_SHARES) s_share[id].encrypt = on ? 1 : 0; }
+void smb2_set_encrypt_all(int on) { s_encrypt_all = on ? 1 : 0; }
+void smb2_set_signing_required(int on) { s_sign_required = on ? 1 : 0; }
+
+static int ascii_ieq(const char *a, const char *b)
+{
+    for (;; a++, b++) {
+        char x = *a, y = *b;
+        if (x >= 'A' && x <= 'Z') x = (char)(x + 32);
+        if (y >= 'A' && y <= 'Z') y = (char)(y + 32);
+        if (x != y) return 0;
+        if (x == 0) return 1;
+    }
+}
+
+static int async_refs(uint32_t si);
+static void sess_free(uint32_t si)
+{
+    sess_t *s = &s_sess[si];
+    if (s->st == SS_DYING) {
+        if (!async_refs(si)) { crypto_wipe(s, sizeof(*s)); s->st = SS_FREE; }
+        return;
+    }
+    smb2_file_detach(si);   /* LOGOFF でも durable は切れた形で残す(durable-open.reopen4)*/
+    smb2_file_drop(si, ~0u);
+    smb2_async_cancel_tree(si, ~0u, ST_CANCELLED);
+    for (unsigned t = 0; t < SMB_TREES; t++) if (s_tree[t].in_use && s_tree[t].si == si) s_tree[t].in_use = 0;
+    for (unsigned i = 0; i < SMB_CHANS; i++) if (s_chan[i].st != CH_FREE && s_chan[i].si == si) chan_free(&s_chan[i]);
+    if (async_refs(si)) { s->st = SS_DYING; return; }   /* 待つ要求に答え終えてから消す */
+    crypto_wipe(s, sizeof(*s));
+    s->st = SS_FREE;
+}
+
+/* この接続の、id のセッション(~0 = 無い)。結び付けたチャネルの接続からも引ける */
+static uint32_t sess_find(smb_slot_t *sl, uint64_t id)
+{
+    if (id == 0) return ~0u;
+    for (unsigned i = 0; i < SMB_SESSIONS; i++) {
+        const sess_t *s = &s_sess[i];
+        if ((s->st == SS_IN_PROGRESS || s->st == SS_VALID) && s->id == id && s->ci == sl->ci && s->cgen == sl->gen) return i;
+    }
+    for (unsigned i = 0; i < SMB_CHANS; i++) {
+        const chan_t *c = &s_chan[i];
+        if (c->st == CH_VALID && c->sid == id && c->ci == sl->ci && c->cgen == sl->gen && s_sess[c->si].st == SS_VALID &&
+            s_sess[c->si].id == id) return c->si;
+    }
+    return ~0u;
+}
+
+/* セッション si の、接続 (ci, gen) で使う署名の鍵 */
+static const signk_t *sk_for(uint32_t si, uint32_t ci, uint32_t gen)
+{
+    const sess_t *s = &s_sess[si];
+    if (s->ci == ci && s->cgen == gen) return &s->sk;
+    for (unsigned i = 0; i < SMB_CHANS; i++) {
+        const chan_t *c = &s_chan[i];
+        if (c->st == CH_VALID && c->si == si && c->sid == s->id && c->ci == ci && c->cgen == gen) return &c->sk;
+    }
+    return &s->sk;
+}
+
+static void chan_free(chan_t *c)
+{
+    crypto_wipe(c, sizeof(*c));
+    c->st = CH_FREE;
+}
+
+static uint32_t tree_find(uint32_t si, uint32_t id)
+{
+    for (unsigned i = 0; i < SMB_TREES; i++) if (s_tree[i].in_use && s_tree[i].si == si && s_tree[i].id == id) return i;
+    return ~0u;
+}
+
+void smb2_conn_open(uint32_t ci, uint32_t gen)
+{
+    conn_t *c = &s_conn[ci];
+    kmemset(c, 0, sizeof(*c));
+    c->in_use = 1;
+    c->gen = gen;
+    c->credits = 1;
+    smb_svc_remote(ci, &c->ip);
+}
+
+static void async_conn_gone(uint32_t ci, uint32_t gen);
+void smb2_conn_gone(uint32_t ci, uint32_t gen)
+{
+    for (unsigned i = 0; i < SMB_CHANS; i++) if (s_chan[i].st != CH_FREE && s_chan[i].ci == ci && s_chan[i].cgen == gen) chan_free(&s_chan[i]);
+    /* セッションの最初の接続が切れても、結び付けたチャネルが残っていればそちらへ移して続ける */
+    for (unsigned i = 0; i < SMB_SESSIONS; i++) {
+        sess_t *s = &s_sess[i];
+        if (s->st != SS_VALID || s->ci != ci || s->cgen != gen) continue;
+        for (unsigned k = 0; k < SMB_CHANS; k++) {
+            chan_t *c = &s_chan[k];
+            if (c->st != CH_VALID || c->si != i || c->sid != s->id) continue;
+            s->ci = c->ci;
+            s->cgen = c->cgen;
+            s->sk = c->sk;
+            chan_free(c);
+            s_mc.moved++;
+            break;
+        }
+    }
+    async_conn_gone(ci, gen);   /* セッションを移した後で(続くセッションの待つ要求は残す)*/
+    for (unsigned i = 0; i < SMB_SESSIONS; i++) {
+        if (s_sess[i].st == SS_FREE || s_sess[i].ci != ci || s_sess[i].cgen != gen) continue;
+        if (s_sess[i].st != SS_DYING) { smb2_file_detach(i); sess_free(i); }   /* durable は切れた形で残す */
+        if (s_sess[i].st == SS_DYING) { crypto_wipe(&s_sess[i], sizeof(s_sess[i])); s_sess[i].st = SS_FREE; }
+    }
+    if (s_conn[ci].gen == gen) s_conn[ci].in_use = 0;
+}
+
+/* ---- 署名 ---- */
+/* AES-GMAC の nonce(MS-SMB2 3.1.4.1): MessageId(8)と、応答なら bit 0、CANCEL なら bit 1 の 4 バイト */
+static void gmac_iv(const uint8_t *m, uint8_t iv[12])
+{
+    kmemcpy(iv, m + 24, 8);
+    uint32_t f = (kld_le32(m + 16) & 1u) ? 1u : 0u;
+    if (kld_le16(m + 12) == 12u) f |= 2u;
+    kst_le32(iv + 8, f);
+}
+
+static void sign_calc(const signk_t *k, const uint8_t *m, uint32_t n, uint8_t out[16])
+{
+    if (k->alg == SIGN_AES_GMAC) {
+        uint8_t iv[12];
+        crypto_aesgcm_st_t st;
+        gmac_iv(m, iv);
+        crypto_aesgmac_begin(&st, &k->gmac, iv);
+        crypto_aesgmac_final(&st, &k->gmac, m, n, out);
+        return;
+    }
+    if (k->alg == SIGN_HMAC_SHA256) {
+        uint8_t h[32];
+        crypto_hmac(CRYPTO_SHA256, k->key, 16, m, n, h);
+        kmemcpy(out, h, 16);
+        return;
+    }
+    crypto_aescmac_t c = k->cmac;
+    crypto_aescmac_reset(&c);
+    crypto_aescmac_update(&c, m, n);
+    crypto_aescmac_final(&c, out);
+}
+
+/* 署名を確かめる(m の署名の欄は 0 にしてから戻す)*/
+static int sign_check(const signk_t *k, uint8_t *m, uint32_t n)
+{
+    uint8_t got[16], want[16];
+    kmemcpy(got, m + 48, 16);
+    kmemset(m + 48, 0, 16);
+    sign_calc(k, m, n, want);
+    kmemcpy(m + 48, got, 16);
+    return crypto_equal(got, want, 16);
+}
+
+static void signk_init(signk_t *k, uint16_t alg, const uint8_t key[16])
+{
+    k->alg = alg;
+    kmemcpy(k->key, key, 16);
+    crypto_aescmac_init(&k->cmac, key, 16);
+    crypto_aesgcm_init(&k->gmac, key, 16);
+}
+
+static void derive_keys(sess_t *s, uint16_t cipher)
+{
+    static const char L_SIGN[] = "SMBSigningKey", L_C2S[] = "SMBC2SCipherKey", L_S2C[] = "SMBS2CCipherKey";
+    uint8_t k[32];
+    crypto_kdf_ctr_hmac256(s->ntlm.key, 16, L_SIGN, sizeof(L_SIGN), s->preauth, 64, k, 16);
+    signk_init(&s->sk, s->sk.alg, k);
+    s->cipher = cipher;
+    if (cipher) {
+        /* AES-256 の暗号は L = 256 で 32 バイトの鍵(MS-SMB2 3.3.5.5.3)*/
+        const uint32_t kl = (cipher == CIPHER_AES256_GCM || cipher == CIPHER_AES256_CCM) ? 32u : 16u;
+        crypto_kdf_ctr_hmac256(s->ntlm.key, 16, L_S2C, sizeof(L_S2C), s->preauth, 64, k, kl);
+        crypto_aesgcm_init(&s->enc, k, kl);
+        crypto_kdf_ctr_hmac256(s->ntlm.key, 16, L_C2S, sizeof(L_C2S), s->preauth, 64, k, kl);
+        crypto_aesgcm_init(&s->dec, k, kl);
+        (void)osal_random(s->nonce_pfx, sizeof(s->nonce_pfx));
+        s->nonce_ctr = 0;
+    }
+    crypto_wipe(k, sizeof(k));
+    s->has_keys = 1;
+}
+
+/* ================================================================
+ * コマンド
+ * ================================================================ */
+static int do_negotiate(smb_slot_t *sl)
+{
+    conn_t *c = &s_conn[sl->ci];
+    const uint8_t *b = qb(sl);
+    const uint32_t bl = qblen(sl);
+    if (bl < 36u || kld_le16(b) != 36u) return err(sl, ST_INVALID_PARAMETER);
+    const uint32_t nd = kld_le16(b + 2);
+    if (nd == 0 || 36u + nd * 2u > bl) return err(sl, ST_INVALID_PARAMETER);
+    int has311 = 0;
+    for (uint32_t i = 0; i < nd; i++) if (kld_le16(b + 36 + 2 * i) == DIALECT_311) has311 = 1;
+    if (!has311) return err(sl, ST_NOT_SUPPORTED);
+    c->cli_secmode = kld_le16(b + 4);
+    c->cli_caps = kld_le32(b + 8);
+    kmemcpy(c->client_guid, b + 12, 16);
+    /* 交渉の文脈(ヘッダの先頭からの位置、8 バイト揃えで並ぶ)*/
+    uint32_t off = kld_le32(b + 28);
+    const uint32_t cnt = kld_le16(b + 32);
+    int got_pa = 0, got_enc = 0, got_sign = 0;
+    uint16_t cipher = 0, salg = SIGN_AES_CMAC;
+    for (uint32_t i = 0; i < cnt; i++) {
+        if (i) off = align8(off);
+        if (!in_range(sl, off, 8u)) return err(sl, ST_INVALID_PARAMETER);
+        const uint8_t *x = qh(sl) + off;
+        const uint32_t type = kld_le16(x), dl = kld_le16(x + 2);
+        if (!in_range(sl, off + 8u, dl)) return err(sl, ST_INVALID_PARAMETER);
+        const uint8_t *d = x + 8;
+        if (type == NC_PREAUTH) {
+            if (got_pa || dl < 4u) return err(sl, ST_INVALID_PARAMETER);
+            got_pa = 1;
+            const uint32_t na = kld_le16(d), sl_ = kld_le16(d + 2);
+            if (na == 0 || 4u + na * 2u + sl_ > dl) return err(sl, ST_INVALID_PARAMETER);
+            int sha = 0;
+            for (uint32_t k = 0; k < na; k++) if (kld_le16(d + 4 + 2 * k) == 1u) sha = 1;
+            if (!sha) return err(sl, ST_NO_PREAUTH_OVERLAP);
+        } else if (type == NC_ENCRYPTION) {
+            if (got_enc || dl < 2u) return err(sl, ST_INVALID_PARAMETER);
+            got_enc = 1;
+            const uint32_t nc = kld_le16(d);
+            if (nc == 0 || 2u + nc * 2u > dl) return err(sl, ST_INVALID_PARAMETER);
+            /* AES-128-GCM > AES-128-CCM > AES-256-GCM > AES-256-CCM の順に選ぶ(Samba の既定と同じ順)*/
+            uint32_t have = 0;
+            for (uint32_t k = 0; k < nc; k++) {
+                const uint32_t ci = kld_le16(d + 2 + 2 * k);
+                if (ci >= 1u && ci <= 4u) have |= 1u << ci;
+            }
+            static const uint16_t pref[4] = { CIPHER_AES128_GCM, CIPHER_AES128_CCM, CIPHER_AES256_GCM, CIPHER_AES256_CCM };
+            for (unsigned k = 0; k < 4u && !cipher; k++) if (have & (1u << pref[k])) cipher = pref[k];
+        } else if (type == NC_SIGNING) {
+            if (got_sign || dl < 2u) return err(sl, ST_INVALID_PARAMETER);
+            got_sign = 1;
+            const uint32_t ns = kld_le16(d);
+            if (ns == 0 || 2u + ns * 2u > dl) return err(sl, ST_INVALID_PARAMETER);
+            int cm = 0, hm = 0, gm = 0;
+            for (uint32_t k = 0; k < ns; k++) {
+                const uint32_t a = kld_le16(d + 2 + 2 * k);
+                cm |= a == SIGN_AES_CMAC;
+                hm |= a == SIGN_HMAC_SHA256;
+                gm |= a == SIGN_AES_GMAC;
+            }
+            /* AES-GMAC > AES-CMAC > HMAC-SHA256 の順に選ぶ(Samba と同じ順)*/
+            salg = gm ? SIGN_AES_GMAC : cm ? SIGN_AES_CMAC : hm ? SIGN_HMAC_SHA256 : SIGN_AES_CMAC;
+        }
+        off += 8u + dl;
+    }
+    if (!got_pa) return err(sl, ST_INVALID_PARAMETER);
+    c->dialect = DIALECT_311;
+    c->cipher = cipher;
+    c->sign_alg = salg;
+    c->negotiated = 1;
+    /* 応答 */
+    uint8_t *r = rb(sl);
+    kmemset(r, 0, 64);
+    kst_le16(r, 65);
+    kst_le16(r + 2, (uint16_t)(SECMODE_SIGNING_ENABLED | (s_sign_required ? SECMODE_SIGNING_REQUIRED : 0u)));
+    kst_le16(r + 4, DIALECT_311);
+    kmemcpy(r + 8, s_server_guid, 16);
+    kst_le32(r + 24, 0x2u | 0x8u);              /* Capabilities: LEASING | MULTI_CHANNEL(ディレクトリのリース・持続ハンドルはまだ言わない)*/
+    kst_le32(r + 28, SMB_IO_MAX);               /* MaxTransactSize */
+    kst_le32(r + 32, SMB_IO_MAX);               /* MaxReadSize */
+    kst_le32(r + 36, SMB_IO_MAX);               /* MaxWriteSize */
+    kst_le64(r + 40, smb_now_filetime());
+    kst_le64(r + 48, 0);                        /* ServerStartTime(3.1.1 は 0)*/
+    const uint32_t secoff = SMB_HDR + 64u;
+    const uint32_t seclen = smb_ntlm_neg_token(r + 64, 256);
+    kst_le16(r + 56, (uint16_t)secoff);
+    kst_le16(r + 58, (uint16_t)seclen);
+    uint32_t o = align8(secoff + seclen);       /* ヘッダの先頭から */
+    kst_le32(r + 60, o);
+    uint8_t *h = rh(sl);
+    kmemset(h + secoff + seclen, 0, o - secoff - seclen);
+    uint16_t nctx = 0;
+    /* PREAUTH: SHA-512、salt 32 バイト */
+    kst_le16(h + o, NC_PREAUTH); kst_le16(h + o + 2, 38); kst_le32(h + o + 4, 0);
+    kst_le16(h + o + 8, 1); kst_le16(h + o + 10, 32); kst_le16(h + o + 12, 1);
+    (void)osal_random(h + o + 14, 32);
+    o += 8u + 38u;
+    nctx++;
+    if (got_enc) {
+        const uint32_t p = align8(o);
+        kmemset(h + o, 0, p - o);
+        o = p;
+        kst_le16(h + o, NC_ENCRYPTION); kst_le16(h + o + 2, 4); kst_le32(h + o + 4, 0);
+        kst_le16(h + o + 8, 1); kst_le16(h + o + 10, cipher);
+        o += 12u;
+        nctx++;
+    }
+    if (got_sign) {
+        const uint32_t p = align8(o);
+        kmemset(h + o, 0, p - o);
+        o = p;
+        kst_le16(h + o, NC_SIGNING); kst_le16(h + o + 2, 4); kst_le32(h + o + 4, 0);
+        kst_le16(h + o + 8, 1); kst_le16(h + o + 10, salg);
+        o += 12u;
+        nctx++;
+    }
+    kst_le16(r + 6, nctx);
+    set_blen(sl, o - SMB_HDR);
+    /* 前認証: 要求を足す(応答は finish で仕上げた後に足す)*/
+    kmemset(c->preauth, 0, 64);
+    sha512_2(c->preauth, qh(sl), sl->r.in_len);
+    s_fin[slot_no(sl)].ch[s_fin[slot_no(sl)].n].preauth = PA_CONN;
+    return DONE;
+}
+
+/* BINDING の SESSION_SETUP(MS-SMB2 3.3.5.5.2): 元のセッションの鍵で署名された要求を確かめ、この接続のチャネルで
+ * NTLM をやり直す。同じ利用者で通れば、チャネルの署名の鍵 = KDF(この認証の鍵, "SMBSigningKey", この交換の前認証のハッシュ)。
+ * 暗号の鍵はセッションのものを使う。最後の応答はチャネルの鍵で署名する */
+static int do_bind(smb_slot_t *sl, uint32_t bi)
+{
+    conn_t *c = &s_conn[sl->ci];
+    sess_t *bs = &s_sess[bi];
+    const uint8_t *b = qb(sl);
+    const uint32_t sec_off = kld_le16(b + 12), sec_len = kld_le16(b + 14);
+    if (sec_len > 0 && !in_range(sl, sec_off, sec_len)) return err(sl, ST_INVALID_PARAMETER);
+    if (!(kld_le32(qh(sl) + 16) & FL_SIGNED) || !sign_check(&bs->sk, (uint8_t *)qh(sl), sl->r.in_len)) {
+        s_mc.bind_fail++;
+        return err(sl, ST_ACCESS_DENIED);
+    }
+    chan_t *ch = NULL;
+    for (unsigned i = 0; i < SMB_CHANS; i++) {
+        chan_t *x = &s_chan[i];
+        if (x->st != CH_FREE && x->si == bi && x->sid == bs->id && x->ci == sl->ci && x->cgen == sl->gen) { ch = x; break; }
+    }
+    if (ch && ch->st == CH_VALID) return err(sl, ST_REQUEST_NOT_ACCEPTED);   /* もう結び付いている */
+    if (ch == NULL) {
+        unsigned n = 1;   /* 最初の接続 */
+        for (unsigned i = 0; i < SMB_CHANS; i++) n += s_chan[i].st != CH_FREE && s_chan[i].si == bi && s_chan[i].sid == bs->id;
+        if (n >= SMB_CHANS_PER_SESS) return err(sl, ST_INSUFFICIENT_RESOURCES);   /* multichannel.generic.num_channels */
+        for (unsigned i = 0; i < SMB_CHANS; i++) if (s_chan[i].st == CH_FREE) { ch = &s_chan[i]; break; }
+        if (ch == NULL) return err(sl, ST_INSUFFICIENT_RESOURCES);
+        kmemset(ch, 0, sizeof(*ch));
+        ch->st = CH_BINDING;
+        ch->si = bi;
+        ch->sid = bs->id;
+        ch->ci = sl->ci;
+        ch->cgen = sl->gen;
+        kmemcpy(ch->preauth, c->preauth, 64);
+    }
+    const uint32_t chi = (uint32_t)(ch - s_chan);
+    sl->r.sess_idx = bi;
+    kst_le64(rh(sl) + 40, bs->id);
+    sha512_2(ch->preauth, qh(sl), sl->r.in_len);
+    uint8_t *r = rb(sl);
+    uint32_t outlen = 0;
+    const int rc = smb_ntlm_step(&ch->ntlm, qh(sl) + sec_off, sec_len, r + 8, rcap(sl) - 8u, &outlen);
+    kst_le16(r, 9);
+    kst_le16(r + 2, 0);
+    kst_le16(r + 4, (uint16_t)(SMB_HDR + 8u));
+    kst_le16(r + 6, (uint16_t)outlen);
+    set_blen(sl, 8u + (outlen ? outlen : 1u));
+    if (outlen == 0) r[8] = 0;
+    chunk_t *chk = &s_fin[slot_no(sl)].ch[s_fin[slot_no(sl)].n];
+    if (rc == 1) {
+        sl->r.status = ST_MORE_PROCESSING_REQUIRED;
+        chk->preauth = PA_CHAN;
+        chk->chan = (uint8_t)chi;
+        /* 途中の答えにも元のセッションの鍵で署名する(Samba と同じ。客は署名の無い答えを ACCESS_DENIED と読む)。
+         * チャネルの前認証のハッシュは、署名を書き込んだ後の送るままのバイトで取る(smb2_fin_step)*/
+        chk->si = bi;
+        chk->sign = 1;
+        return DONE;
+    }
+    if (rc < 0 || ch->ntlm.anonymous || !ascii_ieq(ch->ntlm.user, bs->user)) {
+        /* 認証の失敗、または別の利用者(結び付けは同じ利用者だけ)*/
+        const int other = rc >= 0;
+        chan_free(ch);
+        s_mc.bind_fail++;
+        sl->r.sess_idx = ~0u;
+        return err(sl, other ? ST_ACCESS_DENIED : rc == -1 ? ST_LOGON_FAILURE : ST_INVALID_PARAMETER);
+    }
+    static const char L_SIGN[] = "SMBSigningKey";
+    uint8_t k[16];
+    /* 鍵の元はこの結び付けの認証の ExportedSessionKey(MS-SMB2 3.2.5.3.1 / 3.3.5.5.3。元のセッションの鍵ではない)*/
+    crypto_kdf_ctr_hmac256(ch->ntlm.key, 16, L_SIGN, sizeof(L_SIGN), ch->preauth, 64, k, 16);
+    signk_init(&ch->sk, c->sign_alg, k);
+    crypto_wipe(k, sizeof(k));
+    crypto_wipe(&ch->ntlm, sizeof(ch->ntlm));
+    ch->st = CH_VALID;
+    s_mc.binds++;
+    chk->si = bi;
+    chk->sign = 1;   /* チャネルの鍵で(sk_for がこの接続のチャネルを選ぶ)*/
+    return DONE;
+}
+
+static int do_session_setup(smb_slot_t *sl)
+{
+    conn_t *c = &s_conn[sl->ci];
+    const uint8_t *b = qb(sl);
+    if (qblen(sl) < 24u || kld_le16(b) != 25u) return err(sl, ST_INVALID_PARAMETER);
+    if (b[2] & 0x01u) {
+        /* BINDING(別の接続を既にあるセッションに結び付ける。マルチチャネル)。結び付け自体はまだ無いが、断る理由は
+         * Samba / Windows と同じ順に見る: セッションが無い → USER_SESSION_DELETED、署名の方式が違う(元が GMAC →
+         * REQUEST_OUT_OF_SEQUENCE、こちらだけ GMAC → NOT_SUPPORTED)、暗号の種類が違う → INVALID_PARAMETER
+         * (smbtorture session.bind_negative_*)*/
+        const uint64_t bid = kld_le64(qh(sl) + 40);
+        uint32_t bi = ~0u;
+        for (unsigned i = 0; i < SMB_SESSIONS; i++) if (s_sess[i].st == SS_VALID && s_sess[i].id == bid) { bi = i; break; }
+        if (bi == ~0u) return err(sl, ST_USER_SESSION_DELETED);
+        const sess_t *bs = &s_sess[bi];
+        const conn_t *oc = &s_conn[bs->ci];
+        {
+            /* 断る答えにもセッションの鍵で署名する(客は署名の無い答えを ACCESS_DENIED と読む)*/
+            chunk_t *bch = &s_fin[slot_no(sl)].ch[s_fin[slot_no(sl)].n];
+            bch->si = bi;
+            bch->sign = bs->has_keys;
+        }
+        if (oc->dialect != c->dialect) return err(sl, ST_INVALID_PARAMETER);
+        if (bs->sk.alg != c->sign_alg) {
+            if (bs->sk.alg == SIGN_AES_GMAC) return err(sl, ST_REQUEST_OUT_OF_SEQUENCE);
+            if (c->sign_alg == SIGN_AES_GMAC) return err(sl, ST_NOT_SUPPORTED);
+        }
+        if (oc->cipher != c->cipher) return err(sl, ST_INVALID_PARAMETER);
+        if (bs->anonymous || !bs->has_keys) return err(sl, ST_REQUEST_NOT_ACCEPTED);
+        if (bs->ci == sl->ci && bs->cgen == sl->gen) return err(sl, ST_REQUEST_NOT_ACCEPTED);   /* 同じ接続 */
+        return do_bind(sl, bi);
+    }
+    const uint32_t sec_off = kld_le16(b + 12), sec_len = kld_le16(b + 14);
+    const uint64_t prev = kld_le64(b + 16);
+    if (sec_len > 0 && !in_range(sl, sec_off, sec_len)) return err(sl, ST_INVALID_PARAMETER);
+    const uint64_t id = kld_le64(qh(sl) + 40);
+    uint32_t si;
+    if (id == 0) {
+        si = ~0u;
+        for (unsigned i = 0; i < SMB_SESSIONS; i++) if (s_sess[i].st == SS_FREE) { si = i; break; }
+        if (si == ~0u) return err(sl, ST_INSUFFICIENT_RESOURCES);
+        sess_t *s = &s_sess[si];
+        kmemset(s, 0, sizeof(*s));
+        s->st = SS_IN_PROGRESS;
+        s->id = (++s_sess_ctr << 16) | (0x1000u + si);
+        s->ci = sl->ci;
+        s->cgen = sl->gen;
+        s->sk.alg = c->sign_alg;
+        s->t_created = timer_now();
+        kmemcpy(s->preauth, c->preauth, 64);
+        s_st.sessions++;
+    } else {
+        si = sess_find(sl, id);
+        if (si == ~0u) {
+            /* 別の接続のセッション(BINDING なし): 断る答えにそのセッションの鍵で署名する(session.bind_negative_*)*/
+            for (unsigned i = 0; i < SMB_SESSIONS; i++) {
+                if (s_sess[i].st != SS_VALID || s_sess[i].id != id) continue;
+                chunk_t *bch = &s_fin[slot_no(sl)].ch[s_fin[slot_no(sl)].n];
+                bch->si = i;
+                bch->sign = s_sess[i].has_keys;
+                break;
+            }
+            return err(sl, ST_USER_SESSION_DELETED);
+        }
+        sess_t *s = &s_sess[si];
+        if (!(s->ci == sl->ci && s->cgen == sl->gen)) {
+            /* 結び付けたチャネルの接続での BINDING の無い SESSION_SETUP は、すぐ ACCESS_DENIED(セッションの鍵で署名。
+             * Samba と同じ。session.bind_negative_*)*/
+            chunk_t *bch = &s_fin[slot_no(sl)].ch[s_fin[slot_no(sl)].n];
+            bch->si = si;
+            bch->sign = s->has_keys;
+            return err(sl, ST_ACCESS_DENIED);
+        }
+        if (s->st == SS_VALID && s->ntlm.state == 2) {
+            /* 認証のやり直し: 鍵は変えない(MS-SMB2 3.3.5.5.3)。NTLM の状態は初めから */
+            s->reauth = 1;
+            kmemcpy(s->reauth_key, s->ntlm.key, 16);
+            kmemset(&s->ntlm, 0, sizeof(s->ntlm));
+        }
+    }
+    sess_t *s = &s_sess[si];
+    sl->r.sess_idx = si;
+    kst_le64(rh(sl) + 40, s->id);
+    if (!s->reauth) sha512_2(s->preauth, qh(sl), sl->r.in_len);
+    uint8_t *r = rb(sl);
+    uint32_t outlen = 0;
+    const int rc = smb_ntlm_step(&s->ntlm, qh(sl) + sec_off, sec_len, r + 8, rcap(sl) - 8u, &outlen);
+    kst_le16(r, 9);
+    kst_le16(r + 2, 0);
+    kst_le16(r + 4, (uint16_t)(SMB_HDR + 8u));
+    kst_le16(r + 6, (uint16_t)outlen);
+    set_blen(sl, 8u + (outlen ? outlen : 1u));
+    if (outlen == 0) r[8] = 0;
+    chunk_t *ch = &s_fin[slot_no(sl)].ch[s_fin[slot_no(sl)].n];
+    if (rc == 1) {
+        sl->r.status = ST_MORE_PROCESSING_REQUIRED;
+        if (!s->reauth) { ch->preauth = PA_SESS; ch->si = si; }   /* 署名はしない(sign = 0)が、前認証に足す */
+        return DONE;
+    }
+    if (rc < 0) {
+        s_st.logons_fail++;
+        sess_free(si);   /* やり直しに失敗したときも消す */
+        sl->r.sess_idx = ~0u;
+        return err(sl, rc == -1 ? ST_LOGON_FAILURE : ST_INVALID_PARAMETER);
+    }
+    s_st.logons_ok++;
+    if (s->reauth) {
+        kmemcpy(s->ntlm.key, s->reauth_key, 16);
+        crypto_wipe(s->reauth_key, 16);
+        s->reauth = 0;
+        ch->si = si;
+        ch->sign = s->has_keys;
+        return DONE;
+    }
+    uint16_t flags = 0;
+    s->anonymous = s->ntlm.anonymous;
+    s->uid = s->ntlm.uid;
+    s->gid = s->ntlm.gid;
+    kstrlcpy(s->user, s->ntlm.user, sizeof(s->user));
+    if (s->anonymous) {
+        flags |= SESSF_IS_NULL;
+    } else {
+        derive_keys(s, c->cipher);
+        s->signing_required = s_sign_required || (c->cli_secmode & SECMODE_SIGNING_REQUIRED) != 0;
+        if (s_encrypt_all && c->cipher) { s->encrypt_data = 1; flags |= SESSF_ENCRYPT_DATA; }
+        ch->si = si;
+        ch->sign = 1;   /* 3.1.1 は最後の SESSION_SETUP の応答に必ず署名する */
+    }
+    kst_le16(r + 2, flags);
+    s->st = SS_VALID;
+    /* PreviousSessionId: 前の接続の同じ利用者のセッションを消す(繋ぎ直し)*/
+    if (prev != 0 && prev != s->id) {
+        for (unsigned i = 0; i < SMB_SESSIONS; i++) {
+            if (i != si && s_sess[i].st == SS_VALID && s_sess[i].id == prev && ascii_ieq(s_sess[i].user, s->user)) {
+                smb2_file_detach(i);   /* 前のセッションの durable は切れた形で残す(durable-open.reopen1a)*/
+                sess_free(i);
+            }
+        }
+    }
+    return DONE;
+}
+
+static int do_logoff(smb_slot_t *sl)
+{
+    if (qblen(sl) < 4u || kld_le16(qb(sl)) != 4u) return err(sl, ST_INVALID_PARAMETER);
+    s_fin[slot_no(sl)].destroy_si = sl->r.sess_idx;
+    uint8_t *r = rb(sl);
+    kst_le16(r, 4);
+    kst_le16(r + 2, 0);
+    set_blen(sl, 4);
+    return DONE;
+}
+
+static int do_tree_connect(smb_slot_t *sl)
+{
+    const uint8_t *b = qb(sl);
+    if (qblen(sl) < 8u || kld_le16(b) != 9u) return err(sl, ST_INVALID_PARAMETER);
+    const uint32_t po = kld_le16(b + 4), pl = kld_le16(b + 6);
+    if (pl == 0 || !in_range(sl, po, pl)) return err(sl, ST_INVALID_PARAMETER);
+    char path[512];
+    if (smb_utf16_to_utf8(qh(sl) + po, pl, path, sizeof(path)) < 0) return err(sl, ST_INVALID_PARAMETER);
+    const char *name = path;
+    for (const char *p = path; *p; p++) if (*p == '\\') name = p + 1;
+    int sh = -1;
+    for (unsigned i = 0; i < SMB_SHARES; i++) if (s_share[i].in_use && ascii_ieq(s_share[i].name, name)) { sh = (int)i; break; }
+    if (sh < 0) return err(sl, ST_BAD_NETWORK_NAME);
+    sess_t *s = &s_sess[sl->r.sess_idx];
+    if (s->anonymous && !s_share[sh].ipc) return err(sl, ST_ACCESS_DENIED);
+    uint32_t ti = ~0u;
+    for (unsigned i = 0; i < SMB_TREES; i++) if (!s_tree[i].in_use) { ti = i; break; }
+    if (ti == ~0u) return err(sl, ST_INSUFFICIENT_RESOURCES);
+    tree_t *t = &s_tree[ti];
+    t->in_use = 1;
+    if (++s_tree_ctr == 0xFFFFFFFFu || s_tree_ctr == 0) s_tree_ctr = 1;
+    t->id = s_tree_ctr;
+    t->si = sl->r.sess_idx;
+    t->sess_id = s->id;
+    t->share = sh;
+    s_st.trees++;
+    kst_le32(rh(sl) + 36, t->id);
+    sl->r.tree_idx = ti;
+    uint8_t *r = rb(sl);
+    kmemset(r, 0, 16);
+    kst_le16(r, 16);
+    r[2] = s_share[sh].ipc ? 2 : 1;                                 /* ShareType: DISK / PIPE */
+    uint32_t sf = 0;
+    if (s_share[sh].encrypt && s_conn[sl->ci].cipher) sf |= SHAREF_ENCRYPT_DATA;
+    kst_le32(r + 4, sf);
+    kst_le32(r + 8, 0);                                             /* Capabilities */
+    kst_le32(r + 12, 0x001F01FFu);                                  /* MaximalAccess(FILE_ALL_ACCESS)*/
+    set_blen(sl, 16);
+    return DONE;
+}
+
+static int do_tree_disconnect(smb_slot_t *sl)
+{
+    if (qblen(sl) < 4u || kld_le16(qb(sl)) != 4u) return err(sl, ST_INVALID_PARAMETER);
+    smb2_file_drop(sl->r.sess_idx, sl->r.tree_idx);
+    smb2_async_cancel_tree(sl->r.sess_idx, sl->r.tree_idx, ST_CANCELLED);
+    s_tree[sl->r.tree_idx].in_use = 0;
+    uint8_t *r = rb(sl);
+    kst_le16(r, 4);
+    kst_le16(r + 2, 0);
+    set_blen(sl, 4);
+    return DONE;
+}
+
+static int do_echo(smb_slot_t *sl)
+{
+    if (qblen(sl) < 4u || kld_le16(qb(sl)) != 4u) return err(sl, ST_INVALID_PARAMETER);
+    uint8_t *r = rb(sl);
+    kst_le16(r, 4);
+    kst_le16(r + 2, 0);
+    set_blen(sl, 4);
+    return DONE;
+}
+
+/* 要求 1 つを捌く(ヘッダの検査・セッション / ツリー / 署名 / 暗号の検査の後に各コマンドへ)*/
+static int dispatch(smb_slot_t *sl)
+{
+    smb_req_t *r = &sl->r;
+    conn_t *c = &s_conn[sl->ci];
+    uint8_t *h = sl->msg + r->in_off;
+    const uint16_t cmd = kld_le16(h + 12);
+    const uint32_t fl = kld_le32(h + 16);
+    chunk_t *ch = &s_fin[slot_no(sl)].ch[s_fin[slot_no(sl)].n];
+    s_st.cmds[cmd < CMD_MAX_ ? cmd : CMD_MAX_]++;
+    if (cmd == CMD_NEGOTIATE) return do_negotiate(sl);
+    /* 関連する複合: 前の要求の SessionId / TreeId を使う */
+    uint64_t sid = kld_le64(h + 40);
+    uint32_t tid = kld_le32(h + 36);
+    r->related = (fl & FL_RELATED) != 0;
+    if (fl & FL_RELATED) {
+        if (r->prev_out == ~0u) return err(sl, ST_INVALID_PARAMETER);
+        if (sid == 0xFFFFFFFFFFFFFFFFull) sid = r->last_sess;
+        if (tid == 0xFFFFFFFFu) tid = r->last_tree;
+    }
+    r->last_sess = sid;
+    r->last_tree = tid;
+    kst_le64(rh(sl) + 40, sid);
+    kst_le32(rh(sl) + 36, tid);
+    if (cmd == CMD_SESSION_SETUP) return do_session_setup(sl);
+    r->sess_idx = sess_find(sl, sid);
+    if (r->sess_idx == ~0u || s_sess[r->sess_idx].st != SS_VALID) {
+        r->sess_idx = ~0u;
+        if (cmd == CMD_ECHO) return do_echo(sl);   /* ECHO はセッションが無くてもよい */
+        /* 結び付けていない接続からのほかの接続のセッション: その鍵で署名して答える(客は署名の無い答えを ACCESS_DENIED と読む。
+         * session.bind2 / bind_invalid_auth)*/
+        for (unsigned i = 0; i < SMB_SESSIONS; i++) {
+            if (s_sess[i].st != SS_VALID || s_sess[i].id != sid || !s_sess[i].has_keys) continue;
+            ch->si = i;
+            ch->sign = 1;
+            break;
+        }
+        return err(sl, ST_USER_SESSION_DELETED);
+    }
+    sess_t *s = &s_sess[r->sess_idx];
+    /* 署名: 暗号で来たものは見ない(暗号のタグで守られている)*/
+    if (!r->encrypted) {
+        if (fl & FL_SIGNED) {
+            const uint32_t bit = r->raw_idx < 32u ? (1u << r->raw_idx) : 0u;
+            int bad;
+            if (bit && (sl->w.sigdone & bit)) bad = (sl->w.sigbad & bit) != 0;   /* 準備で確かめた(区切って)*/
+            else bad = s->has_keys && !sign_check(sk_for(r->sess_idx, sl->ci, sl->gen), h, r->in_len);
+            if (bad) { s_st.sign_bad++; return err(sl, ST_ACCESS_DENIED); }
+            s_st.sign_ok++;
+            ch->sign = s->has_keys;
+        } else if (s->signing_required && cmd != CMD_ECHO) {
+            s_st.unsigned_denied++;
+            return err(sl, ST_ACCESS_DENIED);
+        }
+        if (s->encrypt_data) { s_st.enc_denied++; return err(sl, ST_ACCESS_DENIED); }
+    }
+    ch->si = r->sess_idx;
+    if (cmd == CMD_LOGOFF) return do_logoff(sl);
+    if (cmd == CMD_TREE_CONNECT) return do_tree_connect(sl);
+    if (cmd == CMD_ECHO) return do_echo(sl);
+    /* ここから先はツリーが要る */
+    r->tree_idx = tree_find(r->sess_idx, tid);
+    if (r->tree_idx == ~0u) return err(sl, ST_NETWORK_NAME_DELETED);
+    if (!r->encrypted && s_share[s_tree[r->tree_idx].share].encrypt && c->cipher) {
+        s_st.enc_denied++;
+        return err(sl, ST_ACCESS_DENIED);
+    }
+    if (cmd == CMD_TREE_DISCONNECT) return do_tree_disconnect(sl);
+    return smb2_file_dispatch(sl, cmd);
+}
+
+int smb2_req_share(smb_slot_t *sl, vfs_fs_t *fs, vfs_fh_t *root, int *ipc, uint64_t *volid)
+{
+    if (sl->r.tree_idx == ~0u) return -1;
+    const share_t *sh = &s_share[s_tree[sl->r.tree_idx].share];
+    *fs = sh->fs;
+    *root = sh->root;
+    *ipc = sh->ipc;
+    *volid = sh->root.fsid;
+    return 0;
+}
+
+void smb2_req_cred(smb_slot_t *sl, vfs_cred_t *c)
+{
+    kmemset(c, 0, sizeof(*c));
+    const sess_t *s = sl->r.sess_idx != ~0u ? &s_sess[sl->r.sess_idx] : NULL;
+    c->uid = s ? s->uid : 65534u;
+    c->gid = s ? s->gid : 65534u;
+}
+
+/* ================================================================
+ * 枠の進行
+ * ================================================================ */
+static uint32_t slot_no(smb_slot_t *sl) { return sl->idx; }
+
+static void fin_destroy(smb_slot_t *sl)
+{
+    const uint32_t k = slot_no(sl);
+    if (s_fin[k].destroy_si != ~0u) { sess_free(s_fin[k].destroy_si); s_fin[k].destroy_si = ~0u; }
+}
+
+static int chunk_needs_sign(smb_slot_t *sl, const chunk_t *ch)
+{
+    return !sl->r.encrypted && ch->sign && ch->si != ~0u && s_sess[ch->si].has_keys;
+}
+
+/* クレジット: 使った分は引いてある。求められた分(少なくとも 1)を渡す。上限 SMB_CREDITS_MAX */
+static void tf_nonce(sess_t *s, uint8_t *tf);
+static uint32_t credit_grant(conn_t *c, uint32_t req)
+{
+    uint32_t g = req ? req : 1u;
+    if (c->credits + g > SMB_CREDITS_MAX) g = SMB_CREDITS_MAX > c->credits ? SMB_CREDITS_MAX - c->credits : 0u;
+    if (g == 0 && c->credits == 0) g = 1;
+    c->credits += g;
+    return g;
+}
+
+/* 応答の頭(クレジット)と前認証を仕上げる。署名か暗号が要れば仕上げの仕事を用意して SMB_FIN を返す
+ * (計算は運び手のジョブの smb2_fin_step で区切って。FS の完了の中ではしない)*/
+static uint32_t finish(smb_slot_t *sl)
+{
+    smb_req_t *r = &sl->r;
+    const uint32_t k = slot_no(sl);
+    conn_t *c = &s_conn[sl->ci];
+    uint8_t *bd = body(sl);
+    int need_sign = 0;
+    for (uint32_t i = 0; i < s_fin[k].n; i++) {
+        chunk_t *ch = &s_fin[k].ch[i];
+        const uint32_t end = (i + 1u < s_fin[k].n) ? s_fin[k].ch[i + 1].off : r->out_len;
+        uint8_t *h = bd + ch->off;
+        /* クレジット: 使った分を引き、求められた分(少なくとも 1)を渡す。上限 SMB_CREDITS_MAX */
+        kst_le16(h + 14, ch->nocredit ? 0 : (uint16_t)credit_grant(c, ch->credit_req));
+        if (ch->preauth == PA_CONN) sha512_2(c->preauth, h, end - ch->off);
+        if (ch->preauth == PA_SESS && ch->si != ~0u) sha512_2(s_sess[ch->si].preauth, h, end - ch->off);
+        if (ch->preauth == PA_CHAN && !chunk_needs_sign(sl, ch)) sha512_2(s_chan[ch->chan].preauth, h, end - ch->off);
+        if (chunk_needs_sign(sl, ch)) {
+            kst_le32(h + 16, kld_le32(h + 16) | FL_SIGNED);
+            kmemset(h + 48, 0, 16);
+            need_sign = 1;
+        }
+    }
+    if (r->out_len == 0) {
+        fin_destroy(sl);
+        if (sl->tail_len == 0) return 0;
+        /* 中間応答だけ: その頭(Direct TCP)の位置から送る */
+        sl->rep_off = SMB_REP_BODY + 4u;
+        sl->rep_len = sl->tail_len - 4u;
+        sl->tail_len = 0;
+        return 1;
+    }
+    if (!need_sign && !r->encrypted) {
+        sl->rep_off = SMB_REP_BODY;
+        sl->rep_len = r->out_len;
+        fin_destroy(sl);
+        return 1;
+    }
+    smb_work_t *w = &sl->w;
+    w->kind = 2;
+    w->phase = need_sign ? 0 : 1;
+    w->idx = 0;
+    w->off = 0;
+    w->started = 0;
+    if (r->encrypted) {
+        const uint32_t si = (uint32_t)r->enc_sess;
+        sess_t *s = &s_sess[si];
+        uint8_t *tf = sl->rep + 4;
+        kmemset(tf, 0, SMB_TF_LEN);
+        tf[0] = 0xFD; tf[1] = 'S'; tf[2] = 'M'; tf[3] = 'B';
+        tf_nonce(s, tf);
+        kst_le32(tf + 36, r->out_len);
+        kst_le16(tf + 42, 1);
+        kst_le64(tf + 44, s->id);
+        w->si = si;
+        w->sid = s->id;
+    }
+    return SMB_FIN;
+}
+
+/* 署名の計算を SMB_WORK_CHUNK ずつ(準備の確認と仕上げの署名で共通)。0 = 済み(out に 16 バイト)、1 = まだ */
+static int mac_run(smb_work_t *w, const signk_t *s, const uint8_t *m, uint32_t len, uint64_t t0, uint32_t budget_us,
+                   uint8_t out[16])
+{
+    const int hm = s->alg == SIGN_HMAC_SHA256, gm = s->alg == SIGN_AES_GMAC;
+    if (!w->started) {
+        if (gm) { uint8_t iv[12]; gmac_iv(m, iv); crypto_aesgmac_begin(&w->gst, &s->gmac, iv); }
+        else if (hm) crypto_hmac_init(&w->u.hm, CRYPTO_SHA256, s->key, 16);
+        else { w->u.cm = s->cmac; crypto_aescmac_reset(&w->u.cm); }
+        w->started = 1;
+        w->off = 0;
+    }
+    uint8_t t[32];
+    if (gm) {
+        /* GMAC: 最後の半端は final で(update は 16 の倍数。SMB_WORK_CHUNK は 16 の倍数)*/
+        while (len - w->off > SMB_WORK_CHUNK) {
+            if (get_us_from(t0) >= budget_us) return 1;
+            crypto_aesgmac_update(&w->gst, &s->gmac, m + w->off, SMB_WORK_CHUNK);
+            w->off += SMB_WORK_CHUNK;
+        }
+        if (get_us_from(t0) >= budget_us) return 1;
+        crypto_aesgmac_final(&w->gst, &s->gmac, m + w->off, len - w->off, t);
+        w->off = len;
+        kmemcpy(out, t, 16);
+        w->started = 0;
+        return 0;
+    }
+    while (w->off < len) {
+        if (get_us_from(t0) >= budget_us) return 1;
+        const uint32_t n = len - w->off < SMB_WORK_CHUNK ? len - w->off : SMB_WORK_CHUNK;
+        if (hm) crypto_hmac_update(&w->u.hm, m + w->off, n);
+        else crypto_aescmac_update(&w->u.cm, m + w->off, n);
+        w->off += n;
+    }
+    if (hm) crypto_hmac_final(&w->u.hm, t);
+    else crypto_aescmac_final(&w->u.cm, t);
+    kmemcpy(out, t, 16);
+    w->started = 0;
+    return 0;
+}
+
+/* 暗号の種類ごとの区切った計算(GCM の nonce は 12 バイト、CCM は 11 バイト。どちらも AAD は変換の頭の 20 バイト目から 32 バイト)*/
+static int ccm_of(uint16_t c) { return c == CIPHER_AES128_CCM || c == CIPHER_AES256_CCM; }
+static void x_begin(smb_work_t *w, const sess_t *s, const crypto_aesgcm_t *k, const uint8_t *tf, uint32_t len)
+{
+    if (ccm_of(s->cipher)) crypto_aesccm_begin(&w->cst, k, tf + 20, 11, tf + 20, 32, len);
+    else crypto_aesgcm_seal_begin(&w->gst, k, tf + 20, tf + 20, 32);
+}
+static void x_seal(smb_work_t *w, const sess_t *s, const void *in, void *out, uint32_t n)
+{
+    if (ccm_of(s->cipher)) crypto_aesccm_seal_update(&w->cst, &s->enc, in, out, n);
+    else crypto_aesgcm_seal_update(&w->gst, &s->enc, in, out, n);
+}
+static void x_seal_final(smb_work_t *w, const sess_t *s, const void *in, void *out, uint32_t n, uint8_t tag[16])
+{
+    if (ccm_of(s->cipher)) crypto_aesccm_seal_final(&w->cst, &s->enc, in, out, n, tag);
+    else crypto_aesgcm_seal_final(&w->gst, &s->enc, in, out, n, tag);
+}
+static void x_open(smb_work_t *w, const sess_t *s, const void *in, void *out, uint32_t n)
+{
+    if (ccm_of(s->cipher)) crypto_aesccm_open_update(&w->cst, &s->dec, in, out, n);
+    else crypto_aesgcm_open_update(&w->gst, &s->dec, in, out, n);
+}
+static int x_open_final(smb_work_t *w, const sess_t *s, const void *in, void *out, uint32_t n, const uint8_t tag[16])
+{
+    if (ccm_of(s->cipher)) return crypto_aesccm_open_final(&w->cst, &s->dec, in, out, n, tag);
+    return crypto_aesgcm_open_final(&w->gst, &s->dec, in, out, n, tag);
+}
+/* 変換の頭の nonce: 4 バイトの乱数 + 通し番号。CCM は 11 バイトなので通し番号は 7 バイトまで(残りは 0)*/
+static void tf_nonce(sess_t *s, uint8_t *tf)
+{
+    kmemcpy(tf + 20, s->nonce_pfx, 4);
+    uint64_t n = ++s->nonce_ctr;
+    if (ccm_of(s->cipher)) n &= 0x00FFFFFFFFFFFFFFull;
+    kst_le64(tf + 24, n);
+}
+
+/* 仕上げ: 署名(応答ごと)→ 暗号(全体)を SMB_WORK_CHUNK ずつ */
+int smb2_fin_step(smb_slot_t *sl, uint64_t t0, uint32_t budget_us)
+{
+    smb_req_t *r = &sl->r;
+    smb_work_t *w = &sl->w;
+    const uint32_t k = slot_no(sl);
+    uint8_t *bd = body(sl);
+    while (w->phase == 0) {
+        if (w->idx >= s_fin[k].n) { w->phase = 1; w->started = 0; break; }
+        chunk_t *ch = &s_fin[k].ch[w->idx];
+        if (!chunk_needs_sign(sl, ch)) { w->idx++; continue; }
+        const sess_t *s = &s_sess[ch->si];
+        if (s->st == SS_FREE) { fin_destroy(sl); return -1; }
+        const uint32_t end = (w->idx + 1u < s_fin[k].n) ? s_fin[k].ch[w->idx + 1].off : r->out_len;
+        uint8_t *h = bd + ch->off;
+        uint8_t sig[16];
+        if (mac_run(w, sk_for(ch->si, sl->ci, sl->gen), h, end - ch->off, t0, budget_us, sig) != 0) return 1;
+        kmemcpy(h + 48, sig, 16);
+        if (ch->preauth == PA_CHAN) sha512_2(s_chan[ch->chan].preauth, h, end - ch->off);   /* 署名した後のバイトで */
+        w->idx++;
+    }
+    if (r->encrypted) {
+        sess_t *s = &s_sess[w->si];
+        if (s->st == SS_FREE || s->id != w->sid) { fin_destroy(sl); return -1; }
+        uint8_t *tf = sl->rep + 4;
+        if (!w->started) {
+            x_begin(w, s, &s->enc, tf, r->out_len);
+            w->started = 1;
+            w->off = 0;
+        }
+        while (r->out_len - w->off > SMB_WORK_CHUNK) {
+            if (get_us_from(t0) >= budget_us) return 1;
+            x_seal(w, s, bd + w->off, bd + w->off, SMB_WORK_CHUNK);
+            w->off += SMB_WORK_CHUNK;
+        }
+        if (get_us_from(t0) >= budget_us) return 1;
+        x_seal_final(w, s, bd + w->off, bd + w->off, r->out_len - w->off, tf + 4);
+        sl->rep_off = 4;
+        sl->rep_len = SMB_TF_LEN + r->out_len;
+    } else {
+        sl->rep_off = SMB_REP_BODY;
+        sl->rep_len = r->out_len;
+    }
+    w->kind = 0;
+    fin_destroy(sl);   /* LOGOFF: 応答に署名 / 暗号を掛けた後で消す */
+    return 0;
+}
+
+/* ================================================================
+ * 待つ要求(MS-SMB2 3.3.4.2 / 3.3.5.16)とブレークの知らせ(3.3.4.6 / 3.3.4.7)
+ *
+ * 待ちに回す要求(SMB2_PARK)は、要求の写しを待ちの表に置き、中間応答(STATUS_PENDING、ASYNC の頭に AsyncId)を
+ * 返して枠を放す。起こされたら(smb2_async_wake / 取り消し / 期限)、運び手が空いた枠で smb2_async_run を呼び、
+ * 写しをもう一度処理する(file 側の smb2_file_rerun。final があればやり直さずにその状態で答える)。
+ * 最後の答えは ASYNC の頭で、クレジットは渡さない(中間応答で渡した)。中間応答には署名しない(3.3.4.1.1)。
+ * ブレークの知らせは MessageId = ~0、SessionId = 0 で送り、署名しない(暗号が要るセッションなら暗号にする)。
+ * ================================================================ */
+enum { AS_FREE = 0, AS_WAIT = 1, AS_READY = 2, AS_RUN = 3 };
+typedef struct {
+    uint8_t  st, kind, encrypted, rewake;
+    uint32_t ci, cgen, si, ti;
+    uint64_t sid, async_id, msg_id, seq;
+    uint32_t final;            /* 0 = やり直す */
+    uint32_t oi, ogen;
+    uint64_t key, deadline;
+    uint64_t fid_p, fid_v;
+    uint8_t  has_cg, cguid[16];   /* 待っている CREATE の CreateGuid(DH2Q。再送を断るため)*/
+    uint32_t len;
+    uint8_t  req[SMB_ASYNC_REQ];
+} async_t;
+#define SMB_NOTICES 64u
+typedef struct {
+    uint8_t  in_use;
+    uint32_t ci, cgen, si;
+    uint64_t sid, seq;
+    uint32_t len;
+    uint8_t  body[48];
+} notice_t;
+static async_t  s_async[SMB_ASYNCS];
+static notice_t s_notice[SMB_NOTICES];
+static uint64_t s_async_ctr, s_seq;
+static uint32_t s_async_n, s_notice_n, s_async_dl;   /* 使っている数(探すのを省く)、期限のある数 */
+static struct { uint64_t parked, interim, reruns, reparked, cancels, cancel_miss, woken, finals, notices, notice_full, timeouts; } s_as;
+
+static uint32_t async_free_slot(void)
+{
+    if (s_async_n >= SMB_ASYNCS) return ~0u;
+    for (unsigned i = 0; i < SMB_ASYNCS; i++) if (s_async[i].st == AS_FREE) return i;
+    return ~0u;
+}
+
+static int async_refs(uint32_t si)
+{
+    if (s_async_n == 0) return 0;
+    for (unsigned i = 0; i < SMB_ASYNCS; i++) if (s_async[i].st != AS_FREE && s_async[i].si == si) return 1;
+    return 0;
+}
+
+static void async_free(async_t *a)
+{
+    if (a->deadline) s_async_dl--;
+    a->st = AS_FREE;
+    s_async_n--;
+}
+
+static void async_conn_gone(uint32_t ci, uint32_t gen)
+{
+    for (unsigned i = 0; i < SMB_ASYNCS && s_async_n; i++) {
+        async_t *a = &s_async[i];
+        if (a->st == AS_FREE || a->st == AS_RUN || a->ci != ci || a->cgen != gen) continue;
+        /* マルチチャネル: セッションがほかのチャネルで続くなら、待つ要求も残してそちらで答える(replay.dhv2-pending2*)*/
+        const sess_t *s = a->si < SMB_SESSIONS ? &s_sess[a->si] : NULL;
+        if (s && s->st == SS_VALID && s->id == a->sid && !(s->ci == ci && s->cgen == gen)) {
+            a->ci = s->ci;
+            a->cgen = s->cgen;
+            continue;
+        }
+        async_free(a);
+    }
+    for (unsigned i = 0; i < SMB_NOTICES && s_notice_n; i++) {
+        if (s_notice[i].in_use && s_notice[i].ci == ci && s_notice[i].cgen == gen) { s_notice[i].in_use = 0; s_notice_n--; }
+    }
+}
+
+static void async_ready_one(async_t *a, uint32_t final)
+{
+    if (final && a->final == 0) a->final = final;
+    if (a->st == AS_RUN) { a->rewake = 1; return; }
+    if (a->st == AS_WAIT) { a->st = AS_READY; a->seq = ++s_seq; s_as.woken++; }
+}
+
+void smb2_async_wake(int kind, uint32_t oi, uint32_t ogen, uint32_t final)
+{
+    for (unsigned i = 0; i < SMB_ASYNCS && s_async_n; i++) {
+        async_t *a = &s_async[i];
+        if (a->st == AS_FREE || a->kind != kind) continue;
+        if (oi != ~0u && (a->oi != oi || a->ogen != ogen)) continue;
+        async_ready_one(a, final);
+    }
+}
+
+void smb2_async_wake_key(int kind, uint64_t key, uint32_t final)
+{
+    for (unsigned i = 0; i < SMB_ASYNCS && s_async_n; i++) {
+        async_t *a = &s_async[i];
+        if (a->st != AS_FREE && a->kind == kind && a->key == key) async_ready_one(a, final);
+    }
+}
+
+void smb2_async_cancel_tree(uint32_t si, uint32_t ti, uint32_t final)
+{
+    for (unsigned i = 0; i < SMB_ASYNCS && s_async_n; i++) {
+        async_t *a = &s_async[i];
+        if (a->st != AS_FREE && a->si == si && (ti == ~0u || a->ti == ti)) async_ready_one(a, final);
+    }
+}
+
+void smb2_async_tick(void)
+{
+    smb2_file_tick();
+    if (s_async_dl == 0) return;
+    const uint64_t now = osal_wallclock_ns();
+    for (unsigned i = 0; i < SMB_ASYNCS; i++) {
+        async_t *a = &s_async[i];
+        if (a->st == AS_WAIT && a->deadline && now >= a->deadline) {
+            a->deadline = 0;
+            s_async_dl--;
+            s_as.timeouts++;
+            async_ready_one(a, 0);   /* 期限: file 側がやり直しで期限切れを見る */
+        }
+    }
+}
+
+/* CANCEL: 同じ接続の待っている要求を探して取り消す */
+static void async_cancel(smb_slot_t *sl, const uint8_t *h)
+{
+    const int by_async = (kld_le32(h + 16) & FL_ASYNC) != 0;
+    const uint64_t id = by_async ? kld_le64(h + 32) : kld_le64(h + 24);
+    for (unsigned i = 0; i < SMB_ASYNCS && s_async_n; i++) {
+        async_t *a = &s_async[i];
+        if (a->st == AS_FREE || a->ci != sl->ci || a->cgen != sl->gen) continue;
+        if (by_async ? a->async_id != id : a->msg_id != id) continue;
+        s_as.cancels++;
+        async_ready_one(a, ST_CANCELLED);
+        return;
+    }
+    s_as.cancel_miss++;
+    if (s_as.cancel_miss <= 4u) {
+        osal_log(OSAL_LOG_INFO, "smb2: CANCEL が見つからない(%s %llx、接続 %u、待ち %u 個、flags %x mid %llx aid %llx 長さ %u)\n",
+                 by_async ? "AsyncId" : "MessageId", (unsigned long long)id, sl->ci, s_async_n, kld_le32(h + 16),
+                 (unsigned long long)kld_le64(h + 24), (unsigned long long)kld_le64(h + 32), sl->plain_len);
+        for (unsigned i = 0; i < SMB_ASYNCS; i++) {
+            const async_t *a = &s_async[i];
+            if (a->st != AS_FREE) osal_log(OSAL_LOG_INFO, "smb2:   待ち %u: 状態 %u 接続 %u AsyncId %llx MessageId %llx\n", i, a->st, a->ci,
+                                           (unsigned long long)a->async_id, (unsigned long long)a->msg_id);
+        }
+    }
+}
+
+int smb2_notice_push(uint32_t ci, uint32_t gen, uint32_t si, const uint8_t *body, uint32_t len)
+{
+    if (len > sizeof(s_notice[0].body)) return -1;
+    for (unsigned i = 0; i < SMB_NOTICES; i++) {
+        notice_t *n = &s_notice[i];
+        if (n->in_use) continue;
+        n->in_use = 1;
+        n->ci = ci;
+        n->cgen = gen;
+        n->si = si;
+        n->sid = si < SMB_SESSIONS ? s_sess[si].id : 0;
+        n->seq = ++s_seq;
+        n->len = len;
+        kmemcpy(n->body, body, len);
+        s_notice_n++;
+        s_as.notices++;
+        return 0;
+    }
+    s_as.notice_full++;
+    return -1;
+}
+
+int smb2_sess_conn(uint32_t si, uint32_t *ci, uint32_t *gen, uint8_t guid[16])
+{
+    if (si >= SMB_SESSIONS || s_sess[si].st == SS_FREE) return -1;
+    *ci = s_sess[si].ci;
+    *gen = s_sess[si].cgen;
+    if (guid) kmemcpy(guid, s_conn[s_sess[si].ci].client_guid, 16);
+    return 0;
+}
+
+int smb2_async_cguid_pending(uint32_t si, const uint8_t g[16], uint32_t self_ai)
+{
+    for (unsigned i = 0; i < SMB_ASYNCS && s_async_n; i++) {
+        const async_t *a = &s_async[i];
+        if (a->st == AS_FREE || !a->has_cg || a->si != si || i + 1u == self_ai) continue;
+        if (kmemcmp(a->cguid, g, 16) == 0) return 1;
+    }
+    return 0;
+}
+
+int smb2_guid_sess(const uint8_t guid[16], uint32_t *si)
+{
+    uint32_t best = ~0u, bgen = 0;
+    for (unsigned i = 0; i < SMB_SESSIONS; i++) {
+        const sess_t *s = &s_sess[i];
+        if (s->st != SS_VALID || !s_conn[s->ci].in_use || s_conn[s->ci].gen != s->cgen) continue;
+        if (kmemcmp(s_conn[s->ci].client_guid, guid, 16) != 0) continue;
+        if (best == ~0u || s->cgen < bgen) { best = i; bgen = s->cgen; }
+    }
+    if (best == ~0u) return -1;
+    *si = best;
+    return 0;
+}
+
+int smb2_async_ready(uint32_t ci, uint32_t gen)
+{
+    for (unsigned i = 0; i < SMB_NOTICES && s_notice_n; i++) if (s_notice[i].in_use && s_notice[i].ci == ci && s_notice[i].cgen == gen) return 1;
+    for (unsigned i = 0; i < SMB_ASYNCS && s_async_n; i++) {
+        const async_t *a = &s_async[i];
+        if (a->st == AS_READY && a->ci == ci && a->cgen == gen) return 1;
+    }
+    return 0;
+}
+
+/* 中間応答を作り、応答の後ろ(tail)に置く。暗号で来た要求なら暗号にする(73 バイトなのでここで計算する)*/
+static void interim_put(smb_slot_t *sl, const uint8_t *h, const async_t *a, uint32_t credits)
+{
+    smb_req_t *r = &sl->r;
+    uint8_t *f = body(sl) + r->out_len;          /* [4 Direct TCP][52 暗号の頭(暗号のとき)][64 + 9] */
+    const uint32_t tf = r->encrypted ? SMB_TF_LEN : 0u;
+    uint8_t *m = f + 4u + tf;
+    kmemset(m, 0, SMB_HDR + 9u);
+    kmemcpy(m, "\xFESMB", 4);
+    kst_le16(m + 4, SMB_HDR);
+    kst_le16(m + 6, kld_le16(h + 6));
+    kst_le32(m + 8, ST_PENDING);
+    kst_le16(m + 12, kld_le16(h + 12));
+    kst_le16(m + 14, (uint16_t)credits);
+    kst_le32(m + 16, FL_SERVER_TO_REDIR | FL_ASYNC | (kld_le32(h + 16) & FL_PRIORITY));
+    kmemcpy(m + 24, h + 24, 8);
+    kst_le64(m + 32, a->async_id);
+    kst_le64(m + 40, a->sid);
+    kst_le16(m + SMB_HDR, 9);
+    const uint32_t n = SMB_HDR + 9u;
+    if (tf) {
+        sess_t *s = &s_sess[(uint32_t)r->enc_sess];
+        uint8_t *t = f + 4;
+        kmemset(t, 0, SMB_TF_LEN);
+        t[0] = 0xFD; t[1] = 'S'; t[2] = 'M'; t[3] = 'B';
+        tf_nonce(s, t);
+        kst_le32(t + 36, n);
+        kst_le16(t + 42, 1);
+        kst_le64(t + 44, s->id);
+        smb_work_t *w = &sl->w;
+        x_begin(w, s, &s->enc, t, n);
+        x_seal_final(w, s, m, m, n, t + 4);
+    }
+    const uint32_t tot = tf + n;
+    f[0] = 0;
+    f[1] = (uint8_t)(tot >> 16);
+    f[2] = (uint8_t)(tot >> 8);
+    f[3] = (uint8_t)tot;
+    sl->tail_len = 4u + tot;
+    s_as.interim++;
+}
+
+/* いまの要求を待ちに回す(run / smb2_resume から)。前の要求の答え(複合)があればそれを送り、後ろに中間応答を付ける */
+static uint32_t park(smb_slot_t *sl)
+{
+    smb_req_t *r = &sl->r;
+    const uint8_t *h = sl->msg + r->in_off;
+    /* この要求の答えの頭を取り消す */
+    r->out_len = r->out_before;
+    if (r->prev_out != ~0u) kst_le32(body(sl) + r->prev_out + 20, 0);
+    if (r->ai) {
+        /* やり直しでまだ待つ: 中間応答は送ってある */
+        async_t *a = &s_async[r->ai - 1u];
+        a->kind = r->park_kind;
+        a->oi = r->park_oi;
+        a->ogen = r->park_ogen;
+        a->key = r->park_key;
+        if (r->park_deadline && !a->deadline) s_async_dl++;
+        if (!r->park_deadline && a->deadline) s_async_dl--;
+        a->deadline = r->park_deadline;
+        if (a->rewake || a->final) { a->st = AS_READY; a->seq = ++s_seq; } else a->st = AS_WAIT;
+        a->rewake = 0;
+        s_as.reparked++;
+        return finish(sl);
+    }
+    const uint32_t ai = async_free_slot();
+    if (ai == ~0u || r->in_len > SMB_ASYNC_REQ) {
+        /* file 側は can_park を見てから返すので来ないはず */
+        return SMB_CLOSE;
+    }
+    async_t *a = &s_async[ai];
+    kmemset(a, 0, offsetof(async_t, req));
+    kmemcpy(a->req, h, r->in_len);
+    kst_le32(a->req + 16, kld_le32(h + 16) & ~FL_RELATED);
+    kst_le32(a->req + 20, 0);
+    kst_le32(a->req + 36, r->last_tree);
+    kst_le64(a->req + 40, r->last_sess);
+    a->len = r->in_len;
+    a->kind = r->park_kind;
+    a->encrypted = r->encrypted;
+    a->ci = sl->ci;
+    a->cgen = sl->gen;
+    a->si = r->sess_idx;
+    a->sid = r->sess_idx != ~0u ? s_sess[r->sess_idx].id : 0;
+    a->ti = r->tree_idx;
+    a->msg_id = kld_le64(h + 24);
+    a->async_id = ++s_async_ctr;
+    a->oi = r->park_oi;
+    a->ogen = r->park_ogen;
+    a->key = r->park_key;
+    a->deadline = r->park_deadline;
+    if (a->deadline) s_async_dl++;
+    a->fid_p = r->last_fid_p;
+    a->fid_v = r->last_fid_v;
+    if (r->park_kind == AW_OPEN && r->dh_req == 2) { a->has_cg = 1; kmemcpy(a->cguid, r->dh_cguid, 16); }
+    a->st = AS_WAIT;
+    s_async_n++;
+    s_as.parked++;
+    /* 中間応答のクレジット(使った分は run で引いた)*/
+    interim_put(sl, h, a, credit_grant(&s_conn[sl->ci], kld_le16(h + 14)));
+    r->in_off += r->in_len;
+    return finish(sl);
+}
+
+/* やり直しの答えが済んだ(DONE)。待ちの表から外して仕上げる */
+static uint32_t rerun_end(smb_slot_t *sl)
+{
+    smb_req_t *r = &sl->r;
+    const uint32_t k = slot_no(sl);
+    uint8_t *rp = body(sl) + r->out_off;
+    const uint16_t cmd = kld_le16(rp + 12);
+    kst_le32(rp + 8, r->status);
+    if (r->status != ST_SUCCESS) s_st.errs[cmd < CMD_MAX_ ? cmd : CMD_MAX_]++;
+    s_fin[k].n++;
+    async_t *a = &s_async[r->ai - 1u];
+    r->ai = 0;
+    async_free(a);
+    s_as.finals++;
+    /* 消したセッションの最後の待ち: 答えに署名 / 暗号を掛けた後で消す */
+    if (a->si < SMB_SESSIONS && s_sess[a->si].st == SS_DYING && !async_refs(a->si)) s_fin[k].destroy_si = a->si;
+    return finish(sl);
+}
+
+/* 運び手から: この接続の送るもの(ブレークの知らせ → やり直す要求の順)を 1 つ作る */
+uint32_t smb2_async_run(smb_slot_t *sl)
+{
+    smb_req_t *r = &sl->r;
+    const uint32_t k = slot_no(sl);
+    kmemset(r, 0, offsetof(smb_req_t, op));
+    r->prev_out = ~0u;
+    r->sess_idx = r->tree_idx = ~0u;
+    s_fin[k].n = 0;
+    s_fin[k].destroy_si = ~0u;
+    sl->tail_len = 0;
+    kmemset(&sl->w, 0, offsetof(smb_work_t, gst));
+    sl->msg = sl->plain;
+    /* ブレークの知らせ(古い順)*/
+    notice_t *nb = NULL;
+    for (unsigned i = 0; i < SMB_NOTICES && s_notice_n; i++) {
+        notice_t *n = &s_notice[i];
+        if (n->in_use && n->ci == sl->ci && n->cgen == sl->gen && (nb == NULL || n->seq < nb->seq)) nb = n;
+    }
+    if (nb) {
+        uint8_t *m = body(sl);
+        kmemset(m, 0, SMB_HDR);
+        kmemcpy(m, "\xFESMB", 4);
+        kst_le16(m + 4, SMB_HDR);
+        kst_le16(m + 12, CMD_OPLOCK_BREAK);
+        kst_le32(m + 16, FL_SERVER_TO_REDIR);
+        kst_le64(m + 24, ~0ull);
+        kmemcpy(m + SMB_HDR, nb->body, nb->len);
+        r->out_off = 0;
+        r->out_len = SMB_HDR + nb->len;
+        chunk_t *ch = &s_fin[k].ch[0];
+        kmemset(ch, 0, sizeof(*ch));
+        ch->si = ~0u;
+        ch->nocredit = 1;
+        s_fin[k].n = 1;
+        if (nb->si < SMB_SESSIONS && s_sess[nb->si].id == nb->sid && s_sess[nb->si].st != SS_FREE &&
+            s_sess[nb->si].encrypt_data && s_sess[nb->si].has_keys) {
+            r->encrypted = 1;
+            r->enc_sess = nb->si;
+        }
+        nb->in_use = 0;
+        s_notice_n--;
+        return finish(sl);
+    }
+    async_t *a = NULL;
+    for (unsigned i = 0; i < SMB_ASYNCS && s_async_n; i++) {
+        async_t *x = &s_async[i];
+        if (x->st == AS_READY && x->ci == sl->ci && x->cgen == sl->gen && (a == NULL || x->seq < a->seq)) a = x;
+    }
+    if (a == NULL) return 0;
+    const uint32_t ai = (uint32_t)(a - s_async);
+    sess_t *s = a->si < SMB_SESSIONS ? &s_sess[a->si] : NULL;
+    if (s == NULL || s->st == SS_FREE || s->id != a->sid) { async_free(a); return 0; }
+    a->st = AS_RUN;
+    a->rewake = 0;
+    s_as.reruns++;
+    kmemcpy(sl->plain, a->req, a->len);
+    sl->plain_len = a->len;
+    const uint8_t *h = sl->plain;
+    r->ai = ai + 1u;
+    r->can_park = 1;
+    r->in_off = 0;
+    r->in_len = a->len;
+    r->encrypted = a->encrypted;
+    r->enc_sess = a->si;
+    r->sess_idx = a->si;
+    r->tree_idx = a->ti;
+    r->last_sess = a->sid;
+    r->last_tree = kld_le32(h + 36);
+    r->last_fid_p = a->fid_p;
+    r->last_fid_v = a->fid_v;
+    /* 最後の答えの頭(ASYNC、AsyncId)*/
+    uint8_t *rp = body(sl);
+    kmemset(rp, 0, SMB_HDR);
+    kmemcpy(rp, "\xFESMB", 4);
+    kst_le16(rp + 4, SMB_HDR);
+    kst_le16(rp + 6, kld_le16(h + 6));
+    kst_le16(rp + 12, kld_le16(h + 12));
+    kst_le32(rp + 16, FL_SERVER_TO_REDIR | FL_ASYNC | (kld_le32(h + 16) & FL_PRIORITY));
+    kmemcpy(rp + 24, h + 24, 8);
+    kst_le64(rp + 32, a->async_id);
+    kst_le64(rp + 40, a->sid);
+    r->out_off = 0;
+    r->out_before = 0;
+    chunk_t *ch = &s_fin[k].ch[0];
+    kmemset(ch, 0, sizeof(*ch));
+    ch->si = a->si;
+    ch->nocredit = 1;
+    ch->sign = (kld_le32(h + 16) & FL_SIGNED) && s->has_keys;
+    r->status = ST_SUCCESS;
+    set_blen(sl, 0);
+    int d;
+    if (a->final) d = err(sl, a->final);
+    else d = smb2_file_rerun(sl, kld_le16(h + 12));
+    if (d == ASYNC) return SMB_PENDING;
+    if (d == SMB2_PARK) return park(sl);
+    return rerun_end(sl);
+}
+
+/* 複合の要求を順に進める。戻り値 = smb2_process と同じ */
+static uint32_t run(smb_slot_t *sl)
+{
+    smb_req_t *r = &sl->r;
+    const uint32_t k = slot_no(sl);
+    const uint32_t len = sl->plain_len;
+    while (r->in_off < len) {
+        uint8_t *h = sl->msg + r->in_off;
+        if (len - r->in_off < SMB_HDR || kmemcmp(h, "\xFESMB", 4) != 0 || kld_le16(h + 4) != SMB_HDR) {
+            s_st.bad_hdr++;
+            return r->prev_out == ~0u ? SMB_CLOSE : finish(sl);
+        }
+        const uint32_t next = kld_le32(h + 20);
+        if (next != 0 && ((next & 7u) || next < SMB_HDR || next >= len - r->in_off)) { s_st.bad_hdr++; return SMB_CLOSE; }
+        r->in_len = next ? next : len - r->in_off;
+        const uint16_t cmd = kld_le16(h + 12);
+        conn_t *c = &s_conn[sl->ci];
+        if (!c->negotiated && cmd != CMD_NEGOTIATE) { s_st.before_neg++; return SMB_CLOSE; }
+        if (c->negotiated && cmd == CMD_NEGOTIATE) { s_st.neg_again++; return SMB_CLOSE; }
+        if (s_fin[k].n >= SMB_COMPOUND_MAX) return SMB_CLOSE;
+        if (cmd == CMD_CANCEL) {
+            /* CANCEL には答えない(MS-SMB2 3.3.5.16)。待っている要求を AsyncId(ASYNC のとき)か MessageId で探す */
+            s_st.cmds[CMD_CANCEL]++;
+            async_cancel(sl, h);
+            r->in_off += r->in_len;
+            r->raw_idx++;
+            if (next == 0) break;
+            continue;
+        }
+        /* 応答の頭 */
+        r->out_before = r->out_len;
+        r->can_park = next == 0 && r->in_len <= SMB_ASYNC_REQ && async_free_slot() != ~0u;
+        const uint32_t o = align8(r->out_len);
+        if (o + SMB_HDR + 512u > SMB_REP_MAX) return SMB_CLOSE;
+        kmemset(body(sl) + r->out_len, 0, o - r->out_len);
+        if (r->prev_out != ~0u) kst_le32(body(sl) + r->prev_out + 20, o - r->prev_out);
+        r->out_off = o;
+        uint8_t *rp = body(sl) + o;
+        kmemset(rp, 0, SMB_HDR);
+        kmemcpy(rp, "\xFESMB", 4);
+        kst_le16(rp + 4, SMB_HDR);
+        kst_le16(rp + 6, kld_le16(h + 6));                            /* CreditCharge */
+        kst_le16(rp + 12, cmd);
+        kst_le32(rp + 16, FL_SERVER_TO_REDIR | (kld_le32(h + 16) & (FL_RELATED | FL_PRIORITY)));
+        kmemcpy(rp + 24, h + 24, 8);                                   /* MessageId */
+        kmemcpy(rp + 32, h + 32, 4);                                   /* Reserved(ProcessId)*/
+        kmemcpy(rp + 36, h + 36, 4);                                   /* TreeId */
+        kmemcpy(rp + 40, h + 40, 8);                                   /* SessionId */
+        chunk_t *ch = &s_fin[k].ch[s_fin[k].n];
+        kmemset(ch, 0, sizeof(*ch));
+        ch->off = o;
+        ch->si = ~0u;
+        ch->credit_req = kld_le16(h + 14);
+        ch->charge = kld_le16(h + 6);
+        const uint32_t charge = ch->charge ? ch->charge : 1u;
+        c->credits = c->credits > charge ? c->credits - charge : 0u;
+        r->status = ST_SUCCESS;
+        r->sess_idx = r->tree_idx = ~0u;
+        set_blen(sl, 0);
+        s_st.msgs++;
+        const int d = dispatch(sl);
+        if (d == ASYNC) return SMB_PENDING;
+        if (d == SMB2_PARK) return park(sl);
+        /* 応答 1 つが済んだ */
+        kst_le32(rp + 8, r->status);
+        if (r->status != ST_SUCCESS && r->status != ST_MORE_PROCESSING_REQUIRED) s_st.errs[cmd < CMD_MAX_ ? cmd : CMD_MAX_]++;
+        r->last_status = r->status;
+        s_fin[k].n++;
+        r->prev_out = o;
+        r->in_off += r->in_len;
+        r->raw_idx++;
+        if (next == 0) break;
+    }
+    return finish(sl);
+}
+
+/* FS の完了の後: 続きを呼び、済んだら複合の残りへ */
+void smb2_resume(smb_slot_t *sl)
+{
+    const int d = sl->r.cont(sl);
+    if (d == ASYNC) return;
+    if (d == SMB2_PARK) { smb_svc_done(sl, park(sl)); return; }
+    smb_req_t *r = &sl->r;
+    if (r->ai) { smb_svc_done(sl, rerun_end(sl)); return; }
+    const uint32_t k = slot_no(sl);
+    uint8_t *rp = body(sl) + r->out_off;
+    const uint16_t cmd = kld_le16(rp + 12);
+    kst_le32(rp + 8, r->status);
+    if (r->status != ST_SUCCESS) s_st.errs[cmd < CMD_MAX_ ? cmd : CMD_MAX_]++;
+    r->last_status = r->status;
+    s_fin[k].n++;
+    r->prev_out = r->out_off;
+    const uint32_t next = kld_le32(sl->msg + r->in_off + 20);
+    r->in_off += r->in_len;
+    r->raw_idx++;
+    const uint32_t ret = next == 0 ? finish(sl) : run(sl);
+    if (ret != SMB_PENDING) smb_svc_done(sl, ret);
+}
+
+uint32_t smb2_process(smb_slot_t *sl)
+{
+    smb_req_t *r = &sl->r;
+    const uint32_t k = slot_no(sl);
+    kmemset(r, 0, offsetof(smb_req_t, op));
+    r->prev_out = ~0u;
+    r->sess_idx = r->tree_idx = ~0u;
+    s_fin[k].n = 0;
+    s_fin[k].destroy_si = ~0u;
+    sl->tail_len = 0;
+    if (sl->w.enc) {   /* 準備で暗号を解いた */
+        r->encrypted = 1;
+        r->enc_sess = sl->w.si;
+    }
+    return run(sl);
+}
+
+/* 準備を始める: 暗号の頭なら解く仕事、鍵のあるセッションの署名つきの要求があれば確かめる仕事を用意する */
+int smb2_prep_begin(smb_slot_t *sl)
+{
+    smb_work_t *w = &sl->w;
+    kmemset(w, 0, offsetof(smb_work_t, gst));
+    sl->msg = sl->req;
+    sl->plain_len = sl->msg_len;
+    const uint8_t *m = sl->req;
+    if (sl->msg_len >= 4u && kmemcmp(m, "\xFDSMB", 4) == 0) {
+        /* 暗号の頭(MS-SMB2 2.2.41): 開けなければ接続を閉じる(3.3.5.2.1)*/
+        s_st.encrypted_in++;
+        if (sl->msg_len < SMB_TF_LEN + SMB_HDR) { s_st.decrypt_fail++; return -1; }
+        const uint32_t olen = kld_le32(m + 36);
+        const uint64_t sid = kld_le64(m + 44);
+        const uint32_t si = sess_find(sl, sid);
+        if (olen != sl->msg_len - SMB_TF_LEN || kld_le16(m + 42) != 1u || si == ~0u || s_sess[si].st != SS_VALID ||
+            !s_sess[si].has_keys || s_conn[sl->ci].cipher == 0) {
+            s_st.decrypt_fail++;
+            return -1;
+        }
+        w->kind = 1;
+        w->phase = 0;
+        w->si = si;
+        w->sid = sid;
+        x_begin(w, &s_sess[si], &s_sess[si].dec, m, sl->msg_len - SMB_TF_LEN);   /* GCM の begin は seal / open で同じ */
+        return 1;
+    }
+    if (sl->msg_len >= 4u && kmemcmp(m, "\xFFSMB", 4) == 0) {
+        s_st.not_smb2++;   /* SMB1 は受けない(SMB1 の NEGOTIATE からの格上げもしない)*/
+        return -1;
+    }
+    uint32_t off = 0;
+    uint64_t last = 0;
+    for (uint32_t idx = 0; idx < 32u && off + SMB_HDR <= sl->plain_len; idx++) {
+        const uint8_t *h = sl->msg + off;
+        const uint32_t next = kld_le32(h + 20);
+        uint64_t sid = kld_le64(h + 40);
+        if ((kld_le32(h + 16) & FL_RELATED) && sid == ~0ull) sid = last;
+        last = sid;
+        if (kld_le32(h + 16) & FL_SIGNED) {
+            const uint32_t si = sess_find(sl, sid);
+            if (si != ~0u && s_sess[si].has_keys) { w->kind = 1; w->phase = 1; return 1; }
+        }
+        if (next == 0 || next > sl->plain_len - off) break;
+        off += next;
+    }
+    return 0;
+}
+
+/* 準備を進める: 暗号を解く(phase 0)→ 署名を確かめる(phase 1。暗号で来たものは見ない)*/
+int smb2_prep_step(smb_slot_t *sl, uint64_t t0, uint32_t budget_us)
+{
+    smb_work_t *w = &sl->w;
+    const uint8_t *m = sl->req;
+    if (w->phase == 0) {
+        sess_t *s = &s_sess[w->si];
+        if (s->st == SS_FREE || s->id != w->sid) { s_st.decrypt_fail++; return -1; }
+        const uint32_t olen = sl->msg_len - SMB_TF_LEN;
+        while (olen - w->off > SMB_WORK_CHUNK) {
+            if (get_us_from(t0) >= budget_us) return 1;
+            x_open(w, s, m + SMB_TF_LEN + w->off, sl->plain + w->off, SMB_WORK_CHUNK);
+            w->off += SMB_WORK_CHUNK;
+        }
+        if (get_us_from(t0) >= budget_us) return 1;
+        if (x_open_final(w, s, m + SMB_TF_LEN + w->off, sl->plain + w->off, olen - w->off, m + 4) != 0) {
+            crypto_wipe(sl->plain, olen);
+            s_st.decrypt_fail++;
+            return -1;
+        }
+        sl->msg = sl->plain;
+        sl->plain_len = olen;
+        w->enc = 1;
+        w->kind = 0;
+        return 0;
+    }
+    uint32_t off = 0;
+    uint64_t last = 0;
+    for (uint32_t idx = 0; idx < 32u && off + SMB_HDR <= sl->plain_len; idx++) {
+        uint8_t *h = sl->req + off;
+        const uint32_t next = kld_le32(h + 20);
+        const uint32_t len = (next && next <= sl->plain_len - off) ? next : sl->plain_len - off;
+        uint64_t sid = kld_le64(h + 40);
+        if ((kld_le32(h + 16) & FL_RELATED) && sid == ~0ull) sid = last;
+        last = sid;
+        const uint32_t bit = 1u << idx;
+        if (!(w->sigdone & bit) && (kld_le32(h + 16) & FL_SIGNED)) {
+            const uint32_t si = sess_find(sl, sid);
+            if (si != ~0u && s_sess[si].has_keys) {
+                if (!w->started) {
+                    kmemcpy(w->sig, h + 48, 16);
+                    kmemset(h + 48, 0, 16);
+                }
+                uint8_t want[16];
+                if (mac_run(w, sk_for(si, sl->ci, sl->gen), h, len, t0, budget_us, want) != 0) return 1;
+                kmemcpy(h + 48, w->sig, 16);
+                if (!crypto_equal(want, w->sig, 16)) w->sigbad |= bit;
+                w->sigdone |= bit;
+            }
+        }
+        if (next == 0 || next > sl->plain_len - off) break;
+        off += next;
+    }
+    w->kind = 0;
+    return 0;
+}
+
+int smb2_init(void)
+{
+    (void)osal_random(s_server_guid, sizeof(s_server_guid));
+    s_boot_ft = smb_now_filetime();
+    if (smb2_share_add("IPC$", 0, NULL) >= 0) s_share[0].ipc = 1;
+    return 0;
+}
+
+void smb2_show(void)
+{
+    unsigned ns = 0, nt = 0, nc = 0;
+    for (unsigned i = 0; i < SMB_SESSIONS; i++) ns += s_sess[i].st == SS_VALID;
+    for (unsigned i = 0; i < SMB_TREES; i++) nt += s_tree[i].in_use != 0;
+    for (unsigned i = 0; i < SMB_CONNS; i++) nc += s_conn[i].in_use && s_conn[i].negotiated;
+    osal_log(OSAL_LOG_INFO, "smb2: 交渉済みの接続 %u、セッション %u(作った %llu、ログオン 成功 %llu / 失敗 %llu)、ツリー %u(繋いだ %llu)、"
+             "暗号 %s、署名の必須 %s\n", nc, ns, (unsigned long long)s_st.sessions, (unsigned long long)s_st.logons_ok,
+             (unsigned long long)s_st.logons_fail, nt, (unsigned long long)s_st.trees, s_encrypt_all ? "全部" : "求められたら",
+             s_sign_required ? "あり" : "なし");
+    osal_log(OSAL_LOG_INFO, "smb2: 要求 %llu、暗号で来た %llu(開けない %llu)、署名 合った %llu / 違う %llu、署名なしで断った %llu、"
+             "暗号なしで断った %llu、SMB1 %llu、頭が違う %llu、NEGOTIATE の前 %llu / 二度目 %llu\n",
+             (unsigned long long)s_st.msgs, (unsigned long long)s_st.encrypted_in, (unsigned long long)s_st.decrypt_fail,
+             (unsigned long long)s_st.sign_ok, (unsigned long long)s_st.sign_bad, (unsigned long long)s_st.unsigned_denied,
+             (unsigned long long)s_st.enc_denied, (unsigned long long)s_st.not_smb2, (unsigned long long)s_st.bad_hdr,
+             (unsigned long long)s_st.before_neg, (unsigned long long)s_st.neg_again);
+    static const char *const names[CMD_MAX_ + 1] = {
+        "NEGOTIATE", "SESSION_SETUP", "LOGOFF", "TREE_CONNECT", "TREE_DISCONNECT", "CREATE", "CLOSE", "FLUSH", "READ",
+        "WRITE", "LOCK", "IOCTL", "CANCEL", "ECHO", "QUERY_DIRECTORY", "CHANGE_NOTIFY", "QUERY_INFO", "SET_INFO",
+        "OPLOCK_BREAK", "?" };
+    for (unsigned i = 0; i <= CMD_MAX_; i++) {
+        if (s_st.cmds[i] == 0) continue;
+        osal_log(OSAL_LOG_INFO, "smb2:   %-16s %llu(誤り %llu)\n", names[i], (unsigned long long)s_st.cmds[i],
+                 (unsigned long long)s_st.errs[i]);
+    }
+    for (unsigned i = 0; i < SMB_SESSIONS; i++) {
+        const sess_t *s = &s_sess[i];
+        if (s->st == SS_FREE) continue;
+        uint32_t ip = s_conn[s->ci].ip;
+        osal_log(OSAL_LOG_INFO, "smb2:   セッション %llx %s 利用者 %s(uid %u)%s%s 客 %u.%u.%u.%u\n", (unsigned long long)s->id,
+                 s->st == SS_VALID ? "有効" : "認証中", s->anonymous ? "(名前なし)" : s->user, s->uid,
+                 s->signing_required ? " 署名必須" : "", s->encrypt_data ? " 暗号" : "",
+                 ip >> 24, (ip >> 16) & 255u, (ip >> 8) & 255u, ip & 255u);
+    }
+    osal_log(OSAL_LOG_INFO, "smb2: 待つ要求: いま %u(期限つき %u)、待ちに回した %llu(中間応答 %llu)、やり直し %llu(また待つ %llu)、"
+             "起こした %llu、期限 %llu、取り消し %llu(見つからない %llu)、答えた %llu、ブレークの知らせ %llu(いま %u、表が一杯 %llu)\n",
+             s_async_n, s_async_dl, (unsigned long long)s_as.parked, (unsigned long long)s_as.interim,
+             (unsigned long long)s_as.reruns, (unsigned long long)s_as.reparked, (unsigned long long)s_as.woken,
+             (unsigned long long)s_as.timeouts, (unsigned long long)s_as.cancels, (unsigned long long)s_as.cancel_miss,
+             (unsigned long long)s_as.finals, (unsigned long long)s_as.notices, s_notice_n, (unsigned long long)s_as.notice_full);
+    {
+        unsigned nch = 0;
+        for (unsigned i = 0; i < SMB_CHANS; i++) nch += s_chan[i].st == CH_VALID;
+        osal_log(OSAL_LOG_INFO, "smb2: マルチチャネル: 結び付けたチャネル いま %u(結び付けた %llu、断った %llu、最初の接続が切れて移した %llu)\n",
+                 nch, (unsigned long long)s_mc.binds, (unsigned long long)s_mc.bind_fail, (unsigned long long)s_mc.moved);
+    }
+    smb2_file_show();
+    smb_ntlm_show();
+}

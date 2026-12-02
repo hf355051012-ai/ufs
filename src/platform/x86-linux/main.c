@@ -46,6 +46,7 @@
 #include "lock_test.h"
 #include "vfs_stable.h"
 #include "tcp.h"
+#include "smb2.h"
 
 #include <stdint.h>
 #include <string.h>
@@ -108,6 +109,9 @@ static int selftest_all(void)
     const int pc = crypto_p256_selftest(err, sizeof(err));
     uart_printf("[selftest] ECDSA P-256(RFC 6979、参照実装と OpenSSL で確かめた値)-> %s%s\n", pc == 0 ? "OK" : "NG ", pc == 0 ? "" : err);
     rc |= pc;
+    const int sc = crypto_smb_selftest(err, sizeof(err));
+    uart_printf("[selftest] SMB の暗号(MD4 / RC4 / AES-CMAC / SP800-108 KDF)-> %s%s\n", sc == 0 ? "OK" : "NG ", sc == 0 ? "" : err);
+    rc |= sc;
     const int t = tls13_selftest(err, sizeof(err));
     uart_printf("[selftest] TLS 1.3(RFC 8448)-> %s%s\n", t == 0 ? "OK" : "NG ", t == 0 ? "" : err);
     rc |= t;
@@ -142,6 +146,7 @@ static int rpc_services_start(void)
  *                            fresh か新しく作ったなら mkfs、mount して /ufs をエクスポート。最初の start で安定記憶から
  *                            NFSv4 の client と NSM の客を読んで grace に入る(段階 6。mkfs したなら記録は捨てる)
  *   nfs start ... noboot     起動の処理(安定記憶・grace・SM_NOTIFY)を後の nfs boot に回す
+ *   nfs start ... ci         mkfs するとき、名前を大小文字を区別せずに引く FS にする(D6。SMB の既定に合わせて試すとき)
  *   nfs boot                 起動の処理をする(1 回だけ効く)
  *   nfs stop                 unmount(エクスポートは残る。客の操作は失敗する)
  *   nfs allow <a.b.c.d/p|*>  接続元を許す(何も許さないと誰も mount できない)
@@ -259,8 +264,9 @@ static void nfs_cmd(const char *arg)
         int rc = 0;
         if (fresh || created) {
             if (!created) { blk_emul_vol_delete(NFS_VOL); (void)blk_emul_vol_create_shm(NFS_VOL, mib); }
-            rc = fs_test_mkfs(NFS_VOL);
-            uart_printf("nfs: ボリューム %u(%lu MiB)を mkfs -> %d\n", NFS_VOL, mib, rc);
+            const int ci = strstr(arg, " ci") != NULL;
+            rc = fs_test_mkfs(NFS_VOL, ci);
+            uart_printf("nfs: ボリューム %u(%lu MiB)を mkfs%s -> %d\n", NFS_VOL, mib, ci ? "(大小文字を区別しない)" : "", rc);
         }
         if (rc == 0) rc = fs_test_mount(NFS_VOL);
         uart_printf("nfs: mount -> %d\n", rc);
@@ -315,6 +321,55 @@ static void nfs_cmd(const char *arg)
     } else {
         nfs3_show();
         mount3_show();
+    }
+}
+
+/* ---- smb コマンド(段階 9)----
+ *   smb start                       445 で待ち受け、共有 ufs(nfs start で mount した FS の根)と IPC$ を出す
+ *   smb user <名前> <パスワード> [uid gid]   利用者を足す(NTLMv2。既定の uid / gid は 1000)
+ *   smb encrypt all|share on|off    全部のセッション / 共有 ufs を暗号化する
+ *   smb sign on|off                 署名を必ず求める
+ *   smb drop                        接続を全部閉じる
+ *   smb clear                       統計を消す
+ *   smb [show]                      状態と統計 */
+static int s_smb_share = -1;
+static int s_smb_started;
+
+static void smb_cmd(const char *arg)
+{
+    char a1[32] = "", a2[128] = "", a3[128] = "", a4[32] = "", a5[32] = "";
+    (void)sscanf(arg, "%31s %127s %127s %31s %31s", a1, a2, a3, a4, a5);
+    if (!strcmp(a1, "start")) {
+        vfs_fh_t root;
+        if (vfs_root(0, &root) != 0) { uart_printf("smb: 先に nfs start(FS を mount する)\n"); return; }
+        if (!s_smb_started) {
+            (void)smb2_init();
+            s_smb_started = 1;
+        }
+        if (s_smb_share < 0) s_smb_share = smb2_share_add("ufs", 0, &root);
+        else smb2_share_set_root(s_smb_share, &root);
+        uart_printf("smb: 共有 ufs(番号 %d)、TCP %u で待ち受け -> %d\n", s_smb_share, SMB_PORT,
+                    s_nic ? smb_svc_start(SMB_PORT) : -1);
+    } else if (!strcmp(a1, "user")) {
+        if (!a2[0] || !a3[0]) { uart_printf("smb user <名前> <パスワード> [uid gid]\n"); return; }
+        const uint32_t uid = a4[0] ? (uint32_t)strtoul(a4, NULL, 0) : 1000u, gid = a5[0] ? (uint32_t)strtoul(a5, NULL, 0) : 1000u;
+        uart_printf("smb: 利用者 %s(uid %u gid %u)-> %d\n", a2, uid, gid, smb2_user_add(a2, a3, uid, gid));
+    } else if (!strcmp(a1, "encrypt")) {
+        const int on = !strcmp(a3, "on");
+        if (!strcmp(a2, "all")) smb2_set_encrypt_all(on);
+        else if (!strcmp(a2, "share")) smb2_share_set_encrypt(s_smb_share, on);
+        else { uart_printf("smb encrypt all|share on|off\n"); return; }
+        uart_printf("smb: 暗号 %s %s\n", a2, on ? "on" : "off");
+    } else if (!strcmp(a1, "sign")) {
+        smb2_set_signing_required(!strcmp(a2, "on"));
+        uart_printf("smb: 署名の必須 %s\n", !strcmp(a2, "on") ? "on" : "off");
+    } else if (!strcmp(a1, "drop")) {
+        uart_printf("smb: 接続を %u 本閉じた\n", smb_svc_drop());
+    } else if (!strcmp(a1, "clear")) {
+        smb_svc_stat_clear();
+    } else {
+        smb_svc_show();
+        smb2_show();
     }
 }
 
@@ -373,7 +428,7 @@ static int nic_start(const char *bdf0, const char *bdf1)
 static void app_shutdown(const char *reason, int code)
 {
     static int s_in;
-    if (s_in) _exit(code);
+    if (s_in) { uart_flush(); _exit(code); }
     s_in = 1;
     uart_printf("\n[終了] 理由: %s\n", reason);
     const unsigned left = smp_halt_workers(1000u);
@@ -401,6 +456,7 @@ static void on_stop_signal(int sig)
 static void on_fatal_signal(int sig)
 {
     static const char msg[] = "\n[シグナル] 致命的なシグナル。NIC の DMA を止めて終わる\n";
+    uart_flush_unlocked();   /* 溜めたログを先に出す */
     (void)!write(2, msg, sizeof(msg) - 1);
     vfio_emergency_stop_dma();
     signal(sig, SIG_DFL);
@@ -436,10 +492,12 @@ static void cmd_help(void)
                 "  blkemul ...              ブロック側の模擬(`blkemul help`)。`blkemul selftest` で注入の陽性 / 陰性の対\n"
                 "  jobs                     協調ジョブの一覧\n"
                 "  osal                     実時刻・領域の残り\n"
+                "  uart                     ログを溜める領域の統計\n"
                 "  net                      NIC の受信の統計(NIC を立てたときだけ)\n"
                 "  tcpconns                 TCP の接続の一覧\n"
                 "  fs ...                   FS(fs help)。fsmodel <種> <回数> [間隔] / fscrash <種> <回数> [k の間隔] / fstorn <種> <回数>\n"
                 "  rpc [stat|clear|test|maxrec <n>|syncclose on|off|start]  ONC RPC(rpcbind 111 / NFS 2049)の統計・自己検査\n"
+                "  smb [start|user <名前> <パスワード> [uid gid]|encrypt all|share on|off|sign on|off|drop|clear]  SMB 3.1.1(445)\n"
                 "  quit                     終わる(NIC を返す)\n");
 }
 
@@ -458,6 +516,7 @@ static void dispatch(char *line)
     else if (!strcmp(line, "klib")) (void)klib_selftest();
     else if (!strcmp(line, "blkemul")) blk_emul_cmd(arg);
     else if (!strcmp(line, "jobs")) job_list_dump();
+    else if (!strcmp(line, "uart")) uart_buffer_show();
     else if (!strcmp(line, "osal")) {
         const uint64_t w = osal_wallclock_ns();
         uart_printf("osal: wallclock %llu.%09llu、領域の残り %llu MiB\n", (unsigned long long)(w / 1000000000ull),
@@ -471,6 +530,8 @@ static void dispatch(char *line)
         (void)fs_acl_test();
     } else if (!strcmp(line, "p256")) {
         p256_cmd(arg);   /* 段階 8: ECDSA P-256 の検算 */
+    } else if (!strcmp(line, "smbcrypto")) {
+        smbcrypto_cmd(arg);   /* 段階 9: SMB の暗号部品の検算 */
     } else if (!strcmp(line, "tlssrv")) {
         tlssrv_cmd(arg);   /* 段階 8: 証明書の握手を Python の ssl と */
     } else if (!strcmp(line, "fsbusy")) {
@@ -504,6 +565,8 @@ static void dispatch(char *line)
         else (void)fs_torn_test((uint32_t)seed, nops > 0 ? (int)nops : 60);
     } else if (!strcmp(line, "nfs")) {
         nfs_cmd(arg);
+    } else if (!strcmp(line, "smb")) {
+        smb_cmd(arg);   /* 段階 9: SMB 3.1.1 */
     } else if (!strcmp(line, "nfs4")) {
         /* nfs4 [show] | restart | grace <秒> | stat clear */
         if (!strncmp(arg, "restart", 7)) { nfs4_restart(); uart_printf("nfs4: 2049 の接続を %u 本閉じた\n", rpc_svc_tcp_drop(NFS_PORT)); }
@@ -553,6 +616,7 @@ static void run_shell(void)
     const int fl = fcntl(0, F_GETFL, 0);
     if (fl != -1) (void)fcntl(0, F_SETFL, fl | O_NONBLOCK);
     setvbuf(stdout, NULL, _IONBF, 0);
+    uart_buffer_start();   /* ここからログは溜めて、コア 0 のジョブが書き出す */
     const int in_tty = isatty(0);
 
     const char *init = getenv("UFS_INIT");

@@ -15,7 +15,7 @@ int  fs_busy_test(int nowake);   /* 段階 7。ブロック側に断られた読
 int  fs_order_test(uint32_t seed0, int count, int nops, uint32_t reorder_us);
 void fs_cmd(const char *args);
 /* NFS の試験用(main の nfs コマンド): ボリューム v を mkfs / mount / unmount する。0 = 成功 */
-int  fs_test_mkfs(uint32_t vol);
+int  fs_test_mkfs(uint32_t vol, int casefold);   /* casefold: 名前を大小文字を区別せずに引く(D6)*/
 int  fs_test_mount(uint32_t vol);
 int  fs_test_umount(void);
 

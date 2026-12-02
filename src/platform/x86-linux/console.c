@@ -1,21 +1,138 @@
 #include "uart.h"
+#include "job.h"
+#include "smp.h"
 
 #include <stdint.h>
 #include <stdarg.h>
-#include <stdio.h>
+#include <stdlib.h>
+#include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
 
 /* ------------------------------------------------------------------ */
-/* 基本 I/O                                                             */
+/* 基本 I/O: 溜めて、後でジョブが少しずつ書き出す                          */
 /* ------------------------------------------------------------------ */
+/* **ログを書く側は write を呼ばない。** 以前は 1 文字ごと(標準出力はバッファなし)に write していたので、
+ * 接続を受け付けた TCP のログ(1 本 7 行ほど)だけで SMB の step が 50 us を超えた(2026-12-02)。
+ * いまは決まった大きさの領域に溜めるだけにし、コア 0 のジョブ(uart_drain_step)が 1 step で
+ * UART_DRAIN_CHUNK バイトまで書き出す。RTOS の UART も遅いので、移植先でも同じ形にする。
+ * - 溜める前(uart_buffer_start より前: 起動時の自己検査など)はその場で書き出す。
+ * - 溢れそうなら、書いた側がその場で全部書き出す(ログは落とさない。回数を数える)。
+ * - 終わるとき(exit・_exit の前・osal_panic・致命的なシグナル)は残りを書き出す(uart_flush)。 */
+#define UART_RING_BYTES  (1u << 20)        /* 2 の冪(先頭・末尾は 32 ビットで回す)*/
+#define UART_DRAIN_CHUNK 4096u
+#define UART_LINE_BYTES  256u
+
+static char              s_ring[UART_RING_BYTES];
+static volatile uint32_t s_head, s_tail;   /* 書いた位置 / 書き出した位置(UART_RING_BYTES で割った余りが添字)*/
+static smp_spinlock_t    s_put_lock;       /* 溜める側どうし */
+static smp_spinlock_t    s_out_lock;       /* 書き出す側どうし(ジョブとその場の書き出し)*/
+static job_t            *s_drain_job;
+static struct { uint64_t bytes, writes, sync_full, max_fill, eagain; } s_ust;
+
+/* 書き出せるだけ書き出す。max = 0 なら全部(EAGAIN なら回して待つ)。s_out_lock を持って呼ぶ。 */
+static void ring_out(uint32_t max, int all)
+{
+    uint32_t done = 0;
+    for (;;) {
+        const uint32_t h = __atomic_load_n(&s_head, __ATOMIC_ACQUIRE), t = s_tail;
+        if (h == t || (!all && done >= max)) return;
+        uint32_t n = h - t;
+        const uint32_t off = t & (UART_RING_BYTES - 1u);
+        if (n > UART_RING_BYTES - off) n = UART_RING_BYTES - off;
+        if (!all && n > max - done) n = max - done;
+        const ssize_t w = write(1, s_ring + off, n);
+        if (w <= 0) {
+            if (w < 0 && errno == EAGAIN) { s_ust.eagain++; if (!all) return; continue; }
+            if (w < 0 && errno == EINTR) continue;
+            __atomic_store_n(&s_tail, h, __ATOMIC_RELEASE);   /* 書けない(閉じた): 捨てる */
+            return;
+        }
+        s_ust.writes++;
+        s_ust.bytes += (uint64_t)w;
+        done += (uint32_t)w;
+        __atomic_store_n(&s_tail, t + (uint32_t)w, __ATOMIC_RELEASE);
+    }
+}
+
+void uart_flush(void)
+{
+    smp_spin_lock(&s_out_lock);
+    ring_out(0, 1);
+    smp_spin_unlock(&s_out_lock);
+}
+
+/* 致命的なシグナルの中から: ロックは取らない(落ちたスレッドが持っているかもしれない)。write だけを使う。 */
+void uart_flush_unlocked(void)
+{
+    ring_out(0, 1);
+}
+
+static void ring_put(const char *p, uint32_t n)
+{
+    while (n) {
+        smp_spin_lock(&s_put_lock);
+        const uint32_t h = s_head, used = h - __atomic_load_n(&s_tail, __ATOMIC_ACQUIRE);
+        uint32_t k = UART_RING_BYTES - used;
+        if (k > n) k = n;
+        for (uint32_t i = 0; i < k; i++) s_ring[(h + i) & (UART_RING_BYTES - 1u)] = p[i];
+        __atomic_store_n(&s_head, h + k, __ATOMIC_RELEASE);
+        if (used + k > s_ust.max_fill) s_ust.max_fill = used + k;
+        smp_spin_unlock(&s_put_lock);
+        p += k;
+        n -= k;
+        if (n) { s_ust.sync_full++; uart_flush(); }   /* 溢れる: その場で書き出して続ける */
+    }
+    if (s_drain_job == NULL) uart_flush();   /* 溜める前はその場で */
+}
+
+static job_result_t uart_drain_step(job_t *self)
+{
+    if (__atomic_exchange_n(&s_out_lock, 1u, __ATOMIC_ACQUIRE) == 0) {   /* その場の書き出しの最中なら次に */
+        ring_out(UART_DRAIN_CHUNK, 0);
+        smp_spin_unlock(&s_out_lock);
+    }
+    if (s_head == s_tail) job_park(self, &s_head, &s_tail);   /* 溜まれば次の tick で起きる */
+    return JOB_WAITING;
+}
+
+void uart_buffer_start(void)
+{
+    if (s_drain_job != NULL) return;
+    job_t *j = job_spawn(uart_drain_step, NULL, "uart-drain");
+    if (j == NULL) return;   /* ジョブが取れない: その場で書き出すまま */
+    job_pin_to_core(j, 0);
+    (void)atexit(uart_flush);
+    __atomic_store_n(&s_drain_job, j, __ATOMIC_RELEASE);
+}
+
+void uart_buffer_show(void)
+{
+    uart_printf("uart: 溜める領域 %u KiB(%s)、書き出し %llu バイト / write %llu 回、いま %u バイト、最大 %u バイト、"
+                "溢れてその場で書き出した %llu 回、EAGAIN %llu 回\n",
+                UART_RING_BYTES / 1024u, s_drain_job ? "ジョブで書き出す" : "その場で書き出す",
+                (unsigned long long)s_ust.bytes, (unsigned long long)s_ust.writes, (unsigned)(s_head - s_tail),
+                (unsigned)s_ust.max_fill, (unsigned long long)s_ust.sync_full, (unsigned long long)s_ust.eagain);
+}
+
+/* 1 回の uart_printf / uart_puts の分は、スレッドごとの行の領域にまとめてから溜める(1 文字ごとにロックを取らない)。 */
+static __thread char     t_line[UART_LINE_BYTES];
+static __thread uint32_t t_n;
+static __thread int      t_depth;
+
+static void line_flush(void)
+{
+    if (t_n) { ring_put(t_line, t_n); t_n = 0; }
+}
+
+static void line_begin(void) { t_depth++; }
+static void line_end(void) { if (--t_depth == 0) line_flush(); }
 
 void uart_putc(char c)
 {
-    putchar((unsigned char)c);
-    if (c == '\n') {
-        fflush(stdout);
-    }
+    if (t_n >= UART_LINE_BYTES) line_flush();
+    t_line[t_n++] = c;
+    if (t_depth == 0) line_flush();
 }
 
 /*=================================================================
@@ -29,11 +146,12 @@ void uart_putc(char c)
 void uart_puts(const char *s)
 {
     if (!s) return;
+    line_begin();
     for (const char *p = s; *p; p++) {
         if (*p == '\n') uart_putc('\r');
         uart_putc(*p);
     }
-    fflush(stdout);
+    line_end();
 }
 
 /*=================================================================
@@ -130,6 +248,7 @@ void uart_printf(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
+    line_begin();
 
     while (*fmt) {
         if (*fmt != '%') {
@@ -232,5 +351,5 @@ void uart_printf(const char *fmt, ...)
     }
 
     va_end(ap);
-    fflush(stdout);
+    line_end();
 }

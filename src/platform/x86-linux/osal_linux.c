@@ -81,6 +81,7 @@ void osal_panic(const char *msg)
     uart_puts(msg ? msg : "?");
     uart_puts("\n");
     vfio_emergency_stop_dma();   /* NIC が死んだプロセスのメモリへ書き続けないように */
+    uart_flush();
     abort();
 }
 

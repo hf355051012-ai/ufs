@@ -1147,6 +1147,61 @@ int fs_acl_test(void)
     CHK(run_op(&op) == VFS_ENODATA, "chmod の後の GETACL %d(ENODATA のはず)", op.status);
     uint32_t got = 0;
     CHK(acl_access(&f, &dave, RM, &got) == VFS_OK && got == VFS_ACC_READ, "chmod の後の dave 0x%x(mode で読める)", got);
+    /* 継承(段階 9): e に受け継ぐ ACE を置き、e/g(ファイル)・e/h(ディレクトリ)・e/h/z(孫のファイル)が受け継ぐ形 */
+    {
+        const uint8_t FI = VFS_ACEF_FILE_INHERIT, DI = VFS_ACEF_DIR_INHERIT, NP = VFS_ACEF_NO_PROPAGATE,
+                      IO = VFS_ACEF_INHERIT_ONLY, IH = VFS_ACEF_INHERITED;
+        vfs_ace_t pacl[4] = {
+            { VFS_ACE_ALLOW, FI,           VFS_ACE_WHO_OWNER,    0, R | W,     0 },
+            { VFS_ACE_ALLOW, DI,           VFS_ACE_WHO_EVERYONE, 0, R | X,     0 },
+            { VFS_ACE_ALLOW, 0,            VFS_ACE_WHO_OWNER,    0, R | W | X, 0 },   /* 受け継がない */
+            { VFS_ACE_ALLOW, FI | DI | NP, VFS_ACE_WHO_ID,       0, R,         2000 },
+        };
+        const vfs_ace_t want_g[2] = {
+            { VFS_ACE_ALLOW, IH, VFS_ACE_WHO_OWNER, 0, R | W, 0 },
+            { VFS_ACE_ALLOW, IH, VFS_ACE_WHO_ID,    0, R,     2000 },
+        };
+        const vfs_ace_t want_h[3] = {
+            { VFS_ACE_ALLOW, (uint8_t)(FI | IO | IH), VFS_ACE_WHO_OWNER,    0, R | W, 0 },
+            { VFS_ACE_ALLOW, (uint8_t)(DI | IH),      VFS_ACE_WHO_EVERYONE, 0, R | X, 0 },
+            { VFS_ACE_ALLOW, IH,                      VFS_ACE_WHO_ID,       0, R,     2000 },
+        };
+        const vfs_ace_t want_z[1] = { { VFS_ACE_ALLOW, IH, VFS_ACE_WHO_OWNER, 0, R | W, 0 } };
+        vfs_fh_t e, g, h, z;
+        memset(&op, 0, sizeof(op));
+        op.type = VFS_OP_MKDIR; op.fh = root; op.name = "e";
+        op.sattr.mask = VFS_SA_MODE | VFS_SA_UID | VFS_SA_GID; op.sattr.mode = 0755; op.sattr.uid = 1000; op.sattr.gid = 100;
+        CHK(run_op(&op) == VFS_OK, "MKDIR e %d", op.status);
+        e = op.out_fh;
+        CHK(acl_set(&e, &owner, pacl, 4, NULL) == VFS_OK, "e の SETACL");
+        memset(&op, 0, sizeof(op));
+        op.type = VFS_OP_CREATE; op.fh = e; op.name = "g"; op.flags = VFS_CF_EXCL; op.cred = &owner;
+        op.sattr.mask = VFS_SA_MODE; op.sattr.mode = 0666;
+        CHK(run_op(&op) == VFS_OK && op.attr.has_acl && (op.attr.mode & 0777u) == 0600u, "CREATE e/g %d acl %u mode 0%o",
+            op.status, op.attr.has_acl, op.attr.mode);
+        g = op.out_fh;
+        memset(&op, 0, sizeof(op));
+        op.type = VFS_OP_MKDIR; op.fh = e; op.name = "h"; op.cred = &owner;
+        CHK(run_op(&op) == VFS_OK && (op.attr.mode & 0777u) == 0555u, "MKDIR e/h %d mode 0%o", op.status, op.attr.mode);
+        h = op.out_fh;
+        memset(&op, 0, sizeof(op));
+        op.type = VFS_OP_CREATE; op.fh = h; op.name = "z"; op.flags = VFS_CF_EXCL;
+        CHK(run_op(&op) == VFS_OK, "CREATE e/h/z %d", op.status);
+        z = op.out_fh;
+        const struct { const vfs_fh_t *fh; const vfs_ace_t *w; uint32_t n; const char *nm; } cs[] = {
+            { &g, want_g, 2, "e/g" }, { &h, want_h, 3, "e/h" }, { &z, want_z, 1, "e/h/z" },
+        };
+        for (unsigned i = 0; i < 3; i++) {
+            memset(&op, 0, sizeof(op));
+            op.type = VFS_OP_GETACL; op.fh = *cs[i].fh; op.buf = back; op.len = VFS_ACL_MAX;
+            CHK(run_op(&op) == VFS_OK && op.count == cs[i].n && memcmp(back, cs[i].w, cs[i].n * sizeof(vfs_ace_t)) == 0,
+                "%s の受け継いだ ACL %d 数 %llu", cs[i].nm, op.status, (unsigned long long)op.count);
+        }
+        /* 受け継ぐものの無い親(d は ACL を持つが継承の旗が無い)の子は ACL を持たない */
+        memset(&op, 0, sizeof(op));
+        op.type = VFS_OP_CREATE; op.fh = d; op.name = "w"; op.flags = VFS_CF_EXCL;
+        CHK(run_op(&op) == VFS_OK && op.attr.has_acl == 0, "CREATE d/w %d acl %u", op.status, op.attr.has_acl);
+    }
     /* 置き直してから消す(reap で返す)。d の ACL は残して fsck に見せる */
     CHK(acl_set(&f, &owner, acl, 2, NULL) == VFS_OK, "置き直し");
     memset(&op, 0, sizeof(op));
@@ -1494,9 +1549,9 @@ int fs_busy_test(int nowake)
 }
 
 /* ---- シェル ---- */
-int fs_test_mkfs(uint32_t vol)
+int fs_test_mkfs(uint32_t vol, int casefold)
 {
-    const fs_mkfs_opts_t o = { 0u, 0u, 0u };   /* AG 64 MiB、ジャーナル 1,024 ブロック */
+    const fs_mkfs_opts_t o = { 0u, 0u, casefold ? 1u : 0u };   /* AG 64 MiB、ジャーナル 1,024 ブロック */
     return fs_mkfs(blk_emul_ops(), (blk_vol_t)vol, &o);
 }
 int fs_test_mount(uint32_t vol) { return do_mount((blk_vol_t)vol); }

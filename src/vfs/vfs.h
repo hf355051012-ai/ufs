@@ -85,7 +85,7 @@ typedef struct {
 enum { VFS_ACE_ALLOW = 0, VFS_ACE_DENY = 1, VFS_ACE_AUDIT = 2, VFS_ACE_ALARM = 3 };
 enum { VFS_ACE_WHO_ID = 0, VFS_ACE_WHO_OWNER = 1, VFS_ACE_WHO_GROUP = 2, VFS_ACE_WHO_EVERYONE = 3 };
 enum { VFS_ACEF_FILE_INHERIT = 0x1u, VFS_ACEF_DIR_INHERIT = 0x2u, VFS_ACEF_NO_PROPAGATE = 0x4u,
-       VFS_ACEF_INHERIT_ONLY = 0x8u, VFS_ACEF_GROUP = 0x40u };
+       VFS_ACEF_INHERIT_ONLY = 0x8u, VFS_ACEF_GROUP = 0x40u, VFS_ACEF_INHERITED = 0x80u };
 enum { VFS_ACEM_READ_DATA = 0x1u, VFS_ACEM_WRITE_DATA = 0x2u, VFS_ACEM_APPEND = 0x4u, VFS_ACEM_EXECUTE = 0x20u };
 #define VFS_ACL_MAX 338u     /* 1 つのファイルの ACE の数の上限(メタデータのブロック 1 つ)*/
 
@@ -109,7 +109,9 @@ typedef struct {
     uint64_t total_files, free_files;
     uint32_t block_size;
     uint32_t name_max;
+    uint32_t flags;          /* VFS_FS_* */
 } vfs_fsstat_t;
+enum { VFS_FS_CASEFOLD = 1u };   /* 名前を大小文字を区別せずに引く(D6。SMB の FileFsAttributeInformation に効く)*/
 
 enum {
     VFS_OP_LOOKUP = 1, VFS_OP_GETATTR, VFS_OP_SETATTR, VFS_OP_CREATE, VFS_OP_MKDIR, VFS_OP_SYMLINK,

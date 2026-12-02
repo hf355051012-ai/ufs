@@ -1,0 +1,3338 @@
+/*=================================================================
+ * SMB2 のファイルの操作(段階 9)。CREATE / CLOSE / READ / WRITE / FLUSH / QUERY_INFO / SET_INFO /
+ * QUERY_DIRECTORY / IOCTL / CHANGE_NOTIFY / LOCK。形は MS-SMB2 2.2.13〜2.2.40、情報の形は MS-FSCC 2.4 / 2.5。
+ *
+ * FS の操作は非同期: submit() が sl->r.op を FS へ出して cont を置き、完了で smb2_resume() → cont が続きをする。
+ * パスは共有の根から 1 つずつ LOOKUP する(CREATE と RENAME の行き先)。
+ * 開いたもの(open_t)は FileId(Persistent = 表の番号 | 世代 << 32、Volatile = 乱数)で引く。
+ * 名前は UTF-8 で持ち、区切りは '/' に直す。
+ * ===============================================================*/
+#include "smb_int.h"
+#include "smb2.h"
+#include "osal.h"
+#include "klib.h"
+
+#define SMB_OPENS 256u
+#define NAME_MAX_ 255u
+#define PATH_MAX_ 1024u
+
+/* CreateDisposition / CreateAction / CreateOptions / FileAttributes(MS-SMB2 2.2.13、MS-FSCC 2.6)*/
+enum { DISP_SUPERSEDE = 0, DISP_OPEN = 1, DISP_CREATE = 2, DISP_OPEN_IF = 3, DISP_OVERWRITE = 4, DISP_OVERWRITE_IF = 5 };
+enum { ACT_SUPERSEDED = 0, ACT_OPENED = 1, ACT_CREATED = 2, ACT_OVERWRITTEN = 3 };
+enum { CO_DIRECTORY_FILE = 0x1u, CO_NON_DIRECTORY_FILE = 0x40u, CO_DELETE_ON_CLOSE = 0x1000u };
+enum { FA_READONLY = 0x1u, FA_HIDDEN = 0x2u, FA_SYSTEM = 0x4u, FA_DIRECTORY = 0x10u, FA_ARCHIVE = 0x20u, FA_NORMAL = 0x80u };
+enum { IT_FILE = 1, IT_FS = 2, IT_SECURITY = 3, IT_QUOTA = 4 };
+enum { QD_RESTART = 0x1u, QD_SINGLE = 0x2u, QD_INDEX = 0x4u, QD_REOPEN = 0x10u };
+
+typedef struct {
+    int      in_use;
+    uint32_t gen;
+    uint64_t vol;              /* FileId の Volatile */
+    uint32_t si, ti;           /* セッション / ツリーの番号 */
+    vfs_fs_t fs;
+    vfs_fh_t fh;
+    vfs_fh_t parent;           /* 名前で消す / 名前を変えるための親 */
+    uint8_t  is_dir;
+    uint8_t  doc;              /* 閉じるときに消す(delete-on-close)*/
+    uint8_t  root;             /* 共有の根 */
+    uint32_t access;
+    uint32_t share;
+    uint8_t  oplock;           /* 与えた OplockLevel(0xFF = リース)*/
+    uint8_t  stat;             /* 属性だけの開き(ブレークを起こさない)*/
+    uint8_t  written;          /* 書いた(閉じるときに MODIFIED を知らせる)*/
+    uint32_t hi;               /* oplock / リースの持ち主(表の番号 + 1、0 = 無し)*/
+    /* durable(下の「durable handle」)*/
+    uint8_t  dur;              /* 0 = 無し、1 = v1、2 = v2 */
+    uint8_t  disc;             /* 接続が切れて残っている */
+    uint8_t  has_cg;           /* create_guid がある(v2)*/
+    uint8_t  act;              /* 開いたときの CreateAction(再送の応答に使う)*/
+    uint32_t dur_ms;           /* 切れてから残す長さ */
+    uint32_t uid;              /* 開いた利用者(繋ぎ直しで照らす)*/
+    uint64_t disc_deadline;
+    uint8_t  cguid[16];        /* 開いた接続の ClientGuid */
+    uint8_t  create_guid[16];
+    uint64_t pos;              /* FilePositionInformation */
+    uint8_t  replay_ok;        /* CREATE の再送に同じ開いたものを返せる(ほかの要求で使うまで。replay.replay6)*/
+    uint8_t  lseq[64];         /* LOCK の LockSequence(durable のとき。0 = 無効、それ以外 = 番号 + 1)*/
+    uint16_t chseq;            /* ChannelSequence(MS-SMB2 3.3.5.2.10)*/
+    char     leaf[NAME_MAX_ + 1u];
+    char     path[PATH_MAX_];  /* 共有の根からの名前('/' 区切り。根は "")*/
+    /* QUERY_DIRECTORY の続き */
+    uint64_t dir_cookie;
+    uint8_t  dir_eof;
+    uint8_t  dir_any;          /* これまでに 1 つでも返した */
+    uint8_t  dir_started;
+    char     pattern[NAME_MAX_ + 1u];
+} open_t;
+
+static open_t s_open[SMB_OPENS];
+static uint32_t s_open_gen;
+static struct {
+    uint64_t opened, created, closed, reads, writes, rbytes, wbytes, dir_entries, renames, deletes, submit_fail;
+} s_st;
+
+/* ---- 小物 ---- */
+static uint32_t st_of(int v)
+{
+    switch (v) {
+    case VFS_OK: return ST_SUCCESS;
+    case VFS_EPERM: case VFS_EACCES: return ST_ACCESS_DENIED;
+    case VFS_ENOENT: return ST_OBJECT_NAME_NOT_FOUND;
+    case VFS_EIO: return ST_IO_DEVICE_ERROR;
+    case VFS_EEXIST: return ST_OBJECT_NAME_COLLISION;
+    case VFS_EXDEV: return ST_NOT_SAME_DEVICE;
+    case VFS_ENOTDIR: return ST_NOT_A_DIRECTORY;
+    case VFS_EISDIR: return ST_FILE_IS_A_DIRECTORY;
+    case VFS_EINVAL: return ST_INVALID_PARAMETER;
+    case VFS_EFBIG: case VFS_ENOSPC: return ST_DISK_FULL;
+    case VFS_EROFS: return ST_MEDIA_WRITE_PROTECTED;
+    case VFS_EMLINK: return ST_TOO_MANY_LINKS;
+    case VFS_ENAMETOOLONG: return ST_OBJECT_NAME_INVALID;
+    case VFS_ENOTEMPTY: return ST_DIRECTORY_NOT_EMPTY;
+    case VFS_ESTALE: return ST_FILE_CLOSED;
+    case VFS_ENOTSUP: return ST_NOT_SUPPORTED;
+    case VFS_EBUSY: return ST_DEVICE_BUSY;
+    default: return ST_IO_DEVICE_ERROR;
+    }
+}
+
+static uint64_t ft(uint64_t ns) { return ns ? smb_filetime(ns) : 0; }
+
+static int is_hidden_name(const char *leaf) { return leaf[0] == '.' && kstrcmp(leaf, ".") != 0 && kstrcmp(leaf, "..") != 0; }
+
+static int sparse_has(uint64_t ino);
+static uint32_t attrs_of(const vfs_attr_t *a, const char *leaf)
+{
+    uint32_t f = a->type == VFS_DIR ? FA_DIRECTORY : FA_ARCHIVE;
+    if (a->type != VFS_DIR && sparse_has(a->ino)) f |= 0x200u;   /* FILE_ATTRIBUTE_SPARSE_FILE */
+    if (a->type != VFS_DIR && (a->mode & 0222u) == 0) f |= FA_READONLY;
+    if (leaf && is_hidden_name(leaf)) f |= FA_HIDDEN;
+    return f;
+}
+
+static void op_done(vfs_op_t *op) { smb2_resume((smb_slot_t *)op->ctx); }
+
+static int submit(smb_slot_t *sl, vfs_fs_t fs, int type, int (*cont)(smb_slot_t *sl))
+{
+    vfs_op_t *op = &sl->r.op;
+    op->type = type;
+    op->cred = &sl->r.cred;
+    op->done = op_done;
+    op->ctx = sl;
+    sl->r.cont = cont;
+    if (vfs_submit(fs, op) != 0) { s_st.submit_fail++; return smb_err(sl, ST_INSUFFICIENT_RESOURCES); }
+    return SMB2_ASYNC;
+}
+
+uint32_t smb2_map_access(uint32_t a);
+static void op_reset(smb_slot_t *sl) { kmemset(&sl->r.op, 0, sizeof(sl->r.op)); }
+
+/* ---- 開いたもの ---- */
+static void lk_drop_open(uint32_t oi, uint32_t ogen);
+static int lk_io_conflict(const open_t *o, uint64_t off, uint64_t len, int write);
+static int lk_any(const vfs_fh_t *fh);
+static int lk_of_open(uint32_t oi, uint32_t ogen);
+static void ol_release(open_t *o);
+static void nt_release(open_t *o);
+static uint32_t s_disc_n;
+static void open_free(open_t *o)
+{
+    if (o->disc) { o->disc = 0; s_disc_n--; }
+    lk_drop_open((uint32_t)(o - s_open), o->gen);
+    ol_release(o);
+    nt_release(o);
+    o->in_use = 0;
+}
+static open_t *open_new(smb_slot_t *sl, uint64_t *p, uint64_t *v)
+{
+    for (unsigned i = 0; i < SMB_OPENS; i++) {
+        open_t *o = &s_open[i];
+        if (o->in_use) continue;
+        kmemset(o, 0, sizeof(*o));
+        o->in_use = 1;
+        o->gen = ++s_open_gen;
+        (void)osal_random(&o->vol, sizeof(o->vol));
+        o->si = sl->r.sess_idx;
+        o->ti = sl->r.tree_idx;
+        *p = (uint64_t)i | ((uint64_t)o->gen << 32);
+        *v = o->vol;
+        return o;
+    }
+    return NULL;
+}
+
+/* FileId(16 バイト)から。関連する複合で全部 0xFF なら前の CREATE のもの */
+static open_t *open_get(smb_slot_t *sl, const uint8_t *fid)
+{
+    uint64_t p = kld_le64(fid), v = kld_le64(fid + 8);
+    if (p == ~0ull && v == ~0ull) {
+        if (!sl->r.related) return NULL;
+        p = sl->r.last_fid_p;
+        v = sl->r.last_fid_v;
+    }
+    const uint32_t i = (uint32_t)p;
+    if (i >= SMB_OPENS) return NULL;
+    open_t *o = &s_open[i];
+    if (!o->in_use || o->gen != (uint32_t)(p >> 32) || o->vol != v || o->si != sl->r.sess_idx || o->ti != sl->r.tree_idx) return NULL;
+    sl->r.last_fid_p = p;
+    sl->r.last_fid_v = v;
+    o->replay_ok = 0;
+    {
+        /* ChannelSequence(MS-SMB2 3.3.5.2.10、要求の頭の 8 バイト目): 新しければ覚え、古い番号の WRITE / SET_INFO / IOCTL は
+         * FILE_NOT_AVAILABLE(チャネルが切れた後に古い経路から遅れて来た書き込みを捨てる。replay.replay4 / channel-sequence)*/
+        const uint16_t cs = kld_le16(smb_qh(sl) + 8), cmd = kld_le16(smb_qh(sl) + 12);
+        const int16_t d = (int16_t)(uint16_t)(cs - o->chseq);
+        if (d > 0) o->chseq = cs;
+        else if (d < 0 && (cmd == 9u || cmd == 17u || cmd == 11u)) sl->r.chseq_stale = 1;
+    }
+    return o;
+}
+
+static open_t *open_of(smb_slot_t *sl) { return &s_open[(uint32_t)sl->r.last_fid_p]; }
+static uint32_t disp_of(smb_slot_t *sl);
+
+/* ================================================================
+ * CHANGE_NOTIFY(MS-SMB2 2.2.35 / 3.3.5.19、MS-FSCC 2.4.42 FILE_NOTIFY_INFORMATION)
+ *
+ * ディレクトリの開いたものに見張り(watch)を付ける。最初の CHANGE_NOTIFY で付け、その後の変化は次の要求まで溜める
+ * (溜めた分は次の要求ですぐ返す)。変化が無ければ要求を待ちに回し、変化で起こす。
+ *   - 入る量は最初の要求の OutputBufferLength と、いまの要求のものの小さい方。入らなければ NOTIFY_ENUM_DIR(中身なし)。
+ *   - 閉じる / ツリー / セッションの終わり: 待っている要求は NOTIFY_CLEANUP。
+ *   - 複合の最後でない CHANGE_NOTIFY は INTERNAL_ERROR(Windows と同じ。MS-SMB2 <162>、smbtorture compound.interim2)。
+ * 変化を知らせるのはこのサーバを通った操作(作る・消す・名前を変える・書く・属性)。NFS から来た変化は知らせない。
+ * ================================================================ */
+#define SMB_WATCHES   64u
+#define SMB_WATCH_BUF 4096u
+enum { NA_ADDED = 1, NA_REMOVED = 2, NA_MODIFIED = 3, NA_OLD = 4, NA_NEW = 5 };
+enum { NF_FILE_NAME = 0x1u, NF_DIR_NAME = 0x2u, NF_ATTRIBUTES = 0x4u, NF_SIZE = 0x8u, NF_LAST_WRITE = 0x10u,
+       NF_LAST_ACCESS = 0x20u, NF_CREATION = 0x40u, NF_EA = 0x80u, NF_SECURITY = 0x100u };
+typedef struct {
+    uint8_t  in_use, tree, overflow;
+    uint32_t oi, ogen, filter, maxlen;
+    uint32_t len, last;
+    uint8_t  buf[SMB_WATCH_BUF];
+} watch_t;
+static watch_t s_watch[SMB_WATCHES];
+static uint32_t s_watch_n;
+static struct { uint64_t events, overflows, replies; } s_nt;
+
+static watch_t *watch_of(const open_t *o)
+{
+    const uint32_t oi = (uint32_t)(o - s_open);
+    for (unsigned i = 0; i < SMB_WATCHES && s_watch_n; i++) {
+        watch_t *w = &s_watch[i];
+        if (w->in_use && w->oi == oi && w->ogen == o->gen) return w;
+    }
+    return NULL;
+}
+
+/* 開いたものが閉じる: 見張りを外し、待っている要求を NOTIFY_CLEANUP で答える */
+static void nt_release(open_t *o)
+{
+    if (!o->is_dir) return;
+    watch_t *w = watch_of(o);
+    if (w == NULL) return;
+    w->in_use = 0;
+    s_watch_n--;
+    smb2_async_wake(AW_NOTIFY, w->oi, w->ogen, ST_NOTIFY_CLEANUP);
+}
+
+/* 変化を知らせる。path = 共有の根からの名前('/' 区切り)、fsid = その FS */
+static void nt_event(uint64_t fsid, const char *path, uint32_t action, uint32_t fbits)
+{
+    if (s_watch_n == 0) return;
+    s_nt.events++;
+    for (unsigned i = 0; i < SMB_WATCHES; i++) {
+        watch_t *w = &s_watch[i];
+        if (!w->in_use || !(w->filter & fbits)) continue;
+        const open_t *o = &s_open[w->oi];
+        if (!o->in_use || o->gen != w->ogen || o->fh.fsid != fsid) continue;
+        const uint32_t pl = (uint32_t)kstrlen(o->path);
+        const char *rel = path;
+        if (pl) {
+            if (kstrlen(path) <= pl || kmemcmp(path, o->path, pl) != 0 || path[pl] != '/') continue;
+            rel = path + pl + 1u;
+        }
+        if (rel[0] == 0) continue;
+        int deep = 0;
+        for (const char *q = rel; *q; q++) if (*q == '/') deep = 1;
+        if (deep && !w->tree) continue;
+        if (!w->overflow) {
+            uint8_t name[2 * 1024];
+            int nl = smb_utf8_to_utf16(rel, name, sizeof(name));
+            if (nl < 0) nl = 0;
+            for (int k = 0; k + 1 < nl; k += 2) if (name[k] == '/' && name[k + 1] == 0) name[k] = '\\';
+            const uint32_t at = (w->len + 3u) & ~3u;
+            if (at + 12u + (uint32_t)nl > SMB_WATCH_BUF) {
+                w->overflow = 1;
+                s_nt.overflows++;
+            } else {
+                if (w->len) kst_le32(w->buf + w->last, at - w->last);
+                kmemset(w->buf + w->len, 0, at - w->len);
+                uint8_t *e = w->buf + at;
+                kst_le32(e, 0);
+                kst_le32(e + 4, action);
+                kst_le32(e + 8, (uint32_t)nl);
+                kmemcpy(e + 12, name, (uint32_t)nl);
+                w->last = at;
+                w->len = at + 12u + (uint32_t)nl;
+            }
+        }
+        smb2_async_wake(AW_NOTIFY, w->oi, w->ogen, 0);
+    }
+}
+
+/* ディレクトリが消える途中になった(delete-on-close の役が残りの開いたものへ渡った): そのディレクトリを見張っている
+ * 待ちの要求を DELETE_PENDING で答える(smbtorture notify.rmdir1〜4)*/
+static void nt_delete_pending(const vfs_fh_t *fh)
+{
+    for (unsigned i = 0; i < SMB_WATCHES && s_watch_n; i++) {
+        const watch_t *w = &s_watch[i];
+        if (!w->in_use) continue;
+        const open_t *o = &s_open[w->oi];
+        if (o->in_use && o->gen == w->ogen && o->fh.ino == fh->ino && o->fh.fsid == fh->fsid)
+            smb2_async_wake(AW_NOTIFY, w->oi, w->ogen, ST_DELETE_PENDING);
+    }
+}
+
+/* 開いたもの o の名前の変化 */
+static void nt_name(const open_t *o, const char *path, uint32_t action)
+{
+    nt_event(o->fh.fsid, path, action, o->is_dir ? NF_DIR_NAME : NF_FILE_NAME);
+}
+
+static int do_notify(smb_slot_t *sl)
+{
+    const uint8_t *b = smb_qb(sl);
+    if (smb_qblen(sl) < 32u || kld_le16(b) != 32u) return smb_err(sl, ST_INVALID_PARAMETER);
+    const uint32_t flags = kld_le16(b + 2), outlen = kld_le32(b + 4), filter = kld_le32(b + 24);
+    open_t *o = open_get(sl, b + 8);
+    if (o == NULL) return smb_err(sl, ST_FILE_CLOSED);
+    if (!o->is_dir || outlen > SMB_IO_MAX) return smb_err(sl, ST_INVALID_PARAMETER);
+    if (!(o->access & 0x1u)) return smb_err(sl, ST_ACCESS_DENIED);   /* FILE_LIST_DIRECTORY が要る(notify.handle-permissions)*/
+    if (!sl->r.can_park && !sl->r.ai) return smb_err(sl, ST_INTERNAL_ERROR);
+    watch_t *w = watch_of(o);
+    if (w == NULL) {
+        for (unsigned i = 0; i < SMB_WATCHES; i++) if (!s_watch[i].in_use) { w = &s_watch[i]; break; }
+        if (w == NULL) return smb_err(sl, ST_INSUFFICIENT_RESOURCES);
+        kmemset(w, 0, offsetof(watch_t, buf));
+        w->in_use = 1;
+        w->oi = (uint32_t)(o - s_open);
+        w->ogen = o->gen;
+        w->filter = filter;
+        w->tree = (flags & 1u) != 0;
+        w->maxlen = outlen;
+        s_watch_n++;
+    }
+    if (w->len == 0 && !w->overflow) {
+        sl->r.park_kind = AW_NOTIFY;
+        sl->r.park_oi = w->oi;
+        sl->r.park_ogen = w->ogen;
+        sl->r.park_key = 0;
+        sl->r.park_deadline = 0;
+        return SMB2_PARK;
+    }
+    const uint32_t lim = outlen < w->maxlen ? outlen : w->maxlen;
+    uint8_t *r = smb_rb(sl);
+    kst_le16(r, 9);
+    s_nt.replies++;
+    if (w->overflow || w->len > lim || w->len + 8u > smb_rcap(sl)) {
+        w->len = w->last = 0;
+        w->overflow = 0;
+        kst_le16(r + 2, 0);
+        kst_le32(r + 4, 0);
+        r[8] = 0;
+        smb_set_blen(sl, 9);
+        sl->r.status = ST_NOTIFY_ENUM_DIR;
+        return SMB2_DONE;
+    }
+    kst_le16(r + 2, SMB_HDR + 8u);
+    kst_le32(r + 4, w->len);
+    kmemcpy(r + 8, w->buf, w->len);
+    smb_set_blen(sl, 8u + w->len);
+    w->len = w->last = 0;
+    return SMB2_DONE;
+}
+
+/* ================================================================
+ * oplock とリース(MS-SMB2 3.3.5.9 / 3.3.4.6 / 3.3.4.7 / 3.3.5.22、MS-FSA 2.1.4.12)
+ *
+ * 客がファイルの中身や開いたハンドルを手元に持っておける(キャッシュ)許しを「持ち主」(holder)の表で持つ。
+ *   リース: (ClientGuid, LeaseKey) ごとに 1 つ。同じキーの開いたもの全部で共有する。状態は R(読む)/ H(ハンドル)/ W(書く)。
+ *   oplock: 開いたもの 1 つに 1 つ。BATCH = RWH、EXCLUSIVE = RW、LEVEL_II = R と読み替えて同じ規則で扱う。
+ * 開くとき(属性だけの開き = stat open は除く):
+ *   - ほかの持ち主の W を落とす(上書き / 置き換えなら全部落とす。共有の違反になる相手は H も落とす)。
+ *   - W か H を持っていた持ち主へのブレークは応答(ack)を待つ。その間、開く要求は待ちに回す(35 秒で打ち切り、状態は無しにする)。
+ *   - 与える状態: 求めたもの(R / RH / RW / RHW 以外は無し)から、ほかに開いたものがあれば W を除き、LEVEL_II の oplock が
+ *     あれば H を除く。oplock は、H を持つリースがあれば与えない。同じキーの既にあるリースは、求めが今の真の上位で、
+ *     ほかと両立するときだけ上げる(smbtorture lease.upgrade / upgrade3 の表)。
+ * 書くとき(WRITE / 大きさを変える): ほかの持ち主の R を落とす(応答は待たない)。
+ * ================================================================ */
+#define SMB_HOLDERS   256u
+#define OL_BREAK_NS   (35ull * 1000000000ull)        /* ブレークの応答を待つ長さ(Windows の既定と同じ 35 秒)*/
+enum { LS_R = 1u, LS_H = 2u, LS_W = 4u };
+enum { OPL_NONE = 0, OPL_II = 1, OPL_EXCL = 8, OPL_BATCH = 9, OPL_LEASE = 0xFF };
+enum { LFL_BREAKING = 0x2u, LFL_PARENT = 0x4u };
+
+typedef struct {
+    uint8_t  in_use, is_lease, ver, breaking;
+    uint8_t  state, to;
+    uint16_t epoch;
+    uint8_t  key[16], parent[16], guid[16];
+    uint32_t lflags;
+    uint8_t  pend;             /* ブレークの途中に求められた、応答の後にさらに落とす先(0xFF = 無し)*/
+    uint64_t fsid, ino;
+    uint32_t nopen;            /* リース: これを使う開いたものの数 */
+    uint32_t oi, ogen;         /* oplock: 開いたもの */
+    uint64_t deadline;         /* 応答の期限 */
+} holder_t;
+static holder_t s_hold[SMB_HOLDERS];
+static struct { uint64_t leases, oplocks, breaks, acks, timeouts, waits, write_breaks; } s_ol;
+
+static uint64_t file_key(uint64_t fsid, uint64_t ino) { return ino * 0x9E3779B97F4A7C15ull ^ fsid; }
+static void ol_wake_file(uint64_t fsid, uint64_t ino) { smb2_async_wake_key(AW_OPEN, file_key(fsid, ino), 0); }
+
+static uint8_t st_of_level(uint8_t l) { return l == OPL_BATCH ? (LS_R | LS_H | LS_W) : l == OPL_EXCL ? (LS_R | LS_W) : l == OPL_II ? LS_R : 0; }
+static uint8_t level_of_st(uint8_t s)
+{
+    if (s & LS_W) return (s & LS_H) ? OPL_BATCH : OPL_EXCL;
+    return (s & LS_R) ? OPL_II : OPL_NONE;
+}
+static int lease_valid(uint32_t s) { return s == LS_R || s == (LS_R | LS_H) || s == (LS_R | LS_W) || s == (LS_R | LS_H | LS_W); }
+
+/* 属性だけの開き(stat open)。リースには READ_CONTROL も含む(smbtorture lease.statopen4)が、oplock には含まない
+ * (oplock.statopen1)*/
+static int is_stat_open(uint32_t acc)
+{
+    return (acc & ~(0x80u | 0x100u | 0x00020000u | 0x00100000u)) == 0;   /* READ_ATTRIBUTES / WRITE_ATTRIBUTES / READ_CONTROL / SYNCHRONIZE */
+}
+static int is_stat_open_oplock(uint32_t acc) { return (acc & ~(0x80u | 0x100u | 0x00100000u)) == 0; }
+
+static holder_t *hold_of(const open_t *o) { return o->hi ? &s_hold[o->hi - 1u] : NULL; }
+static int same_file(const holder_t *h, const vfs_fh_t *fh) { return h->in_use && h->fsid == fh->fsid && h->ino == fh->ino; }
+
+/* 送る先: リースならそれを使う開いたもののどれか、oplock なら開いたもののセッションの接続 */
+static int hold_dest(const holder_t *h, uint32_t *si)
+{
+    if (!h->is_lease) {
+        const open_t *o = &s_open[h->oi];
+        if (!o->in_use || o->gen != h->ogen) return -1;
+        *si = o->si;
+        return 0;
+    }
+    /* リース: 同じ ClientGuid の接続のうち最も古いもの(同じ客の別の接続で開いていても。lease.v2_complex1)*/
+    if (smb2_guid_sess(h->guid, si) == 0) return 0;
+    const uint32_t hi = (uint32_t)(h - s_hold) + 1u;
+    for (unsigned i = 0; i < SMB_OPENS; i++) if (s_open[i].in_use && s_open[i].hi == hi) { *si = s_open[i].si; return 0; }
+    return -1;
+}
+
+static void hold_free(holder_t *h)
+{
+    const uint64_t fsid = h->fsid, ino = h->ino;
+    h->in_use = 0;
+    ol_wake_file(fsid, ino);
+}
+
+static int hold_all_disc(const holder_t *h);
+static void hold_purge(holder_t *h);
+/* 状態を to にするブレークを送る。戻り値 1 = 応答を待つ(breaking にした)。chained = 途中で求められた分の続き
+ * (v2 の epoch を進めない。lease.v2_breaking3)*/
+static int hold_break2(holder_t *h, uint8_t to, int chained);
+static int hold_break(holder_t *h, uint8_t to) { return hold_break2(h, to, 0); }
+static int hold_break2(holder_t *h, uint8_t to, int chained)
+{
+    /* 開いたものが全部切れた durable: ブレークを送る相手がいないので閉じる(purge。durable-v2-open.purge-*)*/
+    if (hold_all_disc(h)) { hold_purge(h); return 0; }
+    uint32_t si;
+    const int need_ack = (h->state & (LS_W | LS_H)) != 0 && (h->is_lease || h->state != LS_R);
+    uint8_t m[48];
+    kmemset(m, 0, sizeof(m));
+    s_ol.breaks++;
+    if (h->is_lease) {
+        if (h->ver == 2 && !chained) h->epoch++;
+        kst_le16(m, 44);
+        kst_le16(m + 2, h->ver == 2 ? h->epoch : 0);
+        kst_le32(m + 4, need_ack ? 1u : 0u);                  /* SMB2_NOTIFY_BREAK_LEASE_FLAG_ACK_REQUIRED */
+        kmemcpy(m + 8, h->key, 16);
+        kst_le32(m + 24, h->state);
+        kst_le32(m + 28, to);
+        if (hold_dest(h, &si) == 0) {
+            uint32_t ci, gen;
+            if (smb2_sess_conn(si, &ci, &gen, NULL) == 0) (void)smb2_notice_push(ci, gen, si, m, 44);
+        }
+    } else {
+        const open_t *o = &s_open[h->oi];
+        kst_le16(m, 24);
+        m[2] = level_of_st(to) ? OPL_II : OPL_NONE;
+        kst_le64(m + 8, (uint64_t)h->oi | ((uint64_t)o->gen << 32));
+        kst_le64(m + 16, o->vol);
+        if (hold_dest(h, &si) == 0) {
+            uint32_t ci, gen;
+            if (smb2_sess_conn(si, &ci, &gen, NULL) == 0) (void)smb2_notice_push(ci, gen, si, m, 24);
+        }
+    }
+    if (need_ack) {
+        h->breaking = 1;
+        h->to = to;
+        if (!chained) h->pend = 0xFF;
+        h->deadline = osal_wallclock_ns() + OL_BREAK_NS;
+        return 1;
+    }
+    h->state = to;
+    if (!h->is_lease && to == 0) { s_open[h->oi].hi = 0; s_open[h->oi].oplock = 0; hold_free(h); }
+    return 0;
+}
+
+/* 応答の期限を過ぎたブレーク: 状態を無しにする(smbtorture lease.timeout)*/
+static void hold_expire(holder_t *h)
+{
+    if (!h->breaking || osal_wallclock_ns() < h->deadline) return;
+    s_ol.timeouts++;
+    h->breaking = 0;
+    h->state = 0;
+    if (!h->is_lease) { s_open[h->oi].hi = 0; s_open[h->oi].oplock = 0; hold_free(h); return; }
+    ol_wake_file(h->fsid, h->ino);
+}
+
+/* 開く前の検査: 要るブレークを送る。戻り値 0 = 進める、1 = 待つ(*deadline に待つ期限)*/
+static int ol_check(smb_slot_t *sl, const vfs_fh_t *fh, int overwrite, int violation, int doc, uint64_t *deadline)
+{
+    const uint32_t acc = (uint32_t)sl->r.b;
+    const int st_l = is_stat_open(acc) && !overwrite, st_o = is_stat_open_oplock(acc) && !overwrite;
+    if (st_l && st_o) return 0;
+    uint8_t guid[16];
+    uint32_t ci, gen;
+    const int lease = sl->r.lease_ver != 0 && smb2_sess_conn(sl->r.sess_idx, &ci, &gen, guid) == 0;
+    int wait = 0;
+    *deadline = 0;
+    for (unsigned i = 0; i < SMB_HOLDERS; i++) {
+        holder_t *h = &s_hold[i];
+        if (!same_file(h, fh)) continue;
+        if (lease && h->is_lease && kmemcmp(h->key, sl->r.lease_key, 16) == 0 && kmemcmp(h->guid, guid, 16) == 0) continue;
+        hold_expire(h);
+        if (!h->in_use) continue;
+        if (h->is_lease ? st_l : st_o) continue;
+        /* 共有の違反になる開き: H(ハンドル)を持つ相手だけブレークする(閉じてもらえれば開ける)。持たない相手はそのまま */
+        if (violation && !(h->state & LS_H)) continue;
+        if (h->breaking) {
+            /* ブレークの途中: さらに落とす分を覚え、応答の後に続けて送る(上書きは R を残して H と W を落とす。
+             * R は大きさを 0 にするときの書き込みのブレークで落ちる。lease.breaking3)。
+             * 待つのは、W を持っていたか、無し以外へのブレークのとき(無しへのブレークなら待たない。lease.breaking4)*/
+            uint8_t want = h->to & (uint8_t)~LS_W;
+            if (overwrite) want = 0;
+            if ((violation || doc) && (h->to & LS_H)) want &= (uint8_t)~LS_H;
+            h->pend &= want;
+            if ((h->state & LS_W) || h->to != 0 || (violation && (h->state & LS_H))) {
+                wait = 1;
+                if (*deadline == 0 || h->deadline < *deadline) *deadline = h->deadline;
+            }
+            continue;
+        }
+        uint8_t to = violation ? h->state : (uint8_t)(h->state & (uint8_t)~LS_W);   /* 共有の違反は H だけ落とす(lease.break_twice)*/
+        if (overwrite) {
+            /* 上書き: R も落とす。H だけ残るなら無しへ(どのみちブレークするなら一度で。lease.breaking2 / breaking4)*/
+            to &= (uint8_t)~LS_R;
+            if (to == LS_H) to = 0;
+        }
+        if ((violation || doc) && (h->state & LS_H)) to &= (uint8_t)~LS_H;
+        if (!h->is_lease && to == (LS_R | LS_H)) to = LS_R;
+        if (!h->is_lease && to == LS_H) to = 0;
+        if (to == h->state) continue;
+        const uint8_t had_w = h->state & LS_W;
+        if (hold_break(h, to) && (had_w || to != 0 || violation)) {
+            wait = 1;
+            if (*deadline == 0 || h->deadline < *deadline) *deadline = h->deadline;
+        }
+    }
+    if (wait) s_ol.waits++;
+    return wait;
+}
+
+/* 開いたもののリースの応答の文脈 RqLs(v1 32 バイト / v2 52 バイト)。戻り値 = 長さ(0 = リースが無い)*/
+static uint32_t ol_lease_ctx(const open_t *o, uint8_t *ctx)
+{
+    const holder_t *mine = hold_of(o);
+    if (mine == NULL || !mine->is_lease) return 0;
+    const uint32_t dl = mine->ver == 2 ? 52u : 32u;
+    kmemset(ctx, 0, (24u + dl + 7u) & ~7u);
+    kst_le16(ctx + 4, 16); kst_le16(ctx + 6, 4);
+    kmemcpy(ctx + 16, "RqLs", 4);
+    kst_le16(ctx + 10, 24); kst_le32(ctx + 12, dl);
+    uint8_t *d = ctx + 24;
+    kmemcpy(d, mine->key, 16);
+    kst_le32(d + 16, mine->state);
+    kst_le32(d + 20, (mine->breaking ? LFL_BREAKING : 0u) | mine->lflags);
+    if (mine->ver == 2) {
+        if (mine->lflags & LFL_PARENT) kmemcpy(d + 32, mine->parent, 16);
+        kst_le16(d + 48, mine->epoch);
+    }
+    return (24u + dl + 7u) & ~7u;   /* 次の文脈は 8 バイト揃え(v2 の 76 バイトは 80 に)*/
+}
+
+/* 与える。o は作ったばかりの開いたもの。b はその応答の体(OplockLevel を書く)、戻り値 = 足すリースの応答の文脈の長さ(0 = 無し)*/
+static uint32_t ol_grant(smb_slot_t *sl, open_t *o, uint8_t *ctx)
+{
+    const uint32_t oi = (uint32_t)(o - s_open);
+    /* 数に入れない開きは READ_CONTROL を含まない形(durable-v2-open.nonstat-and-lease)。ブレークを起こさないのは含む形 */
+    const int stat = is_stat_open_oplock(o->access);
+    o->stat = (uint8_t)stat;
+    /* ほかに(属性だけでない)開いたものがあるか、ほかの持ち主の状態 */
+    int others = 0, other_ii = 0, other_h = 0, other_any = 0;
+    uint8_t guid[16];
+    uint32_t ci, gen;
+    if (smb2_sess_conn(sl->r.sess_idx, &ci, &gen, guid) != 0) kmemset(guid, 0, 16);
+    holder_t *mine = NULL;
+    if (sl->r.lease_ver && !o->is_dir) {
+        for (unsigned i = 0; i < SMB_HOLDERS; i++) {
+            holder_t *h = &s_hold[i];
+            if (h->in_use && h->is_lease && kmemcmp(h->key, sl->r.lease_key, 16) == 0 && kmemcmp(h->guid, guid, 16) == 0) { mine = h; break; }
+        }
+        if (mine && (mine->fsid != o->fh.fsid || mine->ino != o->fh.ino)) {
+            /* 同じキーで別のファイル。切れた durable だけが持っているなら閉じて使えるようにする */
+            if (!hold_all_disc(mine)) return ~0u;
+            hold_purge(mine);
+            mine = NULL;
+            for (unsigned i = 0; i < SMB_HOLDERS; i++) {
+                holder_t *h = &s_hold[i];
+                if (h->in_use && h->is_lease && kmemcmp(h->key, sl->r.lease_key, 16) == 0 && kmemcmp(h->guid, guid, 16) == 0) { mine = h; break; }
+            }
+            if (mine && (mine->fsid != o->fh.fsid || mine->ino != o->fh.ino)) return ~0u;
+        }
+    }
+    for (unsigned i = 0; i < SMB_OPENS; i++) {
+        const open_t *e = &s_open[i];
+        if (!e->in_use || i == oi || e->fh.ino != o->fh.ino || e->fh.fsid != o->fh.fsid || e->stat) continue;
+        if (mine && e->hi == (uint32_t)(mine - s_hold) + 1u) continue;
+        others = 1;
+    }
+    for (unsigned i = 0; i < SMB_HOLDERS; i++) {
+        const holder_t *h = &s_hold[i];
+        if (!same_file(h, &o->fh) || h == mine || h->state == 0) continue;
+        other_any = 1;
+        if (!h->is_lease) other_ii = 1;
+        if (h->state & LS_H) other_h = 1;
+    }
+    uint8_t *b = smb_rb(sl);
+    if (sl->r.lease_ver == 0) {
+        /* oplock */
+        b[2] = OPL_NONE;
+        const uint8_t req = sl->r.oplock_req;
+        if (o->is_dir || (req != OPL_II && req != OPL_EXCL && req != OPL_BATCH)) return 0;
+        uint8_t st = st_of_level(req);
+        if (others || other_any) st &= (uint8_t)~LS_W;
+        if (other_h) st = 0;
+        /* 属性だけの開きは、ほかに持ち主も開いたものも無いときだけ(oplock.batch9 / exclusive4)*/
+        if (is_stat_open_oplock(o->access) && !(disp_of(sl) == DISP_OVERWRITE || disp_of(sl) == DISP_OVERWRITE_IF ||
+                                                 disp_of(sl) == DISP_SUPERSEDE) && (others || other_any)) st = 0;
+        const uint8_t lv = level_of_st(st);
+        if (lv == OPL_NONE) return 0;
+        unsigned k = 0;
+        for (; k < SMB_HOLDERS; k++) if (!s_hold[k].in_use) break;
+        if (k == SMB_HOLDERS) return 0;
+        holder_t *h = &s_hold[k];
+        kmemset(h, 0, sizeof(*h));
+        h->in_use = 1;
+        h->state = st_of_level(lv);
+        h->fsid = o->fh.fsid;
+        h->ino = o->fh.ino;
+        h->oi = oi;
+        h->ogen = o->gen;
+        o->hi = k + 1u;
+        o->oplock = lv;
+        b[2] = lv;
+        s_ol.oplocks++;
+        return 0;
+    }
+    if (o->is_dir) { b[2] = OPL_NONE; return 0; }   /* ディレクトリのリースは無い(DIRECTORY_LEASING を言わない)*/
+    uint32_t req = sl->r.lease_state & (LS_R | LS_H | LS_W);
+    if (!lease_valid(req)) req = 0;
+    uint32_t flags = 0;
+    if (mine) {
+        if (mine->breaking) {
+            flags |= LFL_BREAKING;
+        } else if ((req & mine->state) == mine->state && req != mine->state) {
+            /* 上げる: 今の真の上位で、ほかと両立するときだけ */
+            int ok = 1;
+            if ((req & LS_W) && (others || other_any)) ok = 0;
+            if ((req & LS_H) && other_ii) ok = 0;
+            if (ok) { mine->state = (uint8_t)req; if (mine->ver == 2) mine->epoch++; }
+        }
+    } else {
+        unsigned k = 0;
+        for (; k < SMB_HOLDERS; k++) if (!s_hold[k].in_use) break;
+        if (k == SMB_HOLDERS) { b[2] = OPL_NONE; return 0; }
+        mine = &s_hold[k];
+        kmemset(mine, 0, sizeof(*mine));
+        mine->in_use = 1;
+        mine->is_lease = 1;
+        mine->ver = sl->r.lease_ver;
+        kmemcpy(mine->key, sl->r.lease_key, 16);
+        kmemcpy(mine->guid, guid, 16);
+        if (mine->ver == 2 && (sl->r.lease_flags & LFL_PARENT)) { mine->lflags = LFL_PARENT; kmemcpy(mine->parent, sl->r.lease_parent, 16); }
+        mine->fsid = o->fh.fsid;
+        mine->ino = o->fh.ino;
+        uint8_t st = (uint8_t)req;
+        if (others || other_any) st &= (uint8_t)~LS_W;
+        if (other_ii) st &= (uint8_t)~LS_H;
+        if (lk_any(&o->fh)) st = 0;   /* 範囲ロックのあるファイルには与えない(lease.lease-epoch)*/
+        mine->state = st;
+        mine->epoch = (uint16_t)(sl->r.lease_epoch + (st ? 1u : 0u));
+        s_ol.leases++;
+    }
+    mine->nopen++;
+    o->hi = (uint32_t)(mine - s_hold) + 1u;
+    o->oplock = OPL_LEASE;
+    b[2] = OPL_LEASE;
+    /* 応答の文脈 RqLs(v1 は 32 バイト、v2 は 52 バイト)*/
+    const uint32_t dl = mine->ver == 2 ? 52u : 32u;
+    kmemset(ctx, 0, (24u + dl + 7u) & ~7u);
+    kst_le16(ctx + 4, 16); kst_le16(ctx + 6, 4);
+    kmemcpy(ctx + 16, "RqLs", 4);
+    kst_le16(ctx + 10, 24); kst_le32(ctx + 12, dl);
+    uint8_t *d = ctx + 24;
+    kmemcpy(d, mine->key, 16);
+    kst_le32(d + 16, mine->state);
+    kst_le32(d + 20, flags | mine->lflags);
+    if (mine->ver == 2) {
+        if (mine->lflags & LFL_PARENT) kmemcpy(d + 32, mine->parent, 16);
+        kst_le16(d + 48, mine->epoch);
+    }
+    return (24u + dl + 7u) & ~7u;   /* 次の文脈は 8 バイト揃え(v2 の 76 バイトは 80 に)*/
+}
+
+/* 開いたものを閉じる: リースの数を減らし(0 なら外す)、oplock を外す */
+static void ol_release(open_t *o)
+{
+    holder_t *h = hold_of(o);
+    o->hi = 0;
+    o->oplock = 0;
+    if (h == NULL || !h->in_use) return;
+    if (h->is_lease) {
+        if (h->nopen) h->nopen--;
+        if (h->nopen == 0) hold_free(h);
+        else ol_wake_file(h->fsid, h->ino);
+        return;
+    }
+    hold_free(h);
+}
+
+/* o が書く: ほかの持ち主の R を落とす(応答は待たない)*/
+static void ol_write_break(const open_t *o)
+{
+    const holder_t *my = hold_of(o);
+    for (unsigned i = 0; i < SMB_HOLDERS; i++) {
+        holder_t *h = &s_hold[i];
+        if (!same_file(h, &o->fh) || h->breaking || !(h->state & LS_R)) continue;
+        if (h == my && h->is_lease) continue;   /* 自分のリースは落とさない。自分の LEVEL_II の oplock は落とす(oplock.batch1)*/
+        if (!h->is_lease && h->state != LS_R) continue;   /* EXCLUSIVE / BATCH は開くときに落としてある */
+        s_ol.write_breaks++;
+        (void)hold_break(h, 0);
+    }
+}
+
+/* o のファイルのほかの持ち主の H を落とす(名前を変える / 消す)。戻り値 1 = 応答を待つ(*deadline)*/
+static int ol_h_break_fh(const vfs_fh_t *fh, const holder_t *my, uint64_t *deadline)
+{
+    int wait = 0;
+    *deadline = 0;
+    for (unsigned i = 0; i < SMB_HOLDERS; i++) {
+        holder_t *h = &s_hold[i];
+        if (!same_file(h, fh) || h == my) continue;
+        hold_expire(h);
+        if (!h->in_use || !(h->state & LS_H)) continue;
+        if (h->breaking) {
+            wait = 1;
+        } else {
+            uint8_t to = h->state & (uint8_t)~LS_H;
+            if (!h->is_lease) to = 0;
+            if (!hold_break(h, to)) continue;
+            wait = 1;
+        }
+        if (*deadline == 0 || h->deadline < *deadline) *deadline = h->deadline;
+    }
+    return wait;
+}
+static int ol_h_break(const open_t *o, uint64_t *deadline) { return ol_h_break_fh(&o->fh, hold_of(o), deadline); }
+
+/* OPLOCK_BREAK(客の応答): 24 バイト = oplock、36 バイト = リース */
+static int do_oplock_break(smb_slot_t *sl)
+{
+    const uint8_t *b = smb_qb(sl);
+    const uint32_t ss = smb_qblen(sl) >= 2u ? kld_le16(b) : 0u;
+    uint8_t *r = smb_rb(sl);
+    if (ss == 36u && smb_qblen(sl) >= 36u) {
+        uint8_t guid[16];
+        uint32_t ci, gen;
+        if (smb2_sess_conn(sl->r.sess_idx, &ci, &gen, guid) != 0) return smb_err(sl, ST_INVALID_PARAMETER);
+        holder_t *h = NULL;
+        for (unsigned i = 0; i < SMB_HOLDERS; i++) {
+            holder_t *x = &s_hold[i];
+            if (x->in_use && x->is_lease && kmemcmp(x->key, b + 8, 16) == 0 && kmemcmp(x->guid, guid, 16) == 0) { h = x; break; }
+        }
+        if (h == NULL) return smb_err(sl, ST_OBJECT_NAME_NOT_FOUND);
+        hold_expire(h);
+        if (!h->breaking) return smb_err(sl, ST_UNSUCCESSFUL);
+        const uint32_t st = kld_le32(b + 24);
+        if (st & ~(uint32_t)h->to) return smb_err(sl, ST_REQUEST_NOT_ACCEPTED);
+        h->state = (uint8_t)st;
+        h->breaking = 0;
+        s_ol.acks++;
+        if (h->pend != 0xFF && (h->state & ~h->pend)) {
+            /* 途中で求められた分を続けて。H を持っていれば先に H だけ落とす(RH → R → 無し。lease.breaking3)*/
+            uint8_t nt = h->state & h->pend;
+            if (nt == LS_H) nt = 0;
+            if ((h->state & LS_H) && !(nt & LS_H) && (h->state & LS_R)) nt = h->state & (uint8_t)~(LS_H | LS_W);
+            (void)hold_break2(h, nt, 1);
+            if (!h->breaking) h->pend = 0xFF;
+        } else {
+            h->pend = 0xFF;
+        }
+        ol_wake_file(h->fsid, h->ino);
+        kmemset(r, 0, 36);
+        kst_le16(r, 36);
+        kmemcpy(r + 8, h->key, 16);
+        kst_le32(r + 24, st);
+        smb_set_blen(sl, 36);
+        return SMB2_DONE;
+    }
+    if (ss != 24u || smb_qblen(sl) < 24u) return smb_err(sl, ST_INVALID_PARAMETER);
+    open_t *o = open_get(sl, b + 8);
+    if (o == NULL) return smb_err(sl, ST_FILE_CLOSED);
+    holder_t *h = hold_of(o);
+    if (h == NULL || h->is_lease || !h->breaking) return smb_err(sl, ST_INVALID_OPLOCK_PROTOCOL);
+    const uint8_t want = b[2];
+    const uint8_t to = level_of_st(h->to) ? OPL_II : OPL_NONE;
+    if (want != OPL_NONE && want != OPL_II) return smb_err(sl, ST_INVALID_PARAMETER);
+    const uint8_t lv = want < to ? want : to;
+    s_ol.acks++;
+    h->breaking = 0;
+    if (lv == OPL_NONE) { o->hi = 0; o->oplock = 0; hold_free(h); }
+    else { h->state = LS_R; o->oplock = OPL_II; ol_wake_file(h->fsid, h->ino); }
+    kmemset(r, 0, 24);
+    kst_le16(r, 24);
+    r[2] = lv;
+    kmemcpy(r + 8, b + 8, 16);
+    if (kld_le64(b + 8) == ~0ull) { kst_le64(r + 8, sl->r.last_fid_p); kst_le64(r + 16, sl->r.last_fid_v); }
+    smb_set_blen(sl, 24);
+    return SMB2_DONE;
+}
+
+
+
+/* ツリー / セッション / 接続の終わりで閉じるもの: delete-on-close なら消す(枠が無いので、ここの op で出して結果は見ない)*/
+#define SMB_DROPOPS 16u
+static struct { int busy; vfs_op_t op; vfs_cred_t cred; char name[NAME_MAX_ + 1u]; } s_dop[SMB_DROPOPS];
+static uint64_t s_dop_full;
+static void dop_done(vfs_op_t *op) { *(int *)op->ctx = 0; }
+static void drop_doc(open_t *o)
+{
+    if (!o->doc || o->root) return;
+    for (unsigned i = 0; i < SMB_OPENS; i++) {
+        open_t *x = &s_open[i];
+        if (x != o && x->in_use && x->fh.ino == o->fh.ino && x->fh.fsid == o->fh.fsid) {   /* 消す役を渡す */
+            x->doc = 1;
+            if (o->is_dir) nt_delete_pending(&o->fh);
+            return;
+        }
+    }
+    for (unsigned k = 0; k < SMB_DROPOPS; k++) {
+        if (s_dop[k].busy) continue;
+        kmemset(&s_dop[k].op, 0, sizeof(s_dop[k].op));
+        kmemset(&s_dop[k].cred, 0, sizeof(s_dop[k].cred));
+        kstrlcpy(s_dop[k].name, o->leaf, sizeof(s_dop[k].name));
+        vfs_op_t *op = &s_dop[k].op;
+        op->type = o->is_dir ? VFS_OP_RMDIR : VFS_OP_REMOVE;
+        op->fh = o->parent;
+        op->name = s_dop[k].name;
+        op->cred = &s_dop[k].cred;   /* uid 0: 消すことは開いたときに認められている */
+        op->done = dop_done;
+        op->ctx = &s_dop[k].busy;
+        s_dop[k].busy = 1;
+        if (vfs_submit(o->fs, op) != 0) s_dop[k].busy = 0;
+        else { s_st.deletes++; nt_name(o, o->path, NA_REMOVED); }
+        return;
+    }
+    s_dop_full++;
+}
+
+void smb2_file_drop(uint32_t si, uint32_t ti)
+{
+    for (unsigned i = 0; i < SMB_OPENS; i++) {
+        open_t *o = &s_open[i];
+        if (o->in_use && o->si == si && (ti == ~0u || o->ti == ti)) { drop_doc(o); open_free(o); s_st.closed++; }
+    }
+}
+
+/* ---- パス ----
+ * name(UTF-16LE)を UTF-8 の r.name へ。'\' を '/' に、先頭と末尾の '\' は落とす。".." / "." / 空の部分・':' は断る */
+static uint32_t path_in(smb_slot_t *sl, const uint8_t *p, uint32_t n)
+{
+    char *out = sl->r.name;
+    if (n == 0) { out[0] = 0; return ST_SUCCESS; }
+    if (smb_utf16_to_utf8(p, n, out, sizeof(sl->r.name)) < 0) return ST_OBJECT_NAME_INVALID;
+    uint32_t len = (uint32_t)kstrlen(out);
+    for (uint32_t i = 0; i < len; i++) if (out[i] == '\\') out[i] = '/';
+    while (len && out[len - 1] == '/') out[--len] = 0;
+    uint32_t s = 0;
+    while (out[s] == '/') s++;
+    if (s) { kmemmove(out, out + s, len - s + 1u); len -= s; }
+    if (len >= PATH_MAX_) return ST_OBJECT_NAME_INVALID;
+    /* 部分ごとの検査。"." は取り除き、".." は 1 つ上へ(Samba / Windows と同じく名前の上で畳む。smbtorture notify.tree)。
+     * 根より上へ出るものは OBJECT_PATH_SYNTAX_BAD */
+    uint32_t st = 0, w = 0;
+    for (uint32_t i = 0; i <= len; i++) {
+        if (out[i] == '/' || out[i] == 0) {
+            const uint32_t cl = i - st;
+            if (cl == 0) return ST_OBJECT_NAME_INVALID;
+            if (cl > NAME_MAX_) return ST_OBJECT_NAME_INVALID;
+            if (cl == 1 && out[st] == '.') { st = i + 1u; continue; }
+            if (cl == 2 && out[st] == '.' && out[st + 1] == '.') {
+                if (w == 0) return ST_OBJECT_PATH_SYNTAX_BAD;
+                while (w > 0 && out[w - 1] != '/') w--;
+                if (w > 0) w--;   /* 区切りの '/' も */
+                st = i + 1u;
+                continue;
+            }
+            if (w) out[w++] = '/';
+            kmemmove(out + w, out + st, cl);
+            w += cl;
+            st = i + 1u;
+        } else if (out[i] == ':' ) {
+            return ST_OBJECT_NAME_INVALID;   /* 名前つきのストリームは持たない */
+        } else if (out[i] == '*' || out[i] == '?' || out[i] == '<' || out[i] == '>' || out[i] == '"' || out[i] == '|') {
+            return ST_OBJECT_NAME_INVALID;
+        }
+    }
+    out[w] = 0;
+    return ST_SUCCESS;
+}
+
+/* r.name の c 文字目からの部分を取り出す(長さを返す。次の位置は *next)*/
+static uint32_t comp_at(const char *name, uint32_t c, uint32_t *next)
+{
+    uint32_t e = c;
+    while (name[e] && name[e] != '/') e++;
+    *next = name[e] ? e + 1u : e;
+    return e - c;
+}
+
+/* ================================================================
+ * CREATE
+ *   r.a = 処分 | 選択肢 << 32、r.b = DesiredAccess | ShareAccess << 32、r.c = 名前の中のいまの位置、r.d = 作業
+ *   op.fh = いまのディレクトリ
+ * ================================================================ */
+static char s_leaf[NAME_MAX_ + 1u];
+static int create_walk(smb_slot_t *sl);
+static int create_found(smb_slot_t *sl);
+static int create_after_lookup(smb_slot_t *sl);
+static int create_after_make(smb_slot_t *sl);
+static int create_after_trunc(smb_slot_t *sl);
+static int create_root(smb_slot_t *sl);
+
+static uint32_t disp_of(smb_slot_t *sl) { return (uint32_t)sl->r.a; }
+static uint32_t copts_of(smb_slot_t *sl) { return (uint32_t)(sl->r.a >> 32); }
+
+static void leaf_of(smb_slot_t *sl, char *out)
+{
+    uint32_t nx;
+    const uint32_t l = comp_at(sl->r.name, (uint32_t)sl->r.c, &nx);
+    kmemcpy(out, sl->r.name + sl->r.c, l);
+    out[l] = 0;
+}
+
+static int is_last(smb_slot_t *sl)
+{
+    uint32_t nx;
+    (void)comp_at(sl->r.name, (uint32_t)sl->r.c, &nx);
+    return sl->r.name[nx] == 0 && (nx == kstrlen(sl->r.name));
+}
+
+/* 作ったもの / 開いたものを表に入れて答える(attr = 属性、fh = ハンドル、act = CreateAction)*/
+/* ================================================================
+ * durable handle(MS-SMB2 3.3.5.9.6〜3.3.5.9.12)と CREATE の再送(replay、3.3.5.9.10)
+ *
+ * DHnQ(v1)/ DH2Q(v2)で求められ、BATCH の oplock か H を含むリースを与えたときだけ durable にする。
+ * 接続が切れたとき(と PreviousSessionId で前のセッションを消したとき)、durable な開いたものは閉じずに「切れた」形で残す
+ * (セッション・ツリーから外し、ロック・共有モード・oplock / リースは持ったまま)。期限(v1 は 60 秒、v2 は求めた値。0 なら 60 秒、
+ * 上限 300 秒)を過ぎたら閉じる。切れた開いたものへのブレークが要るときは、ブレークを送る代わりに閉じる(purge)。
+ * DHnC / DH2C(繋ぎ直し)は FileId(と v2 は CreateGuid)で切れた開いたものを探し、いまのセッション・ツリーに付け直す。
+ * リースの開いたものは、同じ ClientGuid・同じリースキーでなければ繋ぎ直せない。
+ * DH2Q の CreateGuid が、同じ客の開いているものと同じなら:
+ *   REPLAY_OPERATION つきで同じセッション → その開いたものの応答をもう一度返す(新しく開かない)
+ *   それ以外 → DUPLICATE_OBJECTID
+ * ================================================================ */
+static int create_fail_at(smb_slot_t *sl, uint32_t st, int line);
+#define DH_V1_MS      60000u
+#define DH_V2_MAX_MS  300000u
+static struct { uint64_t granted, disconnected, reconnected, expired, purged, replays; } s_dh;
+
+/* 開いたものが切れた durable か */
+static int open_disc(const open_t *o) { return o->in_use && o->disc; }
+
+/* 期限を過ぎた切れた開いたものを閉じる(運び手が step ごとに呼ぶ)*/
+static void drop_doc(open_t *o);
+void smb2_file_tick(void)
+{
+    if (s_disc_n == 0) return;
+    const uint64_t now = osal_wallclock_ns();
+    for (unsigned i = 0; i < SMB_OPENS; i++) {
+        open_t *o = &s_open[i];
+        if (!open_disc(o) || now < o->disc_deadline) continue;
+        s_dh.expired++;
+        drop_doc(o);
+        open_free(o);
+        s_st.closed++;
+    }
+}
+
+/* セッションが接続の切れで消える: durable な開いたものを切れた形で残す(残りは smb2_file_drop が閉じる)*/
+void smb2_file_detach(uint32_t si)
+{
+    const uint64_t now = osal_wallclock_ns();
+    for (unsigned i = 0; i < SMB_OPENS; i++) {
+        open_t *o = &s_open[i];
+        if (!o->in_use || o->si != si || !o->dur || o->disc || o->doc) continue;   /* delete-on-close は残さない(durable-open.delete_on_close1)*/
+        {
+            /* 範囲ロックを持つものは、W(書く)を手元に持つときだけ残す(durable-open.lock-noW-lease)*/
+            const holder_t *h = hold_of(o);
+            if (lk_of_open(i, o->gen) && !(h && (h->state & LS_W))) continue;
+        }
+        /* 待っている要求はその接続ごと消える。開いたものは残す */
+        o->disc = 1;
+        o->si = ~0u;
+        o->ti = ~0u;
+        o->disc_deadline = now + (uint64_t)o->dur_ms * 1000000ull;
+        s_disc_n++;
+        s_dh.disconnected++;
+    }
+}
+
+/* 持ち主の開いたものが全部切れている(ブレークを送る相手がいない)*/
+static int hold_all_disc(const holder_t *h)
+{
+    if (!h->is_lease) return open_disc(&s_open[h->oi]) && s_open[h->oi].gen == h->ogen;
+    const uint32_t hi = (uint32_t)(h - s_hold) + 1u;
+    int any = 0;
+    for (unsigned i = 0; i < SMB_OPENS; i++) {
+        const open_t *o = &s_open[i];
+        if (!o->in_use || o->hi != hi) continue;
+        if (!o->disc) return 0;
+        any = 1;
+    }
+    return any;
+}
+
+/* 切れた持ち主を閉じる(ブレークの代わり)*/
+static void hold_purge(holder_t *h)
+{
+    const uint32_t hi = (uint32_t)(h - s_hold) + 1u;
+    for (unsigned i = 0; i < SMB_OPENS; i++) {
+        open_t *o = &s_open[i];
+        if (!open_disc(o) || o->hi != hi) continue;
+        s_dh.purged++;
+        drop_doc(o);
+        open_free(o);
+        s_st.closed++;
+    }
+}
+
+/* 既にある開いたもの o の CREATE の応答(繋ぎ直し・再送)。a = 属性、act = CreateAction、
+ * rc = 繋ぎ直し(durable の応答の文脈を付けない)*/
+static uint32_t ol_lease_ctx(const open_t *o, uint8_t *ctx);
+static int create_existing_reply(smb_slot_t *sl, open_t *o, const vfs_attr_t *a, uint32_t act, int rc)
+{
+    vfs_fs_t fs; vfs_fh_t rt; int ipc; uint64_t vid;
+    (void)smb2_req_share(sl, &fs, &rt, &ipc, &vid);
+    const uint32_t oi = (uint32_t)(o - s_open);
+    const uint64_t p = (uint64_t)oi | ((uint64_t)o->gen << 32);
+    sl->r.last_fid_p = p;
+    sl->r.last_fid_v = o->vol;
+    uint8_t *b = smb_rb(sl);
+    kmemset(b, 0, 88);
+    kst_le16(b, 89);
+    kst_le32(b + 4, act);
+    kst_le64(b + 8, ft(a->btime_ns));
+    kst_le64(b + 16, ft(a->atime_ns));
+    kst_le64(b + 24, ft(a->mtime_ns));
+    kst_le64(b + 32, ft(a->ctime_ns));
+    kst_le64(b + 40, o->is_dir ? 0 : a->used);
+    kst_le64(b + 48, o->is_dir ? 0 : a->size);
+    kst_le32(b + 56, attrs_of(a, o->root ? NULL : o->leaf));
+    kst_le64(b + 64, p);
+    kst_le64(b + 72, o->vol);
+    uint32_t o8 = 88, prev = 0, n = 0;
+    int cache_h = 0;
+    if (o->oplock == OPL_LEASE) {
+        const uint32_t ll = ol_lease_ctx(o, b + o8);
+        b[2] = OPL_LEASE;
+        if (ll) { prev = o8; o8 += ll; n++; }
+        const holder_t *h = hold_of(o);
+        cache_h = h && (h->state & LS_H);
+    } else {
+        /* 再送で求めた oplock が今より低ければ、求めたものを答える(開いたものは変えない。replay.dhv2-oplock2)*/
+        uint8_t lv = o->oplock;
+        if (!rc && sl->r.oplock_req < lv) lv = sl->r.oplock_req;
+        b[2] = lv;
+        cache_h = lv == OPL_BATCH;
+    }
+    if (!rc && sl->r.dh_req == 2 && o->dur == 2 && cache_h) {
+        uint8_t *c = b + o8;
+        if (n) kst_le32(b + prev, o8 - prev);
+        kmemset(c, 0, 32);
+        kst_le16(c + 4, 16); kst_le16(c + 6, 4);
+        kmemcpy(c + 16, "DH2Q", 4);
+        kst_le16(c + 10, 24); kst_le32(c + 12, 8);
+        kst_le32(c + 24, o->dur_ms);
+        prev = o8; o8 += 32u; n++;
+    }
+    if (n) {
+        kst_le32(b + 80, SMB_HDR + 88u);
+        kst_le32(b + 84, o8 - 88u);
+    }
+    smb_set_blen(sl, o8);
+    return SMB2_DONE;
+}
+
+static int dh_after_attr(smb_slot_t *sl)
+{
+    open_t *o = open_of(sl);
+    if (!o->in_use || o->gen != (uint32_t)(sl->r.last_fid_p >> 32)) return create_fail_at(sl, ST_OBJECT_NAME_NOT_FOUND, __LINE__);
+    if (sl->r.op.status != VFS_OK) return create_fail_at(sl, st_of(sl->r.op.status), __LINE__);
+    const vfs_attr_t a = sl->r.op.attr;
+    return create_existing_reply(sl, o, &a, (uint32_t)sl->r.c, sl->r.dh_rc != 0);
+}
+
+static int ascii_ieq_(const char *a, const char *b)
+{
+    for (;; a++, b++) {
+        char x = *a, y = *b;
+        if (x >= 'A' && x <= 'Z') x = (char)(x + 32);
+        if (y >= 'A' && y <= 'Z') y = (char)(y + 32);
+        if (x != y) return 0;
+        if (x == 0) return 1;
+    }
+}
+
+/* 繋ぎ直し(DHnC / DH2C)*/
+static int dh_reconnect(smb_slot_t *sl)
+{
+    const uint64_t p = kld_le64(sl->r.dh_fid);
+    const uint32_t oi = (uint32_t)p;
+    if (oi >= SMB_OPENS) return create_fail_at(sl, ST_OBJECT_NAME_NOT_FOUND, __LINE__);
+    open_t *o = &s_open[oi];
+    if (!o->in_use || o->gen != (uint32_t)(p >> 32) || !o->dur || !o->disc) return create_fail_at(sl, ST_OBJECT_NAME_NOT_FOUND, __LINE__);
+    if (sl->r.dh_rc == 2 && o->dur == 1 && o->oplock != OPL_LEASE)
+        return create_fail_at(sl, ST_OBJECT_NAME_NOT_FOUND, __LINE__);   /* oplock の v1 は DH2C では繋ぎ直せない(durable-v2-open.reopen2c)*/
+    if (sl->r.dh_rc == 2 && o->dur == 2 && (!o->has_cg || kmemcmp(o->create_guid, sl->r.dh_cguid, 16) != 0))
+        return create_fail_at(sl, ST_OBJECT_NAME_NOT_FOUND, __LINE__);   /* v1 の durable は DH2C でも繋ぎ直せる(CreateGuid は無い)*/
+    uint8_t guid[16];
+    uint32_t ci, gen;
+    if (smb2_sess_conn(sl->r.sess_idx, &ci, &gen, guid) != 0) return create_fail_at(sl, ST_OBJECT_NAME_NOT_FOUND, __LINE__);
+    const holder_t *h = hold_of(o);
+    if (o->oplock == OPL_LEASE) {
+        if (h == NULL || sl->r.lease_ver == 0 || kmemcmp(h->key, sl->r.lease_key, 16) != 0 || kmemcmp(h->guid, guid, 16) != 0)
+            return create_fail_at(sl, ST_OBJECT_NAME_NOT_FOUND, __LINE__);
+        /* リースの繋ぎ直しは名前も照らす(違えば INVALID_PARAMETER。oplock は見ない。durable-open.reopen2-lease)*/
+        if (!ascii_ieq_(sl->r.name, o->path)) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
+    } else if (sl->r.lease_ver) {
+        return create_fail_at(sl, ST_OBJECT_NAME_NOT_FOUND, __LINE__);
+    }
+    if (o->uid != sl->r.cred.uid) return create_fail_at(sl, ST_ACCESS_DENIED, __LINE__);
+    o->disc = 0;
+    s_disc_n--;
+    o->si = sl->r.sess_idx;
+    o->ti = sl->r.tree_idx;
+    s_dh.reconnected++;
+    sl->r.last_fid_p = p;
+    sl->r.last_fid_v = o->vol;
+    sl->r.c = ACT_OPENED;
+    op_reset(sl);
+    sl->r.op.fh = o->fh;
+    return submit(sl, o->fs, VFS_OP_GETATTR, dh_after_attr);
+}
+
+/* DH2Q の CreateGuid が既にある開いたものと同じか。戻り値 0 = 無い(新しく開く)、1 = 答えた / 断った */
+static int dh_replay(smb_slot_t *sl, int *ret)
+{
+    uint8_t guid[16];
+    uint32_t ci, gen;
+    if (smb2_sess_conn(sl->r.sess_idx, &ci, &gen, guid) != 0) return 0;
+    /* 元の CREATE がまだ待っている(ブレークの応答待ち)ところへの再送は FILE_NOT_AVAILABLE(replay.dhv2-pending*-sane)*/
+    if ((kld_le32(smb_qh(sl) + 16) & 0x20000000u) && smb2_async_cguid_pending(sl->r.sess_idx, sl->r.dh_cguid, sl->r.ai)) {
+        *ret = create_fail_at(sl, ST_FILE_NOT_AVAILABLE, __LINE__);
+        return 1;
+    }
+    for (unsigned i = 0; i < SMB_OPENS; i++) {
+        open_t *o = &s_open[i];
+        if (!o->in_use || !o->has_cg || kmemcmp(o->create_guid, sl->r.dh_cguid, 16) != 0 || kmemcmp(o->cguid, guid, 16) != 0) continue;
+        const int replay = (kld_le32(smb_qh(sl) + 16) & 0x20000000u) != 0;
+        if (replay && !o->disc && o->si == sl->r.sess_idx && !o->replay_ok) {
+            /* 開いたものは既にほかの要求で使われた: 再送とみなさず新しく開く(replay.replay6)*/
+            o->has_cg = 0;
+            return 0;
+        }
+        if (replay && o->disc && o->dur && o->uid == sl->r.cred.uid) {
+            /* 切れた durable への再送(同じ客が繋ぎ直して送り直した): 付け直してその開いたものを返す(replay.durable-reconnect-replay1)*/
+            const holder_t *hh = hold_of(o);
+            if ((o->oplock == OPL_LEASE) != (sl->r.lease_ver != 0) ||
+                (o->oplock == OPL_LEASE && (hh == NULL || kmemcmp(hh->key, sl->r.lease_key, 16) != 0))) {
+                *ret = create_fail_at(sl, ST_ACCESS_DENIED, __LINE__);
+                return 1;
+            }
+            o->disc = 0;
+            s_disc_n--;
+            o->si = sl->r.sess_idx;
+            o->ti = sl->r.tree_idx;
+            o->replay_ok = 1;
+            s_dh.reconnected++;
+        } else if (!replay || o->disc || o->si != sl->r.sess_idx) {
+            *ret = create_fail_at(sl, ST_DUPLICATE_OBJECTID, __LINE__);
+            return 1;
+        }
+        /* 再送: 求めの形(oplock かリースか、リースキー)が違えば断る(replay.dhv2-oplock-lease)*/
+        const holder_t *h = hold_of(o);
+        if ((o->oplock == OPL_LEASE) != (sl->r.lease_ver != 0) ||
+            (o->oplock == OPL_LEASE && (h == NULL || kmemcmp(h->key, sl->r.lease_key, 16) != 0))) {
+            *ret = create_fail_at(sl, ST_ACCESS_DENIED, __LINE__);
+            return 1;
+        }
+        s_dh.replays++;
+        sl->r.last_fid_p = (uint64_t)i | ((uint64_t)o->gen << 32);
+        sl->r.last_fid_v = o->vol;
+        sl->r.c = o->act;
+        op_reset(sl);
+        sl->r.op.fh = o->fh;
+        *ret = submit(sl, o->fs, VFS_OP_GETATTR, dh_after_attr);
+        return 1;
+    }
+    return 0;
+}
+
+/* 新しく開いたものに durable を与えるか(create_reply から)。戻り値 = 足した応答の文脈の長さ */
+static uint32_t dh_grant(smb_slot_t *sl, open_t *o, uint8_t *ctx)
+{
+    if (sl->r.dh_req == 0 || o->is_dir) return 0;
+    if (sl->r.dh_req == 2) {
+        /* CreateGuid は durable を与えなくても覚える(同じ CreateGuid の CREATE を見分ける。replay.replay6)*/
+        uint8_t g[16];
+        uint32_t c1, g1;
+        if (smb2_sess_conn(sl->r.sess_idx, &c1, &g1, g) == 0) kmemcpy(o->cguid, g, 16);
+        o->has_cg = 1;
+        kmemcpy(o->create_guid, sl->r.dh_cguid, 16);
+        o->replay_ok = 1;
+    }
+    const holder_t *h = hold_of(o);
+    const int ok = (o->oplock == OPL_BATCH) || (o->oplock == OPL_LEASE && h && (h->state & LS_H));
+    if (!ok) return 0;
+    uint8_t guid[16];
+    uint32_t ci, gen;
+    if (smb2_sess_conn(sl->r.sess_idx, &ci, &gen, guid) == 0) kmemcpy(o->cguid, guid, 16);
+    o->dur = sl->r.dh_req;
+    o->uid = sl->r.cred.uid;
+    s_dh.granted++;
+    kmemset(ctx, 0, 32);
+    kst_le16(ctx + 4, 16); kst_le16(ctx + 6, 4);
+    kst_le16(ctx + 10, 24);
+    if (o->dur == 1) {
+        o->dur_ms = DH_V1_MS;
+        kmemcpy(ctx + 16, "DHnQ", 4);
+        kst_le32(ctx + 12, 8);
+        return 32u;
+    }
+    uint32_t ms = sl->r.dh_timeout ? sl->r.dh_timeout : DH_V1_MS;
+    if (ms > DH_V2_MAX_MS) ms = DH_V2_MAX_MS;
+    o->dur_ms = ms;
+    o->has_cg = 1;
+    o->replay_ok = 1;
+    kmemcpy(o->create_guid, sl->r.dh_cguid, 16);
+    kmemcpy(ctx + 16, "DH2Q", 4);
+    kst_le32(ctx + 12, 8);
+    kst_le32(ctx + 24, ms);
+    kst_le32(ctx + 28, 0);                       /* Flags: PERSISTENT は与えない */
+    return 32u;
+}
+
+static int create_fail_at(smb_slot_t *sl, uint32_t st, int line);
+static int create_reply(smb_slot_t *sl, const vfs_attr_t *a, const vfs_fh_t *fh, const vfs_fh_t *parent, uint32_t act, int root)
+{
+    vfs_fs_t fs; vfs_fh_t rt; int ipc; uint64_t vid;
+    (void)smb2_req_share(sl, &fs, &rt, &ipc, &vid);
+    uint64_t p, v;
+    open_t *o = open_new(sl, &p, &v);
+    if (o == NULL) { sl->r.create_err = ST_INSUFFICIENT_RESOURCES; return smb_err(sl, ST_INSUFFICIENT_RESOURCES); }
+    o->fs = fs;
+    o->fh = *fh;
+    if (parent) o->parent = *parent;
+    o->root = (uint8_t)root;
+    o->is_dir = a->type == VFS_DIR;
+    o->access = (uint32_t)sl->r.b;
+    o->share = (uint32_t)(sl->r.b >> 32);
+    o->doc = (copts_of(sl) & CO_DELETE_ON_CLOSE) != 0;
+    kstrlcpy(o->path, sl->r.name, sizeof(o->path));
+    if (!root) leaf_of(sl, o->leaf);
+    o->act = (uint8_t)act;
+    o->chseq = kld_le16(smb_qh(sl) + 8);
+    sl->r.last_fid_p = p;
+    sl->r.last_fid_v = v;
+    s_st.opened++;
+    if (act == ACT_CREATED) { s_st.created++; nt_name(o, o->path, NA_ADDED); }
+    else if (act == ACT_OVERWRITTEN || act == ACT_SUPERSEDED) nt_event(o->fh.fsid, o->path, NA_MODIFIED, NF_SIZE | NF_LAST_WRITE);
+    uint8_t *b = smb_rb(sl);
+    kmemset(b, 0, 88);
+    kst_le16(b, 89);
+    b[2] = 0;                                   /* OplockLevel: なし */
+    kst_le32(b + 4, act);
+    kst_le64(b + 8, ft(a->btime_ns));
+    kst_le64(b + 16, ft(a->atime_ns));
+    kst_le64(b + 24, ft(a->mtime_ns));
+    kst_le64(b + 32, ft(a->ctime_ns));
+    kst_le64(b + 40, o->is_dir ? 0 : a->used);
+    kst_le64(b + 48, o->is_dir ? 0 : a->size);
+    kst_le32(b + 56, attrs_of(a, root ? NULL : o->leaf));
+    kst_le64(b + 64, p);
+    kst_le64(b + 72, v);
+    /* 作成の文脈の応答: MxAc(最大のアクセス)と QFid(ディスクの上の ID)を求められたら返す */
+    uint32_t o8 = 88, prev = 0, n = 0;
+    const uint32_t want = (uint32_t)sl->r.d & 3u;
+    if (want & 1u) {
+        uint8_t *c = b + o8;
+        kmemset(c, 0, 32);
+        kst_le16(c + 4, 16); kst_le16(c + 6, 4);
+        kmemcpy(c + 16, "MxAc", 4);
+        kst_le16(c + 10, 24); kst_le32(c + 12, 8);
+        kst_le32(c + 24, 0);                     /* QueryStatus */
+        kst_le32(c + 28, sl->r.acc_done ? sl->r.acc_allowed : SMB_SEC_ALL);   /* MaximalAccess */
+        prev = o8; o8 += 32u; n++;
+    }
+    if (want & 2u) {
+        uint8_t *c = b + o8;
+        if (n) kst_le32(b + prev, o8 - prev);
+        kmemset(c, 0, 56);
+        kst_le16(c + 4, 16); kst_le16(c + 6, 4);
+        kmemcpy(c + 16, "QFid", 4);
+        kst_le16(c + 10, 24); kst_le32(c + 12, 32);
+        kst_le64(c + 24, a->ino);                /* DiskFileId */
+        kst_le64(c + 40, vid);                   /* VolumeId */
+        prev = o8; o8 += 56u; n++;
+    }
+    {
+        const uint32_t ll = ol_grant(sl, o, b + o8);
+        if (ll == ~0u) {
+            open_free(o);
+            sl->r.last_fid_p = sl->r.last_fid_v = 0;
+            return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);   /* 同じリースキーを別のファイルに */
+        }
+        if (ll) {
+            if (n) kst_le32(b + prev, o8 - prev);
+            prev = o8; o8 += ll; n++;
+        }
+        const uint32_t dl = dh_grant(sl, o, b + o8);
+        if (dl) {
+            if (n) kst_le32(b + prev, o8 - prev);
+            prev = o8; o8 += dl; n++;
+        }
+    }
+    if (n) {
+        kst_le32(b + 80, SMB_HDR + 88u);
+        kst_le32(b + 84, o8 - 88u);
+    }
+    smb_set_blen(sl, o8);
+    return SMB2_DONE;
+}
+
+static int create_fail_at(smb_slot_t *sl, uint32_t st, int line)
+{
+    static unsigned n;
+    if (st == ST_INVALID_PARAMETER && n < 20u) { n++; osal_log(OSAL_LOG_INFO, "smb2: CREATE INVALID_PARAMETER(行 %d)\n", line); }
+    sl->r.create_err = st;
+    return smb_err(sl, st);
+}
+
+static int do_create(smb_slot_t *sl)
+{
+    const uint8_t *b = smb_qb(sl);
+    if (smb_qblen(sl) < 56u || kld_le16(b) != 57u) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
+    vfs_fs_t fs; vfs_fh_t root; int ipc; uint64_t vid;
+    if (smb2_req_share(sl, &fs, &root, &ipc, &vid) != 0) return create_fail_at(sl, ST_NETWORK_NAME_DELETED, __LINE__);
+    if (ipc) return create_fail_at(sl, ST_OBJECT_NAME_NOT_FOUND, __LINE__);   /* 名前つきパイプ(srvsvc など)はまだ無い */
+    const uint32_t access = kld_le32(b + 24), share = kld_le32(b + 32), disp = kld_le32(b + 36), opts = kld_le32(b + 40);
+    const uint32_t no = kld_le16(b + 44), nl = kld_le16(b + 46);
+    const uint32_t cco = kld_le32(b + 48), ccl = kld_le32(b + 52);
+    /* 作成の文脈: 知っているもの(MxAc / QFid)だけ見て、ほか(リース・durable など)はいまは受け流す */
+    uint32_t want = 0;
+    int dhq1 = 0, dhq2 = 0, dhc1 = 0, dhc2 = 0;
+    if (ccl) {
+        if (!smb_in_range(sl, cco, ccl)) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
+        uint32_t off = cco;
+        for (;;) {
+            if (!smb_in_range(sl, off, 16u)) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
+            const uint8_t *c = smb_qh(sl) + off;
+            const uint32_t nx = kld_le32(c), nmo = kld_le16(c + 4), nml = kld_le16(c + 6);
+            if (!smb_in_range(sl, off + nmo, nml)) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
+            if (nml == 4 && kmemcmp(c + nmo, "MxAc", 4) == 0) want |= 1u;
+            if (nml == 4 && kmemcmp(c + nmo, "QFid", 4) == 0) want |= 2u;
+            if (nml == 4 && kmemcmp(c + nmo, "RqLs", 4) == 0) {
+                const uint32_t dof = kld_le16(c + 10), dln = kld_le32(c + 12);
+                if (dln != 32u && dln != 52u) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
+                if (!smb_in_range(sl, off + dof, dln)) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
+                const uint8_t *d = c + dof;
+                kmemcpy(sl->r.lease_key, d, 16);
+                sl->r.lease_state = kld_le32(d + 16);
+                sl->r.lease_flags = kld_le32(d + 20);
+                sl->r.lease_ver = dln == 52u ? 2u : 1u;
+                if (dln == 52u) { kmemcpy(sl->r.lease_parent, d + 32, 16); sl->r.lease_epoch = kld_le16(d + 48); }
+            }
+            if (nml == 4 && (kmemcmp(c + nmo, "DHnQ", 4) == 0 || kmemcmp(c + nmo, "DHnC", 4) == 0 ||
+                             kmemcmp(c + nmo, "DH2Q", 4) == 0 || kmemcmp(c + nmo, "DH2C", 4) == 0)) {
+                const uint32_t dof = kld_le16(c + 10), dln = kld_le32(c + 12);
+                if (!smb_in_range(sl, off + dof, dln)) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
+                const uint8_t *d = c + dof;
+                const char k = (char)c[nmo + 2], t = (char)c[nmo + 3];
+                if (k == 'n' && t == 'Q') { if (dln < 16u) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__); dhq1 = 1; }
+                else if (k == 'n' && t == 'C') {
+                    if (dln < 16u) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
+                    dhc1 = 1;
+                    kmemcpy(sl->r.dh_fid, d, 16);
+                } else if (t == 'Q') {
+                    if (dln < 32u) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
+                    dhq2 = 1;
+                    sl->r.dh_timeout = kld_le32(d);
+                    sl->r.dh_flags = kld_le32(d + 4);
+                    kmemcpy(sl->r.dh_cguid, d + 16, 16);
+                } else {
+                    if (dln < 36u) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
+                    dhc2 = 1;
+                    kmemcpy(sl->r.dh_fid, d, 16);
+                    kmemcpy(sl->r.dh_cguid, d + 16, 16);
+                    sl->r.dh_flags = kld_le32(d + 32);
+                }
+            }
+            if (nx == 0) break;
+            if ((nx & 7u) || nx < 16u) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
+            off += nx;
+        }
+    }
+    /* durable の文脈の組み合わせ(MS-SMB2 3.3.5.9.12): v2 の繋ぎ直しと v1 の求め、v1 の繋ぎ直しと v2 の求め、両方の繋ぎ直し、
+     * v2 の繋ぎ直しと v2 の求めは INVALID_PARAMETER。v1 の繋ぎ直しに付いた v1 の求めは無視する */
+    if ((dhc2 && (dhq1 || dhq2 || dhc1)) || (dhc1 && dhq2)) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
+    sl->r.dh_rc = dhc2 ? 2u : dhc1 ? 1u : 0u;
+    sl->r.dh_req = sl->r.dh_rc ? 0u : dhq2 ? 2u : dhq1 ? 1u : 0u;
+    const uint8_t lease_ctx = sl->r.lease_ver;
+    if (!sl->r.dh_rc) {
+        /* 繋ぎ直しは名前やほかの欄を見ない(durable-open.reopen2)*/
+        if (disp > DISP_OVERWRITE_IF) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
+        if ((opts & CO_DIRECTORY_FILE) && (opts & CO_NON_DIRECTORY_FILE)) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
+        if (nl && !smb_in_range(sl, no, nl)) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
+        const uint32_t pst = path_in(sl, smb_qh(sl) + no, nl);
+        if (pst != ST_SUCCESS) return create_fail_at(sl, pst, __LINE__);
+    } else if (!(nl && smb_in_range(sl, no, nl) && path_in(sl, smb_qh(sl) + no, nl) == ST_SUCCESS)) {
+        sl->r.name[0] = 0;   /* 繋ぎ直しの名前はリースのときだけ照らす */
+    }
+    sl->r.oplock_req = b[3];
+    if (sl->r.oplock_req != OPL_LEASE) sl->r.lease_ver = 0;   /* リースは OplockLevel = LEASE のときだけ */
+    else if (sl->r.lease_ver == 0) sl->r.oplock_req = OPL_NONE;
+    smb2_req_cred(sl, &sl->r.cred);
+    sl->r.a = disp | ((uint64_t)opts << 32);
+    sl->r.b = smb2_map_access(access) | ((uint64_t)share << 32);
+    sl->r.acc_desired = access;
+    sl->r.c = 0;
+    sl->r.d = want | ((uint64_t)kld_le32(b + 28) << 32);   /* 下 = 求めた応答の文脈、上 = FileAttributes */
+    if (sl->r.dh_rc) {
+        /* 繋ぎ直し: 名前やほかの欄は見ない。リースの文脈は OplockLevel に関わらず照らす */
+        sl->r.lease_ver = lease_ctx;
+        return dh_reconnect(sl);
+    }
+    if (sl->r.dh_req == 2) {
+        int ret;
+        if (dh_replay(sl, &ret)) return ret;
+    }
+    op_reset(sl);
+    sl->r.op.fh = root;
+    if (sl->r.name[0] == 0) {
+        /* 共有の根 */
+        if (disp == DISP_CREATE) return create_fail_at(sl, ST_OBJECT_NAME_COLLISION, __LINE__);
+        if (opts & CO_NON_DIRECTORY_FILE) return create_fail_at(sl, ST_FILE_IS_A_DIRECTORY, __LINE__);
+        return submit(sl, fs, VFS_OP_GETATTR, create_root);
+    }
+    return create_walk(sl);
+}
+
+static int create_root(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return create_fail_at(sl, st_of(sl->r.op.status), __LINE__);
+    const vfs_fh_t fh = sl->r.op.fh;
+    const vfs_attr_t a = sl->r.op.attr;
+    return create_reply(sl, &a, &fh, NULL, ACT_OPENED, 1);
+}
+
+/* いまの部分を LOOKUP する */
+static int create_walk(smb_slot_t *sl)
+{
+    vfs_fs_t fs; vfs_fh_t root; int ipc; uint64_t vid;
+    (void)smb2_req_share(sl, &fs, &root, &ipc, &vid);
+    leaf_of(sl, s_leaf);
+    const vfs_fh_t dir = sl->r.op.fh;
+    op_reset(sl);
+    sl->r.op.fh = dir;
+    /* 名前は r.name の中を指す(部分を 0 で区切って渡し、完了の後で戻す)*/
+    uint32_t nx;
+    const uint32_t l = comp_at(sl->r.name, (uint32_t)sl->r.c, &nx);
+    kmemcpy(sl->scratch, sl->r.name + sl->r.c, l);
+    sl->scratch[l] = 0;
+    sl->r.op.name = (const char *)sl->scratch;
+    return submit(sl, fs, VFS_OP_LOOKUP, create_after_lookup);
+}
+
+static int create_after_lookup(smb_slot_t *sl)
+{
+    const int st = sl->r.op.status;
+    const int last = is_last(sl);
+    if (st == VFS_OK) {
+        if (last) return create_found(sl);
+        if (sl->r.op.attr.type != VFS_DIR) return create_fail_at(sl, ST_OBJECT_PATH_NOT_FOUND, __LINE__);
+        const vfs_fh_t next = sl->r.op.out_fh;
+        uint32_t nx;
+        (void)comp_at(sl->r.name, (uint32_t)sl->r.c, &nx);
+        sl->r.c = nx;
+        sl->r.op.fh = next;
+        return create_walk(sl);
+    }
+    if (st != VFS_ENOENT) return create_fail_at(sl, st == VFS_ENOTDIR ? ST_OBJECT_PATH_NOT_FOUND : st_of(st), __LINE__);
+    if (!last) return create_fail_at(sl, ST_OBJECT_PATH_NOT_FOUND, __LINE__);
+    /* 無い: 作る */
+    const uint32_t disp = disp_of(sl);
+    if (disp == DISP_OPEN || disp == DISP_OVERWRITE) return create_fail_at(sl, ST_OBJECT_NAME_NOT_FOUND, __LINE__);
+    vfs_fs_t fs; vfs_fh_t root; int ipc; uint64_t vid;
+    (void)smb2_req_share(sl, &fs, &root, &ipc, &vid);
+    const vfs_fh_t dir = sl->r.op.fh;
+    const char *nm = sl->r.op.name;
+    op_reset(sl);
+    sl->r.op.fh = dir;
+    sl->r.op.name = nm;
+    sl->r.op.flags = VFS_CF_EXCL;
+    const int mkdir = (copts_of(sl) & CO_DIRECTORY_FILE) != 0;
+    /* 読み取り専用のファイルは消せない: delete-on-close と一緒なら作らない(delete-on-close-perms.READONLY)*/
+    if (!mkdir && ((sl->r.d >> 32) & FA_READONLY) && (copts_of(sl) & CO_DELETE_ON_CLOSE))
+        return create_fail_at(sl, ST_CANNOT_DELETE, __LINE__);
+    sl->r.op.sattr.mask = VFS_SA_MODE;
+    sl->r.op.sattr.mode = mkdir ? 0755u : ((sl->r.d >> 32) & FA_READONLY) ? 0544u : 0744u;   /* READONLY は書けない mode で。所有者の x は Samba の既定(create mask 0744 と map archive)に合わせる */
+    return submit(sl, fs, mkdir ? VFS_OP_MKDIR : VFS_OP_CREATE, create_after_make);
+}
+
+static int create_after_make(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return create_fail_at(sl, st_of(sl->r.op.status), __LINE__);
+    const vfs_fh_t fh = sl->r.op.out_fh, parent = sl->r.op.fh;
+    const vfs_attr_t a = sl->r.op.attr;
+    return create_reply(sl, &a, &fh, &parent, ACT_CREATED, 0);
+}
+
+/* ---- 共有モード(MS-FSA 2.1.5.1.2 の share access の検査)----
+ * DesiredAccess を中身の読み書き・消すのビットに直し(GENERIC_* と MAXIMUM_ALLOWED を展開)、同じファイルを開いている
+ * 他の開いたものと、お互いの ShareAccess を照らす。属性だけの開き(読み書き・消すが無い)は数に入らない */
+enum { A_READ = 0x1u, A_WRITE = 0x2u, A_APPEND = 0x4u, A_EXECUTE = 0x20u, A_DELETE = 0x10000u,
+       A_MAX_ALLOWED = 0x02000000u, A_GEN_ALL = 0x10000000u, A_GEN_EXEC = 0x20000000u, A_GEN_WRITE = 0x40000000u,
+       A_GEN_READ = 0x80000000u };
+enum { SH_READ = 1u, SH_WRITE = 2u, SH_DELETE = 4u };
+
+uint32_t smb2_map_access(uint32_t a)
+{
+    uint32_t m = a & 0x001F01FFu;
+    if (a & (A_GEN_ALL | A_MAX_ALLOWED)) m |= 0x001F01FFu;
+    if (a & A_GEN_READ) m |= 0x00120089u;
+    if (a & A_GEN_WRITE) m |= 0x00120116u;
+    if (a & A_GEN_EXEC) m |= 0x001200A0u;
+    return m;
+}
+
+static uint32_t share_check(const vfs_fh_t *fh, uint32_t acc, uint32_t share)
+{
+    const uint32_t data = A_READ | A_WRITE | A_APPEND | A_EXECUTE | A_DELETE;
+    for (unsigned i = 0; i < SMB_OPENS; i++) {
+        const open_t *e = &s_open[i];
+        if (!e->in_use || e->fh.ino != fh->ino || e->fh.fsid != fh->fsid) continue;
+        if (e->doc) return ST_DELETE_PENDING;
+        if (!(acc & data) || !(e->access & data)) continue;
+        if ((acc & (A_READ | A_EXECUTE)) && !(e->share & SH_READ)) return ST_SHARING_VIOLATION;
+        if ((acc & (A_WRITE | A_APPEND)) && !(e->share & SH_WRITE)) return ST_SHARING_VIOLATION;
+        if ((acc & A_DELETE) && !(e->share & SH_DELETE)) return ST_SHARING_VIOLATION;
+        if ((e->access & (A_READ | A_EXECUTE)) && !(share & SH_READ)) return ST_SHARING_VIOLATION;
+        if ((e->access & (A_WRITE | A_APPEND)) && !(share & SH_WRITE)) return ST_SHARING_VIOLATION;
+        if ((e->access & A_DELETE) && !(share & SH_DELETE)) return ST_SHARING_VIOLATION;
+    }
+    return ST_SUCCESS;
+}
+
+/* ---- CREATE の権限の検査(段階 9、D7)----
+ * あるファイルを開くとき、そのファイルの ACL(無ければ mode から組み立てたもの)で許すものを求め(smb_sec_access)、求めた
+ * アクセスが入らなければ ACCESS_DENIED。DELETE はファイルが許さなくても、親のディレクトリが DELETE_CHILD を許せばよい
+ * (MS-FSA 2.1.5.1.2.1 / Samba の can_delete_file_in_directory)。上書き(SUPERSEDE / OVERWRITE(_IF))は WRITE_DATA、
+ * delete-on-close は DELETE も要る。MAXIMUM_ALLOWED なら許すもの全部を与え、MxAc でも返す。
+ * 新しく作ったファイルは求めたものをそのまま与える(作った人なので。Samba と同じ)*/
+#define ACC_FILE_ACL(sl) ((vfs_ace_t *)(void *)((sl)->scratch + 32768u))
+#define ACC_DIR_ACL(sl)  ((vfs_ace_t *)(void *)((sl)->scratch + 49152u))
+static int acc_decide(smb_slot_t *sl);
+
+static int acc_dir(smb_slot_t *sl, uint32_t n)
+{
+    if (smb_sec_access(ACC_DIR_ACL(sl), n, &sl->r.cred, &sl->r.acc_dattr) & 0x40u) sl->r.acc_allowed |= A_DELETE;
+    return acc_decide(sl);
+}
+
+static int acc_after_dir(smb_slot_t *sl)
+{
+    const int st = sl->r.op.status;
+    if (st == VFS_ENODATA) return acc_dir(sl, smb_sec_from_mode(&sl->r.acc_dattr, ACC_DIR_ACL(sl)));
+    if (st != VFS_OK) return create_fail_at(sl, st_of(st), __LINE__);
+    return acc_dir(sl, sl->r.op.count);
+}
+
+static int acc_file(smb_slot_t *sl, uint32_t n)
+{
+    sl->r.acc_allowed = smb_sec_access(ACC_FILE_ACL(sl), n, &sl->r.cred, &sl->r.acc_attr);
+    const uint32_t d = sl->r.acc_desired;
+    const int want_del = (d & (A_DELETE | A_GEN_ALL | A_MAX_ALLOWED)) || (copts_of(sl) & CO_DELETE_ON_CLOSE);
+    if ((sl->r.acc_allowed & A_DELETE) || !want_del) return acc_decide(sl);
+    if (!sl->r.acc_dattr.has_acl) return acc_dir(sl, smb_sec_from_mode(&sl->r.acc_dattr, ACC_DIR_ACL(sl)));
+    vfs_fs_t fs; vfs_fh_t root; int ipc; uint64_t vid;
+    (void)smb2_req_share(sl, &fs, &root, &ipc, &vid);
+    op_reset(sl);
+    sl->r.op.fh = sl->r.acc_parent;
+    sl->r.op.buf = ACC_DIR_ACL(sl);
+    sl->r.op.len = VFS_ACL_MAX;
+    return submit(sl, fs, VFS_OP_GETACL, acc_after_dir);
+}
+
+static int acc_after_file(smb_slot_t *sl)
+{
+    const int st = sl->r.op.status;
+    if (st == VFS_ENODATA) return acc_file(sl, smb_sec_from_mode(&sl->r.acc_attr, ACC_FILE_ACL(sl)));
+    if (st != VFS_OK) return create_fail_at(sl, st_of(st), __LINE__);
+    return acc_file(sl, sl->r.op.count);
+}
+
+static int acc_begin(smb_slot_t *sl)
+{
+    sl->r.acc_fh = sl->r.op.out_fh;
+    sl->r.acc_parent = sl->r.op.fh;
+    sl->r.acc_attr = sl->r.op.attr;
+    sl->r.acc_dattr = sl->r.op.dir_attr;
+    if (!sl->r.acc_attr.has_acl) return acc_file(sl, smb_sec_from_mode(&sl->r.acc_attr, ACC_FILE_ACL(sl)));
+    vfs_fs_t fs; vfs_fh_t root; int ipc; uint64_t vid;
+    (void)smb2_req_share(sl, &fs, &root, &ipc, &vid);
+    op_reset(sl);
+    sl->r.op.fh = sl->r.acc_fh;
+    sl->r.op.buf = ACC_FILE_ACL(sl);
+    sl->r.op.len = VFS_ACL_MAX;
+    return submit(sl, fs, VFS_OP_GETACL, acc_after_file);
+}
+
+static int acc_decide(smb_slot_t *sl)
+{
+    const uint32_t d = sl->r.acc_desired, disp = disp_of(sl);
+    const uint32_t asked = smb2_map_access(d & ~A_MAX_ALLOWED);
+    uint32_t req = asked;
+    if (disp == DISP_OVERWRITE || disp == DISP_OVERWRITE_IF || disp == DISP_SUPERSEDE) req |= A_WRITE;
+    if (copts_of(sl) & CO_DELETE_ON_CLOSE) req |= A_DELETE;
+    /* LOOKUP の結果に戻して、create_found の続きへ */
+    op_reset(sl);
+    sl->r.op.out_fh = sl->r.acc_fh;
+    sl->r.op.fh = sl->r.acc_parent;
+    sl->r.op.attr = sl->r.acc_attr;
+    sl->r.op.dir_attr = sl->r.acc_dattr;
+    if (req & ~sl->r.acc_allowed) return create_fail_at(sl, ST_ACCESS_DENIED, __LINE__);
+    if ((copts_of(sl) & CO_DELETE_ON_CLOSE) && sl->r.acc_attr.type != VFS_DIR && (sl->r.acc_attr.mode & 0222u) == 0)
+        return create_fail_at(sl, ST_CANNOT_DELETE, __LINE__);   /* 読み取り専用は消せない */
+    /* 上書きの WRITE_DATA は与えたものに入れる(共有モードの照合でも書く開きとして数える。acls.OVERWRITE_READ_ONLY_FILE)*/
+    const uint32_t granted = (d & A_MAX_ALLOWED) ? sl->r.acc_allowed : req;
+    sl->r.b = (sl->r.b & 0xFFFFFFFF00000000ull) | granted;
+    sl->r.acc_done = 1;
+    return create_found(sl);
+}
+
+static int create_found(smb_slot_t *sl)
+{
+    const uint32_t disp = disp_of(sl), opts = copts_of(sl);
+    const vfs_attr_t *a = &sl->r.op.attr;
+    if (disp == DISP_CREATE) return create_fail_at(sl, ST_OBJECT_NAME_COLLISION, __LINE__);
+    if ((opts & CO_DIRECTORY_FILE) && a->type != VFS_DIR) return create_fail_at(sl, ST_NOT_A_DIRECTORY, __LINE__);
+    if ((opts & CO_NON_DIRECTORY_FILE) && a->type == VFS_DIR) return create_fail_at(sl, ST_FILE_IS_A_DIRECTORY, __LINE__);
+    if (!sl->r.acc_done) return acc_begin(sl);
+    {
+        const uint32_t sh = share_check(&sl->r.op.out_fh, (uint32_t)sl->r.b, (uint32_t)(sl->r.b >> 32));
+        const int ow = disp == DISP_OVERWRITE || disp == DISP_OVERWRITE_IF || disp == DISP_SUPERSEDE;
+        uint64_t dl;
+        if (sh == ST_DELETE_PENDING) return create_fail_at(sl, sh, __LINE__);   /* 消える途中: ブレークしない(oplock.doc)*/
+        if (a->type != VFS_DIR &&
+            ol_check(sl, &sl->r.op.out_fh, ow, sh == ST_SHARING_VIOLATION, (opts & CO_DELETE_ON_CLOSE) != 0, &dl) && sl->r.can_park) {
+            /* ブレークの応答を待つ(応答・閉じる・期限で起こされ、CREATE をやり直す)*/
+            sl->r.park_kind = AW_OPEN;
+            sl->r.park_oi = ~0u;
+            sl->r.park_ogen = 0;
+            sl->r.park_key = file_key(sl->r.op.out_fh.fsid, sl->r.op.out_fh.ino);
+            sl->r.park_deadline = dl;
+            return SMB2_PARK;
+        }
+        if (sh != ST_SUCCESS) {
+            /* 切れた durable を閉じた(purge)なら、もう一度照らす */
+            const uint32_t sh2 = share_check(&sl->r.op.out_fh, (uint32_t)sl->r.b, (uint32_t)(sl->r.b >> 32));
+            if (sh2 != ST_SUCCESS) return create_fail_at(sl, sh2, __LINE__);
+        }
+    }
+    if (disp == DISP_OVERWRITE || disp == DISP_OVERWRITE_IF || disp == DISP_SUPERSEDE) {
+        if (a->type == VFS_DIR) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
+        /* 大きさを 0 にする */
+        vfs_fs_t fs; vfs_fh_t root; int ipc; uint64_t vid;
+        (void)smb2_req_share(sl, &fs, &root, &ipc, &vid);
+        const vfs_fh_t fh = sl->r.op.out_fh, parent = sl->r.op.fh;
+        op_reset(sl);
+        sl->r.op.fh = fh;
+        sl->r.op.fh2 = parent;   /* 親を覚えておく(SETATTR は fh2 を見ない)*/
+        sl->r.op.sattr.mask = VFS_SA_SIZE;
+        sl->r.op.sattr.size = 0;
+        return submit(sl, fs, VFS_OP_SETATTR, create_after_trunc);
+    }
+    const vfs_fh_t fh = sl->r.op.out_fh, parent = sl->r.op.fh;
+    const vfs_attr_t at = *a;
+    return create_reply(sl, &at, &fh, &parent, ACT_OPENED, 0);
+}
+
+static int create_after_trunc(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return create_fail_at(sl, st_of(sl->r.op.status), __LINE__);
+    const vfs_fh_t fh = sl->r.op.fh, parent = sl->r.op.fh2;
+    const vfs_attr_t a = sl->r.op.attr;
+    return create_reply(sl, &a, &fh, &parent, disp_of(sl) == DISP_SUPERSEDE ? ACT_SUPERSEDED : ACT_OVERWRITTEN, 0);
+}
+
+/* ================================================================
+ * CLOSE(POSTQUERY_ATTRIB なら属性を返す。delete-on-close なら消す)
+ * ================================================================ */
+static int close_after_attr(smb_slot_t *sl);
+static int close_after_remove(smb_slot_t *sl);
+
+static int close_reply(smb_slot_t *sl, const vfs_attr_t *a)
+{
+    uint8_t *b = smb_rb(sl);
+    kmemset(b, 0, 60);
+    kst_le16(b, 60);
+    if (a) {
+        kst_le16(b + 2, 1);
+        kst_le64(b + 8, ft(a->btime_ns));
+        kst_le64(b + 16, ft(a->atime_ns));
+        kst_le64(b + 24, ft(a->mtime_ns));
+        kst_le64(b + 32, ft(a->ctime_ns));
+        kst_le64(b + 40, a->type == VFS_DIR ? 0 : a->used);
+        kst_le64(b + 48, a->type == VFS_DIR ? 0 : a->size);
+        kst_le32(b + 56, attrs_of(a, NULL));
+    }
+    smb_set_blen(sl, 60);
+    return SMB2_DONE;
+}
+
+static int close_finish(smb_slot_t *sl)
+{
+    open_t *o = open_of(sl);
+    const int want_attr = (int)(sl->r.c & 1u);
+    if (o->doc && !o->root) {
+        /* 同じものを開いている人が他にいれば、その人に消す役を渡す */
+        for (unsigned i = 0; i < SMB_OPENS; i++) {
+            open_t *x = &s_open[i];
+            if (x != o && x->in_use && x->fh.ino == o->fh.ino && x->fh.fsid == o->fh.fsid) {
+                x->doc = 1;
+                o->doc = 0;
+                if (o->is_dir) nt_delete_pending(&o->fh);
+                break;
+            }
+        }
+    }
+    if (o->doc && !o->root) {
+        op_reset(sl);
+        sl->r.op.fh = o->parent;
+        kstrlcpy((char *)sl->scratch, o->leaf, NAME_MAX_ + 1u);
+        sl->r.op.name = (const char *)sl->scratch;
+        smb2_req_cred(sl, &sl->r.cred);
+        return submit(sl, o->fs, o->is_dir ? VFS_OP_RMDIR : VFS_OP_REMOVE, close_after_remove);
+    }
+    if (o->written) nt_event(o->fh.fsid, o->path, NA_MODIFIED, NF_SIZE | NF_LAST_WRITE);
+    open_free(o);
+    s_st.closed++;
+    if (want_attr) { sl->r.status = ST_SUCCESS; }
+    return want_attr ? close_reply(sl, &sl->r.op.attr) : close_reply(sl, NULL);
+}
+
+static int do_close(smb_slot_t *sl)
+{
+    const uint8_t *b = smb_qb(sl);
+    if (smb_qblen(sl) < 24u || kld_le16(b) != 24u) return smb_err(sl, ST_INVALID_PARAMETER);
+    open_t *o = open_get(sl, b + 8);
+    if (o == NULL) return smb_err(sl, ST_FILE_CLOSED);
+    sl->r.c = kld_le16(b + 2) & 1u;
+    if (sl->r.c) {
+        op_reset(sl);
+        sl->r.op.fh = o->fh;
+        smb2_req_cred(sl, &sl->r.cred);
+        return submit(sl, o->fs, VFS_OP_GETATTR, close_after_attr);
+    }
+    return close_finish(sl);
+}
+
+static int close_after_attr(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) sl->r.c = 0;   /* 属性が引けなくても閉じる */
+    return close_finish(sl);
+}
+
+static int close_after_remove(smb_slot_t *sl)
+{
+    open_t *o = open_of(sl);
+    if (sl->r.op.status == VFS_OK) { s_st.deletes++; nt_name(o, o->path, NA_REMOVED); }
+    open_free(o);
+    s_st.closed++;
+    /* 消した後の属性は返さない(Windows も消えたものの属性は 0)*/
+    return close_reply(sl, NULL);
+}
+
+/* ================================================================
+ * READ / WRITE / FLUSH
+ * ================================================================ */
+static int read_done(smb_slot_t *sl);
+static int write_done(smb_slot_t *sl);
+
+static int do_read(smb_slot_t *sl)
+{
+    const uint8_t *b = smb_qb(sl);
+    if (smb_qblen(sl) < 48u || kld_le16(b) != 49u) return smb_err(sl, ST_INVALID_PARAMETER);
+    open_t *o = open_get(sl, b + 16);
+    if (o == NULL) return smb_err(sl, ST_FILE_CLOSED);
+    if (o->is_dir) return smb_err(sl, ST_INVALID_DEVICE_REQUEST);
+    const uint32_t len = kld_le32(b + 4);
+    const uint64_t off = kld_le64(b + 8);
+    if (len > SMB_IO_MAX) return smb_err(sl, ST_INVALID_PARAMETER);
+    if (lk_io_conflict(o, off, len, 0)) return smb_err(sl, ST_FILE_LOCK_CONFLICT);
+    sl->r.c = kld_le32(b + 32);   /* MinimumCount */
+    op_reset(sl);
+    sl->r.op.fh = o->fh;
+    sl->r.op.off = off;
+    sl->r.op.len = len;
+    sl->r.op.buf = smb_rb(sl) + 16;
+    smb2_req_cred(sl, &sl->r.cred);
+    if (len == 0) { sl->r.op.count = 0; sl->r.op.status = VFS_OK; return read_done(sl); }
+    return submit(sl, o->fs, VFS_OP_READ, read_done);
+}
+
+static int read_done(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
+    const uint32_t n = (uint32_t)sl->r.op.count;
+    if ((n == 0 && sl->r.op.len > 0) || n < (uint32_t)sl->r.c) return smb_err(sl, ST_END_OF_FILE);
+    s_st.reads++;
+    s_st.rbytes += n;
+    uint8_t *b = smb_rb(sl);
+    kst_le16(b, 17);
+    b[2] = (uint8_t)(SMB_HDR + 16u);   /* DataOffset */
+    b[3] = 0;
+    kst_le32(b + 4, n);
+    kst_le32(b + 8, 0);
+    kst_le32(b + 12, 0);
+    smb_set_blen(sl, 16u + (n ? n : 1u));
+    if (n == 0) b[16] = 0;
+    return SMB2_DONE;
+}
+
+static int do_write(smb_slot_t *sl)
+{
+    const uint8_t *b = smb_qb(sl);
+    if (smb_qblen(sl) < 48u || kld_le16(b) != 49u) return smb_err(sl, ST_INVALID_PARAMETER);
+    open_t *o = open_get(sl, b + 16);
+    if (o == NULL) return smb_err(sl, ST_FILE_CLOSED);
+    if (sl->r.chseq_stale) return smb_err(sl, ST_FILE_NOT_AVAILABLE);
+    if (o->is_dir) return smb_err(sl, ST_INVALID_DEVICE_REQUEST);
+    const uint32_t doff = kld_le16(b + 2), len = kld_le32(b + 4);
+    const uint64_t off = kld_le64(b + 8);
+    if (len > SMB_IO_MAX || (len && !smb_in_range(sl, doff, len))) return smb_err(sl, ST_INVALID_PARAMETER);
+    if (lk_io_conflict(o, off, len, 1)) return smb_err(sl, ST_FILE_LOCK_CONFLICT);
+    ol_write_break(o);
+    op_reset(sl);
+    sl->r.op.fh = o->fh;
+    sl->r.op.off = off;
+    sl->r.op.len = len;
+    sl->r.op.buf = (void *)(uintptr_t)(smb_qh(sl) + doff);
+    smb2_req_cred(sl, &sl->r.cred);
+    if (len == 0) { sl->r.op.count = 0; sl->r.op.status = VFS_OK; return write_done(sl); }
+    return submit(sl, o->fs, VFS_OP_WRITE, write_done);
+}
+
+static int write_done(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
+    s_st.writes++;
+    open_of(sl)->written = 1;
+    s_st.wbytes += sl->r.op.count;
+    uint8_t *b = smb_rb(sl);
+    kmemset(b, 0, 17);
+    kst_le16(b, 17);
+    kst_le32(b + 4, (uint32_t)sl->r.op.count);
+    smb_set_blen(sl, 16);
+    return SMB2_DONE;
+}
+
+static int do_flush(smb_slot_t *sl)
+{
+    const uint8_t *b = smb_qb(sl);
+    if (smb_qblen(sl) < 24u || kld_le16(b) != 24u) return smb_err(sl, ST_INVALID_PARAMETER);
+    if (open_get(sl, b + 8) == NULL) return smb_err(sl, ST_FILE_CLOSED);
+    /* 書き込みは応答の前に確定している(D3)ので、することは無い */
+    uint8_t *r = smb_rb(sl);
+    kst_le16(r, 4);
+    kst_le16(r + 2, 0);
+    smb_set_blen(sl, 4);
+    return SMB2_DONE;
+}
+
+/* ================================================================
+ * QUERY_INFO
+ *   r.a = InfoType | FileInfoClass << 8、r.b = OutputBufferLength
+ * ================================================================ */
+static int qi_after_attr(smb_slot_t *sl);
+static int qi_after_fsstat(smb_slot_t *sl);
+static int qsec_after_attr(smb_slot_t *sl);
+
+/* 情報を書き終えた: 入らなければ固定の大きさのものは INFO_LENGTH_MISMATCH、可変のものは BUFFER_OVERFLOW で切る */
+static int qi_reply(smb_slot_t *sl, uint32_t n, int variable, uint32_t min_fixed)
+{
+    uint8_t *b = smb_rb(sl);
+    const uint32_t cap = (uint32_t)sl->r.b;
+    uint32_t st = ST_SUCCESS;
+    if (n > cap) {
+        if (!variable || cap < min_fixed) return smb_err(sl, ST_INFO_LENGTH_MISMATCH);
+        n = cap;
+        st = ST_BUFFER_OVERFLOW;
+    }
+    kst_le16(b, 9);
+    kst_le16(b + 2, (uint16_t)(SMB_HDR + 8u));
+    kst_le32(b + 4, n);
+    smb_set_blen(sl, 8u + (n ? n : 1u));
+    if (n == 0) b[8] = 0;
+    sl->r.status = st;
+    return SMB2_DONE;
+}
+
+static uint32_t put_name16(uint8_t *out, const char *utf8, uint32_t cap)
+{
+    const int l = smb_utf8_to_utf16(utf8, out, cap);
+    return l < 0 ? 0u : (uint32_t)l;
+}
+
+/* 共有の根からの名前を '\' 区切りの UTF-16 で(FileNameInformation)。根は "\" */
+static uint32_t put_path16(uint8_t *out, const open_t *o, uint32_t cap)
+{
+    if (cap < 2u) return 0;
+    kst_le16(out, '\\');
+    if (o->path[0] == 0) return 2u;
+    uint32_t n = 2u + put_name16(out + 2, o->path, cap - 2u);
+    for (uint32_t i = 2; i + 1u < n; i += 2u) if (kld_le16(out + i) == '/') kst_le16(out + i, '\\');
+    return n;
+}
+
+/* セキュリティ記述子を返す。入らなければ BUFFER_TOO_SMALL と要る長さ(4 バイト。MS-SMB2 2.2.2.1)*/
+static int qsec_put(smb_slot_t *sl, const vfs_attr_t *a, uint32_t n)
+{
+    const uint32_t cap = (uint32_t)sl->r.b;
+    uint8_t *r = smb_rb(sl);
+    const uint32_t need = smb_sd_build(r + 8, cap, (uint32_t)sl->r.c, a, ACC_FILE_ACL(sl), n);
+    if (need > cap) {
+        (void)smb_err(sl, ST_BUFFER_TOO_SMALL);
+        kst_le32(r + 4, 4u);
+        kst_le32(r + 8, need);
+        smb_set_blen(sl, 12u);
+        return SMB2_DONE;
+    }
+    return qi_reply(sl, need, 0, 0);
+}
+
+static int qsec_after_acl(smb_slot_t *sl)
+{
+    const int st = sl->r.op.status;
+    if (st == VFS_ENODATA) return qsec_put(sl, &sl->r.acc_attr, smb_sec_from_mode(&sl->r.acc_attr, ACC_FILE_ACL(sl)));
+    if (st != VFS_OK) return smb_err(sl, st_of(st));
+    const vfs_attr_t a = sl->r.op.attr;
+    return qsec_put(sl, &a, sl->r.op.count);
+}
+
+static int qsec_after_attr(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
+    sl->r.acc_attr = sl->r.op.attr;
+    if (!sl->r.acc_attr.has_acl || !(sl->r.c & 4u))
+        return qsec_put(sl, &sl->r.acc_attr, smb_sec_from_mode(&sl->r.acc_attr, ACC_FILE_ACL(sl)));
+    const vfs_fh_t fh = sl->r.op.fh;
+    vfs_fs_t fs = open_of(sl)->fs;
+    op_reset(sl);
+    sl->r.op.fh = fh;
+    sl->r.op.buf = ACC_FILE_ACL(sl);
+    sl->r.op.len = VFS_ACL_MAX;
+    return submit(sl, fs, VFS_OP_GETACL, qsec_after_acl);
+}
+
+static int do_query_info(smb_slot_t *sl)
+{
+    const uint8_t *b = smb_qb(sl);
+    if (smb_qblen(sl) < 40u || kld_le16(b) != 41u) return smb_err(sl, ST_INVALID_PARAMETER);
+    open_t *o = open_get(sl, b + 24);
+    if (o == NULL) return smb_err(sl, ST_FILE_CLOSED);
+    const uint32_t it = b[2], cls = b[3];
+    uint32_t cap = kld_le32(b + 4);
+    if (cap > SMB_IO_MAX) cap = SMB_IO_MAX;
+    sl->r.a = it | (cls << 8);
+    sl->r.b = cap;
+    op_reset(sl);
+    sl->r.op.fh = o->fh;
+    smb2_req_cred(sl, &sl->r.cred);
+    if (it == IT_FILE) {
+        /* 属性を読む情報は READ_ATTRIBUTES、EA は READ_EA が要る(getinfo.getinfo_access)*/
+        if ((cls == 4u || cls == 18u || cls == 34u || cls == 35u) && !(o->access & 0x80u)) return smb_err(sl, ST_ACCESS_DENIED);
+        if (cls == 15u && !(o->access & 0x8u)) return smb_err(sl, ST_ACCESS_DENIED);
+        return submit(sl, o->fs, VFS_OP_GETATTR, qi_after_attr);
+    }
+    if (it == IT_FS) return submit(sl, o->fs, VFS_OP_FSSTAT, qi_after_fsstat);
+    if (it == IT_SECURITY) {
+        /* 持ち主 / グループ / DACL を読むには READ_CONTROL が要る。何も求めなければ中身の無い記述子を返す(sdread)。
+         * SACL は持たない(求められても入れない)*/
+        const uint32_t si = kld_le32(b + 16);
+        if ((si & 7u) && !(o->access & 0x20000u)) return smb_err(sl, ST_ACCESS_DENIED);
+        sl->r.c = si & 7u;
+        return submit(sl, o->fs, VFS_OP_GETATTR, qsec_after_attr);
+    }
+    return smb_err(sl, ST_INVALID_INFO_CLASS);
+}
+
+static uint32_t put_basic(uint8_t *p, const vfs_attr_t *a, const char *leaf)
+{
+    kst_le64(p, ft(a->btime_ns));
+    kst_le64(p + 8, ft(a->atime_ns));
+    kst_le64(p + 16, ft(a->mtime_ns));
+    kst_le64(p + 24, ft(a->ctime_ns));
+    kst_le32(p + 32, attrs_of(a, leaf));
+    kst_le32(p + 36, 0);
+    return 40u;
+}
+
+static uint32_t put_standard(uint8_t *p, const vfs_attr_t *a, int doc)
+{
+    const int dir = a->type == VFS_DIR;
+    kst_le64(p, dir ? 0 : a->used);
+    kst_le64(p + 8, dir ? 0 : a->size);
+    kst_le32(p + 12 + 4, a->nlink);
+    p[20] = (uint8_t)doc;
+    p[21] = (uint8_t)dir;
+    p[22] = p[23] = 0;
+    return 24u;
+}
+
+static int qi_after_attr(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
+    open_t *o = open_of(sl);
+    const vfs_attr_t *a = &sl->r.op.attr;
+    const uint32_t cls = (uint32_t)(sl->r.a >> 8) & 0xFFu;
+    uint8_t *p = smb_rb(sl) + 8;
+    const uint32_t room = smb_rcap(sl) - 8u;
+    const char *leaf = o->root ? NULL : o->leaf;
+    uint32_t n;
+    switch (cls) {
+    case 4: n = put_basic(p, a, leaf); return qi_reply(sl, n, 0, 0);                             /* FileBasicInformation */
+    case 5: n = put_standard(p, a, o->doc); return qi_reply(sl, n, 0, 0);                         /* FileStandardInformation */
+    case 6: kst_le64(p, a->ino); return qi_reply(sl, 8, 0, 0);                                    /* FileInternalInformation */
+    case 7: kst_le32(p, 0); return qi_reply(sl, 4, 0, 0);                                         /* FileEaInformation */
+    case 8: kst_le32(p, o->access); return qi_reply(sl, 4, 0, 0);                                 /* FileAccessInformation */
+    case 14: kst_le64(p, open_of(sl)->pos); return qi_reply(sl, 8, 0, 0);                         /* FilePositionInformation */
+    case 16: kst_le32(p, 0); return qi_reply(sl, 4, 0, 0);                                        /* FileModeInformation */
+    case 17: kst_le32(p, 0); return qi_reply(sl, 4, 0, 0);                                        /* FileAlignmentInformation */
+    case 9: case 48: {                                                                            /* FileName / FileNormalizedName */
+        const uint32_t l = put_path16(p + 4, o, room - 4u);
+        kst_le32(p, l);
+        return qi_reply(sl, 4u + l, 1, 4u);
+    }
+    case 18: {                                                                                    /* FileAllInformation */
+        uint32_t k = put_basic(p, a, leaf);
+        k += put_standard(p + k, a, o->doc);
+        kst_le64(p + k, a->ino); k += 8u;                                                         /* Internal */
+        kst_le32(p + k, 0); k += 4u;                                                              /* Ea */
+        kst_le32(p + k, o->access); k += 4u;                                                      /* Access */
+        kst_le64(p + k, 0); k += 8u;                                                              /* Position */
+        kst_le32(p + k, 0); k += 4u;                                                              /* Mode */
+        kst_le32(p + k, 0); k += 4u;                                                              /* Alignment */
+        const uint32_t l = put_path16(p + k + 4u, o, room - k - 4u);
+        kst_le32(p + k, l);
+        return qi_reply(sl, k + 4u + l, 1, k + 4u);
+    }
+    case 22: {                                                                                    /* FileStreamInformation */
+        if (a->type == VFS_DIR) return qi_reply(sl, 0, 1, 0);
+        kst_le32(p, 0);
+        const uint32_t l = put_name16(p + 24, "::$DATA", room - 24u);
+        kst_le32(p + 4, l);
+        kst_le64(p + 8, a->size);
+        kst_le64(p + 16, a->used);
+        return qi_reply(sl, 24u + l, 1, 24u + l);
+    }
+    case 28:                                                                                      /* FileCompressionInformation */
+        kmemset(p, 0, 16);
+        kst_le64(p, a->size);
+        return qi_reply(sl, 16, 0, 0);
+    case 34:                                                                                      /* FileNetworkOpenInformation */
+        kst_le64(p, ft(a->btime_ns)); kst_le64(p + 8, ft(a->atime_ns));
+        kst_le64(p + 16, ft(a->mtime_ns)); kst_le64(p + 24, ft(a->ctime_ns));
+        kst_le64(p + 32, a->type == VFS_DIR ? 0 : a->used);
+        kst_le64(p + 40, a->type == VFS_DIR ? 0 : a->size);
+        kst_le32(p + 48, attrs_of(a, leaf));
+        kst_le32(p + 52, 0);
+        return qi_reply(sl, 56, 0, 0);
+    case 35:                                                                                      /* FileAttributeTagInformation */
+        kst_le32(p, attrs_of(a, leaf));
+        kst_le32(p + 4, 0);
+        return qi_reply(sl, 8, 0, 0);
+    case 21:                                                                                      /* FileAlternateNameInformation */
+        return smb_err(sl, ST_OBJECT_NAME_NOT_FOUND);   /* 8.3 の短い名前は持たない */
+    case 59:                                                                                      /* FileIdInformation */
+        kst_le64(p, a->fsid);
+        kst_le64(p + 8, a->ino);
+        kst_le64(p + 16, 0);
+        return qi_reply(sl, 24, 0, 0);
+    default:
+        return smb_err(sl, ST_INVALID_INFO_CLASS);
+    }
+}
+
+static int qi_after_fsstat(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
+    const vfs_fsstat_t *f = &sl->r.op.st;
+    const uint32_t cls = (uint32_t)(sl->r.a >> 8) & 0xFFu;
+    uint8_t *p = smb_rb(sl) + 8;
+    const uint32_t bs = f->block_size ? f->block_size : 4096u;
+    switch (cls) {
+    case 1: {                                                                                     /* FileFsVolumeInformation */
+        kst_le64(p, 0);
+        kst_le32(p + 8, (uint32_t)sl->r.op.fh.fsid);
+        p[16] = 0; p[17] = 0;
+        const uint32_t l = put_name16(p + 18, "ufs", 64);
+        kst_le32(p + 12, l);
+        return qi_reply(sl, 18u + l, 1, 18u);
+    }
+    case 3:                                                                                       /* FileFsSizeInformation */
+        kst_le64(p, f->total_bytes / bs);
+        kst_le64(p + 8, f->avail_bytes / bs);
+        kst_le32(p + 16, bs / 512u);
+        kst_le32(p + 20, 512u);
+        return qi_reply(sl, 24, 0, 0);
+    case 4:                                                                                       /* FileFsDeviceInformation */
+        kst_le32(p, 7u);                                                                          /* FILE_DEVICE_DISK */
+        kst_le32(p + 4, 0x20u);                                                                   /* FILE_DEVICE_IS_MOUNTED */
+        return qi_reply(sl, 8, 0, 0);
+    case 5: {                                                                                     /* FileFsAttributeInformation */
+        /* FILE_CASE_SENSITIVE_SEARCH(大小文字を区別しない FS では立てない)| CASE_PRESERVED_NAMES | UNICODE_ON_DISK |
+         * PERSISTENT_ACLS | SUPPORTS_SPARSE_FILES */
+        kst_le32(p, ((f->flags & VFS_FS_CASEFOLD) ? 0u : 0x1u) | 0x2u | 0x4u | 0x8u | 0x40u);
+        kst_le32(p + 4, f->name_max ? f->name_max : 255u);
+        const uint32_t l = put_name16(p + 12, "NTFS", 16);
+        kst_le32(p + 8, l);
+        return qi_reply(sl, 12u + l, 1, 12u);
+    }
+    case 7:                                                                                       /* FileFsFullSizeInformation */
+        kst_le64(p, f->total_bytes / bs);
+        kst_le64(p + 8, f->avail_bytes / bs);
+        kst_le64(p + 16, f->free_bytes / bs);
+        kst_le32(p + 24, bs / 512u);
+        kst_le32(p + 28, 512u);
+        return qi_reply(sl, 32, 0, 0);
+    case 8:                                                                                       /* FileFsObjectIdInformation */
+        kmemset(p, 0, 64);
+        kst_le64(p, sl->r.op.fh.fsid);
+        return qi_reply(sl, 64, 0, 0);
+    case 11:                                                                                      /* FileFsSectorSizeInformation */
+        kst_le32(p, 512u); kst_le32(p + 4, bs); kst_le32(p + 8, bs); kst_le32(p + 12, bs);
+        kst_le32(p + 16, 0x3u);                                                                   /* ALIGNED_DEVICE | PARTITION_ALIGNED */
+        kst_le32(p + 20, 0); kst_le32(p + 24, 0);
+        return qi_reply(sl, 28, 0, 0);
+    default:
+        return smb_err(sl, ST_INVALID_INFO_CLASS);
+    }
+}
+
+/* ================================================================
+ * SET_INFO
+ * ================================================================ */
+static int si_done(smb_slot_t *sl);
+static int si_ok(smb_slot_t *sl);
+static int ssec_after_attr(smb_slot_t *sl);
+static int rename_walk(smb_slot_t *sl);
+static int rename_after_lookup(smb_slot_t *sl);
+static int rename_after_check(smb_slot_t *sl);
+static int rename_done(smb_slot_t *sl);
+static int disp_after_readdir(smb_slot_t *sl);
+
+/* FileDisposition でファイルに消す印を付ける(GETATTR の後)*/
+static int disp_after_attr(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
+    if ((sl->r.op.attr.mode & 0222u) == 0) return smb_err(sl, ST_CANNOT_DELETE);
+    open_t *o = open_of(sl);
+    uint64_t dl;
+    (void)ol_h_break(o, &dl);   /* ほかの H を落とす(待たない。lease.unlink)*/
+    o->doc = 1;
+    return si_ok(sl);
+}
+
+/* ---- セキュリティ記述子を置く(段階 9、D7): 持ち主 / グループは SETATTR(chown)、DACL は SETACL ---- */
+static int ssec_after_acl(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
+    const open_t *o = open_of(sl);
+    nt_event(o->fh.fsid, o->path, NA_MODIFIED, NF_SECURITY);
+    return si_ok(sl);
+}
+
+static int ssec_acl(smb_slot_t *sl)
+{
+    const open_t *o = open_of(sl);
+    if (!(sl->r.a >> 32)) {
+        nt_event(o->fh.fsid, o->path, NA_MODIFIED, NF_SECURITY);
+        return si_ok(sl);
+    }
+    op_reset(sl);
+    sl->r.op.fh = o->fh;
+    sl->r.op.buf = ACC_FILE_ACL(sl);
+    sl->r.op.len = (uint32_t)sl->r.a;
+    return submit(sl, o->fs, VFS_OP_SETACL, ssec_after_acl);
+}
+
+static int ssec_after_owner(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
+    return ssec_acl(sl);
+}
+
+static int ssec_after_attr(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
+    const vfs_attr_t at = sl->r.op.attr;
+    smb_sd_in_t in;
+    const uint32_t st = smb_sd_parse(sl->scratch, (uint32_t)sl->r.c, (uint32_t)sl->r.d, &at, ACC_FILE_ACL(sl), VFS_ACL_MAX, &in);
+    if (st != ST_SUCCESS) return smb_err(sl, st);
+    sl->r.a = in.n | ((uint64_t)in.has_dacl << 32);
+    const int ch_uid = in.has_owner && in.uid != at.uid, ch_gid = in.has_group && in.gid != at.gid;
+    if (!ch_uid && !ch_gid) return ssec_acl(sl);
+    const open_t *o = open_of(sl);
+    op_reset(sl);
+    sl->r.op.fh = o->fh;
+    if (ch_uid) { sl->r.op.sattr.mask |= VFS_SA_UID; sl->r.op.sattr.uid = in.uid; }
+    if (ch_gid) { sl->r.op.sattr.mask |= VFS_SA_GID; sl->r.op.sattr.gid = in.gid; }
+    return submit(sl, o->fs, VFS_OP_SETATTR, ssec_after_owner);
+}
+
+static int si_ok(smb_slot_t *sl)
+{
+    uint8_t *r = smb_rb(sl);
+    kst_le16(r, 2);
+    smb_set_blen(sl, 2);
+    return SMB2_DONE;
+}
+
+static int si_done(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
+    return si_ok(sl);
+}
+
+static uint64_t ns_of(uint64_t f) { return (f - 116444736000000000ull) * 100u; }
+
+/* FileBasicInformation の続き(GETATTR の後): READONLY を付けるなら書き込みの権限を全部落とし、
+ * 外すなら(どこにも書き込みの権限が無いときだけ)所有者の w を戻す */
+static int basic_after_attr(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
+    const uint32_t mode = sl->r.op.attr.mode;
+    const uint32_t nm = (sl->r.d & FA_READONLY) ? (mode & ~0222u) : ((mode & 0222u) ? mode : (mode | 0200u));
+    const open_t *o = open_of(sl);
+    op_reset(sl);
+    kmemcpy(&sl->r.op.sattr, sl->scratch, sizeof(sl->r.op.sattr));
+    sl->r.op.fh = o->fh;
+    if (nm != mode) {
+        sl->r.op.sattr.mask |= VFS_SA_MODE;
+        sl->r.op.sattr.mode = nm;
+    }
+    if (sl->r.op.sattr.mask == 0) return si_ok(sl);
+    return submit(sl, o->fs, VFS_OP_SETATTR, si_done);
+}
+
+static int do_set_info(smb_slot_t *sl)
+{
+    const uint8_t *b = smb_qb(sl);
+    if (smb_qblen(sl) < 32u || kld_le16(b) != 33u) return smb_err(sl, ST_INVALID_PARAMETER);
+    open_t *o = open_get(sl, b + 16);
+    if (o == NULL) return smb_err(sl, ST_FILE_CLOSED);
+    if (sl->r.chseq_stale) return smb_err(sl, ST_FILE_NOT_AVAILABLE);
+    const uint32_t it = b[2], cls = b[3], bl = kld_le32(b + 4), bo = kld_le16(b + 8);
+    if (bl && !smb_in_range(sl, bo, bl)) return smb_err(sl, ST_INVALID_PARAMETER);
+    const uint8_t *p = smb_qh(sl) + bo;
+    if (it == IT_SECURITY) {
+        /* 持ち主 / グループは WRITE_OWNER、DACL は WRITE_DAC が要る。SACL は持たない(受け流す)*/
+        const uint32_t si = kld_le32(b + 12) & 7u;
+        if ((si & 3u) && !(o->access & 0x80000u)) return smb_err(sl, ST_ACCESS_DENIED);
+        if ((si & 4u) && !(o->access & 0x40000u)) return smb_err(sl, ST_ACCESS_DENIED);
+        if (si == 0) return si_ok(sl);
+        if (bl > 32768u) return smb_err(sl, ST_INVALID_PARAMETER);
+        kmemcpy(sl->scratch, p, bl);
+        sl->r.c = bl;
+        sl->r.d = si;
+        op_reset(sl);
+        sl->r.op.fh = o->fh;
+        smb2_req_cred(sl, &sl->r.cred);
+        return submit(sl, o->fs, VFS_OP_GETATTR, ssec_after_attr);
+    }
+    if (it != IT_FILE) return smb_err(sl, ST_INVALID_INFO_CLASS);
+    op_reset(sl);
+    sl->r.op.fh = o->fh;
+    smb2_req_cred(sl, &sl->r.cred);
+    switch (cls) {
+    case 4: {                                                                                     /* FileBasicInformation */
+        if (bl < 36u) return smb_err(sl, ST_INFO_LENGTH_MISMATCH);
+        const uint64_t at = kld_le64(p + 8), wt = kld_le64(p + 16);
+        vfs_sattr_t *s = &sl->r.op.sattr;
+        if (at != 0 && at != ~0ull && at != ~0ull - 1u && at >= 116444736000000000ull) { s->mask |= VFS_SA_ATIME; s->atime_ns = ns_of(at); }
+        if (wt != 0 && wt != ~0ull && wt != ~0ull - 1u && wt >= 116444736000000000ull) { s->mask |= VFS_SA_MTIME; s->mtime_ns = ns_of(wt); }
+        {
+            uint32_t nf = 0;
+            if (kld_le64(p) && kld_le64(p) != ~0ull) nf |= NF_CREATION;
+            if (at && at != ~0ull) nf |= NF_LAST_ACCESS;
+            if (wt && wt != ~0ull) nf |= NF_LAST_WRITE;
+            if (bl >= 36u && kld_le32(p + 32)) nf |= NF_ATTRIBUTES;
+            if (nf) nt_event(o->fh.fsid, o->path, NA_MODIFIED, nf);
+        }
+        /* 属性の READONLY は mode の書き込みの権限で表す: 今の mode を見てから変える(0 は「変えない」)*/
+        const uint32_t fa = kld_le32(p + 32);
+        if (fa != 0 && !o->is_dir) {
+            kmemcpy(sl->scratch, s, sizeof(*s));
+            sl->r.d = fa;
+            op_reset(sl);
+            sl->r.op.fh = o->fh;
+            return submit(sl, o->fs, VFS_OP_GETATTR, basic_after_attr);
+        }
+        if (s->mask == 0) return si_ok(sl);
+        return submit(sl, o->fs, VFS_OP_SETATTR, si_done);
+    }
+    case 20:                                                                                      /* FileEndOfFileInformation */
+        if (bl < 8u) return smb_err(sl, ST_INFO_LENGTH_MISMATCH);
+        if (o->is_dir) return smb_err(sl, ST_INVALID_PARAMETER);
+        ol_write_break(o);
+        nt_event(o->fh.fsid, o->path, NA_MODIFIED, NF_SIZE);
+        sl->r.op.sattr.mask = VFS_SA_SIZE;
+        sl->r.op.sattr.size = kld_le64(p);
+        return submit(sl, o->fs, VFS_OP_SETATTR, si_done);
+    case 19:                                                                                      /* FileAllocationInformation */
+        if (bl < 8u) return smb_err(sl, ST_INFO_LENGTH_MISMATCH);
+        if (!o->is_dir) ol_write_break(o);   /* 大きさを変えうる: ほかの R を落とす(oplock.batch12)*/
+        return si_ok(sl);   /* 先に場所を取ることはしない(大きさは変えない)*/
+    case 13: case 64: {                                                                           /* FileDisposition(Ex)Information */
+        if (bl < (cls == 13 ? 1u : 4u)) return smb_err(sl, ST_INFO_LENGTH_MISMATCH);
+        const int del = cls == 13 ? (p[0] != 0) : (kld_le32(p) & 1u) != 0;
+        if (o->root) return smb_err(sl, ST_CANNOT_DELETE);
+        if (del && !(o->access & A_DELETE)) return smb_err(sl, ST_ACCESS_DENIED);   /* DELETE で開いていない */
+        if (del && !o->is_dir) {   /* 読み取り専用は消せない: mode を見てから印を付ける */
+            op_reset(sl);
+            sl->r.op.fh = o->fh;
+            return submit(sl, o->fs, VFS_OP_GETATTR, disp_after_attr);
+        }
+        if (!del) { o->doc = 0; return si_ok(sl); }
+        /* ディレクトリは空でなければ断る(DIRECTORY_NOT_EMPTY)。"." と ".." の後ろを 1 つ読む */
+        sl->r.op.off = 2;
+        sl->r.op.len = 512;
+        sl->r.op.buf = sl->scratch;
+        return submit(sl, o->fs, VFS_OP_READDIR, disp_after_readdir);
+    }
+    case 10: {                                                                                    /* FileRenameInformation */
+        if (bl < 20u) return smb_err(sl, ST_INFO_LENGTH_MISMATCH);
+        const uint32_t nl = kld_le32(p + 16);
+        if (nl == 0 || 20u + nl > bl) return smb_err(sl, ST_INVALID_PARAMETER);
+        if (o->root) return smb_err(sl, ST_ACCESS_DENIED);
+        /* 親のディレクトリが DELETE で開かれていれば共有の違反(ブレークもしない。oplock.batch19 / exclusive6)*/
+        for (unsigned i = 0; i < SMB_OPENS; i++) {
+            const open_t *x = &s_open[i];
+            if (x->in_use && x != o && x->is_dir && x->fh.ino == o->parent.ino && x->fh.fsid == o->parent.fsid && (x->access & A_DELETE))
+                return smb_err(sl, ST_SHARING_VIOLATION);
+        }
+        if (o->is_dir) {
+            /* ディレクトリの名前を変える: 中で開かれているものがあれば、H のリースなら H を落として(閉じてもらえるように)
+             * 応答を待ち、H の無い開きがあれば断る(lease.rename_dir_openfile)*/
+            const uint32_t pl = (uint32_t)kstrlen(o->path);
+            int busy = 0, wait = 0;
+            uint64_t dl = 0, key = 0;
+            for (unsigned i = 0; i < SMB_OPENS; i++) {
+                const open_t *x = &s_open[i];
+                if (!x->in_use || x == o || kstrlen(x->path) <= pl || kmemcmp(x->path, o->path, pl) != 0 || x->path[pl] != '/') continue;
+                holder_t *h = hold_of(x);
+                if (h == NULL || !(h->state & LS_H)) { busy = 1; break; }
+                uint64_t d1;
+                if (ol_h_break_fh(&x->fh, NULL, &d1)) {
+                    wait = 1;
+                    if (dl == 0 || d1 < dl) { dl = d1; key = file_key(x->fh.fsid, x->fh.ino); }
+                }
+            }
+            if (busy) return smb_err(sl, ST_ACCESS_DENIED);
+            if (wait && sl->r.can_park) {
+                sl->r.park_kind = AW_OPEN;
+                sl->r.park_oi = ~0u;
+                sl->r.park_ogen = 0;
+                sl->r.park_key = key;
+                sl->r.park_deadline = dl;
+                return SMB2_PARK;
+            }
+            for (unsigned i = 0; i < SMB_OPENS; i++) {
+                const open_t *x = &s_open[i];
+                if (x->in_use && x != o && kstrlen(x->path) > pl && kmemcmp(x->path, o->path, pl) == 0 && x->path[pl] == '/')
+                    return smb_err(sl, ST_ACCESS_DENIED);
+            }
+        }
+        {
+            /* ほかの持ち主の H を落とし、応答を待つ(lease.rename_wait)*/
+            uint64_t dl;
+            if (!o->is_dir && ol_h_break(o, &dl) && sl->r.can_park) {
+                sl->r.park_kind = AW_OPEN;
+                sl->r.park_oi = ~0u;
+                sl->r.park_ogen = 0;
+                sl->r.park_key = file_key(o->fh.fsid, o->fh.ino);
+                sl->r.park_deadline = dl;
+                return SMB2_PARK;
+            }
+        }
+        const uint32_t pst = path_in(sl, p + 20, nl);
+        if (pst != ST_SUCCESS) return smb_err(sl, pst);
+        if (sl->r.name[0] == 0) return smb_err(sl, ST_OBJECT_NAME_INVALID);
+        sl->r.a = p[0];          /* ReplaceIfExists */
+        sl->r.c = 0;
+        vfs_fs_t fs; vfs_fh_t root; int ipc; uint64_t vid;
+        (void)smb2_req_share(sl, &fs, &root, &ipc, &vid);
+        op_reset(sl);
+        sl->r.op.fh = root;
+        s_st.renames++;
+        return rename_walk(sl);
+    }
+    case 14:                                                                                      /* FilePositionInformation */
+        if (bl < 8u) return smb_err(sl, ST_INFO_LENGTH_MISMATCH);
+        o->pos = kld_le64(p);
+        return si_ok(sl);
+    case 16:                                                                                      /* FileModeInformation */
+        return si_ok(sl);
+    default:
+        return smb_err(sl, ST_INVALID_INFO_CLASS);
+    }
+}
+
+static int disp_after_readdir(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
+    if (sl->r.op.count > 0) return smb_err(sl, ST_DIRECTORY_NOT_EMPTY);
+    open_of(sl)->doc = 1;
+    return si_ok(sl);
+}
+
+/* 行き先のディレクトリまでたどる(最後の部分の手前まで)*/
+static int rename_walk(smb_slot_t *sl)
+{
+    open_t *o = open_of(sl);
+    if (is_last(sl)) {
+        /* 行き先のディレクトリが決まった: 置き換えを許さないなら、在るかを先に見る */
+        leaf_of(sl, s_leaf);
+        const vfs_fh_t dir = sl->r.op.fh;
+        sl->r.d = 0;
+        kstrlcpy((char *)sl->scratch + 512, s_leaf, NAME_MAX_ + 1u);
+        op_reset(sl);
+        sl->r.op.fh = dir;
+        sl->r.op.name = (const char *)sl->scratch + 512;
+        return submit(sl, o->fs, VFS_OP_LOOKUP, rename_after_check);
+    }
+    const vfs_fh_t dir = sl->r.op.fh;
+    uint32_t nx;
+    const uint32_t l = comp_at(sl->r.name, (uint32_t)sl->r.c, &nx);
+    kmemcpy(sl->scratch, sl->r.name + sl->r.c, l);
+    sl->scratch[l] = 0;
+    op_reset(sl);
+    sl->r.op.fh = dir;
+    sl->r.op.name = (const char *)sl->scratch;
+    return submit(sl, o->fs, VFS_OP_LOOKUP, rename_after_lookup);
+}
+
+static int rename_after_lookup(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK || sl->r.op.attr.type != VFS_DIR) return smb_err(sl, ST_OBJECT_PATH_NOT_FOUND);
+    const vfs_fh_t next = sl->r.op.out_fh;
+    uint32_t nx;
+    (void)comp_at(sl->r.name, (uint32_t)sl->r.c, &nx);
+    sl->r.c = nx;
+    sl->r.op.fh = next;
+    return rename_walk(sl);
+}
+
+static int rename_after_check(smb_slot_t *sl)
+{
+    open_t *o = open_of(sl);
+    const int exists = sl->r.op.status == VFS_OK;
+    if (sl->r.op.status != VFS_OK && sl->r.op.status != VFS_ENOENT) return smb_err(sl, st_of(sl->r.op.status));
+    if (exists) {
+        /* 同じものへの名前の変え(大小文字だけ違う、など)は許す */
+        const int same = sl->r.op.out_fh.ino == o->fh.ino;
+        if (!same && !sl->r.a) return smb_err(sl, ST_OBJECT_NAME_COLLISION);
+        if (!same && sl->r.op.attr.type == VFS_DIR) return smb_err(sl, ST_ACCESS_DENIED);
+        if (!same) {
+            /* 置き換える先が開かれていれば、その H を落として(閉じてもらえるように)応答を待ち、まだ開かれていれば断る
+             * (Windows と同じ。lease.v2_rename_target_overwrite)*/
+            uint64_t dl;
+            if (ol_h_break_fh(&sl->r.op.out_fh, NULL, &dl) && sl->r.can_park) {
+                sl->r.park_kind = AW_OPEN;
+                sl->r.park_oi = ~0u;
+                sl->r.park_ogen = 0;
+                sl->r.park_key = file_key(sl->r.op.out_fh.fsid, sl->r.op.out_fh.ino);
+                sl->r.park_deadline = dl;
+                return SMB2_PARK;
+            }
+            for (unsigned i = 0; i < SMB_OPENS; i++) {
+                const open_t *x = &s_open[i];
+                if (x->in_use && x->fh.ino == sl->r.op.out_fh.ino && x->fh.fsid == sl->r.op.out_fh.fsid) return smb_err(sl, ST_ACCESS_DENIED);
+            }
+        }
+    }
+    const vfs_fh_t dir = sl->r.op.fh;
+    op_reset(sl);
+    sl->r.op.fh = o->parent;
+    kstrlcpy((char *)sl->scratch, o->leaf, NAME_MAX_ + 1u);
+    sl->r.op.name = (const char *)sl->scratch;
+    sl->r.op.fh2 = dir;
+    sl->r.op.name2 = (const char *)sl->scratch + 512;
+    smb2_req_cred(sl, &sl->r.cred);
+    return submit(sl, o->fs, VFS_OP_RENAME, rename_done);
+}
+
+static int rename_done(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
+    open_t *o = open_of(sl);
+    {
+        /* 同じディレクトリの中なら RENAMED_OLD / NEW、違えば REMOVED と ADDED を知らせる */
+        const uint32_t ol = (uint32_t)kstrlen(o->path) - (uint32_t)kstrlen(o->leaf);
+        const uint32_t nl = (uint32_t)kstrlen(sl->r.name) - (uint32_t)kstrlen((const char *)sl->scratch + 512);
+        const int same_dir = ol == nl && kmemcmp(o->path, sl->r.name, ol) == 0;
+        nt_name(o, o->path, same_dir ? NA_OLD : NA_REMOVED);
+        nt_name(o, sl->r.name, same_dir ? NA_NEW : NA_ADDED);
+    }
+    o->parent = sl->r.op.fh2;
+    kstrlcpy(o->leaf, (const char *)sl->scratch + 512, sizeof(o->leaf));
+    kstrlcpy(o->path, sl->r.name, sizeof(o->path));
+    return si_ok(sl);
+}
+
+/* ================================================================
+ * QUERY_DIRECTORY
+ *   r.a = 情報の種類 | Flags << 8、r.b = 出せる量、r.c = 書いた量、r.d = 前の項目の位置(NextEntryOffset を入れる)
+ * ================================================================ */
+static int qd_after_readdir(smb_slot_t *sl);
+
+static char lower_(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
+
+/* '*' と '?'(と DOS の '<' '>' '"' はそれぞれ '*' '?' '.' として)。大小文字は区別しない(ASCII)*/
+static int wild(const char *p, const char *s)
+{
+    if (*p == 0) return *s == 0;
+    if (*p == '*' || *p == '<') {
+        for (const char *t = s;; t++) {
+            if (wild(p + 1, t)) return 1;
+            if (*t == 0) return 0;
+        }
+    }
+    if (*s == 0) return (*p == '>' || *p == '"') && wild(p + 1, s);
+    if (*p == '?' || *p == '>') return wild(p + 1, s + 1);
+    if (*p == '"') return *s == '.' && wild(p + 1, s + 1);
+    return lower_(*p) == lower_(*s) && wild(p + 1, s + 1);
+}
+
+/* 項目の固定部分の大きさ(名前の位置)。0 = 知らない種類 */
+static uint32_t qd_fixed(uint32_t cls)
+{
+    switch (cls) {
+    case 1: return 64u;    /* FileDirectoryInformation */
+    case 2: return 68u;    /* FileFullDirectoryInformation */
+    case 3: return 94u;    /* FileBothDirectoryInformation */
+    case 12: return 12u;   /* FileNamesInformation */
+    case 37: return 104u;  /* FileIdBothDirectoryInformation */
+    case 38: return 80u;   /* FileIdFullDirectoryInformation */
+    default: return 0;
+    }
+}
+
+static int do_query_directory(smb_slot_t *sl)
+{
+    const uint8_t *b = smb_qb(sl);
+    if (smb_qblen(sl) < 32u || kld_le16(b) != 33u) return smb_err(sl, ST_INVALID_PARAMETER);
+    open_t *o = open_get(sl, b + 8);
+    if (o == NULL) return smb_err(sl, ST_FILE_CLOSED);
+    if (!o->is_dir) return smb_err(sl, ST_INVALID_PARAMETER);
+    const uint32_t cls = b[2], fl = b[3], no = kld_le16(b + 24), nl = kld_le16(b + 26);
+    uint32_t cap = kld_le32(b + 28);
+    if (qd_fixed(cls) == 0) return smb_err(sl, ST_INVALID_INFO_CLASS);
+    if (cap > SMB_IO_MAX) cap = SMB_IO_MAX;
+    if (nl && !smb_in_range(sl, no, nl)) return smb_err(sl, ST_INVALID_PARAMETER);
+    char pat[NAME_MAX_ + 1u];
+    if (nl == 0) kstrlcpy(pat, "*", sizeof(pat));
+    else if (smb_utf16_to_utf8(smb_qh(sl) + no, nl, pat, sizeof(pat)) < 0) return smb_err(sl, ST_OBJECT_NAME_INVALID);
+    if ((fl & (QD_RESTART | QD_REOPEN)) || !o->dir_started || kstrcmp(pat, o->pattern) != 0) {
+        o->dir_cookie = 0;
+        o->dir_eof = 0;
+        o->dir_any = 0;
+        o->dir_started = 1;
+        kstrlcpy(o->pattern, pat, sizeof(o->pattern));
+    }
+    if (o->dir_eof) return smb_err(sl, o->dir_any ? ST_NO_MORE_FILES : ST_NO_SUCH_FILE);
+    sl->r.a = cls | (fl << 8);
+    sl->r.b = cap;
+    sl->r.c = 0;
+    sl->r.d = ~0ull;
+    op_reset(sl);
+    sl->r.op.fh = o->fh;
+    sl->r.op.off = o->dir_cookie;
+    sl->r.op.len = sizeof(sl->scratch);
+    sl->r.op.buf = sl->scratch;
+    sl->r.op.flags = VFS_RDF_PLUS;
+    smb2_req_cred(sl, &sl->r.cred);
+    return submit(sl, o->fs, VFS_OP_READDIR, qd_after_readdir);
+}
+
+static int qd_finish(smb_slot_t *sl)
+{
+    open_t *o = open_of(sl);
+    const uint32_t n = (uint32_t)sl->r.c;
+    if (n == 0) return smb_err(sl, o->dir_any ? ST_NO_MORE_FILES : ST_NO_SUCH_FILE);
+    o->dir_any = 1;
+    uint8_t *b = smb_rb(sl);
+    kst_le16(b, 9);
+    kst_le16(b + 2, (uint16_t)(SMB_HDR + 8u));
+    kst_le32(b + 4, n);
+    smb_set_blen(sl, 8u + n);
+    return SMB2_DONE;
+}
+
+static int qd_after_readdir(smb_slot_t *sl)
+{
+    open_t *o = open_of(sl);
+    vfs_op_t *op = &sl->r.op;
+    if (op->status != VFS_OK) return sl->r.c ? qd_finish(sl) : smb_err(sl, st_of(op->status));
+    const uint32_t cls = (uint32_t)sl->r.a & 0xFFu, fl = (uint32_t)(sl->r.a >> 8);
+    const uint32_t fixed = qd_fixed(cls), cap = (uint32_t)sl->r.b;
+    uint8_t *out = smb_rb(sl) + 8;
+    const uint8_t *p = sl->scratch;
+    int full = 0;
+    for (uint64_t i = 0; i < op->count; i++) {
+        const vfs_direntp_t *e = (const vfs_direntp_t *)(const void *)p;
+        p += VFS_DIRENTP_SIZE(e->namelen);
+        if (!e->has_attr || !wild(o->pattern, e->name)) { o->dir_cookie = e->cookie; continue; }
+        uint8_t nm[NAME_MAX_ * 4u];
+        const int l16 = smb_utf8_to_utf16(e->name, nm, sizeof(nm));
+        if (l16 < 0) { o->dir_cookie = e->cookie; continue; }
+        const uint32_t at = (uint32_t)sl->r.c;
+        const uint32_t start = (sl->r.d == ~0ull) ? 0u : (at + 7u) & ~7u;
+        const uint32_t need = fixed + (uint32_t)l16;
+        if (start + need > cap) { full = 1; break; }
+        if (start > at) kmemset(out + at, 0, start - at);
+        uint8_t *q = out + start;
+        kmemset(q, 0, fixed);
+        const vfs_attr_t *a = &e->attr;
+        const int dir = a->type == VFS_DIR;
+        kst_le32(q + 4, 0);                                       /* FileIndex */
+        if (cls == 12) {
+            kst_le32(q + 8, (uint32_t)l16);
+        } else {
+            kst_le64(q + 8, ft(a->btime_ns));
+            kst_le64(q + 16, ft(a->atime_ns));
+            kst_le64(q + 24, ft(a->mtime_ns));
+            kst_le64(q + 32, ft(a->ctime_ns));
+            kst_le64(q + 40, dir ? 0 : a->size);
+            kst_le64(q + 48, dir ? 0 : a->used);
+            kst_le32(q + 56, attrs_of(a, e->name));
+            kst_le32(q + 60, (uint32_t)l16);
+            if (cls == 37) kst_le64(q + 96, e->ino);
+            if (cls == 38) kst_le64(q + 72, e->ino);
+        }
+        kmemcpy(q + fixed, nm, (uint32_t)l16);
+        if (sl->r.d != ~0ull) kst_le32(out + sl->r.d, start - (uint32_t)sl->r.d);
+        sl->r.d = start;
+        sl->r.c = start + need;
+        o->dir_cookie = e->cookie;
+        s_st.dir_entries++;
+        if (fl & QD_SINGLE) { full = 1; break; }
+    }
+    if (!full && op->eof) o->dir_eof = 1;
+    if (full || op->eof) return qd_finish(sl);
+    /* まだ入る: 続きを読む */
+    const vfs_fh_t fh = o->fh;
+    op_reset(sl);
+    sl->r.op.fh = fh;
+    sl->r.op.off = o->dir_cookie;
+    sl->r.op.len = sizeof(sl->scratch);
+    sl->r.op.buf = sl->scratch;
+    sl->r.op.flags = VFS_RDF_PLUS;
+    return submit(sl, o->fs, VFS_OP_READDIR, qd_after_readdir);
+}
+
+/* ================================================================
+ * IOCTL(FSCTL の最小限)
+ * ================================================================ */
+#define FSCTL_DFS_GET_REFERRALS             0x00060194u
+#define FSCTL_DFS_GET_REFERRALS_EX          0x000601B0u
+#define FSCTL_QUERY_NETWORK_INTERFACE_INFO  0x001401FCu
+#define FSCTL_VALIDATE_NEGOTIATE_INFO       0x00140204u
+#define FSCTL_GET_REPARSE_POINT             0x000900A8u
+#define FSCTL_SET_SPARSE                    0x000900C4u
+#define FSCTL_CREATE_OR_GET_OBJECT_ID       0x000900C0u
+
+/* ================================================================
+ * サーバの中でのコピー(MS-SMB2 2.2.31.1 / 3.3.5.15.6、FSCTL_SRV_REQUEST_RESUME_KEY と FSCTL_SRV_COPYCHUNK(_WRITE))
+ *   ResumeKey(24 バイト)= 元の開いたものの FileId(Persistent 8 + Volatile 8)+ 0 が 8。
+ *   上限はチャンク 256 個・1 個 1 MiB・合わせて 16 MiB。超えたら INVALID_PARAMETER で上限を答える。
+ *   チャンクごとに、元の終わりを超えていれば INVALID_VIEW_SIZE、ロックとぶつかれば FILE_LOCK_CONFLICT で止め、それまでに
+ *   書いた量を答える。中身は 64 KiB ずつ READ → WRITE(枠の scratch を通す。FS の操作は非同期)。
+ *   状態: r.a = 元の表の番号 | 先の表の番号 << 32、r.b = いまのチャンク、r.c = チャンクの中の位置、r.d = 書いた合計
+ * ================================================================ */
+#define CC_MAX_CHUNKS  256u
+#define CC_MAX_CHUNK   (1024u * 1024u)
+#define CC_MAX_TOTAL   (16u * 1024u * 1024u)
+#define FSCTL_SRV_REQUEST_RESUME_KEY  0x00140078u
+#define FSCTL_SRV_COPYCHUNK           0x001440F2u
+#define FSCTL_SRV_COPYCHUNK_WRITE     0x001480F2u
+#define FSCTL_GET_COMPRESSION         0x0009003Cu
+#define FSCTL_SET_COMPRESSION         0x0009C040u
+#define ST_INVALID_VIEW_SIZE          0xC000001Fu
+static struct { uint64_t keys, copies, bytes; } s_cc;
+
+/* IOCTL の応答(出力 n バイトを体の 48 の後ろへ置いてから呼ぶ)*/
+static int ioctl_reply(smb_slot_t *sl, uint32_t code, const uint8_t *fid, uint32_t n, uint32_t st)
+{
+    uint8_t *r = smb_rb(sl);
+    kmemset(r, 0, 48);
+    kst_le16(r, 49);
+    kst_le32(r + 4, code);
+    kmemcpy(r + 8, fid, 16);
+    kst_le32(r + 24, SMB_HDR + 48u);
+    kst_le32(r + 32, SMB_HDR + 48u);
+    kst_le32(r + 36, n);
+    if (n == 0) r[48] = 0;
+    smb_set_blen(sl, 48u + (n ? n : 1u));
+    sl->r.status = st;
+    return SMB2_DONE;
+}
+
+static int cc_reply(smb_slot_t *sl, uint32_t st, uint32_t chunks, uint32_t chunk_bytes, uint32_t total)
+{
+    const uint8_t *b = smb_qb(sl);
+    uint8_t *o = smb_rb(sl) + 48;
+    kst_le32(o, chunks);
+    kst_le32(o + 4, chunk_bytes);
+    kst_le32(o + 8, total);
+    return ioctl_reply(sl, kld_le32(b + 4), b + 8, 12, st);
+}
+
+static const uint8_t *cc_chunk(smb_slot_t *sl, uint32_t i)
+{
+    const uint8_t *b = smb_qb(sl);
+    return smb_qh(sl) + kld_le32(b + 24) + 32u + 24u * i;
+}
+
+static int cc_step(smb_slot_t *sl);
+static int cc_after_write(smb_slot_t *sl);
+
+static int cc_after_size(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
+    sl->r.cc_size = sl->r.op.attr.size;
+    return cc_step(sl);
+}
+
+static int cc_after_read(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return cc_reply(sl, st_of(sl->r.op.status), (uint32_t)sl->r.b, 0, (uint32_t)sl->r.d);
+    open_t *dst = &s_open[(uint32_t)(sl->r.a >> 32)];
+    const uint8_t *c = cc_chunk(sl, (uint32_t)sl->r.b);
+    const uint64_t n = sl->r.op.count;
+    if (n == 0) return cc_reply(sl, ST_INVALID_VIEW_SIZE, (uint32_t)sl->r.b, 0, (uint32_t)sl->r.d);
+    const uint64_t toff = kld_le64(c + 8) + sl->r.c;
+    op_reset(sl);
+    sl->r.op.fh = dst->fh;
+    sl->r.op.off = toff;
+    sl->r.op.len = n;
+    sl->r.op.buf = sl->scratch;
+    return submit(sl, dst->fs, VFS_OP_WRITE, cc_after_write);
+}
+
+static int cc_after_write(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return cc_reply(sl, st_of(sl->r.op.status), (uint32_t)sl->r.b, 0, (uint32_t)sl->r.d);
+    sl->r.c += sl->r.op.count;
+    sl->r.d += sl->r.op.count;
+    s_cc.bytes += sl->r.op.count;
+    open_of(sl)->written = 1;
+    const uint8_t *c = cc_chunk(sl, (uint32_t)sl->r.b);
+    if (sl->r.c >= kld_le32(c + 16)) { sl->r.b++; sl->r.c = 0; }
+    return cc_step(sl);
+}
+
+/* 次の 64 KiB を読む(チャンクの頭では大きさとロックを見る)*/
+static int cc_step(smb_slot_t *sl)
+{
+    const uint8_t *b = smb_qb(sl);
+    const uint32_t count = kld_le32(smb_qh(sl) + kld_le32(b + 24) + 24u);
+    open_t *src = &s_open[(uint32_t)sl->r.a], *dst = &s_open[(uint32_t)(sl->r.a >> 32)];
+    if (!src->in_use || !dst->in_use) return smb_err(sl, ST_FILE_CLOSED);
+    if ((uint32_t)sl->r.b >= count) { s_cc.copies++; return cc_reply(sl, ST_SUCCESS, count, 0, (uint32_t)sl->r.d); }
+    const uint8_t *c = cc_chunk(sl, (uint32_t)sl->r.b);
+    const uint64_t soff = kld_le64(c), toff = kld_le64(c + 8);
+    const uint32_t len = kld_le32(c + 16);
+    if (sl->r.c == 0) {
+        if (soff + len > sl->r.cc_size || soff + len < soff) return cc_reply(sl, ST_INVALID_VIEW_SIZE, (uint32_t)sl->r.b, 0, (uint32_t)sl->r.d);
+        if (lk_io_conflict(src, soff, len, 0) || lk_io_conflict(dst, toff, len, 1))
+            return cc_reply(sl, ST_FILE_LOCK_CONFLICT, (uint32_t)sl->r.b, 0, (uint32_t)sl->r.d);
+        ol_write_break(dst);
+    }
+    uint64_t n = len - sl->r.c;
+    if (n > SMB_IO_MAX) n = SMB_IO_MAX;
+    op_reset(sl);
+    sl->r.op.fh = src->fh;
+    sl->r.op.off = soff + sl->r.c;
+    sl->r.op.len = n;
+    sl->r.op.buf = sl->scratch;
+    smb2_req_cred(sl, &sl->r.cred);
+    return submit(sl, src->fs, VFS_OP_READ, cc_after_read);
+}
+
+static int do_copychunk(smb_slot_t *sl, uint32_t code)
+{
+    const uint8_t *b = smb_qb(sl);
+    open_t *dst = open_get(sl, b + 8);
+    if (dst == NULL) return smb_err(sl, ST_FILE_CLOSED);
+    const uint32_t ioff = kld_le32(b + 24), ilen = kld_le32(b + 28), maxout = kld_le32(b + 44);
+    if (ilen < 32u || !smb_in_range(sl, ioff, ilen)) return smb_err(sl, ST_INVALID_PARAMETER);
+    if (maxout < 12u) return smb_err(sl, ST_INVALID_PARAMETER);
+    const uint8_t *in = smb_qh(sl) + ioff;
+    const uint32_t count = kld_le32(in + 24);
+    if (32u + 24u * (uint64_t)count > ilen) return smb_err(sl, ST_INVALID_PARAMETER);
+    /* 上限(長さ 0 のチャンクも断る)*/
+    uint64_t total = 0;
+    int bad = count == 0 || count > CC_MAX_CHUNKS;
+    for (uint32_t i = 0; i < count && !bad; i++) {
+        const uint32_t l = kld_le32(in + 32u + 24u * i + 16u);
+        if (l == 0 || l > CC_MAX_CHUNK) bad = 1;
+        total += l;
+    }
+    if (bad || total > CC_MAX_TOTAL) return cc_reply(sl, ST_INVALID_PARAMETER, CC_MAX_CHUNKS, CC_MAX_CHUNK, CC_MAX_TOTAL);
+    /* 元: ResumeKey の FileId */
+    const uint64_t p = kld_le64(in), v = kld_le64(in + 8);
+    const uint32_t si = (uint32_t)p;
+    if (si >= SMB_OPENS) return smb_err(sl, ST_OBJECT_NAME_NOT_FOUND);
+    open_t *src = &s_open[si];
+    if (!src->in_use || src->gen != (uint32_t)(p >> 32) || src->vol != v || src->disc || kld_le64(in + 16) != 0)
+        return smb_err(sl, ST_OBJECT_NAME_NOT_FOUND);
+    if (src->is_dir || dst->is_dir) return smb_err(sl, ST_INVALID_PARAMETER);
+    /* 権限: 元は読む(か実行)、先は書く。COPYCHUNK(_WRITE でない方)は先も読めること */
+    if (!(src->access & (A_READ | A_EXECUTE))) return smb_err(sl, ST_ACCESS_DENIED);
+    if (!(dst->access & (A_WRITE | A_APPEND))) return smb_err(sl, ST_ACCESS_DENIED);
+    if (code == FSCTL_SRV_COPYCHUNK && !(dst->access & A_READ)) return smb_err(sl, ST_ACCESS_DENIED);
+    sl->r.a = (uint64_t)si | ((uint64_t)(uint32_t)sl->r.last_fid_p << 32);
+    sl->r.b = 0;
+    sl->r.c = 0;
+    sl->r.d = 0;
+    smb2_req_cred(sl, &sl->r.cred);
+    op_reset(sl);
+    sl->r.op.fh = src->fh;
+    return submit(sl, src->fs, VFS_OP_GETATTR, cc_after_size);
+}
+
+/* ================================================================
+ * sparse(FSCTL_SET_SPARSE / FSCTL_SET_ZERO_DATA / FSCTL_QUERY_ALLOCATED_RANGES、MS-FSCC 2.3)
+ *   sparse の印(FILE_ATTRIBUTE_SPARSE_FILE)は FS に持たず、ここの表(inode の番号)に持つ(作り直すと消える。試作の制限)。
+ *   SET_ZERO_DATA は穴にする(VFS_OP_PUNCH)。sparse でないファイルの QUERY_ALLOCATED_RANGES は、大きさまでを 1 つの範囲で
+ *   答える(穴を見せない。NTFS の sparse でないファイルと同じ)。sparse なら SEEK(データ / 穴)で実際の範囲を答える。
+ * ================================================================ */
+#define SMB_SPARSE 256u
+#define FA_SPARSE  0x200u
+#define FSCTL_SET_ZERO_DATA            0x000980C8u
+#define FSCTL_QUERY_ALLOCATED_RANGES   0x000940CFu
+static uint64_t s_sparse[SMB_SPARSE];   /* inode の番号(0 = 空き)*/
+
+static int sparse_has(uint64_t ino)
+{
+    if (ino == 0) return 0;
+    for (unsigned i = 0; i < SMB_SPARSE; i++) if (s_sparse[i] == ino) return 1;
+    return 0;
+}
+
+static void sparse_set(uint64_t ino, int on)
+{
+    for (unsigned i = 0; i < SMB_SPARSE; i++) if (s_sparse[i] == ino) { if (!on) s_sparse[i] = 0; return; }
+    if (!on) return;
+    for (unsigned i = 0; i < SMB_SPARSE; i++) if (s_sparse[i] == 0) { s_sparse[i] = ino; return; }
+}
+
+static int qar_seek(smb_slot_t *sl);
+static int qar_after_data(smb_slot_t *sl);
+
+/* QUERY_ALLOCATED_RANGES の答えに 1 つ足す。戻り値 0 = 入った、1 = 入らない(答えた)*/
+static int qar_put(smb_slot_t *sl, uint64_t off, uint64_t len)
+{
+    const uint8_t *b = smb_qb(sl);
+    uint32_t cap = kld_le32(b + 44);
+    if (cap > smb_rcap(sl) - 48u) cap = smb_rcap(sl) - 48u;
+    const uint32_t n = (uint32_t)sl->r.d;
+    if ((n + 1u) * 16u > cap) {
+        if (n == 0) return smb_err(sl, ST_BUFFER_TOO_SMALL), 1;
+        (void)ioctl_reply(sl, kld_le32(b + 4), b + 8, n * 16u, ST_BUFFER_OVERFLOW);
+        return 1;
+    }
+    uint8_t *o = smb_rb(sl) + 48u + n * 16u;
+    kst_le64(o, off);
+    kst_le64(o + 8, len);
+    sl->r.d = n + 1u;
+    return 0;
+}
+
+static int qar_done(smb_slot_t *sl)
+{
+    const uint8_t *b = smb_qb(sl);
+    return ioctl_reply(sl, kld_le32(b + 4), b + 8, (uint32_t)sl->r.d * 16u, ST_SUCCESS);
+}
+
+static int qar_after_attr(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
+    const uint64_t size = sl->r.op.attr.size;
+    if (sl->r.c > size) sl->r.c = size;
+    if (sl->r.b >= sl->r.c) return qar_done(sl);
+    if (!sparse_has(open_of(sl)->fh.ino)) {
+        if (qar_put(sl, sl->r.b, sl->r.c - sl->r.b)) return SMB2_DONE;
+        return qar_done(sl);
+    }
+    return qar_seek(sl);
+}
+
+/* sparse: いまの位置(r.b)から次のデータを探す */
+static int qar_seek(smb_slot_t *sl)
+{
+    open_t *o = open_of(sl);
+    if (sl->r.b >= sl->r.c) return qar_done(sl);
+    const uint64_t at = sl->r.b;
+    op_reset(sl);
+    sl->r.op.fh = o->fh;
+    sl->r.op.off = at;
+    sl->r.op.flags = 0;
+    return submit(sl, o->fs, VFS_OP_SEEK, qar_after_data);
+}
+
+static int qar_after_hole(smb_slot_t *sl)
+{
+    uint64_t h = sl->r.op.status == VFS_OK ? sl->r.op.off : sl->r.c;
+    if (h > sl->r.c) h = sl->r.c;
+    const uint64_t d = sl->r.cc_size;
+    if (h > d && qar_put(sl, d, h - d)) return SMB2_DONE;
+    sl->r.b = h > d ? h : d + 1u;
+    return qar_seek(sl);
+}
+
+static int qar_after_data(smb_slot_t *sl)
+{
+    if (sl->r.op.status == VFS_ENXIO) return qar_done(sl);
+    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
+    const uint64_t d = sl->r.op.off;
+    if (d >= sl->r.c) return qar_done(sl);
+    sl->r.cc_size = d;   /* データの始まりを覚える */
+    open_t *o = open_of(sl);
+    op_reset(sl);
+    sl->r.op.fh = o->fh;
+    sl->r.op.off = d;
+    sl->r.op.flags = 1;
+    return submit(sl, o->fs, VFS_OP_SEEK, qar_after_hole);
+}
+
+static int zd_done(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
+    const uint8_t *b = smb_qb(sl);
+    return ioctl_reply(sl, kld_le32(b + 4), b + 8, 0, ST_SUCCESS);
+}
+
+static int do_sparse_ioctl(smb_slot_t *sl, uint32_t code)
+{
+    const uint8_t *b = smb_qb(sl);
+    open_t *o = open_get(sl, b + 8);
+    if (o == NULL) return smb_err(sl, ST_FILE_CLOSED);
+    const uint32_t ioff = kld_le32(b + 24), ilen = kld_le32(b + 28);
+    if (ilen && !smb_in_range(sl, ioff, ilen)) return smb_err(sl, ST_INVALID_PARAMETER);
+    const uint8_t *in = smb_qh(sl) + ioff;
+    if (code == FSCTL_SET_SPARSE) {
+        /* バッファが無ければ立てる、あれば最初のバイトで(大きすぎるバッファも受ける。ioctl.sparse_set_nobuf / oversize)*/
+        if (o->is_dir) return smb_err(sl, ST_INVALID_PARAMETER);
+        if (!(o->access & (A_WRITE | A_APPEND | 0x100u))) return smb_err(sl, ST_ACCESS_DENIED);   /* 書くか属性を書く */
+        sparse_set(o->fh.ino, ilen == 0 || in[0] != 0);
+        return ioctl_reply(sl, code, b + 8, 0, ST_SUCCESS);
+    }
+    if (ilen < 16u) return smb_err(sl, ST_INVALID_PARAMETER);
+    const uint64_t off = kld_le64(in), x = kld_le64(in + 8);
+    if (o->is_dir) return smb_err(sl, ST_INVALID_PARAMETER);
+    if (code == FSCTL_SET_ZERO_DATA) {
+        /* x = BeyondFinalZero。off > x は INVALID_PARAMETER */
+        if ((int64_t)off < 0 || (int64_t)x < 0 || off > x) return smb_err(sl, ST_INVALID_PARAMETER);
+        if (!(o->access & A_WRITE)) return smb_err(sl, ST_ACCESS_DENIED);
+        if (off == x) return ioctl_reply(sl, code, b + 8, 0, ST_SUCCESS);
+        if (lk_io_conflict(o, off, x - off, 1)) return smb_err(sl, ST_FILE_LOCK_CONFLICT);
+        ol_write_break(o);
+        o->written = 1;
+        op_reset(sl);
+        sl->r.op.fh = o->fh;
+        sl->r.op.off = off;
+        sl->r.op.len = x - off;
+        smb2_req_cred(sl, &sl->r.cred);
+        return submit(sl, o->fs, VFS_OP_PUNCH, zd_done);
+    }
+    /* QUERY_ALLOCATED_RANGES: x = 長さ */
+    if ((int64_t)off < 0 || (int64_t)x < 0 || off + x < off) return smb_err(sl, ST_INVALID_PARAMETER);
+    if (!(o->access & (A_READ | A_WRITE))) return smb_err(sl, ST_ACCESS_DENIED);
+    sl->r.b = off;
+    sl->r.c = off + x;
+    sl->r.d = 0;
+    smb2_req_cred(sl, &sl->r.cred);
+    op_reset(sl);
+    sl->r.op.fh = o->fh;
+    return submit(sl, o->fs, VFS_OP_GETATTR, qar_after_attr);
+}
+
+static int do_ioctl(smb_slot_t *sl)
+{
+    const uint8_t *b = smb_qb(sl);
+    if (smb_qblen(sl) < 56u || kld_le16(b) != 57u) return smb_err(sl, ST_INVALID_PARAMETER);
+    const uint32_t code = kld_le32(b + 4), flags = kld_le32(b + 48);
+    if (!(flags & 1u)) return smb_err(sl, ST_NOT_SUPPORTED);   /* FSCTL でない IOCTL */
+    switch (code) {
+    case FSCTL_DFS_GET_REFERRALS: case FSCTL_DFS_GET_REFERRALS_EX:
+        return smb_err(sl, ST_FS_DRIVER_REQUIRED);              /* DFS は無い */
+    case FSCTL_QUERY_NETWORK_INTERFACE_INFO: {
+        /* マルチチャネル: この接続が着いた IPv4 を 1 つ答える(MS-SMB2 2.2.32.5 NETWORK_INTERFACE_INFO、152 バイト)。
+         * RSS_CAPABLE を立てる(1 枚の NIC でも客が複数の接続を張る)。速さは ConnectX-4 の 100 Gb/s */
+        if (kld_le64(b + 8) != ~0ull || kld_le64(b + 16) != ~0ull) return smb_err(sl, ST_INVALID_PARAMETER);
+        if (kld_le32(b + 44) < 152u) return smb_err(sl, ST_BUFFER_TOO_SMALL);
+        uint32_t ip;
+        smb_svc_local(sl->ci, &ip);
+        uint8_t *o = smb_rb(sl) + 48;
+        kmemset(o, 0, 152);
+        kst_le32(o + 4, 1);                      /* IfIndex */
+        kst_le32(o + 8, 1);                      /* Capability: RSS_CAPABLE */
+        kst_le64(o + 16, 100000000000ull);       /* LinkSpeed(ビット / 秒)*/
+        kst_le16(o + 24, 2);                     /* AF_INET */
+        o[28] = (uint8_t)(ip >> 24); o[29] = (uint8_t)(ip >> 16); o[30] = (uint8_t)(ip >> 8); o[31] = (uint8_t)ip;
+        return ioctl_reply(sl, code, b + 8, 152, ST_SUCCESS);
+    }
+    case FSCTL_GET_REPARSE_POINT:
+        if (open_get(sl, b + 8) == NULL) return smb_err(sl, ST_FILE_CLOSED);
+        return smb_err(sl, ST_NOT_A_REPARSE_POINT);
+    case FSCTL_SRV_REQUEST_RESUME_KEY: {
+        if (open_get(sl, b + 8) == NULL) return smb_err(sl, ST_FILE_CLOSED);
+        if (kld_le32(b + 44) < 32u) return smb_err(sl, ST_INVALID_PARAMETER);
+        uint8_t *o = smb_rb(sl) + 48;
+        kmemset(o, 0, 32);   /* ResumeKey 24 + ContextLength 4 + Context 4(libsmb の NDR は 4 バイトを読む)*/
+        kst_le64(o, sl->r.last_fid_p);
+        kst_le64(o + 8, sl->r.last_fid_v);
+        s_cc.keys++;
+        return ioctl_reply(sl, code, b + 8, 32, ST_SUCCESS);
+    }
+    case FSCTL_SRV_COPYCHUNK: case FSCTL_SRV_COPYCHUNK_WRITE:
+        return do_copychunk(sl, code);
+    case FSCTL_GET_COMPRESSION: {
+        /* 圧縮は持たない: いつも COMPRESSION_FORMAT_NONE(Windows Server 2016 と同じ。ioctl.compress_notsup_get)*/
+        if (open_get(sl, b + 8) == NULL) return smb_err(sl, ST_FILE_CLOSED);
+        if (kld_le32(b + 44) < 2u) return smb_err(sl, ST_INVALID_PARAMETER);
+        kst_le16(smb_rb(sl) + 48, 0);
+        return ioctl_reply(sl, code, b + 8, 2, ST_SUCCESS);
+    }
+    case FSCTL_SET_COMPRESSION: {
+        if (open_get(sl, b + 8) == NULL) return smb_err(sl, ST_FILE_CLOSED);
+        const uint32_t ioff = kld_le32(b + 24), ilen = kld_le32(b + 28);
+        if (ilen < 2u || !smb_in_range(sl, ioff, ilen)) return smb_err(sl, ST_INVALID_PARAMETER);
+        if (kld_le16(smb_qh(sl) + ioff) != 0) return smb_err(sl, ST_NOT_SUPPORTED);
+        return ioctl_reply(sl, code, b + 8, 0, ST_SUCCESS);
+    }
+    case FSCTL_CREATE_OR_GET_OBJECT_ID: {
+        /* FILE_OBJECTID_BUFFER(MS-FSCC 2.3.7)。ObjectId は FS の中の番号から作る(作り直しても同じ)*/
+        const open_t *o = open_get(sl, b + 8);
+        if (o == NULL) return smb_err(sl, ST_FILE_CLOSED);
+        if (sl->r.chseq_stale) return smb_err(sl, ST_FILE_NOT_AVAILABLE);
+        if (kld_le32(b + 44) < 64u) return smb_err(sl, ST_BUFFER_TOO_SMALL);
+        uint8_t *r = smb_rb(sl);
+        kmemset(r, 0, 48 + 64);
+        kst_le16(r, 49);
+        kst_le32(r + 4, code);
+        kmemcpy(r + 8, b + 8, 16);
+        kst_le32(r + 24, SMB_HDR + 48u);
+        kst_le32(r + 32, SMB_HDR + 48u);
+        kst_le32(r + 36, 64);
+        kst_le64(r + 48, o->fh.ino);
+        kst_le64(r + 56, o->fh.fsid);
+        kst_le64(r + 64, o->fh.fsid);            /* BirthVolumeId */
+        kst_le64(r + 80, o->fh.ino);             /* BirthObjectId */
+        kst_le64(r + 88, o->fh.fsid);
+        smb_set_blen(sl, 48 + 64);
+        return SMB2_DONE;
+    }
+    case FSCTL_SET_SPARSE: case FSCTL_SET_ZERO_DATA: case FSCTL_QUERY_ALLOCATED_RANGES:
+        return do_sparse_ioctl(sl, code);
+    default:
+        return smb_err(sl, ST_INVALID_DEVICE_REQUEST);
+    }
+}
+
+/* ================================================================
+ * LOCK(バイト範囲のロック、Windows の意味: MS-FSA 2.1.5.7)
+ *   ロックは開いたもの(FileId)ごとに持ち、範囲をまとめない(同じ範囲を何度も置ける)。外すのは置いたのと同じ
+ *   (位置, 長さ)だけ(違えば RANGE_NOT_LOCKED)。排他のロックはどの開いたものの重なるロックとも衝突し、共有のロックは
+ *   **他の**開いたものの重なる排他のロックと衝突する。長さ 0 のロックは何とも衝突しない。
+ *   1 つの要求の中の複数のロックは全部置けるか全部置かないか。
+ *   待つロック(FAIL_IMMEDIATELY が無い)は STATUS_PENDING で待ちに回し、ロックが外れるたびにやり直す。
+ * ================================================================ */
+#define SMB_LOCKS 1024u
+enum { LF_SHARED = 1u, LF_EXCLUSIVE = 2u, LF_UNLOCK = 4u, LF_FAIL_IMMEDIATELY = 0x10u };
+
+typedef struct {
+    uint8_t  in_use, excl;
+    uint32_t oi, ogen;        /* 開いたもの(表の番号と世代)*/
+    uint64_t fsid, ino;
+    uint64_t off, len;
+} slock_t;
+static slock_t s_lock[SMB_LOCKS];
+static uint64_t s_lock_set, s_lock_conflict, s_lock_unlock, s_lock_wait;
+
+/* 重なり。長さ 0 のロック(位置 X)は、長さのある範囲 [s, s+len) の**内側**(s < X < s+len)にあるときだけ重なる
+ * (先頭の X = s は重ならない。smbtorture lock.zerobytelength / errorcode と Windows の振る舞い)*/
+static int lk_overlap(uint64_t a, uint64_t al, uint64_t b, uint64_t bl)
+{
+    if (al == 0 && bl == 0) return 0;
+    if (al == 0) return a > b && a <= b + (bl - 1u);
+    if (bl == 0) return b > a && b <= a + (al - 1u);
+    const uint64_t ae = a + (al - 1u), be = b + (bl - 1u);   /* 端を含む(あふれは呼ぶ前に断る)*/
+    return a <= be && b <= ae;
+}
+
+static int lk_conflict(const open_t *o, uint32_t oi, uint64_t off, uint64_t len, int excl)
+{
+    for (unsigned i = 0; i < SMB_LOCKS; i++) {
+        const slock_t *l = &s_lock[i];
+        if (!l->in_use || l->ino != o->fh.ino || l->fsid != o->fh.fsid || !lk_overlap(off, len, l->off, l->len)) continue;
+        if (excl) return 1;
+        if (l->excl && !(l->oi == oi && l->ogen == o->gen)) return 1;
+    }
+    return 0;
+}
+
+/* READ / WRITE とロック(MS-FSA 2.1.4.10): 読むのは**他の**開いたものの排他のロックと、書くのは共有のロック(自分のも)と
+ * 他の開いたものの排他のロックと衝突する(FILE_LOCK_CONFLICT)。長さ 0 は衝突しない */
+static int lk_io_conflict(const open_t *o, uint64_t off, uint64_t len, int write)
+{
+    if (len == 0) return 0;
+    const uint32_t oi = (uint32_t)(o - s_open);
+    for (unsigned i = 0; i < SMB_LOCKS; i++) {
+        const slock_t *l = &s_lock[i];
+        if (!l->in_use || l->len == 0 || l->ino != o->fh.ino || l->fsid != o->fh.fsid || !lk_overlap(off, len, l->off, l->len)) continue;
+        const int mine = l->oi == oi && l->ogen == o->gen;
+        if (l->excl && !mine) return 1;
+        if (!l->excl && write) return 1;
+    }
+    return 0;
+}
+
+static int lk_of_open(uint32_t oi, uint32_t ogen)
+{
+    for (unsigned i = 0; i < SMB_LOCKS; i++) if (s_lock[i].in_use && s_lock[i].oi == oi && s_lock[i].ogen == ogen) return 1;
+    return 0;
+}
+
+static int lk_any(const vfs_fh_t *fh)
+{
+    for (unsigned i = 0; i < SMB_LOCKS; i++) if (s_lock[i].in_use && s_lock[i].ino == fh->ino && s_lock[i].fsid == fh->fsid) return 1;
+    return 0;
+}
+
+static void lk_drop_open(uint32_t oi, uint32_t ogen)
+{
+    int any = 0;
+    for (unsigned i = 0; i < SMB_LOCKS; i++) {
+        if (s_lock[i].in_use && s_lock[i].oi == oi && s_lock[i].ogen == ogen) { s_lock[i].in_use = 0; any = 1; }
+    }
+    /* この開いたもので待っているロックは RANGE_NOT_LOCKED で答え、外れたロックを待つものはやり直す */
+    smb2_async_wake(AW_LOCK, oi, ogen, ST_RANGE_NOT_LOCKED);
+    if (any) smb2_async_wake(AW_LOCK, ~0u, 0, 0);
+}
+
+/* 要素を順に処理する(MS-SMB2 3.3.5.14)。外すのは最初の要素が UNLOCK のとき。置くのに失敗したらこの要求で置いた分を
+ * 戻す(外した分は戻さない)。待つロック(要素 1 つで FAIL_IMMEDIATELY が無い)は衝突したら待ちに回す */
+static int do_lock(smb_slot_t *sl)
+{
+    const uint8_t *b = smb_qb(sl);
+    if (smb_qblen(sl) < 48u || kld_le16(b) != 48u) return smb_err(sl, ST_INVALID_PARAMETER);
+    const uint32_t n = kld_le16(b + 2);
+    if (n == 0 || 24u + 24u * n > smb_qblen(sl)) return smb_err(sl, ST_INVALID_PARAMETER);
+    open_t *o = open_get(sl, b + 8);
+    if (o == NULL) return smb_err(sl, ST_FILE_CLOSED);
+    const uint32_t oi = (uint32_t)sl->r.last_fid_p;
+    const uint8_t *e = b + 24;
+    const int unlock = (kld_le32(e + 16) & LF_UNLOCK) != 0;
+    /* LockSequence(MS-SMB2 3.3.5.14): durable の開いたもので、桶の番号 1〜64 の番号が前に成功したものと同じなら再送とみなし
+     * 何もせずに成功を返す。処理の前に桶を無効にし、成功したら番号を入れる(lock.replay_smb3_specification_durable)*/
+    const uint32_t lsq = kld_le32(b + 4), bucket = lsq >> 4;
+    const int use_seq = o->dur && bucket >= 1u && bucket <= 64u;
+    if (use_seq) {
+        if (o->lseq[bucket - 1u] == (uint8_t)((lsq & 0xFu) + 1u)) {
+            uint8_t *r = smb_rb(sl);
+            kst_le16(r, 4);
+            kst_le16(r + 2, 0);
+            smb_set_blen(sl, 4);
+            return SMB2_DONE;
+        }
+        o->lseq[bucket - 1u] = 0;
+    }
+    uint32_t placed[64];
+    uint32_t np = 0, st = ST_SUCCESS;
+    int unlocked = 0;
+    for (uint32_t i = 0; i < n && st == ST_SUCCESS; i++) {
+        const uint32_t f = kld_le32(e + 24u * i + 16);
+        const uint64_t off = kld_le64(e + 24u * i), len = kld_le64(e + 24u * i + 8);
+        if (unlock) {
+            if (f != LF_UNLOCK) { st = ST_INVALID_PARAMETER; break; }
+            unsigned k = 0;
+            for (; k < SMB_LOCKS; k++) {
+                slock_t *l = &s_lock[k];
+                if (l->in_use && l->oi == oi && l->ogen == o->gen && l->off == off && l->len == len) { l->in_use = 0; break; }
+            }
+            if (k == SMB_LOCKS) { st = ST_RANGE_NOT_LOCKED; break; }
+            unlocked = 1;
+            s_lock_unlock++;
+            continue;
+        }
+        const uint32_t t = f & ~LF_FAIL_IMMEDIATELY;
+        if (t != LF_SHARED && t != LF_EXCLUSIVE) { st = ST_INVALID_PARAMETER; break; }
+        if (n > 1u && !(f & LF_FAIL_IMMEDIATELY)) { st = ST_INVALID_PARAMETER; break; }   /* 複数なら待てない */
+        if (len && off + (len - 1u) < off) { st = ST_INVALID_LOCK_RANGE; break; }
+        const int excl = t == LF_EXCLUSIVE;
+        if (lk_conflict(o, oi, off, len, excl)) {
+            s_lock_conflict++;
+            if (!(f & LF_FAIL_IMMEDIATELY) && sl->r.can_park) {
+                sl->r.park_kind = AW_LOCK;
+                sl->r.park_oi = oi;
+                sl->r.park_ogen = o->gen;
+                sl->r.park_key = 0;
+                sl->r.park_deadline = 0;
+                s_lock_wait++;
+                return SMB2_PARK;
+            }
+            st = ST_LOCK_NOT_GRANTED;
+            break;
+        }
+        unsigned k = SMB_LOCKS;
+        if (np < 64u) for (k = 0; k < SMB_LOCKS; k++) if (!s_lock[k].in_use) break;
+        if (k == SMB_LOCKS) { st = ST_INSUFFICIENT_RESOURCES; break; }
+        slock_t *l = &s_lock[k];
+        l->in_use = 1;
+        l->excl = (uint8_t)excl;
+        l->oi = oi;
+        l->ogen = o->gen;
+        l->fsid = o->fh.fsid;
+        l->ino = o->fh.ino;
+        l->off = off;
+        l->len = len;
+        placed[np++] = k;
+        s_lock_set++;
+    }
+    if (unlocked) smb2_async_wake(AW_LOCK, ~0u, 0, 0);   /* 外れた: 待っているロックをやり直す */
+    if (np && st == ST_SUCCESS) ol_write_break(o);   /* 範囲ロックを置いた: ほかの R(と自分の LEVEL_II)を落とす(oplock.brl1 / lease.lock1)*/
+    if (st != ST_SUCCESS) {
+        for (uint32_t j = 0; j < np; j++) s_lock[placed[j]].in_use = 0;   /* 全部か無しか */
+        return smb_err(sl, st);
+    }
+    if (use_seq) o->lseq[bucket - 1u] = (uint8_t)((lsq & 0xFu) + 1u);
+    uint8_t *r = smb_rb(sl);
+    kst_le16(r, 4);
+    kst_le16(r + 2, 0);
+    smb_set_blen(sl, 4);
+    return SMB2_DONE;
+}
+
+/* ================================================================ */
+int smb2_file_dispatch(smb_slot_t *sl, uint16_t cmd)
+{
+    /* 複合の前の CREATE が失敗していれば、関連する要求は同じ状態で失敗させる */
+    sl->r.chseq_stale = 0;
+    if (sl->r.related && sl->r.create_err && cmd != 5u) return smb_err(sl, sl->r.create_err);
+    if (cmd == 5u) sl->r.create_err = 0;
+    switch (cmd) {
+    case 5: return do_create(sl);
+    case 6: return do_close(sl);
+    case 7: return do_flush(sl);
+    case 8: return do_read(sl);
+    case 9: return do_write(sl);
+    case 11: return do_ioctl(sl);
+    case 10: return do_lock(sl);
+    case 18: return do_oplock_break(sl);
+    case 15: return do_notify(sl);
+    case 14: return do_query_directory(sl);
+    case 16: return do_query_info(sl);
+    case 17: return do_set_info(sl);
+    default: return smb_err(sl, ST_NOT_SUPPORTED);   /* LOCK / CHANGE_NOTIFY / OPLOCK_BREAK は次の区切り */
+    }
+}
+
+/* 待ちの表からのやり直し */
+int smb2_file_rerun(smb_slot_t *sl, uint16_t cmd)
+{
+    sl->r.related = 1;   /* FileId が全部 0xFF(関連する複合)なら待ちに回したときの開いたもの */
+    switch (cmd) {
+    case 10: return do_lock(sl);
+    case 5: return do_create(sl);
+    case 17: return do_set_info(sl);
+    case 15: return do_notify(sl);
+    default: return smb_err(sl, ST_INVALID_PARAMETER);
+    }
+}
+
+void smb2_file_show(void)
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < SMB_OPENS; i++) n += s_open[i].in_use != 0;
+    osal_log(OSAL_LOG_INFO, "smb2: 開いたもの %u(開いた %llu / 作った %llu / 閉じた %llu)、READ %llu 回 %llu バイト、"
+             "WRITE %llu 回 %llu バイト、ディレクトリの項目 %llu、名前の変え %llu、消した %llu、FS に出せない %llu\n",
+             n, (unsigned long long)s_st.opened, (unsigned long long)s_st.created, (unsigned long long)s_st.closed,
+             (unsigned long long)s_st.reads, (unsigned long long)s_st.rbytes, (unsigned long long)s_st.writes,
+             (unsigned long long)s_st.wbytes, (unsigned long long)s_st.dir_entries, (unsigned long long)s_st.renames,
+             (unsigned long long)s_st.deletes, (unsigned long long)s_st.submit_fail);
+    unsigned nh = 0, nl = 0, nb = 0;
+    for (unsigned i = 0; i < SMB_HOLDERS; i++) {
+        if (!s_hold[i].in_use) continue;
+        nh++;
+        nl += s_hold[i].is_lease;
+        nb += s_hold[i].breaking;
+    }
+    osal_log(OSAL_LOG_INFO, "smb2: oplock / リース: いま %u(リース %u、応答待ち %u)、与えた リース %llu / oplock %llu、ブレーク %llu"
+             "(書き込みで %llu)、応答 %llu、期限切れ %llu、開く要求を待たせた %llu。ロック: 置いた %llu、衝突 %llu、待たせた %llu\n",
+             nh, nl, nb, (unsigned long long)s_ol.leases, (unsigned long long)s_ol.oplocks, (unsigned long long)s_ol.breaks,
+             (unsigned long long)s_ol.write_breaks, (unsigned long long)s_ol.acks, (unsigned long long)s_ol.timeouts,
+             (unsigned long long)s_ol.waits, (unsigned long long)s_lock_set, (unsigned long long)s_lock_conflict,
+             (unsigned long long)s_lock_wait);
+    osal_log(OSAL_LOG_INFO, "smb2: サーバの中のコピー: ResumeKey %llu、COPYCHUNK %llu 回 %llu バイト\n",
+             (unsigned long long)s_cc.keys, (unsigned long long)s_cc.copies, (unsigned long long)s_cc.bytes);
+    osal_log(OSAL_LOG_INFO, "smb2: durable: 与えた %llu、切れて残した %llu(いま %u)、繋ぎ直した %llu、期限で閉じた %llu、"
+             "ブレークの代わりに閉じた %llu、CREATE の再送に答えた %llu\n",
+             (unsigned long long)s_dh.granted, (unsigned long long)s_dh.disconnected, s_disc_n,
+             (unsigned long long)s_dh.reconnected, (unsigned long long)s_dh.expired, (unsigned long long)s_dh.purged,
+             (unsigned long long)s_dh.replays);
+}

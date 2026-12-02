@@ -175,6 +175,67 @@ int  crypto_aesgcm_open(const crypto_aesgcm_t *c, const uint8_t iv[12],
                            const void *aad, size_t alen, const void *in, size_t n,
                            void *out, const uint8_t tag[16]);
 
+/* 区切って進める GCM(ufs の段階 9。SMB の 64 KiB の応答を 1 step 50 us に収めるため。vfio_nvme には無い)。
+ * begin → update(n は 128 の倍数に切り下げて使う。何回でも)→ final(残り全部。半端でよい)。
+ * open_final はタグが違えば -1(書いた平文は呼び出し側が消す)。 */
+typedef struct {
+    uint8_t  cb[16], x[16];
+    uint8_t  iv[12];
+    uint64_t alen, n;
+} crypto_aesgcm_st_t;
+void crypto_aesgcm_seal_begin(crypto_aesgcm_st_t *s, const crypto_aesgcm_t *c, const uint8_t iv[12], const void *aad, size_t alen);
+void crypto_aesgcm_seal_update(crypto_aesgcm_st_t *s, const crypto_aesgcm_t *c, const void *in, void *out, size_t n);
+void crypto_aesgcm_seal_final(crypto_aesgcm_st_t *s, const crypto_aesgcm_t *c, const void *in, void *out, size_t n, uint8_t tag[16]);
+void crypto_aesgcm_open_begin(crypto_aesgcm_st_t *s, const crypto_aesgcm_t *c, const uint8_t iv[12], const void *aad, size_t alen);
+void crypto_aesgcm_open_update(crypto_aesgcm_st_t *s, const crypto_aesgcm_t *c, const void *in, void *out, size_t n);
+int  crypto_aesgcm_open_final(crypto_aesgcm_st_t *s, const crypto_aesgcm_t *c, const void *in, void *out, size_t n, const uint8_t tag[16]);
+/* 区切って進める GMAC(平文の無い GCM。データは全部 AAD。SMB 3.1.1 の AES-GMAC 署名)。
+ * begin → update(n は 16 の倍数に切り下げて使う)→ final(残り全部)でタグ 16 バイト */
+void crypto_aesgmac_begin(crypto_aesgcm_st_t *s, const crypto_aesgcm_t *c, const uint8_t iv[12]);
+void crypto_aesgmac_update(crypto_aesgcm_st_t *s, const crypto_aesgcm_t *c, const void *aad, size_t n);
+void crypto_aesgmac_final(crypto_aesgcm_st_t *s, const crypto_aesgcm_t *c, const void *aad, size_t n, uint8_t tag[16]);
+/* 区切って進める AES-CCM(ufs の段階 9。SMB 3.1.1 の AES-128/256-CCM。鍵は crypto_aesgcm_init で展開したもの)。
+ * タグ 16 バイト、nonce 7〜13 バイト、追加の認証データは 0xFF00 バイト未満。begin に平文の全長を渡す。
+ * update の n は 16 の倍数に切り下げて使う。final は残り全部。open_final はタグが違えば -1(平文は呼び出し側が消す)*/
+typedef struct {
+    uint8_t  x[16];              /* ここまでの CBC-MAC */
+    uint8_t  a0[16];             /* カウンタのブロックの雛形(番号 0)*/
+    uint64_t i;                  /* 次のカウンタ */
+    uint32_t l;                  /* 長さの欄のバイト数(15 - nonce の長さ)*/
+} crypto_aesccm_st_t;
+void crypto_aesccm_begin(crypto_aesccm_st_t *s, const crypto_aesgcm_t *c, const uint8_t *nonce, size_t nlen,
+                         const void *aad, size_t alen, uint64_t mlen);
+void crypto_aesccm_seal_update(crypto_aesccm_st_t *s, const crypto_aesgcm_t *c, const void *in, void *out, size_t n);
+void crypto_aesccm_seal_final(crypto_aesccm_st_t *s, const crypto_aesgcm_t *c, const void *in, void *out, size_t n, uint8_t tag[16]);
+void crypto_aesccm_open_update(crypto_aesccm_st_t *s, const crypto_aesgcm_t *c, const void *in, void *out, size_t n);
+int  crypto_aesccm_open_final(crypto_aesccm_st_t *s, const crypto_aesgcm_t *c, const void *in, void *out, size_t n, const uint8_t tag[16]);
+
+/* ---- AES-CMAC(crypto_aes.c、RFC 4493。ufs の段階 9、SMB 3.x の署名。vfio_nvme には無い)----
+ * init で鍵を展開して K1 / K2 を作る。1 つの鍵で何通も計算するときは reset → update(何回でも)→ final。
+ * final の後は reset した状態に戻る。 */
+typedef struct {
+    uint8_t rk[15 * 16];
+    uint32_t nr;
+    uint32_t fill;               /* buf に溜まっているバイト数(0〜16)*/
+    uint8_t k1[16], k2[16];
+    uint8_t x[16];               /* ここまでの CBC-MAC */
+    uint8_t buf[16];             /* まだ混ぜていない最後のブロック */
+} crypto_aescmac_t;
+int  crypto_aescmac_init(crypto_aescmac_t *c, const uint8_t *key, size_t klen);   /* klen は 16 / 32 */
+void crypto_aescmac_reset(crypto_aescmac_t *c);
+void crypto_aescmac_update(crypto_aescmac_t *c, const void *data, size_t n);
+void crypto_aescmac_final(crypto_aescmac_t *c, uint8_t out[16]);
+
+/* ---- SMB 3.1.1 のための部品(crypto_smb.c。ufs の段階 9)----
+ * MD4 と RC4 は NTLMv2(MS-NLMP)が求めるのでだけ使う。 */
+void crypto_md4(const void *data, size_t len, uint8_t out[16]);
+void crypto_rc4(const uint8_t *key, size_t klen, const void *in, void *out, size_t n);
+/* SP800-108 のカウンタ方式、PRF は HMAC-SHA256、カウンタと L は 32 ビットの big endian、
+ * Label と Context の間に 0x00(MS-SMB2 3.1.4.2)。olen は 1〜256 バイト。 */
+int  crypto_kdf_ctr_hmac256(const uint8_t *key, size_t klen, const void *label, size_t llen,
+                            const void *ctx, size_t clen, uint8_t *out, size_t olen);
+int  crypto_smb_selftest(char *err, size_t errlen);
+
 /* ---- X25519(crypto_x25519.c、RFC 7748)----
  * 結果が全 0(相手が小位数の点を送ってきた)なら -1。 */
 int crypto_x25519(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]);

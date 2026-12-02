@@ -503,3 +503,361 @@ AESFN int crypto_aesgcm_open(const crypto_aesgcm_t *c, const uint8_t iv[12],
     if (c->nr == 14u) return open_impl(c, 14u, iv, aad, alen, in, n, out, tag);
     return open_impl(c, 10u, iv, aad, alen, in, n, out, tag);
 }
+
+/* ---- AES-CMAC(RFC 4493。ufs の段階 9、SMB 3.x の署名。vfio_nvme には無い)----
+ * CBC-MAC は前のブロックの結果を待つので 8 本の並列にはならない(1 ブロック約 40 サイクル)。
+ * 長い要求でも 1 step を短く保てるように、update を何回にも分けて呼べる形にした。
+ * 最後のブロックは K1 / K2 を混ぜるので、update は最後の 1〜16 バイトを buf に残しておく。 */
+static void cmac_dbl(uint8_t o[16], const uint8_t in[16]) {
+    const uint8_t carry = (uint8_t)(in[0] >> 7);
+    for (unsigned i = 0; i < 15u; i++) o[i] = (uint8_t)((in[i] << 1) | (in[i + 1] >> 7));
+    o[15] = (uint8_t)((in[15] << 1) ^ (carry ? 0x87u : 0u));
+}
+
+AESFN int crypto_aescmac_init(crypto_aescmac_t *c, const uint8_t *key, size_t klen) {
+    __m128i rk[15];
+    const unsigned nr = aes_expand(rk, key, klen);
+    if (nr == 0u) return -1;
+    memcpy(c->rk, rk, sizeof(rk[0]) * (nr + 1u));
+    c->nr = nr;
+    uint8_t l[16];
+    const __m128i z = _mm_setzero_si128();
+    _mm_storeu_si128((__m128i *)l, nr == 14u ? aes_enc(rk, 14u, z) : aes_enc(rk, 10u, z));
+    cmac_dbl(c->k1, l);
+    cmac_dbl(c->k2, c->k1);
+    crypto_wipe(l, sizeof(l));
+    crypto_wipe(rk, sizeof(rk));
+    crypto_aescmac_reset(c);
+    return 0;
+}
+
+void crypto_aescmac_reset(crypto_aescmac_t *c) {
+    memset(c->x, 0, sizeof(c->x));
+    c->fill = 0;
+}
+
+AESINL static void cmac_update_impl(crypto_aescmac_t *c, const unsigned nr, const uint8_t *p, size_t n) {
+    __m128i rk[15];
+    for (unsigned i = 0; i <= nr; i++) rk[i] = _mm_loadu_si128((const __m128i *)(c->rk + 16u * i));
+    __m128i x = _mm_loadu_si128((const __m128i *)c->x);
+    if (c->fill == 16u && n > 0u) {
+        x = aes_enc(rk, nr, _mm_xor_si128(x, _mm_loadu_si128((const __m128i *)c->buf)));
+        c->fill = 0;
+    }
+    if (c->fill > 0u) {
+        size_t k = 16u - c->fill;
+        if (k > n) k = n;
+        memcpy(c->buf + c->fill, p, k);
+        c->fill += (uint32_t)k;
+        p += k;
+        n -= k;
+        if (c->fill == 16u && n > 0u) {
+            x = aes_enc(rk, nr, _mm_xor_si128(x, _mm_loadu_si128((const __m128i *)c->buf)));
+            c->fill = 0;
+        }
+    }
+    /* ここで fill は 0(n > 0 のとき)。最後の 1〜16 バイトは残す */
+    while (n > 16u) {
+        x = aes_enc(rk, nr, _mm_xor_si128(x, _mm_loadu_si128((const __m128i *)p)));
+        p += 16;
+        n -= 16u;
+    }
+    if (n > 0u) {
+        memcpy(c->buf, p, n);
+        c->fill = (uint32_t)n;
+    }
+    _mm_storeu_si128((__m128i *)c->x, x);
+    crypto_wipe(rk, sizeof(rk));
+}
+
+AESFN void crypto_aescmac_update(crypto_aescmac_t *c, const void *data, size_t n) {
+    if (n == 0u) return;
+    if (c->nr == 14u) cmac_update_impl(c, 14u, (const uint8_t *)data, n);
+    else cmac_update_impl(c, 10u, (const uint8_t *)data, n);
+}
+
+AESFN void crypto_aescmac_final(crypto_aescmac_t *c, uint8_t out[16]) {
+    uint8_t last[16];
+    if (c->fill == 16u) {
+        for (unsigned i = 0; i < 16u; i++) last[i] = (uint8_t)(c->buf[i] ^ c->k1[i]);
+    } else {
+        memset(last, 0, sizeof(last));
+        memcpy(last, c->buf, c->fill);
+        last[c->fill] = 0x80u;
+        for (unsigned i = 0; i < 16u; i++) last[i] ^= c->k2[i];
+    }
+    __m128i rk[15];
+    const unsigned nr = c->nr;
+    for (unsigned i = 0; i <= nr; i++) rk[i] = _mm_loadu_si128((const __m128i *)(c->rk + 16u * i));
+    const __m128i b = _mm_xor_si128(_mm_loadu_si128((const __m128i *)c->x), _mm_loadu_si128((const __m128i *)last));
+    _mm_storeu_si128((__m128i *)out, nr == 14u ? aes_enc(rk, 14u, b) : aes_enc(rk, 10u, b));
+    crypto_wipe(rk, sizeof(rk));
+    crypto_wipe(last, sizeof(last));
+    crypto_aescmac_reset(c);
+}
+
+/* ---- 区切って進める GCM(ufs の段階 9。SMB の 64 KiB の応答を 1 step 50 us に収めるため。vfio_nvme には無い)----
+ * begin → update(128 バイトの倍数ずつ、何回でも)→ final(残り。半端でよい)。中身は seal_impl / open_impl と同じで、
+ * 区切りの境目で GHASH を畳み終える(アセンブリの組は区切りの中だけで使う)。 */
+AESINL static void seal_seg(const crypto_aesgcm_t *c, const unsigned nr, __m128i *cbp, __m128i *xp,
+                            const uint8_t *ip, uint8_t *op, size_t left) {
+    __m128i rk[15];
+    memcpy(rk, c->rk, 16u * (nr + 1u));
+    __m128i cb = *cbp, x = *xp;
+    int have = 0;
+    while (left >= 128u) {
+        if (have && aes_asm_on()) {
+            const size_t k = left / 128u;
+            x = gcm8_asm(c, nr, ip, op, k, x, &cb, op - 128);
+            ip += 128u * k; op += 128u * k; left -= 128u * k;
+            break;
+        }
+        __m128i b[8];
+        aes8(rk, nr, cb, b);
+        cb = _mm_add_epi32(cb, _mm_set_epi32(0, 0, 0, 8));
+        if (have) x = ghash8_mem(x, c, op - 128);
+#pragma GCC unroll 8
+        for (int i = 0; i < 8; i++)
+            _mm_storeu_si128((__m128i *)(op + 16 * i),
+                             _mm_xor_si128(b[i], _mm_loadu_si128((const __m128i *)(ip + 16 * i))));
+        have = 1;
+        ip += 128; op += 128; left -= 128u;
+    }
+    if (have) x = ghash8_mem(x, c, op - 128);
+    if (left) {
+        ctr_tail(rk, nr, &cb, ip, op, left);
+        x = ghash_update(x, c, op, left);
+    }
+    *cbp = cb;
+    *xp = x;
+    crypto_wipe(rk, sizeof(rk));
+}
+
+AESINL static void open_seg(const crypto_aesgcm_t *c, const unsigned nr, __m128i *cbp, __m128i *xp,
+                            const uint8_t *ip, uint8_t *op, size_t left) {
+    __m128i rk[15];
+    memcpy(rk, c->rk, 16u * (nr + 1u));
+    __m128i cb = *cbp, x = *xp;
+    if (left >= 128u && aes_asm_on()) {
+        const size_t k = left / 128u;
+        x = gcm8_asm(c, nr, ip, op, k, x, &cb, ip);
+        ip += 128u * k; op += 128u * k; left -= 128u * k;
+    }
+    while (left >= 128u) {
+        __m128i b[8];
+        x = ghash8_mem(x, c, ip);
+        aes8(rk, nr, cb, b);
+        cb = _mm_add_epi32(cb, _mm_set_epi32(0, 0, 0, 8));
+#pragma GCC unroll 8
+        for (int i = 0; i < 8; i++)
+            _mm_storeu_si128((__m128i *)(op + 16 * i),
+                             _mm_xor_si128(b[i], _mm_loadu_si128((const __m128i *)(ip + 16 * i))));
+        ip += 128; op += 128; left -= 128u;
+    }
+    if (left) {
+        x = ghash_update(x, c, ip, left);
+        ctr_tail(rk, nr, &cb, ip, op, left);
+    }
+    *cbp = cb;
+    *xp = x;
+    crypto_wipe(rk, sizeof(rk));
+}
+
+AESFN void crypto_aesgcm_seal_begin(crypto_aesgcm_st_t *s, const crypto_aesgcm_t *c, const uint8_t iv[12],
+                                    const void *aad, size_t alen) {
+    memcpy(s->iv, iv, 12);
+    s->alen = alen;
+    s->n = 0;
+    _mm_storeu_si128((__m128i *)s->cb, ctr_start(iv));
+    _mm_storeu_si128((__m128i *)s->x, ghash_update(_mm_setzero_si128(), c, (const uint8_t *)aad, alen));
+}
+
+AESFN void crypto_aesgcm_open_begin(crypto_aesgcm_st_t *s, const crypto_aesgcm_t *c, const uint8_t iv[12],
+                                    const void *aad, size_t alen) {
+    crypto_aesgcm_seal_begin(s, c, iv, aad, alen);
+}
+
+AESFN static void seg_call(crypto_aesgcm_st_t *s, const crypto_aesgcm_t *c, const void *in, void *out, size_t n, int enc) {
+    __m128i cb = _mm_loadu_si128((const __m128i *)s->cb), x = _mm_loadu_si128((const __m128i *)s->x);
+    if (enc) {
+        if (c->nr == 14u) seal_seg(c, 14u, &cb, &x, (const uint8_t *)in, (uint8_t *)out, n);
+        else seal_seg(c, 10u, &cb, &x, (const uint8_t *)in, (uint8_t *)out, n);
+    } else {
+        if (c->nr == 14u) open_seg(c, 14u, &cb, &x, (const uint8_t *)in, (uint8_t *)out, n);
+        else open_seg(c, 10u, &cb, &x, (const uint8_t *)in, (uint8_t *)out, n);
+    }
+    _mm_storeu_si128((__m128i *)s->cb, cb);
+    _mm_storeu_si128((__m128i *)s->x, x);
+    s->n += n;
+}
+
+AESFN void crypto_aesgcm_seal_update(crypto_aesgcm_st_t *s, const crypto_aesgcm_t *c, const void *in, void *out, size_t n) {
+    seg_call(s, c, in, out, n & ~(size_t)127u, 1);
+}
+
+AESFN void crypto_aesgcm_open_update(crypto_aesgcm_st_t *s, const crypto_aesgcm_t *c, const void *in, void *out, size_t n) {
+    seg_call(s, c, in, out, n & ~(size_t)127u, 0);
+}
+
+AESFN static void st_finish(crypto_aesgcm_st_t *s, const crypto_aesgcm_t *c, uint8_t tag[16]) {
+    __m128i rk[15];
+    memcpy(rk, c->rk, 16u * (c->nr + 1u));
+    const __m128i x = _mm_loadu_si128((const __m128i *)s->x);
+    if (c->nr == 14u) gcm_finish(c, rk, 14u, s->iv, x, s->alen, s->n, tag);
+    else gcm_finish(c, rk, 10u, s->iv, x, s->alen, s->n, tag);
+    crypto_wipe(rk, sizeof(rk));
+}
+
+AESFN void crypto_aesgcm_seal_final(crypto_aesgcm_st_t *s, const crypto_aesgcm_t *c, const void *in, void *out, size_t n,
+                                    uint8_t tag[16]) {
+    if (n) seg_call(s, c, in, out, n, 1);
+    st_finish(s, c, tag);
+}
+
+AESFN int crypto_aesgcm_open_final(crypto_aesgcm_st_t *s, const crypto_aesgcm_t *c, const void *in, void *out, size_t n,
+                                   const uint8_t tag[16]) {
+    if (n) seg_call(s, c, in, out, n, 0);
+    uint8_t want[16];
+    st_finish(s, c, want);
+    return crypto_equal(want, tag, 16u) ? 0 : -1;
+}
+
+/* GMAC(平文の無い GCM。全部を追加認証データ AAD として GHASH にかけ、タグを MAC にする)を区切って計算する */
+AESFN void crypto_aesgmac_begin(crypto_aesgcm_st_t *s, const crypto_aesgcm_t *c, const uint8_t iv[12]) {
+    (void)c;
+    memcpy(s->iv, iv, 12);
+    s->alen = 0;
+    s->n = 0;
+    memset(s->x, 0, 16);
+    _mm_storeu_si128((__m128i *)s->cb, ctr_start(iv));
+}
+
+AESFN void crypto_aesgmac_update(crypto_aesgcm_st_t *s, const crypto_aesgcm_t *c, const void *aad, size_t n) {
+    n &= ~(size_t)15u;
+    _mm_storeu_si128((__m128i *)s->x, ghash_update(_mm_loadu_si128((const __m128i *)s->x), c, (const uint8_t *)aad, n));
+    s->alen += n;
+}
+
+AESFN void crypto_aesgmac_final(crypto_aesgcm_st_t *s, const crypto_aesgcm_t *c, const void *aad, size_t n, uint8_t tag[16]) {
+    if (n) {
+        _mm_storeu_si128((__m128i *)s->x, ghash_update(_mm_loadu_si128((const __m128i *)s->x), c, (const uint8_t *)aad, n));
+        s->alen += n;
+    }
+    st_finish(s, c, tag);
+}
+
+/* ---- 区切って進める AES-CCM(RFC 3610 / NIST SP 800-38C。ufs の段階 9、SMB 3.1.1 の AES-128/256-CCM。vfio_nvme には無い)----
+ * タグ 16 バイト(M = 16)、nonce 7〜13 バイト(L = 15 - nonce の長さ)。鍵は crypto_aesgcm_t の展開した鍵を使う
+ * (同じ init で GCM と CCM の両方に使える)。平文の全長は begin で渡す(B0 に入るため)。
+ * CBC-MAC は 1 ブロックずつ順にしか進まないので、update の n は 16 の倍数に切り下げて使い、何回にも分けて呼ぶ。 */
+AESINL static void ccm_ctr_block(const crypto_aesccm_st_t *s, uint64_t i, uint8_t out[16]) {
+    memcpy(out, s->a0, 16);
+    for (unsigned k = 0; k < s->l && k < 8u; k++) out[15u - k] = (uint8_t)(i >> (8u * k));
+}
+
+AESINL static void ccm_load_rk(const crypto_aesgcm_t *c, __m128i rk[15]) {
+    for (unsigned i = 0; i <= c->nr; i++) rk[i] = _mm_loadu_si128((const __m128i *)(c->rk + 16u * i));
+}
+
+AESFN void crypto_aesccm_begin(crypto_aesccm_st_t *s, const crypto_aesgcm_t *c, const uint8_t *nonce, size_t nlen,
+                               const void *aad, size_t alen, uint64_t mlen) {
+    __m128i rk[15];
+    ccm_load_rk(c, rk);
+    const unsigned nr = c->nr;
+    s->l = (uint32_t)(15u - nlen);
+    uint8_t b[16];
+    memset(b, 0, 16);
+    b[0] = (uint8_t)((alen ? 0x40u : 0u) | (((16u - 2u) / 2u) << 3) | (s->l - 1u));
+    memcpy(b + 1, nonce, nlen);
+    for (unsigned k = 0; k < s->l && k < 8u; k++) b[15u - k] = (uint8_t)(mlen >> (8u * k));
+    __m128i x = aes_enc(rk, nr, _mm_loadu_si128((const __m128i *)b));
+    /* 追加の認証データ: 2 バイトの長さ + 中身を 16 バイトずつ(0xFF00 未満だけ扱う)*/
+    if (alen) {
+        const uint8_t *a = (const uint8_t *)aad;
+        size_t done = 0;
+        memset(b, 0, 16);
+        b[0] = (uint8_t)(alen >> 8);
+        b[1] = (uint8_t)alen;
+        size_t k = alen < 14u ? alen : 14u;
+        memcpy(b + 2, a, k);
+        done = k;
+        x = aes_enc(rk, nr, _mm_xor_si128(x, _mm_loadu_si128((const __m128i *)b)));
+        while (done < alen) {
+            memset(b, 0, 16);
+            k = alen - done < 16u ? alen - done : 16u;
+            memcpy(b, a + done, k);
+            done += k;
+            x = aes_enc(rk, nr, _mm_xor_si128(x, _mm_loadu_si128((const __m128i *)b)));
+        }
+    }
+    _mm_storeu_si128((__m128i *)s->x, x);
+    memset(s->a0, 0, 16);
+    s->a0[0] = (uint8_t)(s->l - 1u);
+    memcpy(s->a0 + 1, nonce, nlen);
+    s->i = 1;
+    crypto_wipe(rk, sizeof(rk));
+    crypto_wipe(b, sizeof(b));
+}
+
+/* enc = 1: 平文 in を暗号にする(先に MAC)、0: 暗号文 in を開く(開いた平文で MAC)。n は半端でもよい(最後だけ)*/
+AESINL static void ccm_run(crypto_aesccm_st_t *s, const crypto_aesgcm_t *c, const uint8_t *in, uint8_t *out, size_t n, int enc) {
+    __m128i rk[15];
+    ccm_load_rk(c, rk);
+    const unsigned nr = c->nr;
+    __m128i x = _mm_loadu_si128((const __m128i *)s->x);
+    uint8_t ctr[16], ks[16], blk[16];
+    while (n > 0) {
+        const size_t k = n < 16u ? n : 16u;
+        ccm_ctr_block(s, s->i++, ctr);
+        _mm_storeu_si128((__m128i *)ks, aes_enc(rk, nr, _mm_loadu_si128((const __m128i *)ctr)));
+        memset(blk, 0, 16);
+        if (enc) {
+            memcpy(blk, in, k);
+            for (size_t j = 0; j < k; j++) out[j] = (uint8_t)(in[j] ^ ks[j]);
+        } else {
+            for (size_t j = 0; j < k; j++) { blk[j] = (uint8_t)(in[j] ^ ks[j]); out[j] = blk[j]; }
+        }
+        x = aes_enc(rk, nr, _mm_xor_si128(x, _mm_loadu_si128((const __m128i *)blk)));
+        in += k;
+        out += k;
+        n -= k;
+    }
+    _mm_storeu_si128((__m128i *)s->x, x);
+    crypto_wipe(rk, sizeof(rk));
+    crypto_wipe(ks, sizeof(ks));
+    crypto_wipe(blk, sizeof(blk));
+}
+
+AESFN void crypto_aesccm_seal_update(crypto_aesccm_st_t *s, const crypto_aesgcm_t *c, const void *in, void *out, size_t n) {
+    ccm_run(s, c, (const uint8_t *)in, (uint8_t *)out, n & ~(size_t)15u, 1);
+}
+
+AESFN void crypto_aesccm_open_update(crypto_aesccm_st_t *s, const crypto_aesgcm_t *c, const void *in, void *out, size_t n) {
+    ccm_run(s, c, (const uint8_t *)in, (uint8_t *)out, n & ~(size_t)15u, 0);
+}
+
+AESFN static void ccm_tag(crypto_aesccm_st_t *s, const crypto_aesgcm_t *c, uint8_t tag[16]) {
+    __m128i rk[15];
+    ccm_load_rk(c, rk);
+    uint8_t a0[16];
+    ccm_ctr_block(s, 0, a0);
+    const __m128i e = aes_enc(rk, c->nr, _mm_loadu_si128((const __m128i *)a0));
+    _mm_storeu_si128((__m128i *)tag, _mm_xor_si128(e, _mm_loadu_si128((const __m128i *)s->x)));
+    crypto_wipe(rk, sizeof(rk));
+}
+
+AESFN void crypto_aesccm_seal_final(crypto_aesccm_st_t *s, const crypto_aesgcm_t *c, const void *in, void *out, size_t n,
+                                    uint8_t tag[16]) {
+    ccm_run(s, c, (const uint8_t *)in, (uint8_t *)out, n, 1);
+    ccm_tag(s, c, tag);
+}
+
+AESFN int crypto_aesccm_open_final(crypto_aesccm_st_t *s, const crypto_aesgcm_t *c, const void *in, void *out, size_t n,
+                                   const uint8_t tag[16]) {
+    ccm_run(s, c, (const uint8_t *)in, (uint8_t *)out, n, 0);
+    uint8_t want[16];
+    ccm_tag(s, c, want);
+    const int ok = crypto_equal(want, tag, 16u);
+    crypto_wipe(want, sizeof(want));
+    return ok ? 0 : -1;
+}
