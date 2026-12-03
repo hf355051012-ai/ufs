@@ -81,14 +81,10 @@ uint32_t n4a_type(uint32_t t)
 
 /* 時刻は FS の中では 1970 年からのナノ秒を符号付き(int64)として持つ(1678〜2262 年。1970 年より前は負)。
  * nfstime4 は秒が符号付き、ナノ秒は 0〜999999999 */
-static void put_time(xdr_enc_t *e, uint64_t ns_u)
+static void put_time(xdr_enc_t *e, uint64_t t)
 {
-    const int64_t ns = (int64_t)ns_u;
-    int64_t sec = ns / 1000000000ll;
-    int64_t rem = ns % 1000000000ll;
-    if (rem < 0) { sec--; rem += 1000000000ll; }
-    xdr_put_u64(e, (uint64_t)sec);
-    xdr_put_u32(e, (uint32_t)rem);
+    xdr_put_u64(e, (uint64_t)vfs_time_sec(t));
+    xdr_put_u32(e, vfs_time_nsec(t));
 }
 
 static void put_id(xdr_enc_t *e, uint32_t id)
@@ -258,11 +254,8 @@ static uint32_t get_settime(xdr_dec_t *d, uint64_t *ns, int *now)
     const uint32_t nsec = xdr_get_u32(d);
     if (nsec >= 1000000000u) return NFS4ERR_INVAL;
     *now = 0;
-    /* int64 のナノ秒に入らなければ端に寄せる(Linux の VFS も FS の範囲へ丸める)*/
-    const int64_t lim = 9223372035ll;
-    if (sec > lim) *ns = (uint64_t)INT64_MAX;
-    else if (sec < -lim - 1) *ns = (uint64_t)INT64_MIN;
-    else *ns = (uint64_t)(sec * 1000000000ll + (int64_t)nsec);
+    /* FS の範囲(1901〜2486 年)に入らなければ端に寄せる(Linux の VFS も FS の範囲へ丸める)*/
+    *ns = vfs_time_from_unix(sec, nsec);
     return 0;
 }
 

@@ -53,7 +53,9 @@ enum {
 
 /* ---- スーパーブロック ---- */
 enum { FS_SB_CLEAN = 1, FS_SB_DIRTY = 2 };
-enum { FS_SBF_CASEFOLD = 1u };   /* 名前を大小文字を区別せずに引く(D6。FS ごと) */
+enum { FS_SBF_CASEFOLD = 1u,     /* 名前を大小文字を区別せずに引く(D6。FS ごと) */
+       FS_SBF_BIGTIME = 2u };    /* inode の時刻は 1901-12-13 からの ns(vfs.h の VFS_TIME_UNIX0。2026-12-03 から。
+                                  * 無いボリュームは 1970 年からの ns で、mount は断る: mkfs し直す)*/
 
 typedef struct {
     uint64_t start;      /* ブロック番号 */
@@ -77,7 +79,7 @@ typedef struct {
     fs_jloc_t jnl[2];
     uint64_t  ino_root;       /* inode の B+ 木の根 */
     uint64_t  root_ino;       /* ルートのディレクトリ */
-    uint64_t  created_ns;
+    uint64_t  created_ns;     /* inode の時刻と同じ形(FS_SBF_BIGTIME)*/
     uint64_t  mount_count;
     uint64_t  data_start;     /* 置き方の固定の部分の終わり(ここから後ろを割り当てる) */
 } fs_sb_t;

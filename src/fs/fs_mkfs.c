@@ -65,7 +65,7 @@ int fs_mkfs(const blk_ops_t *ops, blk_vol_t vol, const fs_mkfs_opts_t *o)
     fs_sb_t sb;
     kmemset(&sb, 0, sizeof(sb));
     sb.version = FS_VERSION;
-    sb.flags = (o && o->casefold) ? FS_SBF_CASEFOLD : 0;
+    sb.flags = FS_SBF_BIGTIME | ((o && o->casefold) ? FS_SBF_CASEFOLD : 0);
     if (osal_random(sb.uuid, sizeof(sb.uuid)) != 0) return -VFS_EIO;
     if (osal_random(&sb.fsid, sizeof(sb.fsid)) != 0) return -VFS_EIO;
     sb.fsid |= 1u;
@@ -80,7 +80,7 @@ int fs_mkfs(const blk_ops_t *ops, blk_vol_t vol, const fs_mkfs_opts_t *o)
     sb.jnl[1].start = j1; sb.jnl[1].len = jlen; sb.jnl[1].ctrl = 1;
     sb.ino_root = iroot;
     sb.root_ino = 1;
-    sb.created_ns = osal_wallclock_ns();
+    sb.created_ns = vfs_time_from_unix_ns(osal_wallclock_ns());
     sb.data_start = data_start;
     int rc;
     /* SB(主と写し)*/

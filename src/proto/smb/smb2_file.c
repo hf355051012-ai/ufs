@@ -40,6 +40,8 @@ typedef struct {
     uint8_t  oplock;           /* 与えた OplockLevel(0xFF = リース)*/
     uint8_t  stat;             /* 属性だけの開き(ブレークを起こさない)*/
     uint8_t  written;          /* 書いた(閉じるときに MODIFIED を知らせる)*/
+    uint8_t  mtime_fixed;      /* 書き込みの時刻を固定した(SET_INFO で時刻を入れた / -1 で止めた。-2 で戻す)。この開いたものからの
+                                * 書き込み・大きさの変更では mtime を進めない(MS-FSA の UserSetModificationTime)*/
     uint32_t hi;               /* oplock / リースの持ち主(表の番号 + 1、0 = 無し)*/
     /* durable(下の「durable handle」)*/
     uint8_t  dur;              /* 0 = 無し、1 = v1、2 = v2 */
@@ -96,7 +98,9 @@ static uint32_t st_of(int v)
     }
 }
 
-static uint64_t ft(uint64_t ns) { return ns ? smb_filetime(ns) : 0; }
+/* FS の時刻(1901-12-13 からの ns。vfs.h)→ FILETIME(1601-01-01 からの 100 ns)。FS の 0 = FILETIME の 94969899520000000 */
+#define FT_VFS0 94969899520000000ull
+static uint64_t ft(uint64_t t) { return t / 100u + FT_VFS0; }
 
 static int is_hidden_name(const char *leaf) { return leaf[0] == '.' && kstrcmp(leaf, ".") != 0 && kstrcmp(leaf, "..") != 0; }
 
@@ -1859,6 +1863,7 @@ static int do_write(smb_slot_t *sl)
     sl->r.op.off = off;
     sl->r.op.len = len;
     sl->r.op.buf = (void *)(uintptr_t)(smb_qh(sl) + doff);
+    if (o->mtime_fixed) sl->r.op.sattr.mask = VFS_SA_KEEP_MTIME;
     smb2_req_cred(sl, &sl->r.cred);
     if (len == 0) { sl->r.op.count = 0; sl->r.op.status = VFS_OK; return write_done(sl); }
     return submit(sl, o->fs, VFS_OP_WRITE, write_done);
@@ -2246,7 +2251,32 @@ static int si_done(smb_slot_t *sl)
     return si_ok(sl);
 }
 
-static uint64_t ns_of(uint64_t f) { return (f - 116444736000000000ull) * 100u; }
+/* FILETIME → FS の時刻(範囲の外は端に寄せる)*/
+static uint64_t ns_of(uint64_t f)
+{
+    if (f > (uint64_t)INT64_MAX) f = (uint64_t)INT64_MAX;
+    const int64_t d = (int64_t)f - 116444736000000000ll;
+    int64_t sec = d / 10000000ll, r = d % 10000000ll;
+    if (r < 0) { sec--; r += 10000000ll; }
+    return vfs_time_from_unix(sec, (uint32_t)r * 100u);
+}
+
+/* FileAllocationInformation の続き(GETATTR の後): 大きさより小さければそこで切る(mtime も進む)、
+ * そうでなければ場所は取らずに ctime だけ進める(smb2.timestamps.modern_write_time_update-2)*/
+static int alloc_after_attr(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
+    const open_t *o = open_of(sl);
+    const uint64_t size = sl->r.op.attr.size, al = sl->r.a;
+    op_reset(sl);
+    sl->r.op.fh = o->fh;
+    smb2_req_cred(sl, &sl->r.cred);
+    if (al < size) {
+        sl->r.op.sattr.mask = VFS_SA_SIZE | (o->mtime_fixed ? VFS_SA_KEEP_MTIME : 0u);
+        sl->r.op.sattr.size = al;
+    }
+    return submit(sl, o->fs, VFS_OP_SETATTR, si_done);
+}
 
 /* FileBasicInformation の続き(GETATTR の後): READONLY を付けるなら書き込みの権限を全部落とし、
  * 外すなら(どこにも書き込みの権限が無いときだけ)所有者の w を戻す */
@@ -2299,10 +2329,15 @@ static int do_set_info(smb_slot_t *sl)
     switch (cls) {
     case 4: {                                                                                     /* FileBasicInformation */
         if (bl < 36u) return smb_err(sl, ST_INFO_LENGTH_MISMATCH);
-        const uint64_t at = kld_le64(p + 8), wt = kld_le64(p + 16);
+        /* 時刻: 0 = 変えない、-1 = 自動の更新を止める、-2 = 再開する(MS-FSA 2.1.5.14.2)。書き込みの時刻を入れたときと -1 は、
+         * この開いたものからの後の書き込みで mtime を進めない。変える時刻は 1970 年より前も受ける(FS は 1901〜2486 年)*/
+        const uint64_t ct = kld_le64(p), at = kld_le64(p + 8), wt = kld_le64(p + 16);
         vfs_sattr_t *s = &sl->r.op.sattr;
-        if (at != 0 && at != ~0ull && at != ~0ull - 1u && at >= 116444736000000000ull) { s->mask |= VFS_SA_ATIME; s->atime_ns = ns_of(at); }
-        if (wt != 0 && wt != ~0ull && wt != ~0ull - 1u && wt >= 116444736000000000ull) { s->mask |= VFS_SA_MTIME; s->mtime_ns = ns_of(wt); }
+        if (ct != 0 && ct < ~0ull - 1u) { s->mask |= VFS_SA_BTIME; s->btime_ns = ns_of(ct); }
+        if (at != 0 && at < ~0ull - 1u) { s->mask |= VFS_SA_ATIME; s->atime_ns = ns_of(at); }
+        if (wt != 0 && wt < ~0ull - 1u) { s->mask |= VFS_SA_MTIME; s->mtime_ns = ns_of(wt); o->mtime_fixed = 1; }
+        else if (wt == ~0ull) o->mtime_fixed = 1;
+        else if (wt == ~0ull - 1u) o->mtime_fixed = 0;
         {
             uint32_t nf = 0;
             if (kld_le64(p) && kld_le64(p) != ~0ull) nf |= NF_CREATION;
@@ -2328,13 +2363,17 @@ static int do_set_info(smb_slot_t *sl)
         if (o->is_dir) return smb_err(sl, ST_INVALID_PARAMETER);
         ol_write_break(o);
         nt_event(o->fh.fsid, o->path, NA_MODIFIED, NF_SIZE);
-        sl->r.op.sattr.mask = VFS_SA_SIZE;
+        /* 大きさが同じでも書き込みの時刻を進める(smb2.timestamps.delayed-write-vs-seteof)*/
+        sl->r.op.sattr.mask = VFS_SA_SIZE | (o->mtime_fixed ? VFS_SA_KEEP_MTIME : VFS_SA_MTIME_NOW);
         sl->r.op.sattr.size = kld_le64(p);
         return submit(sl, o->fs, VFS_OP_SETATTR, si_done);
     case 19:                                                                                      /* FileAllocationInformation */
         if (bl < 8u) return smb_err(sl, ST_INFO_LENGTH_MISMATCH);
-        if (!o->is_dir) ol_write_break(o);   /* 大きさを変えうる: ほかの R を落とす(oplock.batch12)*/
-        return si_ok(sl);   /* 先に場所を取ることはしない(大きさは変えない)*/
+        if (o->is_dir) return si_ok(sl);
+        ol_write_break(o);   /* 大きさを変えうる: ほかの R を落とす(oplock.batch12)*/
+        /* 先に場所を取ることはしない。大きさより小さければ切る(大きさを見てから)*/
+        sl->r.a = kld_le64(p);
+        return submit(sl, o->fs, VFS_OP_GETATTR, alloc_after_attr);
     case 13: case 64: {                                                                           /* FileDisposition(Ex)Information */
         if (bl < (cls == 13 ? 1u : 4u)) return smb_err(sl, ST_INFO_LENGTH_MISMATCH);
         const int del = cls == 13 ? (p[0] != 0) : (kld_le32(p) & 1u) != 0;
@@ -2769,6 +2808,7 @@ static int cc_after_read(smb_slot_t *sl)
     sl->r.op.off = toff;
     sl->r.op.len = n;
     sl->r.op.buf = sl->scratch;
+    if (dst->mtime_fixed) sl->r.op.sattr.mask = VFS_SA_KEEP_MTIME;
     return submit(sl, dst->fs, VFS_OP_WRITE, cc_after_write);
 }
 
@@ -2996,6 +3036,7 @@ static int do_sparse_ioctl(smb_slot_t *sl, uint32_t code)
         sl->r.op.fh = o->fh;
         sl->r.op.off = off;
         sl->r.op.len = x - off;
+        if (o->mtime_fixed) sl->r.op.sattr.mask = VFS_SA_KEEP_MTIME;
         smb2_req_cred(sl, &sl->r.cred);
         return submit(sl, o->fs, VFS_OP_PUNCH, zd_done);
     }

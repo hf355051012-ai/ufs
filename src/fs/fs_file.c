@@ -447,7 +447,7 @@ static int do_write(fs_t *fs, vfs_op_t *op)
             ip->mode &= ~04000u;
             if ((ip->mode & 02000u) && ((ip->mode & 010u) || !fs_in_group(op->cred, ip->gid))) ip->mode &= ~02000u;   /* setattr_should_drop_sgid */
         }
-        fs_touch(fs, ip, alloc_only ? 0 : 1, 1);
+        fs_touch(fs, ip, (alloc_only || (op->sattr.mask & VFS_SA_KEEP_MTIME)) ? 0 : 1, 1);
         fs_attr_of(fs, ip, &op->attr);
         op->count = op->len;
         FAIL(op, VFS_OK);
@@ -578,7 +578,7 @@ static int do_truncate(fs_t *fs, vfs_op_t *op)
         (void)fs_tok_acquire(fs, TOK_INODE, ip->ino, TOK_WRITE, op);
         fs_dirty(fs, icb);
         fs_wcc_of(ip, &op->pre);
-        if (ip->size != nsize) fs_touch(fs, ip, 1, 1);
+        if (ip->size != nsize) fs_touch(fs, ip, !(op->sattr.mask & VFS_SA_KEEP_MTIME), 1);
         ip->size = nsize;
         if (!fs_cred_root(op->cred)) {   /* 大きさを変えるのも書き込み(file_remove_privs)*/
             ip->mode &= ~04000u;
@@ -756,7 +756,7 @@ static int do_punch(fs_t *fs, vfs_op_t *op)
             ip->mode &= ~04000u;
             if ((ip->mode & 02000u) && ((ip->mode & 010u) || !fs_in_group(op->cred, ip->gid))) ip->mode &= ~02000u;   /* setattr_should_drop_sgid */
         }
-        fs_touch(fs, ip, 1, 1);
+        fs_touch(fs, ip, !(op->sattr.mask & VFS_SA_KEEP_MTIME), 1);
         fs_attr_of(fs, ip, &op->attr);
         FAIL(op, VFS_OK);
     }

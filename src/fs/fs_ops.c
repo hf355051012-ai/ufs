@@ -195,7 +195,7 @@ int fs_setattr_check(fs_t *fs, const fs_inode_t *ip, const vfs_op_t *op)
         if ((s->mask & VFS_SA_UID) && (s->uid != ip->uid || !owner)) return -VFS_EPERM;
         if ((s->mask & VFS_SA_GID) && (!owner || (s->gid != ip->gid && !fs_in_group(c, s->gid)))) return -VFS_EPERM;
         if ((s->mask & VFS_SA_MODE) && !owner) return -VFS_EPERM;
-        if ((s->mask & (VFS_SA_ATIME | VFS_SA_MTIME)) && !owner) return -VFS_EPERM;
+        if ((s->mask & (VFS_SA_ATIME | VFS_SA_MTIME | VFS_SA_BTIME)) && !owner) return -VFS_EPERM;
         if ((s->mask & (VFS_SA_ATIME_NOW | VFS_SA_MTIME_NOW)) && !owner) { const int r = fs_may(fs, c, ip, 2); if (r) return r; }
     }
     return 0;
@@ -206,7 +206,7 @@ void fs_setattr_apply(fs_t *fs, fs_inode_t *ip, const vfs_op_t *op)
 {
     const vfs_sattr_t *s = &op->sattr;
     const vfs_cred_t *c = op->cred;
-    const uint64_t now = osal_wallclock_ns();
+    const uint64_t now = vfs_time_from_unix_ns(osal_wallclock_ns());
     if (s->mask & (VFS_SA_UID | VFS_SA_GID)) {
         if (s->mask & VFS_SA_UID) ip->uid = s->uid;
         if (s->mask & VFS_SA_GID) ip->gid = s->gid;
@@ -231,6 +231,7 @@ void fs_setattr_apply(fs_t *fs, fs_inode_t *ip, const vfs_op_t *op)
     else if (s->mask & VFS_SA_ATIME_NOW) ip->atime_ns = now;
     if (s->mask & VFS_SA_MTIME) ip->mtime_ns = s->mtime_ns;
     else if (s->mask & VFS_SA_MTIME_NOW) ip->mtime_ns = now;
+    if (s->mask & VFS_SA_BTIME) ip->btime_ns = s->btime_ns;
     ip->flags &= ~FS_IF_VERF;
     fs_touch(fs, ip, 0, 1);
 }
@@ -245,7 +246,7 @@ static void fh_of(fs_t *fs, const fs_inode_t *ip, vfs_fh_t *fh)
 void fs_touch(fs_t *fs, fs_inode_t *ip, int m, int c)
 {
     (void)fs;
-    const uint64_t now = osal_wallclock_ns();
+    const uint64_t now = vfs_time_from_unix_ns(osal_wallclock_ns());
     if (m) ip->mtime_ns = now;
     if (c || m) ip->ctime_ns = now;
     ip->change++;
@@ -971,7 +972,7 @@ static int op_make(fs_t *fs, vfs_op_t *op)
     if (fs_alloc_ino(fs, &ino) != 0 || ino != ino_peek) { fs->ro = 1; FAIL(op, VFS_EIO); }
     static fs_inode_t ni;
     kmemset(&ni, 0, sizeof(ni));
-    const uint64_t now = osal_wallclock_ns();
+    const uint64_t now = vfs_time_from_unix_ns(osal_wallclock_ns());
     ni.ino = ino;
     ni.gen = op->p.txn;
     ni.type = (uint32_t)type;
@@ -1519,8 +1520,8 @@ static int op_mount(fs_t *fs, vfs_op_t *op)
             osal_log(OSAL_LOG_WARN, "fs: スーパーブロックの主が壊れている。写しを使う\n");
         }
         kmemcpy(&fs->sbc, fs_bdata(fs, (uint32_t)r), sizeof(fs_sb_t));
-        if (fs->sbc.version != FS_VERSION || fs->sbc.nblocks != fs->nblocks || fs->sbc.ag_count > 4096u ||
-            fs->sbc.agd_n > 64u) {
+        if (fs->sbc.version != FS_VERSION || !(fs->sbc.flags & FS_SBF_BIGTIME) || fs->sbc.nblocks != fs->nblocks ||
+            fs->sbc.ag_count > 4096u || fs->sbc.agd_n > 64u) {
             osal_log(OSAL_LOG_ERR, "fs: スーパーブロックの中身が合わない(版 %u / ブロック %llu)\n", fs->sbc.version,
                      (unsigned long long)fs->sbc.nblocks);
             FAIL(op, VFS_EIO);
@@ -1611,7 +1612,7 @@ static int op_mount(fs_t *fs, vfs_op_t *op)
         if (fs->parent < FS_MAX_MOUNTS) {
             fs_t *pf = &g_fs[fs->parent];
             pf->snapdir_change++;
-            pf->snapdir_mtime = osal_wallclock_ns();
+            pf->snapdir_mtime = vfs_time_from_unix_ns(osal_wallclock_ns());
         }
         FAIL(op, VFS_OK);
     }
@@ -1627,7 +1628,7 @@ static int op_unmount(fs_t *fs, vfs_op_t *op)
         fs->mounted = 0;
         if (fs->parent < FS_MAX_MOUNTS) {
             g_fs[fs->parent].snapdir_change++;
-            g_fs[fs->parent].snapdir_mtime = osal_wallclock_ns();
+            g_fs[fs->parent].snapdir_mtime = vfs_time_from_unix_ns(osal_wallclock_ns());
         }
         FAIL(op, VFS_OK);
     }

@@ -30,6 +30,21 @@ enum {
     VFS_EBADTYPE = 10007,    /* MKNOD で作れない種類 */
 };
 
+/* 時刻(atime_ns などの値): **1901-12-13T20:45:52Z(Unix の -2^31 秒)からの ns**。符号なし 64 ビットで 2486 年まで
+ * (XFS の bigtime と同じ範囲。Unix の時刻の 1970 年より前と 2262 年より後も持てる。SMB の試験 timestamps)。
+ * プロトコルへ出すとき / 受けるときに下の関数で Unix の時刻と変える。範囲の外は端に寄せる(Linux の VFS と同じ)。*/
+#define VFS_TIME_UNIX0 (2147483648ull * 1000000000ull)   /* Unix の 0 秒の値 */
+#define VFS_TIME_MAX_SEC 16299260425ll                     /* 表せる最後の Unix の秒(2486-07-02)*/
+static inline uint64_t vfs_time_from_unix_ns(uint64_t unix_ns) { return unix_ns + VFS_TIME_UNIX0; }   /* 1970 年より後の ns(時計の値)*/
+static inline uint64_t vfs_time_from_unix(int64_t sec, uint32_t nsec)
+{
+    if (sec < -2147483648ll) return 0;
+    if (sec >= VFS_TIME_MAX_SEC) return (uint64_t)(VFS_TIME_MAX_SEC + 2147483648ll) * 1000000000ull;   /* 最後の秒の頭 */
+    return (uint64_t)(sec + 2147483648ll) * 1000000000ull + (nsec < 1000000000u ? nsec : 999999999u);
+}
+static inline int64_t vfs_time_sec(uint64_t t) { return (int64_t)(t / 1000000000ull) - 2147483648ll; }
+static inline uint32_t vfs_time_nsec(uint64_t t) { return (uint32_t)(t % 1000000000ull); }
+
 /* 種類(FS の inode の種類と同じ番号)*/
 enum { VFS_REG = 1, VFS_DIR = 2, VFS_LNK = 3, VFS_CHR = 4, VFS_BLK = 5, VFS_FIFO = 6, VFS_SOCK = 7 };
 
@@ -94,12 +109,15 @@ enum {
     VFS_SA_ATIME = 16u, VFS_SA_MTIME = 32u,
     VFS_SA_ATIME_NOW = 64u, VFS_SA_MTIME_NOW = 128u,   /* サーバの時刻にする(権限の判定が「時刻を指定」と違う)*/
     VFS_SA_GUARD = 256u,                               /* ctime が guard_ctime_ns のときだけ変える(違えば ENOTSYNC)*/
+    VFS_SA_BTIME = 512u,                               /* 作った時刻を変える(SMB の FileBasicInformation)*/
+    VFS_SA_KEEP_MTIME = 1024u,                         /* この操作では mtime を進めない(SETATTR の大きさ・WRITE・PUNCH。
+                                                        * SMB で書き込みの時刻を固定した開いたもの。MS-FSA の UserSetModificationTime)*/
 };
 typedef struct {
     uint32_t mask;
     uint32_t mode, uid, gid;
     uint64_t size;
-    uint64_t atime_ns, mtime_ns;
+    uint64_t atime_ns, mtime_ns, btime_ns;
     uint64_t guard_ctime_ns;
 } vfs_sattr_t;
 

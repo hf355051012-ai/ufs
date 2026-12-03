@@ -116,10 +116,11 @@ static uint32_t ftype3(uint32_t t)
     }
 }
 
-static void put_time(xdr_enc_t *e, uint64_t ns)
+/* nfstime3 の秒は 32 ビット: Unix の秒の下 32 ビットを出す(1970 年より前は折り返す。Linux の knfsd と同じ)*/
+static void put_time(xdr_enc_t *e, uint64_t t)
 {
-    xdr_put_u32(e, (uint32_t)(ns / 1000000000ull));
-    xdr_put_u32(e, (uint32_t)(ns % 1000000000ull));
+    xdr_put_u32(e, (uint32_t)vfs_time_sec(t));
+    xdr_put_u32(e, vfs_time_nsec(t));
 }
 
 static void put_fattr(xdr_enc_t *e, const vfs_attr_t *a)
@@ -171,9 +172,9 @@ static void put_fh(xdr_enc_t *e, const nfs_export_t *x, const vfs_fh_t *fh)
 
 static uint64_t get_time(xdr_dec_t *d)
 {
-    const uint64_t s = xdr_get_u32(d);
-    const uint64_t n = xdr_get_u32(d);
-    return s * 1000000000ull + (n < 1000000000ull ? n : 999999999ull);
+    const uint32_t s = xdr_get_u32(d);   /* 符号なし(1970〜2106 年)*/
+    const uint32_t n = xdr_get_u32(d);
+    return vfs_time_from_unix((int64_t)s, n);
 }
 
 /* sattr3 を読む */
