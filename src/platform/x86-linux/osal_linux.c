@@ -4,7 +4,7 @@
  * Linux / libc に依存してよいのは src/platform/x86-linux/ だけ。ここはファイル側(src/fs など)が
  * OS に求めるものを Linux で用意する:
  *   実時刻 = clock_gettime(CLOCK_REALTIME)、乱数 = getrandom()、ログ = klib の書式 + uart_puts、
- *   領域 = .bss の静的な領域から切り出す、設定 = ディレクトリの中のファイル、
+ *   領域 = 起動時に mmap で 1 回だけ取った領域から切り出す、設定 = ディレクトリの中のファイル、
  *   CRC = vfio_nvme から写した crc32c.c(SSE4.2)/ crc16t10.c(PCLMULQDQ)。
  * ===============================================================*/
 #include "osal.h"
@@ -23,6 +23,7 @@
 #include <unistd.h>
 #include <sys/random.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 
 /* ---- 実時刻 ---- */
 uint64_t osal_wallclock_ns(void)
@@ -86,16 +87,31 @@ void osal_panic(const char *msg)
 }
 
 /* ---- メモリ ----
- * RTOS で起動時に受け取る静的な領域の代わり。.bss なので触るまで実メモリを食わない。
- * 大きさはビルドで変えられる(EXTRA_CFLAGS=-DOSAL_ARENA_MIB=1024)。 */
+ * RTOS で起動時に受け取る静的な領域の代わり。最初に使うとき(main が起動時に osal_region_avail() で求める)に
+ * 匿名の mmap で 1 回だけ取り、以後は切り出すだけ。触るまで実メモリを食わない。
+ * .bss の配列にしないのは、2 GiB を超えると既定のコードモデル(small)でリンクできず、-mcmodel=medium にすると
+ * ほかの全部のファイルの大きい配列の扱いまで変わるため(2026-12-03、4 GiB で確かめた)。
+ * 大きさはビルドで変えられる(EXTRA_CFLAGS=-DOSAL_ARENA_MIB=4096)。 */
 #ifndef OSAL_ARENA_MIB
 #define OSAL_ARENA_MIB 256u
 #endif
 #define OSAL_ARENA_BYTES ((size_t)OSAL_ARENA_MIB << 20)
-static uint8_t s_arena[OSAL_ARENA_BYTES] __attribute__((aligned(4096)));
+static uint8_t *s_arena;          /* NULL = まだ取っていない */
+static int s_arena_failed;        /* 1 = mmap に失敗した(取り直さない)*/
 static size_t s_arena_used;
 static uint32_t s_region_taken;   /* id ごとのビット */
 static smp_spinlock_t s_region_lock;
+
+/* s_region_lock を持って呼ぶ。取れていれば 0 */
+static int arena_map_locked(void)
+{
+    if (s_arena != NULL) return 0;
+    if (s_arena_failed) return -1;
+    void *m = mmap(NULL, OSAL_ARENA_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) { s_arena_failed = 1; return -1; }
+    s_arena = (uint8_t *)m;   /* mmap は 4 KiB に揃い、0 で埋まっている */
+    return 0;
+}
 
 void *osal_region(uint32_t id, size_t size)
 {
@@ -103,16 +119,22 @@ void *osal_region(uint32_t id, size_t size)
     const size_t sz = (size + 4095u) & ~(size_t)4095u;
     void *p = NULL;
     smp_spin_lock(&s_region_lock);
-    if (!(s_region_taken & (1u << id)) && sz <= OSAL_ARENA_BYTES - s_arena_used) {
+    if (arena_map_locked() == 0 && !(s_region_taken & (1u << id)) && sz <= OSAL_ARENA_BYTES - s_arena_used) {
         p = &s_arena[s_arena_used];
         s_arena_used += sz;
         s_region_taken |= 1u << id;
     }
     smp_spin_unlock(&s_region_lock);
-    return p;   /* .bss なので 0 で埋まっている(一度しか渡さない)*/
+    return p;   /* 匿名の mmap なので 0 で埋まっている(一度しか渡さない)*/
 }
 
-size_t osal_region_avail(void) { return OSAL_ARENA_BYTES - s_arena_used; }
+size_t osal_region_avail(void)
+{
+    smp_spin_lock(&s_region_lock);
+    const size_t a = arena_map_locked() == 0 ? OSAL_ARENA_BYTES - s_arena_used : 0;
+    smp_spin_unlock(&s_region_lock);
+    return a;
+}
 
 /* ---- 設定の永続化 ----
  * UFS_CONF_DIR(既定 ./ufs_conf)の中に key の名前のファイルを置く。書くときは一時ファイルに書いて rename する。 */

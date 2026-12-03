@@ -659,6 +659,10 @@ int main(int argc, char **argv)
 {
     signals_setup();
     uart_puts("\nufs -- ファイルストレージの試作(NFS / SMB -> 自製 FS -> ブロック側の模擬)\n\n");
+    /* ファイル側に渡す領域を起動時に取る(RTOS で起動時に受け取る領域の代わり)*/
+    const size_t arena = osal_region_avail();
+    if (arena == 0) { uart_printf("[main] ファイル側の領域を取れない\n"); return 1; }
+    uart_printf("[main] ファイル側の領域: %llu MiB\n", (unsigned long long)(arena >> 20));
     const int rc = selftest_all();
     uart_printf("self-tests %s\n", rc == 0 ? "PASSED" : "had FAILURES");
     if (blk_emul_init(BLKEMUL_VOL0_MIB, 0u) != 0) return 1;
