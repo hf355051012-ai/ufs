@@ -50,11 +50,13 @@ typedef struct {
     uint8_t  related;          /* いまの要求に RELATED_OPERATIONS がある */
     uint32_t sess_idx;         /* いまの要求のセッション(~0 = 無い)*/
     uint32_t tree_idx;
-    /* 待つ要求(STATUS_PENDING)。can_park = 待ちに回せる(複合の最後で、写しが入る)。ai = 待ちの表から
-     * やり直している要求の番号 + 1(0 = 普通の要求)。park_* = 待ちに回すときに file 側が置く */
+    /* 待つ要求(STATUS_PENDING)。can_park = 待ちに回せる(複合の残りの写しが入る)。ai = 待ちの表から
+     * やり直している要求の番号 + 1(0 = 普通の要求)。park_* = 待ちに回すときに file 側が置く。
+     * 複合の途中の要求も待ちに回せる(残りの要求を全部写し、やり直しの後で続ける)*/
     uint32_t out_before;       /* いまの応答の頭を置く前の out_len(待ちに回すとき戻す)*/
     uint8_t  can_park;
     uint8_t  park_kind;        /* AW_* */
+    uint8_t  park_quiet;       /* 中間応答を送らずに待つ(前の答えも抱えて、済んでからまとめて送る。名前の変更)*/
     uint32_t ai;
     uint32_t park_oi, park_ogen;
     uint64_t park_key;
@@ -246,6 +248,7 @@ static inline int smb_err(smb_slot_t *sl, uint32_t st)
 #define ST_FILE_NOT_AVAILABLE          0xC0000467u
 #define ST_REQUEST_OUT_OF_SEQUENCE     0xC000042Au
 #define ST_INTERNAL_ERROR              0xC00000E5u
+#define ST_BAD_IMPERSONATION_LEVEL     0xC00000A5u
 #define ST_BUFFER_OVERFLOW             0x80000005u
 #define ST_NO_MORE_FILES               0x80000006u
 #define ST_INVALID_INFO_CLASS          0xC0000003u

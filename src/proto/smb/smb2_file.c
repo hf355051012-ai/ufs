@@ -20,7 +20,7 @@
 enum { DISP_SUPERSEDE = 0, DISP_OPEN = 1, DISP_CREATE = 2, DISP_OPEN_IF = 3, DISP_OVERWRITE = 4, DISP_OVERWRITE_IF = 5 };
 enum { ACT_SUPERSEDED = 0, ACT_OPENED = 1, ACT_CREATED = 2, ACT_OVERWRITTEN = 3 };
 enum { CO_DIRECTORY_FILE = 0x1u, CO_NON_DIRECTORY_FILE = 0x40u, CO_DELETE_ON_CLOSE = 0x1000u };
-enum { FA_READONLY = 0x1u, FA_HIDDEN = 0x2u, FA_SYSTEM = 0x4u, FA_DIRECTORY = 0x10u, FA_ARCHIVE = 0x20u, FA_NORMAL = 0x80u };
+enum { FA_READONLY = 0x1u, FA_HIDDEN = 0x2u, FA_SYSTEM = 0x4u, FA_DIRECTORY = 0x10u, FA_ARCHIVE = 0x20u, FA_NORMAL = 0x80u, FA_TEMPORARY = 0x100u };
 enum { IT_FILE = 1, IT_FS = 2, IT_SECURITY = 3, IT_QUOTA = 4 };
 enum { QD_RESTART = 0x1u, QD_SINGLE = 0x2u, QD_INDEX = 0x4u, QD_REOPEN = 0x10u };
 
@@ -171,14 +171,17 @@ static open_t *open_new(smb_slot_t *sl, uint64_t *p, uint64_t *v)
     return NULL;
 }
 
-/* FileId(16 バイト)から。関連する複合で全部 0xFF なら前の CREATE のもの */
+/* FileId(16 バイト)から。関連する複合なら前の要求のハンドル */
 static open_t *open_get(smb_slot_t *sl, const uint8_t *fid)
 {
     uint64_t p = kld_le64(fid), v = kld_le64(fid + 8);
-    if (p == ~0ull && v == ~0ull) {
-        if (!sl->r.related) return NULL;
+    if (sl->r.related && sl->r.last_fid_p != ~0ull) {
+        /* 関連する要求は、前の要求のハンドルがあればヘッダの FileId に関係なくそれを使う(MS-SMB2 3.3.5.2.7.2、Samba と同じ。
+         * compound_async.getinfo_middle は FileId の後半を 0 のまま送ってくる)*/
         p = sl->r.last_fid_p;
         v = sl->r.last_fid_v;
+    } else if (p == ~0ull && v == ~0ull) {
+        return NULL;
     }
     const uint32_t i = (uint32_t)p;
     if (i >= SMB_OPENS) return NULL;
@@ -320,7 +323,8 @@ static int do_notify(smb_slot_t *sl)
     if (o == NULL) return smb_err(sl, ST_FILE_CLOSED);
     if (!o->is_dir || outlen > SMB_IO_MAX) return smb_err(sl, ST_INVALID_PARAMETER);
     if (!(o->access & 0x1u)) return smb_err(sl, ST_ACCESS_DENIED);   /* FILE_LIST_DIRECTORY が要る(notify.handle-permissions)*/
-    if (!sl->r.can_park && !sl->r.ai) return smb_err(sl, ST_INTERNAL_ERROR);
+    /* 複合の途中の NOTIFY は待たずに INTERNAL_ERROR(Windows と同じ。compound.interim2。待てるのは複合の最後だけ)*/
+    if ((!sl->r.can_park && !sl->r.ai) || kld_le32(smb_qh(sl) + 20) != 0) return smb_err(sl, ST_INTERNAL_ERROR);
     watch_t *w = watch_of(o);
     if (w == NULL) {
         for (unsigned i = 0; i < SMB_WATCHES; i++) if (!s_watch[i].in_use) { w = &s_watch[i]; break; }
@@ -1302,6 +1306,8 @@ static int create_reply(smb_slot_t *sl, const vfs_attr_t *a, const vfs_fh_t *fh,
 {
     vfs_fs_t fs; vfs_fh_t rt; int ipc; uint64_t vid;
     (void)smb2_req_share(sl, &fs, &rt, &ipc, &vid);
+    /* ディレクトリを TEMPORARY の属性で開くのは誤り(Samba の open_directory と同じ。create.dosattr_tmp_dir)*/
+    if (a->type == VFS_DIR && ((uint32_t)(sl->r.d >> 32) & FA_TEMPORARY)) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
     uint64_t p, v;
     open_t *o = open_new(sl, &p, &v);
     if (o == NULL) { sl->r.create_err = ST_INSUFFICIENT_RESOURCES; return smb_err(sl, ST_INSUFFICIENT_RESOURCES); }
@@ -1364,7 +1370,7 @@ static int create_reply(smb_slot_t *sl, const vfs_attr_t *a, const vfs_fh_t *fh,
         const uint32_t ll = ol_grant(sl, o, b + o8);
         if (ll == ~0u) {
             open_free(o);
-            sl->r.last_fid_p = sl->r.last_fid_v = 0;
+            sl->r.last_fid_p = sl->r.last_fid_v = ~0ull;
             return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);   /* 同じリースキーを別のファイルに */
         }
         if (ll) {
@@ -1478,7 +1484,13 @@ static int do_create(smb_slot_t *sl)
         /* 繋ぎ直しは名前やほかの欄を見ない(durable-open.reopen2)*/
         if (disp > DISP_OVERWRITE_IF) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
         if ((opts & CO_DIRECTORY_FILE) && (opts & CO_NON_DIRECTORY_FILE)) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
+        /* ImpersonationLevel は Delegation(3)まで(create.impersonation)*/
+        if (kld_le32(b + 4) > 3u) return create_fail_at(sl, ST_BAD_IMPERSONATION_LEVEL, __LINE__);
+        /* ディレクトリに TEMPORARY の属性は付けられない(create.dosattr_tmp_dir)*/
+        if ((opts & CO_DIRECTORY_FILE) && (kld_le32(b + 28) & FA_TEMPORARY)) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
         if (nl && !smb_in_range(sl, no, nl)) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
+        /* 名前が \ で始まるのは誤り(Windows と同じ。create.leading-slash)*/
+        if (nl >= 2u && kld_le16(smb_qh(sl) + no) == 0x5Cu) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
         const uint32_t pst = path_in(sl, smb_qh(sl) + no, nl);
         if (pst != ST_SUCCESS) return create_fail_at(sl, pst, __LINE__);
     } else if (!(nl && smb_in_range(sl, no, nl) && path_in(sl, smb_qh(sl) + no, nl) == ST_SUCCESS)) {
@@ -1873,6 +1885,7 @@ static int do_read(smb_slot_t *sl)
     open_t *o = open_get(sl, b + 16);
     if (o == NULL) return smb_err(sl, ST_FILE_CLOSED);
     if (o->is_dir) return smb_err(sl, ST_INVALID_DEVICE_REQUEST);
+    if (!(o->access & (A_READ | A_EXECUTE))) return smb_err(sl, ST_ACCESS_DENIED);   /* READ か EXECUTE で開いていない(compound.related6)*/
     const uint32_t len = kld_le32(b + 4);
     const uint64_t off = kld_le64(b + 8);
     if (len > SMB_IO_MAX) return smb_err(sl, ST_INVALID_PARAMETER);
@@ -1895,6 +1908,7 @@ static int read_done(smb_slot_t *sl)
     if ((n == 0 && sl->r.op.len > 0) || n < (uint32_t)sl->r.c) return smb_err(sl, ST_END_OF_FILE);
     s_st.reads++;
     s_st.rbytes += n;
+    open_of(sl)->pos = sl->r.op.off + n;   /* FilePositionInformation は最後の READ の終わり(Samba と同じ。read.position)*/
     uint8_t *b = smb_rb(sl);
     kst_le16(b, 17);
     b[2] = (uint8_t)(SMB_HDR + 16u);   /* DataOffset */
@@ -1915,6 +1929,7 @@ static int do_write(smb_slot_t *sl)
     if (o == NULL) return smb_err(sl, ST_FILE_CLOSED);
     if (sl->r.chseq_stale) return smb_err(sl, ST_FILE_NOT_AVAILABLE);
     if (o->is_dir) return smb_err(sl, ST_INVALID_DEVICE_REQUEST);
+    if (!(o->access & (A_WRITE | A_APPEND))) return smb_err(sl, ST_ACCESS_DENIED);   /* 書くために開いていない */
     const uint32_t doff = kld_le16(b + 2), len = kld_le32(b + 4);
     const uint64_t off = kld_le64(b + 8);
     if (len > SMB_IO_MAX || (len && !smb_in_range(sl, doff, len))) return smb_err(sl, ST_INVALID_PARAMETER);
@@ -2098,6 +2113,50 @@ static uint32_t put_standard(uint8_t *p, const vfs_attr_t *a, int doc)
     return 24u;
 }
 
+/* 8.3 の短い名前(FileAlternateNameInformation)。FS には持たず、名前から計算する。8.3 に収まる名前(基 8 文字・拡張子 3 文字まで、
+ * 使える ASCII だけ)は大文字にしたもの、ほかは「基の頭 5 文字 ~ 名前のハッシュ 2 文字 . 拡張子の頭 3 文字」(Samba の hash2 と同じ形。
+ * 値は同じではない)。out は 13 バイト以上 */
+static int is83c(char c)
+{
+    if (c >= 'a' && c <= 'z') return 1;
+    if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) return 1;
+    return c == '_' || c == '-' || c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '(' || c == ')' ||
+           c == '@' || c == '^' || c == '`' || c == '{' || c == '}' || c == '~';
+}
+static char up83(char c) { return (c >= 'a' && c <= 'z') ? (char)(c - 32) : c; }
+static void name83(const char *n, char *out)
+{
+    const uint32_t len = (uint32_t)kstrlen(n);
+    uint32_t dot = len;
+    for (uint32_t i = 0; i < len; i++) if (n[i] == '.') dot = i;   /* 最後の '.' */
+    int ok = len > 0 && dot > 0 && dot <= 8u && (dot == len || (len - dot - 1u >= 1u && len - dot - 1u <= 3u));
+    for (uint32_t i = 0; ok && i < len; i++) if (i != dot && !is83c(n[i])) ok = 0;
+    uint32_t k = 0;
+    if (ok) {
+        for (uint32_t i = 0; i < len; i++) out[k++] = up83(n[i]);
+        out[k] = 0;
+        return;
+    }
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0; i < len; i++) h = (h ^ (uint8_t)n[i]) * 16777619u;
+    for (uint32_t i = 0; i < dot && k < 5u; i++) if (is83c(n[i]) && n[i] != '~') out[k++] = up83(n[i]);
+    if (k == 0) out[k++] = '_';
+    static const char b36[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    out[k++] = '~';
+    out[k++] = b36[(h / 36u) % 36u];
+    out[k++] = b36[h % 36u];
+    if (dot < len) {
+        uint32_t e = 0;
+        for (uint32_t i = dot + 1u; i < len && e < 3u; i++) {
+            if (!is83c(n[i])) continue;
+            if (e == 0) out[k++] = '.';
+            out[k++] = up83(n[i]);
+            e++;
+        }
+    }
+    out[k] = 0;
+}
+
 static int qi_after_attr(smb_slot_t *sl)
 {
     if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
@@ -2128,12 +2187,12 @@ static int qi_after_attr(smb_slot_t *sl)
         kst_le64(p + k, a->ino); k += 8u;                                                         /* Internal */
         kst_le32(p + k, 0); k += 4u;                                                              /* Ea */
         kst_le32(p + k, o->access); k += 4u;                                                      /* Access */
-        kst_le64(p + k, 0); k += 8u;                                                              /* Position */
+        kst_le64(p + k, o->pos); k += 8u;                                                         /* Position */
         kst_le32(p + k, 0); k += 4u;                                                              /* Mode */
         kst_le32(p + k, 0); k += 4u;                                                              /* Alignment */
         const uint32_t l = put_path16(p + k + 4u, o, room - k - 4u);
         kst_le32(p + k, l);
-        return qi_reply(sl, k + 4u + l, 1, k + 4u);
+        return qi_reply(sl, k + 4u + l, 1, 104u);   /* 固定部は名前の 2 バイト目までの 104(Samba と同じ。getinfo.qfile_buffercheck)*/
     }
     case 22: {                                                                                    /* FileStreamInformation */
         if (a->type == VFS_DIR) return qi_reply(sl, 0, 1, 0);
@@ -2142,7 +2201,7 @@ static int qi_after_attr(smb_slot_t *sl)
         kst_le32(p + 4, l);
         kst_le64(p + 8, a->size);
         kst_le64(p + 16, a->used);
-        return qi_reply(sl, 24u + l, 1, 24u + l);
+        return qi_reply(sl, 24u + l, 1, 32u);
     }
     case 28:                                                                                      /* FileCompressionInformation */
         kmemset(p, 0, 16);
@@ -2160,8 +2219,14 @@ static int qi_after_attr(smb_slot_t *sl)
         kst_le32(p, attrs_of(a, leaf));
         kst_le32(p + 4, 0);
         return qi_reply(sl, 8, 0, 0);
-    case 21:                                                                                      /* FileAlternateNameInformation */
-        return smb_err(sl, ST_OBJECT_NAME_NOT_FOUND);   /* 8.3 の短い名前は持たない */
+    case 21: {                                                                                    /* FileAlternateNameInformation */
+        if (leaf == NULL) return smb_err(sl, ST_OBJECT_NAME_NOT_FOUND);   /* 共有の根には無い */
+        char s83[16];
+        name83(leaf, s83);
+        const uint32_t l = put_name16(p + 4, s83, room - 4u);
+        kst_le32(p, l);
+        return qi_reply(sl, 4u + l, 1, 8u);
+    }
     case 59:                                                                                      /* FileIdInformation */
         kst_le64(p, a->fsid);
         kst_le64(p + 8, a->ino);
@@ -2406,6 +2471,7 @@ static int do_set_info(smb_slot_t *sl)
     switch (cls) {
     case 4: {                                                                                     /* FileBasicInformation */
         if (bl < 36u) return smb_err(sl, ST_INFO_LENGTH_MISMATCH);
+        if (o->is_dir && (kld_le32(p + 32) & FA_TEMPORARY)) return smb_err(sl, ST_INVALID_PARAMETER);   /* create.dosattr_tmp_dir */
         /* 時刻: 0 = 変えない、-1 = 自動の更新を止める、-2 = 再開する(MS-FSA 2.1.5.14.2)。書き込みの時刻を入れたときと -1 は、
          * この開いたものからの後の書き込みで mtime を進めない。変える時刻は 1970 年より前も受ける(FS は 1901〜2486 年)*/
         const uint64_t ct = kld_le64(p), at = kld_le64(p + 8), wt = kld_le64(p + 16);
@@ -2518,6 +2584,7 @@ static int do_set_info(smb_slot_t *sl)
             if (busy) return smb_err(sl, ST_ACCESS_DENIED);
             if (wait && sl->r.can_park) {
                 sl->r.park_kind = AW_OPEN;
+                sl->r.park_quiet = 1;   /* 名前の変更は中間応答を送らない(Windows と同じ。compound_async.rename_*)*/
                 sl->r.park_oi = ~0u;
                 sl->r.park_ogen = 0;
                 sl->r.park_key = key;
@@ -2535,6 +2602,7 @@ static int do_set_info(smb_slot_t *sl)
             uint64_t dl;
             if (!o->is_dir && ol_h_break(o, &dl) && sl->r.can_park) {
                 sl->r.park_kind = AW_OPEN;
+                sl->r.park_quiet = 1;   /* 名前の変更は中間応答を送らない(Windows と同じ。compound_async.rename_*)*/
                 sl->r.park_oi = ~0u;
                 sl->r.park_ogen = 0;
                 sl->r.park_key = file_key(o->fh.fsid, o->fh.ino);
@@ -2597,6 +2665,7 @@ static int rename_walk(smb_slot_t *sl)
                 uint64_t dl;
                 if (ol_h_break_fh(&dir, NULL, &dl) && sl->r.can_park) {
                     sl->r.park_kind = AW_OPEN;
+                    sl->r.park_quiet = 1;   /* 名前の変更は中間応答を送らない(Windows と同じ。compound_async.rename_*)*/
                     sl->r.park_oi = ~0u;
                     sl->r.park_ogen = 0;
                     sl->r.park_key = file_key(dir.fsid, dir.ino);
@@ -2653,6 +2722,7 @@ static int rename_after_check(smb_slot_t *sl)
             uint64_t dl;
             if (ol_h_break_fh(&sl->r.op.out_fh, NULL, &dl) && sl->r.can_park) {
                 sl->r.park_kind = AW_OPEN;
+                sl->r.park_quiet = 1;   /* 名前の変更は中間応答を送らない(Windows と同じ。compound_async.rename_*)*/
                 sl->r.park_oi = ~0u;
                 sl->r.park_ogen = 0;
                 sl->r.park_key = file_key(sl->r.op.out_fh.fsid, sl->r.op.out_fh.ino);
@@ -3494,7 +3564,7 @@ int smb2_file_dispatch(smb_slot_t *sl, uint16_t cmd)
     case 14: return do_query_directory(sl);
     case 16: return do_query_info(sl);
     case 17: return do_set_info(sl);
-    default: return smb_err(sl, ST_NOT_SUPPORTED);   /* LOCK / CHANGE_NOTIFY / OPLOCK_BREAK は次の区切り */
+    default: return smb_err(sl, ST_INVALID_PARAMETER);   /* 知らないコマンド(Samba と同じ。compound.invalid4)*/
     }
 }
 
