@@ -34,12 +34,18 @@ typedef struct {
     vfs_fh_t parent;           /* 名前で消す / 名前を変えるための親 */
     uint8_t  is_dir;
     uint8_t  doc;              /* 閉じるときに消す(delete-on-close)*/
+    uint8_t  dpend;            /* 消す途中(MS-FSA の File.DeletePending): SET_INFO で付けた、または delete-on-close の開いたものを
+                                * 閉じて受け渡された。作るときの FILE_DELETE_ON_CLOSE だけではまだ立たない(ほかの開きは断らない。
+                                * dirlease.unlink_*_initial_and_close)*/
     uint8_t  root;             /* 共有の根 */
     uint32_t access;
     uint32_t share;
     uint8_t  oplock;           /* 与えた OplockLevel(0xFF = リース)*/
     uint8_t  stat;             /* 属性だけの開き(ブレークを起こさない)*/
     uint8_t  written;          /* 書いた(閉じるときに MODIFIED を知らせる)*/
+    uint8_t  docpk_set;        /* docpk がある */
+    uint8_t  docpk[16];        /* delete-on-close を付けた開いたもののリースの ParentLeaseKey(消すときに親のディレクトリの
+                                * リースのどれをブレークしないかを決める。下の「ディレクトリのリース」)*/
     uint8_t  mtime_fixed;      /* 書き込みの時刻を固定した(SET_INFO で時刻を入れた / -1 で止めた。-2 で戻す)。この開いたものからの
                                 * 書き込み・大きさの変更では mtime を進めない(MS-FSA の UserSetModificationTime)*/
     uint32_t hi;               /* oplock / リースの持ち主(表の番号 + 1、0 = 無し)*/
@@ -371,6 +377,14 @@ static int do_notify(smb_slot_t *sl)
  *     あれば H を除く。oplock は、H を持つリースがあれば与えない。同じキーの既にあるリースは、求めが今の真の上位で、
  *     ほかと両立するときだけ上げる(smbtorture lease.upgrade / upgrade3 の表)。
  * 書くとき(WRITE / 大きさを変える): ほかの持ち主の R を落とす(応答は待たない)。
+ *
+ * ディレクトリのリース(MS-SMB2 3.3.5.9.11、v2 の文脈だけ。v1 と oplock はディレクトリには与えない):
+ *   - 与えるのは R か RH(W は与えない。RWH を求めれば RH)。開くときの規則(共有の違反で H を落として待つ、など)はファイルと同じ。
+ *   - 中のもの(子)が変わったら、親のディレクトリのリースを無しへブレークする(応答は待たない)。変えた開いたもののリースの
+ *     ParentLeaseKey と同じキーのリースはブレークしない(その客は自分の変更を知っている)。変わったとするのは: 新しく作る、
+ *     上書き(ParentLeaseKey が同じでもブレークする)、属性・時刻・大きさの SET_INFO、書いた開いたものを閉じる、名前を変える
+ *     (元と行き先の両方)、ハードリンク(行き先)、delete-on-close で消す(付けた開いたものと最後に閉じた開いたものの
+ *     ParentLeaseKey が同じならそのキーを除く)。smbtorture smb2.dirlease の表に合わせた。
  * ================================================================ */
 #define SMB_HOLDERS   256u
 #define OL_BREAK_NS   (35ull * 1000000000ull)        /* ブレークの応答を待つ長さ(Windows の既定と同じ 35 秒)*/
@@ -587,7 +601,7 @@ static uint32_t ol_grant(smb_slot_t *sl, open_t *o, uint8_t *ctx)
     uint32_t ci, gen;
     if (smb2_sess_conn(sl->r.sess_idx, &ci, &gen, guid) != 0) kmemset(guid, 0, 16);
     holder_t *mine = NULL;
-    if (sl->r.lease_ver && !o->is_dir) {
+    if (sl->r.lease_ver && (!o->is_dir || sl->r.lease_ver == 2)) {
         for (unsigned i = 0; i < SMB_HOLDERS; i++) {
             holder_t *h = &s_hold[i];
             if (h->in_use && h->is_lease && kmemcmp(h->key, sl->r.lease_key, 16) == 0 && kmemcmp(h->guid, guid, 16) == 0) { mine = h; break; }
@@ -648,8 +662,9 @@ static uint32_t ol_grant(smb_slot_t *sl, open_t *o, uint8_t *ctx)
         s_ol.oplocks++;
         return 0;
     }
-    if (o->is_dir) { b[2] = OPL_NONE; return 0; }   /* ディレクトリのリースは無い(DIRECTORY_LEASING を言わない)*/
+    if (o->is_dir && sl->r.lease_ver != 2) { b[2] = OPL_NONE; return 0; }   /* ディレクトリのリースは v2 だけ */
     uint32_t req = sl->r.lease_state & (LS_R | LS_H | LS_W);
+    if (o->is_dir) req &= LS_R | LS_H;   /* ディレクトリに W は与えない(RWH → RH、RW → R。dirlease.leases)*/
     if (!lease_valid(req)) req = 0;
     uint32_t flags = 0;
     if (mine) {
@@ -759,6 +774,30 @@ static int ol_h_break_fh(const vfs_fh_t *fh, const holder_t *my, uint64_t *deadl
 }
 static int ol_h_break(const open_t *o, uint64_t *deadline) { return ol_h_break_fh(&o->fh, hold_of(o), deadline); }
 
+/* 開いたもののリースの ParentLeaseKey(無ければ NULL)*/
+static const uint8_t *pkey_of(const open_t *o)
+{
+    const holder_t *h = hold_of(o);
+    return (h && h->is_lease && (h->lflags & LFL_PARENT)) ? h->parent : NULL;
+}
+
+/* 子が変わった: ディレクトリ dir のリースを無しへブレークする(応答は待たない)。キーが keep のものは除く(NULL = 除かない)*/
+static struct { uint64_t breaks; } s_dl;
+static void dl_break(const vfs_fh_t *dir, const uint8_t *keep)
+{
+    for (unsigned i = 0; i < SMB_HOLDERS; i++) {
+        holder_t *h = &s_hold[i];
+        if (!same_file(h, dir) || !h->is_lease) continue;
+        hold_expire(h);
+        if (!h->in_use || h->state == 0) continue;
+        if (keep && kmemcmp(h->key, keep, 16) == 0) continue;
+        if (h->breaking) { h->pend = 0; continue; }   /* 応答の後に無しへ続ける */
+        s_dl.breaks++;
+        (void)hold_break(h, 0);
+    }
+}
+static void dl_break_parent(const open_t *o, const uint8_t *keep) { if (!o->root) dl_break(&o->parent, keep); }
+
 /* OPLOCK_BREAK(客の応答): 24 バイト = oplock、36 バイト = リース */
 static int do_oplock_break(smb_slot_t *sl)
 {
@@ -836,6 +875,7 @@ static void drop_doc(open_t *o)
         open_t *x = &s_open[i];
         if (x != o && x->in_use && x->fh.ino == o->fh.ino && x->fh.fsid == o->fh.fsid) {   /* 消す役を渡す */
             x->doc = 1;
+            x->dpend = 1;
             if (o->is_dir) nt_delete_pending(&o->fh);
             return;
         }
@@ -1336,6 +1376,17 @@ static int create_reply(smb_slot_t *sl, const vfs_attr_t *a, const vfs_fh_t *fh,
             if (n) kst_le32(b + prev, o8 - prev);
             prev = o8; o8 += dl; n++;
         }
+        /* 親のディレクトリのリース: 作ったなら ParentLeaseKey の同じものを除いてブレーク、上書きなら全部(dirlease.overwrite)。
+         * 求めたリースを与えなくても、求めた ParentLeaseKey で決める */
+        if (!root && (act == ACT_CREATED || act == ACT_OVERWRITTEN || act == ACT_SUPERSEDED)) {
+            const uint8_t *pk = (sl->r.lease_ver == 2 && (sl->r.lease_flags & LFL_PARENT)) ? sl->r.lease_parent : NULL;
+            dl_break(&o->parent, act == ACT_CREATED ? pk : NULL);
+        }
+        if (o->doc) {
+            const uint8_t *pk = pkey_of(o);
+            o->docpk_set = pk != NULL;
+            if (pk) kmemcpy(o->docpk, pk, 16);
+        }
     }
     if (n) {
         kst_le32(b + 80, SMB_HDR + 88u);
@@ -1556,7 +1607,7 @@ static uint32_t share_check(const vfs_fh_t *fh, uint32_t acc, uint32_t share)
     for (unsigned i = 0; i < SMB_OPENS; i++) {
         const open_t *e = &s_open[i];
         if (!e->in_use || e->fh.ino != fh->ino || e->fh.fsid != fh->fsid) continue;
-        if (e->doc) return ST_DELETE_PENDING;
+        if (e->doc && e->dpend) return ST_DELETE_PENDING;
         if (!(acc & data) || !(e->access & data)) continue;
         if ((acc & (A_READ | A_EXECUTE)) && !(e->share & SH_READ)) return ST_SHARING_VIOLATION;
         if ((acc & (A_WRITE | A_APPEND)) && !(e->share & SH_WRITE)) return ST_SHARING_VIOLATION;
@@ -1668,8 +1719,7 @@ static int create_found(smb_slot_t *sl)
         const int ow = disp == DISP_OVERWRITE || disp == DISP_OVERWRITE_IF || disp == DISP_SUPERSEDE;
         uint64_t dl;
         if (sh == ST_DELETE_PENDING) return create_fail_at(sl, sh, __LINE__);   /* 消える途中: ブレークしない(oplock.doc)*/
-        if (a->type != VFS_DIR &&
-            ol_check(sl, &sl->r.op.out_fh, ow, sh == ST_SHARING_VIOLATION, (opts & CO_DELETE_ON_CLOSE) != 0, &dl) && sl->r.can_park) {
+        if (ol_check(sl, &sl->r.op.out_fh, ow, sh == ST_SHARING_VIOLATION, (opts & CO_DELETE_ON_CLOSE) != 0, &dl) && sl->r.can_park) {
             /* ブレークの応答を待つ(応答・閉じる・期限で起こされ、CREATE をやり直す)*/
             sl->r.park_kind = AW_OPEN;
             sl->r.park_oi = ~0u;
@@ -1744,7 +1794,9 @@ static int close_finish(smb_slot_t *sl)
         for (unsigned i = 0; i < SMB_OPENS; i++) {
             open_t *x = &s_open[i];
             if (x != o && x->in_use && x->fh.ino == o->fh.ino && x->fh.fsid == o->fh.fsid) {
+                if (!x->doc) { x->docpk_set = o->docpk_set; kmemcpy(x->docpk, o->docpk, 16); }
                 x->doc = 1;
+                x->dpend = 1;
                 o->doc = 0;
                 if (o->is_dir) nt_delete_pending(&o->fh);
                 break;
@@ -1759,7 +1811,10 @@ static int close_finish(smb_slot_t *sl)
         smb2_req_cred(sl, &sl->r.cred);
         return submit(sl, o->fs, o->is_dir ? VFS_OP_RMDIR : VFS_OP_REMOVE, close_after_remove);
     }
-    if (o->written) nt_event(o->fh.fsid, o->path, NA_MODIFIED, NF_SIZE | NF_LAST_WRITE);
+    if (o->written) {
+        nt_event(o->fh.fsid, o->path, NA_MODIFIED, NF_SIZE | NF_LAST_WRITE);
+        dl_break_parent(o, pkey_of(o));   /* 書いた開いたものを閉じる(書いたときではなく。dirlease.v2_request)*/
+    }
     open_free(o);
     s_st.closed++;
     if (want_attr) { sl->r.status = ST_SUCCESS; }
@@ -1791,7 +1846,14 @@ static int close_after_attr(smb_slot_t *sl)
 static int close_after_remove(smb_slot_t *sl)
 {
     open_t *o = open_of(sl);
-    if (sl->r.op.status == VFS_OK) { s_st.deletes++; nt_name(o, o->path, NA_REMOVED); }
+    if (sl->r.op.status == VFS_OK) {
+        s_st.deletes++;
+        nt_name(o, o->path, NA_REMOVED);
+        /* 親のディレクトリのリース: delete-on-close を付けた開いたものと、最後に閉じたこれの ParentLeaseKey が同じなら
+         * そのキーを除く(dirlease.unlink_*)*/
+        const uint8_t *pk = pkey_of(o);
+        dl_break_parent(o, (pk && o->docpk_set && kmemcmp(pk, o->docpk, 16) == 0) ? pk : NULL);
+    }
     open_free(o);
     s_st.closed++;
     /* 消した後の属性は返さない(Windows も消えたものの属性は 0)*/
@@ -2176,6 +2238,9 @@ static int rename_walk(smb_slot_t *sl);
 static int rename_after_lookup(smb_slot_t *sl);
 static int rename_after_check(smb_slot_t *sl);
 static int rename_done(smb_slot_t *sl);
+static int link_submit(smb_slot_t *sl, const vfs_fh_t *dir);
+static int link_after_remove(smb_slot_t *sl);
+static int link_done(smb_slot_t *sl);
 static int disp_after_readdir(smb_slot_t *sl);
 
 /* FileDisposition でファイルに消す印を付ける(GETATTR の後)*/
@@ -2185,8 +2250,20 @@ static int disp_after_attr(smb_slot_t *sl)
     if ((sl->r.op.attr.mode & 0222u) == 0) return smb_err(sl, ST_CANNOT_DELETE);
     open_t *o = open_of(sl);
     uint64_t dl;
-    (void)ol_h_break(o, &dl);   /* ほかの H を落とす(待たない。lease.unlink)*/
+    /* ほかの H を落とし、応答を待ってから答える(起こされたら SET_INFO をやり直し、そのときは H が無いので進む)。
+     * 待たないと、ブレークが別の接続の客に届く前に答えが着き、lease.unlink が時間しだいで落ちた */
+    if (ol_h_break(o, &dl) && sl->r.can_park) {
+        sl->r.park_kind = AW_OPEN;
+        sl->r.park_oi = ~0u;
+        sl->r.park_ogen = 0;
+        sl->r.park_key = file_key(o->fh.fsid, o->fh.ino);
+        sl->r.park_deadline = dl;
+        return SMB2_PARK;
+    }
     o->doc = 1;
+    o->dpend = 1;
+    o->docpk_set = pkey_of(o) != NULL;
+    if (o->docpk_set) kmemcpy(o->docpk, pkey_of(o), 16);
     return si_ok(sl);
 }
 
@@ -2345,6 +2422,7 @@ static int do_set_info(smb_slot_t *sl)
             if (wt && wt != ~0ull) nf |= NF_LAST_WRITE;
             if (bl >= 36u && kld_le32(p + 32)) nf |= NF_ATTRIBUTES;
             if (nf) nt_event(o->fh.fsid, o->path, NA_MODIFIED, nf);
+            if (ct | at | wt | kld_le64(p + 24) | kld_le32(p + 32)) dl_break_parent(o, pkey_of(o));   /* dirlease.set*time / setdos */
         }
         /* 属性の READONLY は mode の書き込みの権限で表す: 今の mode を見てから変える(0 は「変えない」)*/
         const uint32_t fa = kld_le32(p + 32);
@@ -2363,6 +2441,7 @@ static int do_set_info(smb_slot_t *sl)
         if (o->is_dir) return smb_err(sl, ST_INVALID_PARAMETER);
         ol_write_break(o);
         nt_event(o->fh.fsid, o->path, NA_MODIFIED, NF_SIZE);
+        dl_break_parent(o, pkey_of(o));   /* dirlease.seteof */
         /* 大きさが同じでも書き込みの時刻を進める(smb2.timestamps.delayed-write-vs-seteof)*/
         sl->r.op.sattr.mask = VFS_SA_SIZE | (o->mtime_fixed ? VFS_SA_KEEP_MTIME : VFS_SA_MTIME_NOW);
         sl->r.op.sattr.size = kld_le64(p);
@@ -2371,6 +2450,7 @@ static int do_set_info(smb_slot_t *sl)
         if (bl < 8u) return smb_err(sl, ST_INFO_LENGTH_MISMATCH);
         if (o->is_dir) return si_ok(sl);
         ol_write_break(o);   /* 大きさを変えうる: ほかの R を落とす(oplock.batch12)*/
+        dl_break_parent(o, pkey_of(o));
         /* 先に場所を取ることはしない。大きさより小さければ切る(大きさを見てから)*/
         sl->r.a = kld_le64(p);
         return submit(sl, o->fs, VFS_OP_GETATTR, alloc_after_attr);
@@ -2384,12 +2464,28 @@ static int do_set_info(smb_slot_t *sl)
             sl->r.op.fh = o->fh;
             return submit(sl, o->fs, VFS_OP_GETATTR, disp_after_attr);
         }
-        if (!del) { o->doc = 0; return si_ok(sl); }
+        if (!del) { o->doc = 0; o->dpend = 0; o->docpk_set = 0; return si_ok(sl); }
         /* ディレクトリは空でなければ断る(DIRECTORY_NOT_EMPTY)。"." と ".." の後ろを 1 つ読む */
         sl->r.op.off = 2;
         sl->r.op.len = 512;
         sl->r.op.buf = sl->scratch;
         return submit(sl, o->fs, VFS_OP_READDIR, disp_after_readdir);
+    }
+    case 11: {                                                                                    /* FileLinkInformation */
+        if (bl < 20u) return smb_err(sl, ST_INFO_LENGTH_MISMATCH);
+        const uint32_t nl = kld_le32(p + 16);
+        if (nl == 0 || 20u + nl > bl) return smb_err(sl, ST_INVALID_PARAMETER);
+        if (o->is_dir) return smb_err(sl, ST_FILE_IS_A_DIRECTORY);
+        const uint32_t pst = path_in(sl, p + 20, nl);
+        if (pst != ST_SUCCESS) return smb_err(sl, pst);
+        if (sl->r.name[0] == 0) return smb_err(sl, ST_OBJECT_NAME_INVALID);
+        sl->r.a = p[0] | 0x100u;   /* ReplaceIfExists | リンク */
+        sl->r.c = 0;
+        vfs_fs_t fs; vfs_fh_t root; int ipc; uint64_t vid;
+        (void)smb2_req_share(sl, &fs, &root, &ipc, &vid);
+        op_reset(sl);
+        sl->r.op.fh = root;
+        return rename_walk(sl);
     }
     case 10: {                                                                                    /* FileRenameInformation */
         if (bl < 20u) return smb_err(sl, ST_INFO_LENGTH_MISMATCH);
@@ -2473,7 +2569,11 @@ static int disp_after_readdir(smb_slot_t *sl)
 {
     if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
     if (sl->r.op.count > 0) return smb_err(sl, ST_DIRECTORY_NOT_EMPTY);
-    open_of(sl)->doc = 1;
+    open_t *o = open_of(sl);
+    o->doc = 1;
+    o->dpend = 1;
+    o->docpk_set = pkey_of(o) != NULL;
+    if (o->docpk_set) kmemcpy(o->docpk, pkey_of(o), 16);
     return si_ok(sl);
 }
 
@@ -2485,6 +2585,27 @@ static int rename_walk(smb_slot_t *sl)
         /* 行き先のディレクトリが決まった: 置き換えを許さないなら、在るかを先に見る */
         leaf_of(sl, s_leaf);
         const vfs_fh_t dir = sl->r.op.fh;
+        if (!(sl->r.a & 0x100u) && (dir.ino != o->parent.ino || dir.fsid != o->parent.fsid)) {
+            /* 名前を変える行き先のディレクトリがほかで DELETE で開かれていれば共有の違反。そのディレクトリのリースが H を
+             * 持っていれば H を落として(閉じてもらえるように)応答を待ってから照らす(dirlease.rename_dst_parent)*/
+            int busy = 0;
+            for (unsigned i = 0; i < SMB_OPENS; i++) {
+                const open_t *x = &s_open[i];
+                if (x->in_use && x != o && x->fh.ino == dir.ino && x->fh.fsid == dir.fsid && (x->access & A_DELETE)) { busy = 1; break; }
+            }
+            if (busy) {
+                uint64_t dl;
+                if (ol_h_break_fh(&dir, NULL, &dl) && sl->r.can_park) {
+                    sl->r.park_kind = AW_OPEN;
+                    sl->r.park_oi = ~0u;
+                    sl->r.park_ogen = 0;
+                    sl->r.park_key = file_key(dir.fsid, dir.ino);
+                    sl->r.park_deadline = dl;
+                    return SMB2_PARK;
+                }
+                return smb_err(sl, ST_SHARING_VIOLATION);
+            }
+        }
         sl->r.d = 0;
         kstrlcpy((char *)sl->scratch + 512, s_leaf, NAME_MAX_ + 1u);
         op_reset(sl);
@@ -2522,7 +2643,9 @@ static int rename_after_check(smb_slot_t *sl)
     if (exists) {
         /* 同じものへの名前の変え(大小文字だけ違う、など)は許す */
         const int same = sl->r.op.out_fh.ino == o->fh.ino;
-        if (!same && !sl->r.a) return smb_err(sl, ST_OBJECT_NAME_COLLISION);
+        const int link = (sl->r.a & 0x100u) != 0;
+        if ((!same || link) && !(sl->r.a & 0xFFu)) return smb_err(sl, ST_OBJECT_NAME_COLLISION);
+        if (same && link) return si_ok(sl);   /* 同じものへのリンクを置き換える: 何もしない */
         if (!same && sl->r.op.attr.type == VFS_DIR) return smb_err(sl, ST_ACCESS_DENIED);
         if (!same) {
             /* 置き換える先が開かれていれば、その H を落として(閉じてもらえるように)応答を待ち、まだ開かれていれば断る
@@ -2543,6 +2666,15 @@ static int rename_after_check(smb_slot_t *sl)
         }
     }
     const vfs_fh_t dir = sl->r.op.fh;
+    if (sl->r.a & 0x100u) {
+        /* ハードリンク: 置き換えるなら先に消す */
+        if (!exists) return link_submit(sl, &dir);
+        op_reset(sl);
+        sl->r.op.fh = dir;
+        sl->r.op.name = (const char *)sl->scratch + 512;
+        smb2_req_cred(sl, &sl->r.cred);
+        return submit(sl, o->fs, VFS_OP_REMOVE, link_after_remove);
+    }
     op_reset(sl);
     sl->r.op.fh = o->parent;
     kstrlcpy((char *)sl->scratch, o->leaf, NAME_MAX_ + 1u);
@@ -2565,9 +2697,42 @@ static int rename_done(smb_slot_t *sl)
         nt_name(o, o->path, same_dir ? NA_OLD : NA_REMOVED);
         nt_name(o, sl->r.name, same_dir ? NA_NEW : NA_ADDED);
     }
+    /* 親のディレクトリのリース: 元と行き先(違えば)を、ParentLeaseKey の同じものを除いてブレーク(dirlease.rename)*/
+    dl_break(&o->parent, pkey_of(o));
+    if (o->parent.ino != sl->r.op.fh2.ino || o->parent.fsid != sl->r.op.fh2.fsid) dl_break(&sl->r.op.fh2, pkey_of(o));
     o->parent = sl->r.op.fh2;
     kstrlcpy(o->leaf, (const char *)sl->scratch + 512, sizeof(o->leaf));
     kstrlcpy(o->path, sl->r.name, sizeof(o->path));
+    return si_ok(sl);
+}
+
+/* ---- ハードリンク(FileLinkInformation)。行き先は名前の変更と同じ道でたどる(r.a の 0x100 = リンク)---- */
+static int link_submit(smb_slot_t *sl, const vfs_fh_t *dir)
+{
+    const open_t *o = open_of(sl);
+    const vfs_fh_t d = *dir;
+    op_reset(sl);
+    sl->r.op.fh = o->fh;
+    sl->r.op.fh2 = d;
+    sl->r.op.name = (const char *)sl->scratch + 512;
+    smb2_req_cred(sl, &sl->r.cred);
+    return submit(sl, o->fs, VFS_OP_LINK, link_done);
+}
+
+static int link_after_remove(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
+    const vfs_fh_t dir = sl->r.op.fh;
+    return link_submit(sl, &dir);
+}
+
+static int link_done(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
+    open_t *o = open_of(sl);
+    nt_name(o, sl->r.name, NA_ADDED);
+    /* 行き先のディレクトリのリースを、ParentLeaseKey の同じものを除いてブレーク(元のディレクトリは変わらない。dirlease.hardlink)*/
+    dl_break(&sl->r.op.fh2, pkey_of(o));
     return si_ok(sl);
 }
 

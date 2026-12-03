@@ -546,7 +546,7 @@ static int do_negotiate(smb_slot_t *sl)
     kst_le16(r + 2, (uint16_t)(SECMODE_SIGNING_ENABLED | (s_sign_required ? SECMODE_SIGNING_REQUIRED : 0u)));
     kst_le16(r + 4, DIALECT_311);
     kmemcpy(r + 8, s_server_guid, 16);
-    kst_le32(r + 24, 0x2u | 0x8u);              /* Capabilities: LEASING | MULTI_CHANNEL(ディレクトリのリース・持続ハンドルはまだ言わない)*/
+    kst_le32(r + 24, 0x2u | 0x8u | 0x20u);      /* Capabilities: LEASING | MULTI_CHANNEL | DIRECTORY_LEASING(持続ハンドルはまだ言わない)*/
     kst_le32(r + 28, SMB_IO_MAX);               /* MaxTransactSize */
     kst_le32(r + 32, SMB_IO_MAX);               /* MaxReadSize */
     kst_le32(r + 36, SMB_IO_MAX);               /* MaxWriteSize */
