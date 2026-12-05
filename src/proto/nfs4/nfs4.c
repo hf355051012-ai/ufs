@@ -2009,6 +2009,7 @@ static uint32_t get_xname(xdr_dec_t *d, char *out)
     if (n == 0) return NFS4ERR_INVAL;
     if (n > 255u) return NFS4ERR_NAMETOOLONG;
     for (uint32_t i = 0; i < n; i++) if (p[i] == 0) return NFS4ERR_BADCHAR;
+    if (p[0] == VFS_XA_INTERNAL) return NFS4ERR_INVAL;   /* サーバの内側で使う名前(SMB のセキュリティ記述子など)は触らせない */
     kmemcpy(out, p, n);
     out[n] = 0;
     return 0;

@@ -181,15 +181,13 @@ uint32_t smb_sd_parse(const uint8_t *sd, uint32_t len, uint32_t secinfo, const v
     uint64_t au; uint32_t cnt, s0, s1;
     if ((secinfo & SI_OWNER) && oo) {
         if (!sid_get(sd, len, oo, &au, &cnt, &s0, &s1)) return ST_INVALID_PARAMETER;
-        if (!(au == 22u && cnt == 2u && s0 == 1u)) return ST_INVALID_OWNER;
-        r->has_owner = 1;
-        r->uid = s1;
+        if (au == 22u && cnt == 2u && s0 == 1u) { r->has_owner = 1; r->uid = s1; }
+        else if (!(secinfo & SMB_SD_LENIENT)) return ST_INVALID_OWNER;
     }
     if ((secinfo & SI_GROUP) && og) {
         if (!sid_get(sd, len, og, &au, &cnt, &s0, &s1)) return ST_INVALID_PARAMETER;
-        if (!(au == 22u && cnt == 2u && s0 == 2u)) return ST_INVALID_PRIMARY_GROUP;
-        r->has_group = 1;
-        r->gid = s1;
+        if (au == 22u && cnt == 2u && s0 == 2u) { r->has_group = 1; r->gid = s1; }
+        else if (!(secinfo & SMB_SD_LENIENT)) return ST_INVALID_PRIMARY_GROUP;
     }
     if (!(secinfo & SI_DACL)) return ST_SUCCESS;
     r->has_dacl = 1;
@@ -244,4 +242,138 @@ uint32_t smb_sd_parse(const uint8_t *sd, uint32_t len, uint32_t secinfo, const v
     }
     r->n = k;
     return ST_SUCCESS;
+}
+
+/* ---- NT のセキュリティ記述子そのものを持つ(段階 9、D7。smb2_file.c の sd_* が拡張属性に置く)----
+ * FS の ACL に変換できない SID(AUTHENTICATED USERS・BUILTIN\Users・持ち主 Everyone など)や NULL DACL も、
+ * 受けたとおりに問い合わせへ返すため。置くのは受けた部分(持ち主・グループ・DACL)だけで、置いたときの FS の権限
+ * (uid・gid・mode・ACL)のハッシュを添える。ハッシュが合わなければ(NFS で権限が変わったなど)置いたものは使わない。*/
+
+/* SD にある部分(SI_OWNER / SI_GROUP / SI_DACL。DACL は DACL_PRESENT で、位置が 0 なら NULL DACL)*/
+uint32_t smb_sd_parts(const uint8_t *sd, uint32_t len)
+{
+    if (len < 20u || sd[0] != 1) return 0;
+    uint32_t p = 0;
+    if (kld_le32(sd + 4)) p |= SI_OWNER;
+    if (kld_le32(sd + 8)) p |= SI_GROUP;
+    if (kld_le16(sd + 2) & SD_DACL_PRESENT) p |= SI_DACL;
+    return p;
+}
+
+/* off にある SID の長さ(読めなければ 0)*/
+static uint32_t sid_len_at(const uint8_t *sd, uint32_t len, uint32_t off)
+{
+    if (off < 20u || off + 8u > len) return 0;
+    const uint32_t c = sd[off + 1];
+    if (sd[off] != 1 || c > 15u || off + 8u + 4u * c > len) return 0;
+    return 8u + 4u * c;
+}
+
+uint32_t smb_sd_compose(uint8_t *out, uint32_t cap, const uint8_t *const src[3], const uint32_t slen[3])
+{
+    uint32_t need = 20u, po[3] = { 0, 0, 0 }, pl[3] = { 0, 0, 0 };
+    for (uint32_t i = 0; i < 2u; i++) {
+        if (!src[i]) continue;
+        po[i] = kld_le32(src[i] + 4u + 4u * i);
+        pl[i] = sid_len_at(src[i], slen[i], po[i]);
+        if (!pl[i]) return 0;
+        need += pl[i];
+    }
+    if (src[2]) {
+        if (slen[2] < 20u) return 0;
+        po[2] = kld_le32(src[2] + 16);
+        if (po[2]) {
+            if (po[2] < 20u || po[2] + 8u > slen[2]) return 0;
+            pl[2] = kld_le16(src[2] + po[2] + 2u);
+            if (pl[2] < 8u || po[2] + pl[2] > slen[2]) return 0;
+            need += pl[2];
+        }
+    }
+    if (need > cap) return need;
+    kmemset(out, 0, 20);
+    out[0] = 1;
+    kst_le16(out + 2, (uint16_t)(SD_SELF_RELATIVE | (src[2] ? SD_DACL_PRESENT : 0u)));
+    uint32_t o = 20u;
+    for (uint32_t i = 0; i < 3u; i++) {
+        if (!pl[i]) continue;
+        kst_le32(out + (i < 2u ? 4u + 4u * i : 16u), o);
+        kmemcpy(out + o, src[i] + po[i], pl[i]);
+        o += pl[i];
+    }
+    return o;
+}
+
+uint32_t smb_sd_norm(const uint8_t *sd, uint32_t len, uint32_t parts, uint8_t *out, uint32_t cap)
+{
+    if (len < 20u) return 0;
+    const uint8_t *src[3] = { (parts & SI_OWNER) && kld_le32(sd + 4) ? sd : NULL, (parts & SI_GROUP) && kld_le32(sd + 8) ? sd : NULL,
+                              NULL };
+    const uint32_t sl[3] = { len, len, len };
+    const uint32_t n = smb_sd_compose(out, cap, src, sl);
+    if (n == 0 || n > cap) return 0;
+    if (!(parts & SI_DACL)) return n;
+    kst_le16(out + 2, (uint16_t)(SD_SELF_RELATIVE | SD_DACL_PRESENT));
+    const uint32_t od = kld_le32(sd + 16);
+    if (!(kld_le16(sd + 2) & SD_DACL_PRESENT) || od == 0) return n;   /* NULL DACL */
+    if (od < 20u || od + 8u > len) return 0;
+    const uint8_t *acl = sd + od;
+    const uint32_t asz = kld_le16(acl + 2), ac = kld_le16(acl + 4);
+    if (asz < 8u || od + asz > len || n + 8u > cap) return 0;
+    uint8_t *d = out + n;
+    uint32_t ao = 8u, w = 8u, k = 0;
+    for (uint32_t i = 0; i < ac; i++) {
+        if (ao + 8u > asz) return 0;
+        const uint8_t *e = acl + ao;
+        const uint32_t esz = kld_le16(e + 2);
+        if (esz < 8u || ao + esz > asz) return 0;
+        ao += esz;
+        if (e[0] > 1u) continue;   /* 許す / 拒むのほかは持たない(smb_sd_parse と同じ)*/
+        const uint8_t *sp = e + 8;
+        if (esz < 16u || sp[0] != 1 || sp[1] > 15u || 8u + 8u + 4u * sp[1] > esz) return 0;
+        const uint32_t sidl = 8u + 4u * sp[1];
+        uint64_t au = 0;
+        for (int j = 2; j < 8; j++) au = (au << 8) | sp[j];
+        /* 継承の旗の無い CREATOR OWNER / GROUP は意味が無いので落とす(smb_sd_parse と同じ)*/
+        if (au == 3u && sp[1] == 1u && kld_le32(sp + 8) <= 1u && !(e[1] & 0x3u)) continue;
+        if (n + w + 8u + sidl > cap) return 0;
+        uint8_t *x = d + w;
+        x[0] = e[0];
+        x[1] = (uint8_t)(e[1] & 0x1Fu);
+        kst_le16(x + 2, (uint16_t)(8u + sidl));
+        kst_le32(x + 4, gen_map(kld_le32(e + 4)));
+        kmemcpy(x + 8, sp, sidl);
+        w += 8u + sidl;
+        k++;
+    }
+    d[0] = 2;
+    d[1] = 0;
+    kst_le16(d + 2, (uint16_t)w);
+    kst_le16(d + 4, (uint16_t)k);
+    d[6] = d[7] = 0;
+    kst_le32(out + 16, n);
+    return n + w;
+}
+
+static uint64_t fnv(uint64_t h, uint32_t v)
+{
+    for (int i = 0; i < 4; i++) { h ^= (v >> (8 * i)) & 0xFFu; h *= 0x100000001B3ull; }
+    return h;
+}
+
+uint64_t smb_sd_hash(const vfs_attr_t *a, const vfs_ace_t *acl, uint32_t n)
+{
+    uint64_t h = 0xCBF29CE484222325ull;
+    h = fnv(h, a->uid);
+    h = fnv(h, a->gid);
+    h = fnv(h, a->mode & 07777u);
+    h = fnv(h, a->has_acl ? 1u : 0u);
+    if (a->has_acl) {
+        h = fnv(h, n);
+        for (uint32_t i = 0; i < n; i++) {
+            h = fnv(h, (uint32_t)acl[i].type | ((uint32_t)acl[i].flag << 8) | ((uint32_t)acl[i].who << 16));
+            h = fnv(h, acl[i].mask);
+            h = fnv(h, acl[i].id);
+        }
+    }
+    return h;
 }

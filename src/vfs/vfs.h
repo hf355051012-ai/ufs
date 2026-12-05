@@ -85,6 +85,7 @@ typedef struct {
     uint64_t change;
     uint32_t rdev_major, rdev_minor;   /* VFS_CHR / VFS_BLK */
     uint32_t has_acl;        /* ACL を持つ(段階 5。無ければ mode が全部)*/
+    uint32_t dosattr;        /* SMB の DOS の属性(段階 9。VFS_DOS_SET が無ければ決めていない = SMB が mode と名前から組み立てる)*/
 } vfs_attr_t;
 
 /* NFSv4 の ACE(段階 5、D7: mode + NFSv4 ACL)。type / flag / mask は NFSv4 の ACE4_* と同じ値。
@@ -102,6 +103,7 @@ enum { VFS_ACE_WHO_ID = 0, VFS_ACE_WHO_OWNER = 1, VFS_ACE_WHO_GROUP = 2, VFS_ACE
 enum { VFS_ACEF_FILE_INHERIT = 0x1u, VFS_ACEF_DIR_INHERIT = 0x2u, VFS_ACEF_NO_PROPAGATE = 0x4u,
        VFS_ACEF_INHERIT_ONLY = 0x8u, VFS_ACEF_GROUP = 0x40u, VFS_ACEF_INHERITED = 0x80u };
 enum { VFS_ACEM_READ_DATA = 0x1u, VFS_ACEM_WRITE_DATA = 0x2u, VFS_ACEM_APPEND = 0x4u, VFS_ACEM_EXECUTE = 0x20u };
+#define VFS_DOS_SET 0x80000000u   /* vfs_attr_t / vfs_sattr_t の dosattr: 決めてある印(下位は FILE_ATTRIBUTE_* のまま)*/
 #define VFS_ACL_MAX 338u     /* 1 つのファイルの ACE の数の上限(メタデータのブロック 1 つ)*/
 
 enum {
@@ -110,6 +112,8 @@ enum {
     VFS_SA_ATIME_NOW = 64u, VFS_SA_MTIME_NOW = 128u,   /* サーバの時刻にする(権限の判定が「時刻を指定」と違う)*/
     VFS_SA_GUARD = 256u,                               /* ctime が guard_ctime_ns のときだけ変える(違えば ENOTSYNC)*/
     VFS_SA_BTIME = 512u,                               /* 作った時刻を変える(SMB の FileBasicInformation)*/
+    VFS_SA_DOSATTR = 2048u,                            /* SMB の DOS の属性を変える(持ち主か root。FS は中身を見ずに持つ。段階 9)。
+                                                        * CREATE / MKDIR の sattr でも渡せる */
     VFS_SA_KEEP_MTIME = 1024u,                         /* この操作では mtime を進めない(SETATTR の大きさ・WRITE・PUNCH。
                                                         * SMB で書き込みの時刻を固定した開いたもの。MS-FSA の UserSetModificationTime)*/
 };
@@ -119,6 +123,7 @@ typedef struct {
     uint64_t size;
     uint64_t atime_ns, mtime_ns, btime_ns;
     uint64_t guard_ctime_ns;
+    uint32_t dosattr;        /* VFS_SA_DOSATTR のとき(VFS_DOS_SET を付けて渡す)*/
 } vfs_sattr_t;
 
 typedef struct {
@@ -242,6 +247,7 @@ enum { VFS_CF_EXCL = 1u,        /* あれば EEXIST(NFS の GUARDED)*/
        VFS_CF_VERF = 2u };      /* 排他の作成(NFS の EXCLUSIVE): あって verf が同じなら成功、違えば EEXIST */
 enum { VFS_RDF_PLUS = 1u };
 enum { VFS_XA_CREATE = 1u, VFS_XA_REPLACE = 2u };
+#define VFS_XA_INTERNAL 0x01u   /* 名前の先頭がこれの拡張属性はサーバの内側で使う(NFS から名前を受けず、LISTXATTR に出さない。fs_ops.c)*/
 
 #define VFS_MAX_IO (1024u * 1024u)   /* 1 回の READ / WRITE の上限 */
 

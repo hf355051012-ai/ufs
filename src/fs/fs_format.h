@@ -170,7 +170,8 @@ typedef struct {
     uint64_t verf;                           /* FS_IF_VERF のとき: 排他の作成の verifier */
     uint64_t xattr_blk;                      /* 段階 5: 拡張属性のブロック(0 = 無い。前の像では 0)*/
     uint64_t acl_blk;                        /* 段階 5: ACL のブロック(0 = 無い = mode が全部)*/
-    uint8_t  rsv[512 - 120 - 256 - 16 - 8 - 8];
+    uint32_t dosattr;                        /* 段階 9: SMB の DOS の属性(VFS_DOS_SET が無ければ決めていない。前の像では 0)*/
+    uint8_t  rsv[512 - 120 - 256 - 16 - 8 - 8 - 4];
 } fs_inode_t;
 _Static_assert(sizeof(fs_inode_t) == 512, "fs_inode_t");
 

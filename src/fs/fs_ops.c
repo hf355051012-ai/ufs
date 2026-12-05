@@ -125,6 +125,7 @@ void fs_attr_of(fs_t *fs, const fs_inode_t *ip, vfs_attr_t *a)
     a->rdev_major = (ip->type == FS_IT_CHR || ip->type == FS_IT_BLK) ? ip->rdev_major : 0;
     a->rdev_minor = (ip->type == FS_IT_CHR || ip->type == FS_IT_BLK) ? ip->rdev_minor : 0;
     a->has_acl = ip->acl_blk != 0;
+    a->dosattr = ip->dosattr;
 }
 
 void fs_wcc_of(const fs_inode_t *ip, vfs_wcc_t *w)
@@ -196,6 +197,8 @@ int fs_setattr_check(fs_t *fs, const fs_inode_t *ip, const vfs_op_t *op)
         if ((s->mask & VFS_SA_GID) && (!owner || (s->gid != ip->gid && !fs_in_group(c, s->gid)))) return -VFS_EPERM;
         if ((s->mask & VFS_SA_MODE) && !owner) return -VFS_EPERM;
         if ((s->mask & (VFS_SA_ATIME | VFS_SA_MTIME | VFS_SA_BTIME)) && !owner) return -VFS_EPERM;
+        /* DOS の属性は持ち主か書ける人(Samba が user.DOSATTRIB に置くのと同じ。上書きの CREATE でも変える)*/
+        if ((s->mask & VFS_SA_DOSATTR) && !owner) { const int r = fs_may(fs, c, ip, 2); if (r) return r; }
         if ((s->mask & (VFS_SA_ATIME_NOW | VFS_SA_MTIME_NOW)) && !owner) { const int r = fs_may(fs, c, ip, 2); if (r) return r; }
     }
     return 0;
@@ -232,6 +235,7 @@ void fs_setattr_apply(fs_t *fs, fs_inode_t *ip, const vfs_op_t *op)
     if (s->mask & VFS_SA_MTIME) ip->mtime_ns = s->mtime_ns;
     else if (s->mask & VFS_SA_MTIME_NOW) ip->mtime_ns = now;
     if (s->mask & VFS_SA_BTIME) ip->btime_ns = s->btime_ns;
+    if (s->mask & VFS_SA_DOSATTR) ip->dosattr = s->dosattr;
     ip->flags &= ~FS_IF_VERF;
     fs_touch(fs, ip, 0, 1);
 }
@@ -598,7 +602,14 @@ static int op_xattr(fs_t *fs, vfs_op_t *op)
     TRY(fs, op, iget_fh(fs, &op->fh, &ip, &icb, op));
     if (ip->type != FS_IT_REG && ip->type != FS_IT_DIR) FAIL(op, VFS_EPERM);   /* Linux の user. と同じ */
     const int wr = op->type == VFS_OP_SETXATTR || op->type == VFS_OP_REMOVEXATTR;
-    TRY(fs, op, fs_may(fs, op->cred, ip, wr ? 2 : 4));
+    /* 名前が VFS_XA_INTERNAL(0x01)で始まるものはサーバの内側で使う(SMB の NT のセキュリティ記述子など)。
+     * 読むのに権限は要らず、書くのは持ち主か root だけ(SETACL と同じ)。LISTXATTR には出さない */
+    const int internal = op->type != VFS_OP_LISTXATTR && op->name && (uint8_t)op->name[0] == VFS_XA_INTERNAL;
+    if (internal) {
+        if (wr && !fs_cred_root(op->cred) && op->cred->uid != ip->uid) FAIL(op, VFS_EPERM);
+    } else {
+        TRY(fs, op, fs_may(fs, op->cred, ip, wr ? 2 : 4));
+    }
     uint32_t nlen = 0;
     if (op->type != VFS_OP_LISTXATTR) {
         nlen = op->name ? (uint32_t)kstrnlen(op->name, 256) : 0;
@@ -634,6 +645,7 @@ static int op_xattr(fs_t *fs, vfs_op_t *op)
         while (o + 4u <= used) {
             const uint8_t *e = b + XA_HDR + o;
             const uint32_t nl = e[0], vl = kld_be16(e + 2);
+            if (nl && e[4] == VFS_XA_INTERNAL) { o += 4u + nl + vl; continue; }   /* 内側の名前は見せない(番号にも数えない)*/
             if (idx >= op->off) {
                 if (w + 1u + nl > op->len) { op->eof = 0; break; }
                 out[w] = (uint8_t)nl;
@@ -990,6 +1002,7 @@ static int op_make(fs_t *fs, vfs_op_t *op)
         if (type == FS_IT_DIR && (dp->mode & 02000u)) mode |= 02000u;
         if (type != FS_IT_DIR && (mode & 02010u) == 02010u && !root && !fs_in_group(cr, dp->gid)) mode &= ~02000u;
         ni.mode = mode;
+        if (op->sattr.mask & VFS_SA_DOSATTR) ni.dosattr = op->sattr.dosattr;
         if (type == FS_IT_CHR || type == FS_IT_BLK) { ni.rdev_major = op->rdev_major; ni.rdev_minor = op->rdev_minor; }
         if (op->type == VFS_OP_CREATE && (op->flags & VFS_CF_VERF)) { ni.flags |= FS_IF_VERF; ni.verf = op->verf; }
     }

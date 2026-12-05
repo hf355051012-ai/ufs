@@ -111,13 +111,38 @@ static uint64_t ft(uint64_t t) { return t / 100u + FT_VFS0; }
 static int is_hidden_name(const char *leaf) { return leaf[0] == '.' && kstrcmp(leaf, ".") != 0 && kstrcmp(leaf, "..") != 0; }
 
 static int sparse_has(uint64_t ino);
+/* DOS の属性(段階 9): FS の inode の dosattr に持つ(SMB で作った / 属性を変えたもの。VFS_DOS_SET の印)。
+ * 持つのは READONLY / HIDDEN / SYSTEM / ARCHIVE / TEMPORARY / OFFLINE / NOT_CONTENT_INDEXED。READONLY も mode では表さない
+ * (Samba の map readonly = no と同じ。mode から組み立てる DACL が属性で変わらない)。持っていないもの(NFS で作ったなど)は
+ * 前のとおり mode と種類から組み立てる(ファイルは ARCHIVE、書き込みのビットが無ければ READONLY)。
+ * 名前が . で始まれば HIDDEN を足す(hide dot files)。DIRECTORY・SPARSE は種類と FS から。何も無ければ NORMAL */
+#define FA_DOS_MASK (FA_READONLY | FA_HIDDEN | FA_SYSTEM | FA_ARCHIVE | FA_TEMPORARY | 0x1000u | 0x2000u)
 static uint32_t attrs_of(const vfs_attr_t *a, const char *leaf)
 {
-    uint32_t f = a->type == VFS_DIR ? FA_DIRECTORY : FA_ARCHIVE;
-    if (a->type != VFS_DIR && sparse_has(a->ino)) f |= 0x200u;   /* FILE_ATTRIBUTE_SPARSE_FILE */
-    if (a->type != VFS_DIR && (a->mode & 0222u) == 0) f |= FA_READONLY;
+    const int dir = a->type == VFS_DIR;
+    uint32_t f;
+    if (a->dosattr & VFS_DOS_SET) {
+        f = a->dosattr & FA_DOS_MASK;
+        if (dir) f = (f & ~FA_TEMPORARY) | FA_DIRECTORY;
+    } else {
+        f = dir ? FA_DIRECTORY : FA_ARCHIVE;
+        if (!dir && (a->mode & 0222u) == 0) f |= FA_READONLY;
+    }
+    if (!dir && sparse_has(a->ino)) f |= 0x200u;   /* FILE_ATTRIBUTE_SPARSE_FILE */
     if (leaf && is_hidden_name(leaf)) f |= FA_HIDDEN;
-    return f;
+    return f ? f : FA_NORMAL;
+}
+
+/* 読み取り専用のファイル(書けない・消せない。ディレクトリの READONLY は効かない)*/
+static int ro_of(const vfs_attr_t *a) { return a->type != VFS_DIR && (attrs_of(a, NULL) & FA_READONLY); }
+
+/* 置く DOS の属性: 求めたもの(NORMAL・DIRECTORY などは落とす)。ファイルは ARCHIVE を足す(作る・上書き。MS-FSA 2.1.5.1.2.1)*/
+static uint32_t dos_new(uint32_t req, int dir, int add_archive)
+{
+    uint32_t f = req & FA_DOS_MASK;
+    if (dir) f &= ~FA_TEMPORARY;
+    else if (add_archive) f |= FA_ARCHIVE;
+    return VFS_DOS_SET | f;
 }
 
 static void op_done(vfs_op_t *op) { smb2_resume((smb_slot_t *)op->ctx); }
@@ -978,6 +1003,8 @@ static int sn_candidate(const char *c);
 static int create_found(smb_slot_t *sl);
 static int create_after_lookup(smb_slot_t *sl);
 static int create_after_make(smb_slot_t *sl);
+static uint32_t sd_parse(smb_slot_t *sl, const vfs_attr_t *at, smb_sd_in_t *in);
+static int sd_begin(smb_slot_t *sl, const vfs_attr_t *at);
 static int create_after_trunc(smb_slot_t *sl);
 static int create_root(smb_slot_t *sl);
 
@@ -1426,6 +1453,7 @@ static int do_create(smb_slot_t *sl)
     /* 作成の文脈: 知っているもの(MxAc / QFid)だけ見て、ほか(リース・durable など)はいまは受け流す */
     uint32_t want = 0;
     int dhq1 = 0, dhq2 = 0, dhc1 = 0, dhc2 = 0;
+    sl->r.secd_len = 0;
     if (ccl) {
         if (!smb_in_range(sl, cco, ccl)) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
         uint32_t off = cco;
@@ -1436,6 +1464,12 @@ static int do_create(smb_slot_t *sl)
             if (!smb_in_range(sl, off + nmo, nml)) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
             if (nml == 4 && kmemcmp(c + nmo, "MxAc", 4) == 0) want |= 1u;
             if (nml == 4 && kmemcmp(c + nmo, "QFid", 4) == 0) want |= 2u;
+            if (nml == 4 && kmemcmp(c + nmo, "SecD", 4) == 0) {
+                const uint32_t dof = kld_le16(c + 10), dln = kld_le32(c + 12);
+                if (dln < 20u || !smb_in_range(sl, off + dof, dln)) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
+                sl->r.secd_off = off + dof;
+                sl->r.secd_len = dln;
+            }
             if (nml == 4 && kmemcmp(c + nmo, "RqLs", 4) == 0) {
                 const uint32_t dof = kld_le16(c + 10), dln = kld_le32(c + 12);
                 if (dln != 32u && dln != 52u) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
@@ -1513,6 +1547,18 @@ static int do_create(smb_slot_t *sl)
         sl->r.lease_ver = lease_ctx;
         return dh_reconnect(sl);
     }
+    if (sl->r.secd_len) {
+        /* SecD は作る前に読めるかを確かめる(作ってから INVALID_PARAMETER にしない)。持ち主は作る人として読む */
+        vfs_attr_t at;
+        kmemset(&at, 0, sizeof(at));
+        at.uid = sl->r.cred.uid;
+        at.gid = sl->r.cred.gid;
+        smb_sd_in_t in;
+        sl->r.sd_kind = 1;
+        sl->r.sd_si = smb_sd_parts(smb_qh(sl) + sl->r.secd_off, sl->r.secd_len);
+        const uint32_t sst = sd_parse(sl, &at, &in);
+        if (sst != ST_SUCCESS) return create_fail_at(sl, sst, __LINE__);
+    }
     if (sl->r.dh_req == 2) {
         int ret;
         if (dh_replay(sl, &ret)) return ret;
@@ -1589,8 +1635,9 @@ static int create_after_lookup(smb_slot_t *sl)
     /* 読み取り専用のファイルは消せない: delete-on-close と一緒なら作らない(delete-on-close-perms.READONLY)*/
     if (!mkdir && ((sl->r.d >> 32) & FA_READONLY) && (copts_of(sl) & CO_DELETE_ON_CLOSE))
         return create_fail_at(sl, ST_CANNOT_DELETE, __LINE__);
-    sl->r.op.sattr.mask = VFS_SA_MODE;
-    sl->r.op.sattr.mode = mkdir ? 0755u : ((sl->r.d >> 32) & FA_READONLY) ? 0544u : 0744u;   /* READONLY は書けない mode で。所有者の x は Samba の既定(create mask 0744 と map archive)に合わせる */
+    sl->r.op.sattr.mask = VFS_SA_MODE | VFS_SA_DOSATTR;
+    sl->r.op.sattr.mode = mkdir ? 0755u : 0744u;   /* 所有者の x は Samba の既定(create mask 0744 と map archive)に合わせる */
+    sl->r.op.sattr.dosattr = dos_new((uint32_t)(sl->r.d >> 32), mkdir, 1);   /* READONLY も属性で持つ(mode は変えない)*/
     return submit(sl, fs, mkdir ? VFS_OP_MKDIR : VFS_OP_CREATE, create_after_make);
 }
 
@@ -1599,6 +1646,11 @@ static int create_after_make(smb_slot_t *sl)
     if (sl->r.op.status != VFS_OK) return create_fail_at(sl, st_of(sl->r.op.status), __LINE__);
     const vfs_fh_t fh = sl->r.op.out_fh, parent = sl->r.op.fh;
     const vfs_attr_t a = sl->r.op.attr;
+    if (sl->r.secd_len) {
+        sl->r.mk_fh = fh;
+        sl->r.mk_parent = parent;
+        return sd_begin(sl, &a);
+    }
     return create_reply(sl, &a, &fh, &parent, ACT_CREATED, 0);
 }
 
@@ -1647,6 +1699,229 @@ static uint32_t share_check(const vfs_fh_t *fh, uint32_t acc, uint32_t share)
 #define ACC_FILE_ACL(sl) ((vfs_ace_t *)(void *)((sl)->scratch + 32768u))
 #define ACC_DIR_ACL(sl)  ((vfs_ace_t *)(void *)((sl)->scratch + 49152u))
 static int acc_decide(smb_slot_t *sl);
+
+/* ---- セキュリティ記述子を置く(段階 9、D7。SET_INFO のセキュリティと作成の文脈 SecD で共通)----
+ * 持ち主 / グループは SETATTR(chown)、DACL は FS の ACL に変換して SETACL(変換できない SID は落とす)。
+ * 加えて、受けた部分をそろえた SD を拡張属性 SD_XA_NAME に置き、置いた後の FS の権限のハッシュを添える(smb2_sec.c の
+ * 終わりの説明)。受けていない部分は、前に置いた SD がいまの FS の権限と合えばそこから引き継ぐ。
+ * 置けなければ(大きすぎる・ブロックが埋まっている)前のものを消し、問い合わせは FS の ACL から組み立てる。
+ *   sd_begin → (SET_INFO で部分が足りなければ)前の ACL と SD を読む → sd_main(読んで組む)→ chown → SETACL
+ *   → GETATTR / GETACL(ハッシュ)→ SETXATTR(か REMOVEXATTR)→ sd_finish(SET_INFO は答え、作るときは create_reply)
+ * scratch: 0〜32 KiB は SET_INFO の受けた SD、ACC_FILE_ACL は置く ACL、ACC_DIR_ACL は FS の ACL、ほかは下の 3 つ */
+#define SD_XA_NAME "\x01" "NTSD"
+#define SD_HDR     16u                                   /* "NTSD"、版 1、0 が 3 つ、ハッシュ(LE 8)*/
+#define SD_XA_BUF(sl) ((sl)->scratch + 36864u)           /* 置いてある SD を読む(4 KiB)*/
+#define SD_NEW(sl)    ((sl)->scratch + 40960u)           /* 置く SD(頭 + SD、8 KiB)*/
+#define SD_NRM(sl)    ((sl)->scratch + 57344u)           /* 受けた SD をそろえたもの(8 KiB)*/
+#define SD_XA_CAP  4096u
+#define SD_BUF_CAP 8192u
+static struct { uint64_t stored, store_fail, used, stale; } s_sdst;   /* 置いた / 置けなかった / 問い合わせで使った / 合わなかった */
+static int si_ok(smb_slot_t *sl);
+
+static const uint8_t *sd_src(smb_slot_t *sl) { return sl->r.sd_kind ? smb_qh(sl) + sl->r.secd_off : sl->scratch; }
+
+static vfs_fs_t sd_fs(smb_slot_t *sl)
+{
+    if (!sl->r.sd_kind) return open_of(sl)->fs;
+    vfs_fs_t fs; vfs_fh_t rt; int ipc; uint64_t vid;
+    (void)smb2_req_share(sl, &fs, &rt, &ipc, &vid);
+    return fs;
+}
+
+static int sd_fail(smb_slot_t *sl, uint32_t st, int line)
+{
+    return sl->r.sd_kind ? create_fail_at(sl, st, line) : smb_err(sl, st);
+}
+
+/* 受けた部分: SET_INFO は求めた SecurityInformation のうち SD にあるもの(DACL は無くても NULL DACL として受ける)、
+ * 作るときは SD にあるもの */
+static uint32_t sd_given(smb_slot_t *sl)
+{
+    const uint32_t parts = smb_sd_parts(sd_src(sl), sl->r.secd_len);
+    return sl->r.sd_kind ? parts : ((sl->r.sd_si & 4u) | (sl->r.sd_si & 3u & parts));
+}
+
+/* 受けた SD を読む(DACL は ACC_FILE_ACL へ)。作るときは変換できない持ち主 / グループを断らない(SD そのものは置く)*/
+static uint32_t sd_parse(smb_slot_t *sl, const vfs_attr_t *at, smb_sd_in_t *in)
+{
+    const uint32_t si = sl->r.sd_si | (sl->r.sd_kind ? SMB_SD_LENIENT : 0u);
+    return smb_sd_parse(sd_src(sl), sl->r.secd_len, si, at, ACC_FILE_ACL(sl), VFS_ACL_MAX, in);
+}
+
+static int sd_xa_submit(smb_slot_t *sl, int type, int (*cb)(smb_slot_t *))
+{
+    op_reset(sl);
+    sl->r.op.fh = sl->r.mk_fh;
+    sl->r.op.name = SD_XA_NAME;
+    if (type == VFS_OP_GETXATTR) { sl->r.op.buf = SD_XA_BUF(sl); sl->r.op.len = SD_XA_CAP; }
+    if (type == VFS_OP_SETXATTR) { sl->r.op.buf = SD_NEW(sl); sl->r.op.len = sl->r.sd_newlen; }
+    return submit(sl, sd_fs(sl), type, cb);
+}
+
+static int sd_main(smb_slot_t *sl);
+
+/* 置いてあった SD が使えるか(頭とハッシュ)。使えればその長さ、だめなら 0 */
+static uint32_t sd_old_check(smb_slot_t *sl, uint32_t len, const vfs_attr_t *a, const vfs_ace_t *acl, uint32_t n)
+{
+    const uint8_t *x = SD_XA_BUF(sl);
+    if (len < SD_HDR + 20u || kmemcmp(x, "NTSD", 4) != 0 || x[4] != 1u) return 0;
+    if (kld_le64(x + 8) != smb_sd_hash(a, acl, n)) return 0;
+    return len;
+}
+
+static int sd_after_old_xa(smb_slot_t *sl)
+{
+    if (sl->r.op.status == VFS_OK)
+        sl->r.sd_old = sd_old_check(sl, (uint32_t)sl->r.op.count, &sl->r.acc_attr, ACC_DIR_ACL(sl), sl->r.sd_oldn);
+    return sd_main(sl);
+}
+
+static int sd_after_old_acl(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return sd_main(sl);   /* 読めなければ前の SD は使わない */
+    sl->r.sd_oldn = (uint32_t)sl->r.op.count;
+    return sd_xa_submit(sl, VFS_OP_GETXATTR, sd_after_old_xa);
+}
+
+/* 置き始める。at = いまの属性、r.mk_fh = 置くファイル、sd_kind / sd_si / secd_len は呼ぶ側が入れる */
+static int sd_begin(smb_slot_t *sl, const vfs_attr_t *at)
+{
+    sl->r.acc_attr = *at;
+    sl->r.sd_old = 0;
+    sl->r.sd_oldn = 0;
+    if (sl->r.sd_kind || sd_given(sl) == 7u) return sd_main(sl);   /* 作ったばかり / 全部の部分を受けた: 前のものは要らない */
+    if (!at->has_acl) return sd_xa_submit(sl, VFS_OP_GETXATTR, sd_after_old_xa);
+    op_reset(sl);
+    sl->r.op.fh = sl->r.mk_fh;
+    sl->r.op.buf = ACC_DIR_ACL(sl);
+    sl->r.op.len = VFS_ACL_MAX;
+    return submit(sl, sd_fs(sl), VFS_OP_GETACL, sd_after_old_acl);
+}
+
+static int sd_finish_attr(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return create_fail_at(sl, st_of(sl->r.op.status), __LINE__);
+    const vfs_fh_t fh = sl->r.mk_fh, parent = sl->r.mk_parent;
+    const vfs_attr_t a = sl->r.op.attr;
+    return create_reply(sl, &a, &fh, &parent, ACT_CREATED, 0);
+}
+
+static int sd_finish(smb_slot_t *sl)
+{
+    if (sl->r.sd_kind) {
+        op_reset(sl);
+        sl->r.op.fh = sl->r.mk_fh;
+        return submit(sl, sd_fs(sl), VFS_OP_GETATTR, sd_finish_attr);
+    }
+    const open_t *o = open_of(sl);
+    nt_event(o->fh.fsid, o->path, NA_MODIFIED, NF_SECURITY);
+    return si_ok(sl);
+}
+
+static int sd_after_rm(smb_slot_t *sl) { return sd_finish(sl); }   /* 無かった(ENODATA)などは構わない */
+
+static int sd_after_set_xa(smb_slot_t *sl)
+{
+    if (sl->r.op.status == VFS_OK) { s_sdst.stored++; return sd_finish(sl); }
+    /* 置けない(ブロックが埋まっている・持ち主でない): 前のものを残すと古い SD が見えうるので消す */
+    s_sdst.store_fail++;
+    return sd_xa_submit(sl, VFS_OP_REMOVEXATTR, sd_after_rm);
+}
+
+static int sd_store(smb_slot_t *sl, uint32_t n)
+{
+    if (sl->r.sd_newlen == 0 || sl->r.sd_newlen > SD_XA_CAP) {
+        s_sdst.store_fail++;
+        return sd_xa_submit(sl, VFS_OP_REMOVEXATTR, sd_after_rm);
+    }
+    uint8_t *x = SD_NEW(sl);
+    kmemcpy(x, "NTSD", 4);
+    x[4] = 1;
+    x[5] = x[6] = x[7] = 0;
+    kst_le64(x + 8, smb_sd_hash(&sl->r.acc_attr, ACC_DIR_ACL(sl), n));
+    return sd_xa_submit(sl, VFS_OP_SETXATTR, sd_after_set_xa);
+}
+
+static int sd_after_new_acl(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return sd_store(sl, 0);   /* ACL を持たない(ENODATA)*/
+    return sd_store(sl, (uint32_t)sl->r.op.count);
+}
+
+/* 置いた後の FS の権限を読む(ハッシュのため)*/
+static int sd_after_stat(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return sd_fail(sl, st_of(sl->r.op.status), __LINE__);
+    sl->r.acc_attr = sl->r.op.attr;
+    if (!sl->r.acc_attr.has_acl) return sd_store(sl, 0);
+    op_reset(sl);
+    sl->r.op.fh = sl->r.mk_fh;
+    sl->r.op.buf = ACC_DIR_ACL(sl);
+    sl->r.op.len = VFS_ACL_MAX;
+    return submit(sl, sd_fs(sl), VFS_OP_GETACL, sd_after_new_acl);
+}
+
+static int sd_stat(smb_slot_t *sl)
+{
+    op_reset(sl);
+    sl->r.op.fh = sl->r.mk_fh;
+    return submit(sl, sd_fs(sl), VFS_OP_GETATTR, sd_after_stat);
+}
+
+static int sd_after_acl(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return sd_fail(sl, st_of(sl->r.op.status), __LINE__);
+    return sd_stat(sl);
+}
+
+static int sd_acl(smb_slot_t *sl)
+{
+    if (!(sl->r.secd_n >> 31)) return sd_stat(sl);
+    op_reset(sl);
+    sl->r.op.fh = sl->r.mk_fh;
+    sl->r.op.buf = ACC_FILE_ACL(sl);
+    sl->r.op.len = sl->r.secd_n & 0x7FFFFFFFu;
+    return submit(sl, sd_fs(sl), VFS_OP_SETACL, sd_after_acl);
+}
+
+static int sd_after_owner(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return sd_fail(sl, st_of(sl->r.op.status), __LINE__);
+    return sd_acl(sl);
+}
+
+static int sd_main(smb_slot_t *sl)
+{
+    const vfs_attr_t at = sl->r.acc_attr;
+    smb_sd_in_t in;
+    const uint32_t st = sd_parse(sl, &at, &in);
+    if (st != ST_SUCCESS) return sd_fail(sl, st, __LINE__);
+    sl->r.secd_n = in.n | (in.has_dacl ? 0x80000000u : 0u);
+    /* 置く SD: 受けた部分はそろえたもの、ほかは前に置いた SD(使えるなら)から */
+    sl->r.sd_newlen = 0;
+    const uint32_t given = sd_given(sl);
+    const uint32_t nl = smb_sd_norm(sd_src(sl), sl->r.secd_len, given, SD_NRM(sl), SD_BUF_CAP);
+    if (nl) {
+        const uint8_t *old = SD_XA_BUF(sl) + SD_HDR;
+        const uint32_t ol = sl->r.sd_old ? sl->r.sd_old - SD_HDR : 0u, op = ol ? smb_sd_parts(old, ol) : 0u;
+        const uint8_t *src[3];
+        uint32_t len[3];
+        for (uint32_t i = 0; i < 3u; i++) {
+            const uint32_t bit = 1u << i;
+            src[i] = (given & bit) ? SD_NRM(sl) : (op & bit) ? old : NULL;
+            len[i] = (given & bit) ? nl : ol;
+        }
+        const uint32_t m = smb_sd_compose(SD_NEW(sl) + SD_HDR, SD_BUF_CAP - SD_HDR, src, len);
+        if (m && m <= SD_BUF_CAP - SD_HDR) sl->r.sd_newlen = SD_HDR + m;
+    }
+    const int ch_uid = in.has_owner && in.uid != at.uid, ch_gid = in.has_group && in.gid != at.gid;
+    if (!ch_uid && !ch_gid) return sd_acl(sl);
+    op_reset(sl);
+    sl->r.op.fh = sl->r.mk_fh;
+    if (ch_uid) { sl->r.op.sattr.mask |= VFS_SA_UID; sl->r.op.sattr.uid = in.uid; }
+    if (ch_gid) { sl->r.op.sattr.mask |= VFS_SA_GID; sl->r.op.sattr.gid = in.gid; }
+    return submit(sl, sd_fs(sl), VFS_OP_SETATTR, sd_after_owner);
+}
 
 static int acc_dir(smb_slot_t *sl, uint32_t n)
 {
@@ -1715,11 +1990,15 @@ static int acc_decide(smb_slot_t *sl)
     sl->r.op.fh = sl->r.acc_parent;
     sl->r.op.attr = sl->r.acc_attr;
     sl->r.op.dir_attr = sl->r.acc_dattr;
+    /* 読み取り専用のファイルは中身を書けない(MS-FSA 2.1.5.1.2.1。MAXIMUM_ALLOWED からも落とす)*/
+    if (ro_of(&sl->r.acc_attr)) sl->r.acc_allowed &= ~(A_WRITE | A_APPEND);
     if (req & ~sl->r.acc_allowed) return create_fail_at(sl, ST_ACCESS_DENIED, __LINE__);
-    if ((copts_of(sl) & CO_DELETE_ON_CLOSE) && sl->r.acc_attr.type != VFS_DIR && (sl->r.acc_attr.mode & 0222u) == 0)
+    if ((copts_of(sl) & CO_DELETE_ON_CLOSE) && ro_of(&sl->r.acc_attr))
         return create_fail_at(sl, ST_CANNOT_DELETE, __LINE__);   /* 読み取り専用は消せない */
-    /* 上書きの WRITE_DATA は与えたものに入れる(共有モードの照合でも書く開きとして数える。acls.OVERWRITE_READ_ONLY_FILE)*/
-    const uint32_t granted = (d & A_MAX_ALLOWED) ? sl->r.acc_allowed : req;
+    /* 上書きの WRITE_DATA は、権限の検査と共有モードの照合(create_found)では求めたものとして数えるが、開いたものには与えない
+     * (後から来る読むだけの開きを妨げない。acls.OVERWRITE_READ_ONLY_FILE)*/
+    const uint32_t implicit_w = (req & A_WRITE) && !(asked & A_WRITE) ? A_WRITE : 0u;
+    const uint32_t granted = (d & A_MAX_ALLOWED) ? sl->r.acc_allowed : (req & ~implicit_w);
     sl->r.b = (sl->r.b & 0xFFFFFFFF00000000ull) | granted;
     sl->r.acc_done = 1;
     return create_found(sl);
@@ -1734,8 +2013,9 @@ static int create_found(smb_slot_t *sl)
     if ((opts & CO_NON_DIRECTORY_FILE) && a->type == VFS_DIR) return create_fail_at(sl, ST_FILE_IS_A_DIRECTORY, __LINE__);
     if (!sl->r.acc_done) return acc_begin(sl);
     {
-        const uint32_t sh = share_check(&sl->r.op.out_fh, (uint32_t)sl->r.b, (uint32_t)(sl->r.b >> 32));
         const int ow = disp == DISP_OVERWRITE || disp == DISP_OVERWRITE_IF || disp == DISP_SUPERSEDE;
+        const uint32_t sacc = (uint32_t)sl->r.b | (ow ? A_WRITE : 0u);   /* 上書きは書く開きとして照らす */
+        const uint32_t sh = share_check(&sl->r.op.out_fh, sacc, (uint32_t)(sl->r.b >> 32));
         uint64_t dl;
         if (sh == ST_DELETE_PENDING) return create_fail_at(sl, sh, __LINE__);   /* 消える途中: ブレークしない(oplock.doc)*/
         if (ol_check(sl, &sl->r.op.out_fh, ow, sh == ST_SHARING_VIOLATION, (opts & CO_DELETE_ON_CLOSE) != 0, &dl) && sl->r.can_park) {
@@ -1749,21 +2029,26 @@ static int create_found(smb_slot_t *sl)
         }
         if (sh != ST_SUCCESS) {
             /* 切れた durable を閉じた(purge)なら、もう一度照らす */
-            const uint32_t sh2 = share_check(&sl->r.op.out_fh, (uint32_t)sl->r.b, (uint32_t)(sl->r.b >> 32));
+            const uint32_t sh2 = share_check(&sl->r.op.out_fh, sacc, (uint32_t)(sl->r.b >> 32));
             if (sh2 != ST_SUCCESS) return create_fail_at(sl, sh2, __LINE__);
         }
     }
     if (disp == DISP_OVERWRITE || disp == DISP_OVERWRITE_IF || disp == DISP_SUPERSEDE) {
         if (a->type == VFS_DIR) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
-        /* 大きさを 0 にする */
+        /* 持っている HIDDEN / SYSTEM を求めた属性が落とすなら断る(MS-FSA 2.1.5.1.2.1。名前から足す HIDDEN は見ない)*/
+        const uint32_t req = (uint32_t)(sl->r.d >> 32);
+        if ((a->dosattr & VFS_DOS_SET) && (a->dosattr & (FA_HIDDEN | FA_SYSTEM) & ~req))
+            return create_fail_at(sl, ST_ACCESS_DENIED, __LINE__);
+        /* 大きさを 0 にし、属性を求めたもの + ARCHIVE にする */
         vfs_fs_t fs; vfs_fh_t root; int ipc; uint64_t vid;
         (void)smb2_req_share(sl, &fs, &root, &ipc, &vid);
         const vfs_fh_t fh = sl->r.op.out_fh, parent = sl->r.op.fh;
         op_reset(sl);
         sl->r.op.fh = fh;
         sl->r.op.fh2 = parent;   /* 親を覚えておく(SETATTR は fh2 を見ない)*/
-        sl->r.op.sattr.mask = VFS_SA_SIZE;
+        sl->r.op.sattr.mask = VFS_SA_SIZE | VFS_SA_DOSATTR;
         sl->r.op.sattr.size = 0;
+        sl->r.op.sattr.dosattr = dos_new(req, 0, 1);
         return submit(sl, fs, VFS_OP_SETATTR, create_after_trunc);
     }
     const vfs_fh_t fh = sl->r.op.out_fh, parent = sl->r.op.fh;
@@ -2025,12 +2310,26 @@ static uint32_t put_path16(uint8_t *out, const open_t *o, uint32_t cap)
     return n;
 }
 
-/* セキュリティ記述子を返す。入らなければ BUFFER_TOO_SMALL と要る長さ(4 バイト。MS-SMB2 2.2.2.1)*/
-static int qsec_put(smb_slot_t *sl, const vfs_attr_t *a, uint32_t n)
+/* セキュリティ記述子を返す。置いた SD(blob。FS の権限と合うもの)にある部分はそこから、ほかは FS の ACL から組み立てる。
+ * 入らなければ BUFFER_TOO_SMALL と要る長さ(4 バイト。MS-SMB2 2.2.2.1)*/
+static int qsec_put(smb_slot_t *sl, const vfs_attr_t *a, uint32_t n, const uint8_t *blob, uint32_t bl)
 {
-    const uint32_t cap = (uint32_t)sl->r.b;
+    const uint32_t cap = (uint32_t)sl->r.b, req = (uint32_t)sl->r.c & 7u;
     uint8_t *r = smb_rb(sl);
-    const uint32_t need = smb_sd_build(r + 8, cap, (uint32_t)sl->r.c, a, ACC_FILE_ACL(sl), n);
+    const uint32_t stored = blob ? smb_sd_parts(blob, bl) & req : 0u;
+    uint32_t need = 0;
+    if (stored) {
+        const uint32_t fl = smb_sd_build(sl->scratch, 32768u, req & ~stored, a, ACC_FILE_ACL(sl), n);
+        const uint8_t *src[3];
+        uint32_t len[3];
+        for (uint32_t i = 0; i < 3u; i++) {
+            const uint32_t bit = 1u << i;
+            src[i] = (stored & bit) ? blob : (req & bit) ? sl->scratch : NULL;
+            len[i] = (stored & bit) ? bl : fl;
+        }
+        need = fl <= 32768u ? smb_sd_compose(r + 8, cap, src, len) : 0u;
+    }
+    if (need == 0) need = smb_sd_build(r + 8, cap, req, a, ACC_FILE_ACL(sl), n);
     if (need > cap) {
         (void)smb_err(sl, ST_BUFFER_TOO_SMALL);
         kst_le32(r + 4, 4u);
@@ -2041,21 +2340,43 @@ static int qsec_put(smb_slot_t *sl, const vfs_attr_t *a, uint32_t n)
     return qi_reply(sl, need, 0, 0);
 }
 
+static int qsec_after_xa(smb_slot_t *sl)
+{
+    const uint32_t n = (uint32_t)sl->r.d;
+    if (sl->r.op.status == VFS_OK) {
+        const uint32_t l = sd_old_check(sl, (uint32_t)sl->r.op.count, &sl->r.acc_attr, ACC_FILE_ACL(sl), n);
+        if (l) {
+            s_sdst.used++;
+            return qsec_put(sl, &sl->r.acc_attr, n, SD_XA_BUF(sl) + SD_HDR, l - SD_HDR);
+        }
+        s_sdst.stale++;
+    }
+    return qsec_put(sl, &sl->r.acc_attr, n, NULL, 0);
+}
+
+/* ACL(か mode から組み立てたもの)を ACC_FILE_ACL に揃えた後: 置いた SD を読む */
+static int qsec_xa(smb_slot_t *sl, uint32_t n)
+{
+    sl->r.d = n;
+    sl->r.sd_kind = 0;
+    sl->r.mk_fh = open_of(sl)->fh;
+    return sd_xa_submit(sl, VFS_OP_GETXATTR, qsec_after_xa);
+}
+
 static int qsec_after_acl(smb_slot_t *sl)
 {
     const int st = sl->r.op.status;
-    if (st == VFS_ENODATA) return qsec_put(sl, &sl->r.acc_attr, smb_sec_from_mode(&sl->r.acc_attr, ACC_FILE_ACL(sl)));
+    if (st == VFS_ENODATA) return qsec_xa(sl, smb_sec_from_mode(&sl->r.acc_attr, ACC_FILE_ACL(sl)));
     if (st != VFS_OK) return smb_err(sl, st_of(st));
-    const vfs_attr_t a = sl->r.op.attr;
-    return qsec_put(sl, &a, sl->r.op.count);
+    return qsec_xa(sl, (uint32_t)sl->r.op.count);
 }
 
 static int qsec_after_attr(smb_slot_t *sl)
 {
     if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
     sl->r.acc_attr = sl->r.op.attr;
-    if (!sl->r.acc_attr.has_acl || !(sl->r.c & 4u))
-        return qsec_put(sl, &sl->r.acc_attr, smb_sec_from_mode(&sl->r.acc_attr, ACC_FILE_ACL(sl)));
+    if (!(sl->r.c & 7u)) return qsec_put(sl, &sl->r.acc_attr, 0, NULL, 0);
+    if (!sl->r.acc_attr.has_acl) return qsec_xa(sl, smb_sec_from_mode(&sl->r.acc_attr, ACC_FILE_ACL(sl)));
     const vfs_fh_t fh = sl->r.op.fh;
     vfs_fs_t fs = open_of(sl)->fs;
     op_reset(sl);
@@ -2440,7 +2761,7 @@ static int disp_after_readdir(smb_slot_t *sl);
 static int disp_after_attr(smb_slot_t *sl)
 {
     if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
-    if ((sl->r.op.attr.mode & 0222u) == 0) return smb_err(sl, ST_CANNOT_DELETE);
+    if (ro_of(&sl->r.op.attr)) return smb_err(sl, ST_CANNOT_DELETE);
     open_t *o = open_of(sl);
     uint64_t dl;
     /* ほかの H を落とし、応答を待ってから答える(起こされたら SET_INFO をやり直し、そのときは H が無いので進む)。
@@ -2460,51 +2781,16 @@ static int disp_after_attr(smb_slot_t *sl)
     return si_ok(sl);
 }
 
-/* ---- セキュリティ記述子を置く(段階 9、D7): 持ち主 / グループは SETATTR(chown)、DACL は SETACL ---- */
-static int ssec_after_acl(smb_slot_t *sl)
-{
-    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
-    const open_t *o = open_of(sl);
-    nt_event(o->fh.fsid, o->path, NA_MODIFIED, NF_SECURITY);
-    return si_ok(sl);
-}
-
-static int ssec_acl(smb_slot_t *sl)
-{
-    const open_t *o = open_of(sl);
-    if (!(sl->r.a >> 32)) {
-        nt_event(o->fh.fsid, o->path, NA_MODIFIED, NF_SECURITY);
-        return si_ok(sl);
-    }
-    op_reset(sl);
-    sl->r.op.fh = o->fh;
-    sl->r.op.buf = ACC_FILE_ACL(sl);
-    sl->r.op.len = (uint32_t)sl->r.a;
-    return submit(sl, o->fs, VFS_OP_SETACL, ssec_after_acl);
-}
-
-static int ssec_after_owner(smb_slot_t *sl)
-{
-    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
-    return ssec_acl(sl);
-}
-
+/* ---- セキュリティ記述子を置く(段階 9、D7。中身は sd_*)---- */
 static int ssec_after_attr(smb_slot_t *sl)
 {
     if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
     const vfs_attr_t at = sl->r.op.attr;
-    smb_sd_in_t in;
-    const uint32_t st = smb_sd_parse(sl->scratch, (uint32_t)sl->r.c, (uint32_t)sl->r.d, &at, ACC_FILE_ACL(sl), VFS_ACL_MAX, &in);
-    if (st != ST_SUCCESS) return smb_err(sl, st);
-    sl->r.a = in.n | ((uint64_t)in.has_dacl << 32);
-    const int ch_uid = in.has_owner && in.uid != at.uid, ch_gid = in.has_group && in.gid != at.gid;
-    if (!ch_uid && !ch_gid) return ssec_acl(sl);
-    const open_t *o = open_of(sl);
-    op_reset(sl);
-    sl->r.op.fh = o->fh;
-    if (ch_uid) { sl->r.op.sattr.mask |= VFS_SA_UID; sl->r.op.sattr.uid = in.uid; }
-    if (ch_gid) { sl->r.op.sattr.mask |= VFS_SA_GID; sl->r.op.sattr.gid = in.gid; }
-    return submit(sl, o->fs, VFS_OP_SETATTR, ssec_after_owner);
+    sl->r.sd_kind = 0;
+    sl->r.sd_si = (uint32_t)sl->r.d;
+    sl->r.secd_len = (uint32_t)sl->r.c;
+    sl->r.mk_fh = open_of(sl)->fh;
+    return sd_begin(sl, &at);
 }
 
 static int si_ok(smb_slot_t *sl)
@@ -2545,25 +2831,6 @@ static int alloc_after_attr(smb_slot_t *sl)
         sl->r.op.sattr.mask = VFS_SA_SIZE | (o->mtime_fixed ? VFS_SA_KEEP_MTIME : 0u);
         sl->r.op.sattr.size = al;
     }
-    return submit(sl, o->fs, VFS_OP_SETATTR, si_done);
-}
-
-/* FileBasicInformation の続き(GETATTR の後): READONLY を付けるなら書き込みの権限を全部落とし、
- * 外すなら(どこにも書き込みの権限が無いときだけ)所有者の w を戻す */
-static int basic_after_attr(smb_slot_t *sl)
-{
-    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
-    const uint32_t mode = sl->r.op.attr.mode;
-    const uint32_t nm = (sl->r.d & FA_READONLY) ? (mode & ~0222u) : ((mode & 0222u) ? mode : (mode | 0200u));
-    const open_t *o = open_of(sl);
-    op_reset(sl);
-    kmemcpy(&sl->r.op.sattr, sl->scratch, sizeof(sl->r.op.sattr));
-    sl->r.op.fh = o->fh;
-    if (nm != mode) {
-        sl->r.op.sattr.mask |= VFS_SA_MODE;
-        sl->r.op.sattr.mode = nm;
-    }
-    if (sl->r.op.sattr.mask == 0) return si_ok(sl);
     return submit(sl, o->fs, VFS_OP_SETATTR, si_done);
 }
 
@@ -2618,14 +2885,11 @@ static int do_set_info(smb_slot_t *sl)
             if (nf) nt_event(o->fh.fsid, o->path, NA_MODIFIED, nf);
             if (ct | at | wt | kld_le64(p + 24) | kld_le32(p + 32)) dl_break_parent(o, pkey_of(o));   /* dirlease.set*time / setdos */
         }
-        /* 属性の READONLY は mode の書き込みの権限で表す: 今の mode を見てから変える(0 は「変えない」)*/
+        /* 属性(0 は「変えない」)は全部を置き換える。ARCHIVE は足さない(NORMAL だけなら何も無い)*/
         const uint32_t fa = kld_le32(p + 32);
-        if (fa != 0 && !o->is_dir) {
-            kmemcpy(sl->scratch, s, sizeof(*s));
-            sl->r.d = fa;
-            op_reset(sl);
-            sl->r.op.fh = o->fh;
-            return submit(sl, o->fs, VFS_OP_GETATTR, basic_after_attr);
+        if (fa != 0) {
+            s->mask |= VFS_SA_DOSATTR;
+            s->dosattr = dos_new(fa, o->is_dir, 0);
         }
         if (s->mask == 0) return si_ok(sl);
         return submit(sl, o->fs, VFS_OP_SETATTR, si_done);
@@ -3744,6 +4008,9 @@ void smb2_file_show(void)
              (unsigned long long)s_cc.keys, (unsigned long long)s_cc.copies, (unsigned long long)s_cc.bytes);
     osal_log(OSAL_LOG_INFO, "smb2: 短い名前で開く: ディレクトリを読んだ %llu 回、見つけた %llu、覚えた長い名前を使った %llu\n",
              (unsigned long long)s_snst.scans, (unsigned long long)s_snst.found, (unsigned long long)s_snst.recalled);
+    osal_log(OSAL_LOG_INFO, "smb2: セキュリティ記述子を持つ: 置いた %llu、置けなかった %llu、問い合わせで使った %llu、FS の権限と合わず使わなかった %llu\n",
+             (unsigned long long)s_sdst.stored, (unsigned long long)s_sdst.store_fail, (unsigned long long)s_sdst.used,
+             (unsigned long long)s_sdst.stale);
     osal_log(OSAL_LOG_INFO, "smb2: durable: 与えた %llu、切れて残した %llu(いま %u)、繋ぎ直した %llu、期限で閉じた %llu、"
              "ブレークの代わりに閉じた %llu、CREATE の再送に答えた %llu\n",
              (unsigned long long)s_dh.granted, (unsigned long long)s_dh.disconnected, s_disc_n,

@@ -87,6 +87,13 @@ typedef struct {
     /* CREATE のたどりで、8.3 の短い名前の部分をディレクトリを読んで探す(smb2_file.c の sn_*)*/
     uint8_t  sn_scan;          /* いまの部分はもう探した */
     vfs_fh_t sn_dir;
+    /* 作成の文脈 SecD(作るときのセキュリティ記述子): 要求の中の位置と長さ。作った後に置き、置く間は作ったものを覚える */
+    uint32_t secd_off, secd_len, secd_n;
+    vfs_fh_t mk_fh, mk_parent;
+    /* SD を置く(smb2_file.c の sd_*。SET_INFO と SecD で共通): 求めた部分、置いてあった SD の長さ(0 = 使えない)、
+     * そのときの ACL の数、置く SD の長さ(0 = 置けない)、種類(0 = SET_INFO、1 = 作る)*/
+    uint32_t sd_si, sd_old, sd_oldn, sd_newlen;
+    uint8_t  sd_kind;
     char name[1024];           /* パスの名前(UTF-8)*/
 } smb_req_t;
 
@@ -203,6 +210,18 @@ uint32_t smb_sd_build(uint8_t *out, uint32_t cap, uint32_t secinfo, const vfs_at
 /* 置くセキュリティ記述子を読む(DACL は out へ最大 cap 個)。返り値 ST_* */
 uint32_t smb_sd_parse(const uint8_t *sd, uint32_t len, uint32_t secinfo, const vfs_attr_t *at, vfs_ace_t *out, uint32_t cap,
                       smb_sd_in_t *r);
+/* smb_sd_parse の secinfo に足す: 変換できない持ち主 / グループを断らずに飛ばす(作るときの SecD。SD そのものは別に持つ)*/
+#define SMB_SD_LENIENT 0x100u
+/* SD そのものを持つ(拡張属性に置く分。smb2_sec.c の終わりの説明)*/
+uint32_t smb_sd_parts(const uint8_t *sd, uint32_t len);
+/* src[i](0 = 持ち主、1 = グループ、2 = DACL)の SD からその部分を取って 1 つの SD に組む(NULL の部分は入れない。
+ * DACL の SD の DACL の位置が 0 なら NULL DACL)。返り値 = 要る長さ(cap より大きければ書かない)、読めなければ 0 */
+uint32_t smb_sd_compose(uint8_t *out, uint32_t cap, const uint8_t *const src[3], const uint32_t slen[3]);
+/* 受けた SD の parts の部分を持つ形にそろえる(DACL は許す / 拒むの ACE だけ、GENERIC_* は展開、旗は継承と INHERITED だけ)。
+ * 返り値 = 長さ、入らない / 読めなければ 0 */
+uint32_t smb_sd_norm(const uint8_t *sd, uint32_t len, uint32_t parts, uint8_t *out, uint32_t cap);
+/* FS の権限(uid・gid・mode・ACL)のハッシュ。置いた SD がいまの FS の権限と合うかを見る */
+uint64_t smb_sd_hash(const vfs_attr_t *a, const vfs_ace_t *acl, uint32_t n);
 /* セッション / ツリーが消える: その上の開いたものを閉じる(ti = ~0 ならセッションの全部)*/
 void smb2_file_drop(uint32_t si, uint32_t ti);
 /* 接続の切れ: セッションの durable な開いたものを切れた形で残す(smb2_file_drop の前に呼ぶ)*/
