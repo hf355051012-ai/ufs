@@ -94,6 +94,12 @@ typedef struct {
      * そのときの ACL の数、置く SD の長さ(0 = 置けない)、種類(0 = SET_INFO、1 = 作る)*/
     uint32_t sd_si, sd_old, sd_oldn, sd_newlen;
     uint8_t  sd_kind;
+    /* 名前つきのストリーム(smb2_file.c の st_*): ストリーム名(空 = 無い)、"::$DATA" と書いた、元のファイルをこの要求で作った、
+     * 元のファイル・その親・ストリームのディレクトリ・元のファイルの属性 */
+    char     sname[256];
+    uint8_t  st_data, st_bmade;
+    vfs_fh_t st_base, st_bparent, st_sdir;
+    vfs_attr_t st_battr;
     char name[1024];           /* パスの名前(UTF-8)*/
 } smb_req_t;
 

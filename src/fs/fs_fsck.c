@@ -26,6 +26,7 @@ typedef struct {
     uint64_t ext_blocks;
     uint64_t xattr_blk;
     uint64_t acl_blk;
+    uint64_t sdir;
 } fi_t;
 
 static fi_t s_in[FSCK_MAX_INODES];
@@ -83,12 +84,12 @@ static fi_t *find_ino(uint64_t ino)
     return lo < s_nin && s_in[lo].ino == ino ? &s_in[lo] : NULL;
 }
 
-static uint64_t h48(const uint8_t *name, uint32_t len)
+static uint64_t h48(const uint8_t *name, uint32_t len, int cf)
 {
     uint64_t h = 0xcbf29ce484222325ull;
     for (uint32_t i = 0; i < len; i++) {
         uint8_t c = name[i];
-        if ((s_sb.flags & FS_SBF_CASEFOLD) && c >= 'A' && c <= 'Z') c = (uint8_t)(c + 32u);
+        if (cf && c >= 'A' && c <= 'Z') c = (uint8_t)(c + 32u);
         h ^= c;
         h *= 0x100000001b3ull;
     }
@@ -181,6 +182,7 @@ static void inode_cb(fs_key_t k, const uint8_t *val, void *arg)
     f->dir_seq = ip->dir_seq; f->type = ip->type; f->nlink = ip->nlink; f->flags = ip->flags;
     f->xattr_blk = ip->xattr_blk;
     f->acl_blk = ip->acl_blk;
+    f->sdir = ip->sdir;
 }
 
 typedef struct { fi_t *f; uint64_t prev_end; } ext_arg_t;
@@ -204,7 +206,7 @@ static void dir_cb(fs_key_t k, const uint8_t *val, void *arg)
     d->entries++;
     if (de->namelen == 0) { err("fsck: ディレクトリ %llu に長さ 0 の名前\n", (unsigned long long)d->ino); return; }
     for (uint32_t i = 0; i < de->namelen; i++) if (de->name[i] == '/' || de->name[i] == 0) { err("fsck: ディレクトリ %llu の名前に '/' か 0\n", (unsigned long long)d->ino); break; }
-    if ((k.a >> 16) != h48(de->name, de->namelen) || k.b != 0)
+    if ((k.a >> 16) != h48(de->name, de->namelen, (s_sb.flags & FS_SBF_CASEFOLD) || (d->flags & FS_IF_STREAMDIR)) || k.b != 0)
         err("fsck: ディレクトリ %llu の項目の key が名前のハッシュと合わない\n", (unsigned long long)d->ino);
     fi_t *t = find_ino(de->ino);
     if (t == NULL) { err("fsck: ディレクトリ %llu の項目が無い inode %llu を指す\n", (unsigned long long)d->ino, (unsigned long long)de->ino); return; }
@@ -317,6 +319,17 @@ int fs_fsck(const blk_ops_t *ops, blk_vol_t vol, fs_fsck_t *r)
     }
     /* inode ごとの数 */
     fi_t *root = find_ino(s_sb.root_ino);
+    /* ストリームのディレクトリ(段階 9): 持ち主の inode の sdir から 1 つ数える */
+    for (uint32_t i = 0; i < s_nin; i++) {
+        const fi_t *f = &s_in[i];
+        if (f->sdir == 0) continue;
+        if (f->type != FS_IT_REG && f->type != FS_IT_DIR) err("fsck: inode %llu(種類 %u)がストリームを持つ\n", (unsigned long long)f->ino, f->type);
+        fi_t *t = find_ino(f->sdir);
+        if (t == NULL) { err("fsck: inode %llu のストリームのディレクトリ %llu が無い\n", (unsigned long long)f->ino, (unsigned long long)f->sdir); continue; }
+        t->links++;
+        if (t->type != FS_IT_DIR || !(t->flags & FS_IF_STREAMDIR) || t->parent != f->ino)
+            err("fsck: inode %llu のストリームのディレクトリ %llu の形が違う\n", (unsigned long long)f->ino, (unsigned long long)f->sdir);
+    }
     if (root == NULL || root->type != FS_IT_DIR) err("fsck: ルートのディレクトリ %llu が無い\n", (unsigned long long)s_sb.root_ino);
     else if (root->parent != root->ino) err("fsck: ルートの親が自分でない\n");
     for (uint32_t i = 0; i < s_nin; i++) {
@@ -338,6 +351,10 @@ int fs_fsck(const blk_ops_t *ops, blk_vol_t vol, fs_fsck_t *r)
                                                  f->nlink, f->subdirs);
             const uint32_t want = f->ino == s_sb.root_ino ? 0u : 1u;
             if (f->links != want) err("fsck: ディレクトリ %llu の項目が %u 個(%u のはず)\n", (unsigned long long)f->ino, f->links, want);
+            if (f->flags & FS_IF_STREAMDIR) {   /* ストリームのディレクトリ(段階 9): 持ち主から数えた。子のディレクトリは持たない */
+                if (f->subdirs) err("fsck: ストリームのディレクトリ %llu がディレクトリを持つ\n", (unsigned long long)f->ino);
+                continue;
+            }
             /* 根までたどれるか */
             uint64_t x = f->ino;
             unsigned depth = 0;

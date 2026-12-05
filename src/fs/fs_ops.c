@@ -24,7 +24,7 @@ int  fs_jsb_write_now(fs_t *fs, int clean);
 static const char *const s_opname[VFS_OP_MAX_] = {
     "?", "LOOKUP", "GETATTR", "SETATTR", "CREATE", "MKDIR", "SYMLINK", "LINK", "REMOVE", "RMDIR", "RENAME",
     "READ", "WRITE", "READDIR", "FSSTAT", "READLINK", "ALLOCATE", "MKNOD", "ACCESS", "GETXATTR", "SETXATTR",
-    "LISTXATTR", "REMOVEXATTR", "PUNCH", "SEEK", "GETACL", "SETACL", "MOUNT", "UNMOUNT", "REAP", "FREEZE", "THAW",
+    "LISTXATTR", "REMOVEXATTR", "PUNCH", "SEEK", "GETACL", "SETACL", "STREAMDIR", "MOUNT", "UNMOUNT", "REAP", "FREEZE", "THAW",
 };
 const char *vfs_op_name(int t) { return (t > 0 && t < VFS_OP_MAX_) ? s_opname[t] : "?"; }
 
@@ -276,35 +276,43 @@ static int name_ok(const char *name, uint32_t *len)
 
 static int is_dot(const char *n, uint32_t len) { return (len == 1 && n[0] == '.') || (len == 2 && n[0] == '.' && n[1] == '.'); }
 
-static inline uint8_t fold(fs_t *fs, uint8_t c)
+static inline uint8_t fold(int cf, uint8_t c)
 {
-    return ((fs->sbc.flags & FS_SBF_CASEFOLD) && c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32u) : c;
+    return (cf && c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32u) : c;
+}
+
+/* 名前の大小文字を区別しないディレクトリか: FS 全体の設定か、ストリームのディレクトリ(段階 9。SMB のストリーム名は
+ * 大小文字を区別しない)*/
+static int dir_cf(const fs_t *fs, const fs_inode_t *dp)
+{
+    return (fs->sbc.flags & FS_SBF_CASEFOLD) || (dp->flags & FS_IF_STREAMDIR);
 }
 
 /* 名前のハッシュ 47 ビット(0 にしない)。大小文字を区別しない FS では折りたたんでから。
  * 47 ビットなのは、<< 16 したクッキーの最上位ビットを 0 にするため(段階 3): Linux の NFS 客はクッキーを
  * そのまま telldir / seekdir の位置(符号付きの loff_t)に使い、負の位置へは seekdir できない(cthon04 special の
  * telldir で落ちた)。knfsd + ext4 のクッキーも 63 ビットに収まる。関数名は前のまま */
-static uint64_t name_h48(fs_t *fs, const char *name, uint32_t len)
+static uint64_t name_h48(int cf, const char *name, uint32_t len)
 {
     uint64_t h = 0xcbf29ce484222325ull;
-    for (uint32_t i = 0; i < len; i++) { h ^= fold(fs, (uint8_t)name[i]); h *= 0x100000001b3ull; }
+    for (uint32_t i = 0; i < len; i++) { h ^= fold(cf, (uint8_t)name[i]); h *= 0x100000001b3ull; }
     uint64_t v = (h ^ (h >> 47)) & 0x7FFFFFFFFFFFull;
     return v ? v : 1u;
 }
 
-static int name_eq(fs_t *fs, const fs_dent_t *d, const char *name, uint32_t len)
+static int name_eq(int cf, const fs_dent_t *d, const char *name, uint32_t len)
 {
     if (d->namelen != len) return 0;
-    for (uint32_t i = 0; i < len; i++) if (fold(fs, d->name[i]) != fold(fs, (uint8_t)name[i])) return 0;
+    for (uint32_t i = 0; i < len; i++) if (fold(cf, d->name[i]) != fold(cf, (uint8_t)name[i])) return 0;
     return 1;
 }
 
 /* ディレクトリの中で名前を探す。1 = あった(*cur / *dent)、0 = 無い(*free_seq = 空いている通し番号)、負 */
-static int dir_find(fs_t *fs, fs_bt_t *dbt, const char *name, uint32_t len, fs_cur_t *cur, fs_dent_t **dent,
+static int dir_find(fs_t *fs, const fs_inode_t *dp, fs_bt_t *dbt, const char *name, uint32_t len, fs_cur_t *cur, fs_dent_t **dent,
                     uint64_t *cookie_out, vfs_op_t *op)
 {
-    const uint64_t h = name_h48(fs, name, len);
+    const int cf = dir_cf(fs, dp);
+    const uint64_t h = name_h48(cf, name, len);
     const fs_key_t k = { h << 16, 0 };
     int r = fs_bt_seek(dbt, k, cur, op);
     uint64_t next_seq = 0;
@@ -312,7 +320,7 @@ static int dir_find(fs_t *fs, fs_bt_t *dbt, const char *name, uint32_t len, fs_c
         const fs_key_t key = fs_bt_key(dbt, cur);
         if ((key.a >> 16) != h) break;
         fs_dent_t *d = (fs_dent_t *)fs_bt_val(dbt, cur);
-        if (name_eq(fs, d, name, len)) { *dent = d; *cookie_out = key.a; return 1; }
+        if (name_eq(cf, d, name, len)) { *dent = d; *cookie_out = key.a; return 1; }
         const uint64_t seq = key.a & 0xFFFFu;
         if (seq == next_seq) next_seq++;
         r = fs_bt_next(dbt, cur, op);
@@ -495,7 +503,7 @@ static int op_lookup(fs_t *fs, vfs_op_t *op)
         fs_dent_t *d;
         uint64_t ck;
         fs_extent_bt(fs, &dbt, dp, dcb);
-        const int r = dir_find(fs, &dbt, op->name, len, &c, &d, &ck, op);
+        const int r = dir_find(fs, dp, &dbt, op->name, len, &c, &d, &ck, op);
         TRY(fs, op, r);
         if (r == 0) FAIL(op, VFS_ENOENT);
         ino = d->ino;
@@ -898,6 +906,22 @@ static int op_acl(fs_t *fs, vfs_op_t *op)
 }
 
 /* CREATE / MKDIR / SYMLINK */
+/* 新しい inode の番号を割り当てる前に見る(fs_alloc_ino と同じ順で選ぶ)。0 = 見えた、-1 = 空きが無い */
+static int peek_ino(fs_t *fs, uint64_t *out)
+{
+    for (int pass = 0; pass < 2; pass++) {
+        for (uint32_t ag = 0; ag < fs->sbc.ag_count; ag++) {
+            const fs_agd_t *a = (const fs_agd_t *)(void *)(fs_bdata(fs, fs->agd_cb[ag / FS_AGD_PER_BLOCK]) + sizeof(fs_hdr_t)) +
+                                (ag % FS_AGD_PER_BLOCK);
+            if (pass == 0 && a->owner != (uint32_t)fs->self) continue;
+            if (a->next_ino >= 0xFFFFFFFFull) continue;
+            *out = ((uint64_t)ag << 32) | a->next_ino;
+            return 0;
+        }
+    }
+    return -1;
+}
+
 static int op_make(fs_t *fs, vfs_op_t *op)
 {
     fs_inode_t *dp, *ip;
@@ -919,7 +943,7 @@ static int op_make(fs_t *fs, vfs_op_t *op)
     fs_dent_t *d;
     uint64_t cookie;
     fs_extent_bt(fs, &dbt, dp, dcb);
-    const int fr = dir_find(fs, &dbt, op->name, len, &c, &d, &cookie, op);
+    const int fr = dir_find(fs, dp, &dbt, op->name, len, &c, &d, &cookie, op);
     TRY(fs, op, fr);
     if (fr == 1) {
         if (op->type == VFS_OP_CREATE && !(op->flags & VFS_CF_EXCL) && d->type == FS_IT_REG) {
@@ -956,23 +980,7 @@ static int op_make(fs_t *fs, vfs_op_t *op)
     if (fs_free_blocks(fs) < 32u) FAIL(op, VFS_ENOSPC);
     /* 揃える: 新しい inode の番号の道と、ディレクトリの項目の道 */
     uint64_t ino_peek;
-    {
-        /* 番号は割り当てる前に見るだけ(fs_alloc_ino と同じ順で選ぶ)*/
-        const fs_agd_t *best = NULL;
-        uint32_t ag_best = 0;
-        for (int pass = 0; pass < 2 && best == NULL; pass++) {
-            for (uint32_t ag = 0; ag < fs->sbc.ag_count; ag++) {
-                const fs_agd_t *a = (const fs_agd_t *)(void *)(fs_bdata(fs, fs->agd_cb[ag / FS_AGD_PER_BLOCK]) + sizeof(fs_hdr_t)) +
-                                    (ag % FS_AGD_PER_BLOCK);
-                if (pass == 0 && a->owner != (uint32_t)fs->self) continue;
-                if (a->next_ino >= 0xFFFFFFFFull) continue;
-                best = a; ag_best = ag;
-                break;
-            }
-        }
-        if (best == NULL) FAIL(op, VFS_ENOSPC);
-        ino_peek = ((uint64_t)ag_best << 32) | best->next_ino;
-    }
+    if (peek_ino(fs, &ino_peek) != 0) FAIL(op, VFS_ENOSPC);
     const fs_key_t ik = { ino_peek, 0 };
     TRY(fs, op, fs_bt_prepare(&fs->itree, ik, op));
     const fs_key_t dk = { cookie, 0 };
@@ -1073,6 +1081,87 @@ static int op_make(fs_t *fs, vfs_op_t *op)
     FAIL(op, VFS_OK);
 }
 
+/* ---- ストリームのディレクトリ(段階 9。vfs.h の VFS_OP_STREAMDIR)---- */
+static int op_streamdir(fs_t *fs, vfs_op_t *op)
+{
+    fs_inode_t *bp, *ip;
+    uint32_t bcb, icb;
+    TRY(fs, op, iget_fh(fs, &op->fh, &bp, &bcb, op));
+    if ((bp->type != FS_IT_REG && bp->type != FS_IT_DIR) || (bp->flags & FS_IF_STREAMDIR)) FAIL(op, VFS_EPERM);
+    if (op->flags & VFS_SD_DROP) {
+        /* ストリームを全部捨てる: ディレクトリを切り離して orphan にする(中身は reap が片付ける)*/
+        if (bp->sdir == 0) { fs_attr_of(fs, bp, &op->attr); FAIL(op, VFS_OK); }
+        if (fs->ro || fs->failed) FAIL(op, fs->failed ? VFS_EIO : VFS_EROFS);
+        const uint64_t sino = bp->sdir, bino = bp->ino;
+        const uint64_t me[1] = { bino };
+        TRY(fs, op, lock_check(fs, op, me, 1, 0));
+        TRY(fs, op, fs_iget(fs, sino, &ip, &icb, op));
+        TRY(fs, op, fs_txn_begin(fs, op, 8));
+        /* ---- 変える(ここから先は待たない)---- */
+        if (fs_iget(fs, bino, &bp, &bcb, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+        (void)fs_tok_acquire(fs, TOK_INODE, bino, TOK_WRITE, op);
+        if (fs_iget(fs, sino, &ip, &icb, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+        fs_drop_link(fs, ip, icb, 1);
+        if (fs_iget(fs, bino, &bp, &bcb, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+        fs_dirty(fs, bcb);
+        bp->sdir = 0;
+        fs_attr_of(fs, bp, &op->attr);
+        FAIL(op, VFS_OK);
+    }
+    if (bp->sdir) {
+        const uint64_t sino = bp->sdir;
+        TRY(fs, op, fs_iget(fs, sino, &ip, &icb, op));
+        TRY(fs, op, iget_fh(fs, &op->fh, &bp, &bcb, op));
+        if (bp->sdir != sino) WAIT_EVENT(fs, op);
+        TRY(fs, op, fs_iget(fs, sino, &ip, &icb, op));
+        fh_of(fs, ip, &op->out_fh);
+        fs_attr_of(fs, ip, &op->attr);
+        TRY(fs, op, iget_fh(fs, &op->fh, &bp, &bcb, op));
+        fs_attr_of(fs, bp, &op->dir_attr);
+        FAIL(op, VFS_OK);
+    }
+    if (!(op->flags & VFS_SD_CREATE)) FAIL(op, VFS_ENOENT);
+    if (fs->ro || fs->failed) FAIL(op, fs->failed ? VFS_EIO : VFS_EROFS);
+    const uint64_t me[1] = { bp->ino };
+    TRY(fs, op, lock_check(fs, op, me, 1, 0));
+    if (fs_free_blocks(fs) < 32u) FAIL(op, VFS_ENOSPC);
+    uint64_t ino_peek;
+    if (peek_ino(fs, &ino_peek) != 0) FAIL(op, VFS_ENOSPC);
+    const fs_key_t ik = { ino_peek, 0 };
+    TRY(fs, op, fs_bt_prepare(&fs->itree, ik, op));
+    TRY(fs, op, fs_txn_begin(fs, op, 24));
+    /* ---- 変える(ここから先は待たない)---- */
+    if (fs_iget(fs, op->fh.ino, &bp, &bcb, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+    (void)fs_tok_acquire(fs, TOK_INODE, bp->ino, TOK_WRITE, op);
+    uint64_t ino;
+    if (fs_alloc_ino(fs, &ino) != 0 || ino != ino_peek) { fs->ro = 1; FAIL(op, VFS_EIO); }
+    static fs_inode_t ni;
+    kmemset(&ni, 0, sizeof(ni));
+    const uint64_t now = vfs_time_from_unix_ns(osal_wallclock_ns());
+    ni.ino = ino;
+    ni.gen = op->p.txn;
+    ni.type = FS_IT_DIR;
+    ni.mode = 0777u;
+    ni.uid = bp->uid;
+    ni.gid = bp->gid;
+    ni.nlink = 2;
+    ni.flags = FS_IF_STREAMDIR;
+    ni.atime_ns = ni.mtime_ns = ni.ctime_ns = ni.btime_ns = now;
+    ni.change = 1;
+    ni.parent = bp->ino;
+    const uint64_t bino = bp->ino;
+    int r = fs_bt_insert(&fs->itree, ik, &ni, op);
+    if (r < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+    if (fs_iget(fs, bino, &bp, &bcb, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }   /* 木が変わったので引き直す */
+    fs_dirty(fs, bcb);
+    bp->sdir = ino;
+    fs_attr_of(fs, bp, &op->dir_attr);
+    if (fs_iget(fs, ino, &ip, &icb, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+    fh_of(fs, ip, &op->out_fh);
+    fs_attr_of(fs, ip, &op->attr);
+    FAIL(op, VFS_OK);
+}
+
 static int op_link(fs_t *fs, vfs_op_t *op)
 {
     fs_inode_t *dp, *ip;
@@ -1094,7 +1183,7 @@ static int op_link(fs_t *fs, vfs_op_t *op)
     fs_dent_t *d;
     uint64_t cookie;
     fs_extent_bt(fs, &dbt, dp, dcb);
-    const int fr = dir_find(fs, &dbt, op->name, len, &c, &d, &cookie, op);
+    const int fr = dir_find(fs, dp, &dbt, op->name, len, &c, &d, &cookie, op);
     TRY(fs, op, fr);
     if (fr == 1) FAIL(op, VFS_EEXIST);
     const uint64_t me[2] = { dp->ino, op->fh.ino };
@@ -1133,7 +1222,7 @@ void fs_orphan_add(fs_t *fs, uint64_t ino)
 }
 
 /* inode の nlink を 1 減らし、0 になったら orphan にする(中身は後で解放)*/
-static void drop_link(fs_t *fs, fs_inode_t *ip, uint32_t icb, int is_dir)
+void fs_drop_link(fs_t *fs, fs_inode_t *ip, uint32_t icb, int is_dir)
 {
     fs_dirty(fs, icb);
     if (is_dir) ip->nlink = 0;
@@ -1161,7 +1250,7 @@ static int op_remove(fs_t *fs, vfs_op_t *op)
     fs_dent_t *d;
     uint64_t cookie;
     fs_extent_bt(fs, &dbt, dp, dcb);
-    const int fr = dir_find(fs, &dbt, op->name, len, &c, &d, &cookie, op);
+    const int fr = dir_find(fs, dp, &dbt, op->name, len, &c, &d, &cookie, op);
     TRY(fs, op, fr);
     if (fr == 0) FAIL(op, VFS_ENOENT);
     const uint64_t tino = d->ino;
@@ -1189,7 +1278,7 @@ static int op_remove(fs_t *fs, vfs_op_t *op)
     fs_touch(fs, dp, 1, 1);
     fs_attr_of(fs, dp, &op->dir_attr);
     if (fs_iget(fs, tino, &ip, &icb, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
-    drop_link(fs, ip, icb, rmdir);
+    fs_drop_link(fs, ip, icb, rmdir);
     FAIL(op, VFS_OK);
 }
 
@@ -1211,13 +1300,13 @@ static int op_rename(fs_t *fs, vfs_op_t *op)
     fs_dent_t *sdent, *ddent = NULL;
     uint64_t scookie, dcookie;
     fs_extent_bt(fs, &sbt, sd, sdcb);
-    int r = dir_find(fs, &sbt, op->name, slen, &c, &sdent, &scookie, op);
+    int r = dir_find(fs, sd, &sbt, op->name, slen, &c, &sdent, &scookie, op);
     TRY(fs, op, r);
     if (r == 0) FAIL(op, VFS_ENOENT);
     const uint64_t sino = sdent->ino;
     TRY(fs, op, iget_fh(fs, &op->fh2, &dd, &ddcb, op));
     fs_extent_bt(fs, &dbt, dd, ddcb);
-    r = dir_find(fs, &dbt, op->name2, dlen, &c, &ddent, &dcookie, op);
+    r = dir_find(fs, dd, &dbt, op->name2, dlen, &c, &ddent, &dcookie, op);
     TRY(fs, op, r);
     const int dexists = r == 1;
     const uint64_t dino = dexists ? ddent->ino : 0;
@@ -1315,7 +1404,7 @@ static int op_rename(fs_t *fs, vfs_op_t *op)
     fs_attr_of(fs, si, &op->attr);
     if (dexists) {
         if (fs_iget(fs, dino, &di, &dicb, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
-        drop_link(fs, di, dicb, di->type == FS_IT_DIR);
+        fs_drop_link(fs, di, dicb, di->type == FS_IT_DIR);
     }
     FAIL(op, VFS_OK);
 }
@@ -1745,7 +1834,8 @@ static int op_run(fs_t *fs, vfs_op_t *op)
         op->type != VFS_OP_GETATTR && op->type != VFS_OP_LOOKUP && op->type != VFS_OP_READ &&
         op->type != VFS_OP_READDIR && op->type != VFS_OP_READLINK && op->type != VFS_OP_FSSTAT &&
         op->type != VFS_OP_ACCESS && op->type != VFS_OP_GETXATTR && op->type != VFS_OP_LISTXATTR &&
-        op->type != VFS_OP_SEEK && op->type != VFS_OP_GETACL) {
+        op->type != VFS_OP_SEEK && op->type != VFS_OP_GETACL &&
+        !(op->type == VFS_OP_STREAMDIR && !(op->flags & (VFS_SD_CREATE | VFS_SD_DROP)))) {
         op->status = fs->failed ? VFS_EIO : VFS_EROFS;
         return 1;
     }
@@ -1767,6 +1857,7 @@ static int op_run(fs_t *fs, vfs_op_t *op)
     case VFS_OP_READLINK: return op_readlink(fs, op);
     case VFS_OP_GETXATTR: case VFS_OP_SETXATTR: case VFS_OP_LISTXATTR: case VFS_OP_REMOVEXATTR: return op_xattr(fs, op);
     case VFS_OP_GETACL: case VFS_OP_SETACL: return op_acl(fs, op);
+    case VFS_OP_STREAMDIR: return op_streamdir(fs, op);
     case VFS_OP_READ:
     case VFS_OP_WRITE:
     case VFS_OP_ALLOCATE:

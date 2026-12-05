@@ -63,6 +63,13 @@ typedef struct {
     uint8_t  replay_ok;        /* CREATE の再送に同じ開いたものを返せる(ほかの要求で使うまで。replay.replay6)*/
     uint8_t  lseq[64];         /* LOCK の LockSequence(durable のとき。0 = 無効、それ以外 = 番号 + 1)*/
     uint16_t chseq;            /* ChannelSequence(MS-SMB2 3.3.5.2.10)*/
+    /* 名前つきのストリーム(下の「名前つきのストリーム」): fh = ストリーム、base = 元のファイル、sdir = ストリームのディレクトリ。
+     * parent / leaf / path は元のファイルのもの */
+    uint8_t  is_stream;
+    uint8_t  bdoc;             /* ストリームの開いたものが、元のファイルを消す役を受け渡された */
+    uint8_t  bdir;             /* 元のファイルはディレクトリ */
+    vfs_fh_t base, sdir;
+    char     sname[NAME_MAX_ + 1u];
     char     leaf[NAME_MAX_ + 1u];
     char     path[PATH_MAX_];  /* 共有の根からの名前('/' 区切り。根は "")*/
     /* QUERY_DIRECTORY の続き */
@@ -75,6 +82,16 @@ typedef struct {
 
 static open_t s_open[SMB_OPENS];
 static uint32_t s_open_gen;
+
+static int fh_eq(const vfs_fh_t *a, const vfs_fh_t *b) { return a->ino == b->ino && a->fsid == b->fsid; }
+/* 開いたもののファイル(ストリームなら元のファイル)*/
+static const vfs_fh_t *file_of(const open_t *o) { return o->is_stream ? &o->base : &o->fh; }
+/* ファイル fh の名前つきのストリームが開かれているか */
+static int st_open_on(const vfs_fh_t *fh)
+{
+    for (unsigned i = 0; i < SMB_OPENS; i++) if (s_open[i].in_use && s_open[i].is_stream && fh_eq(&s_open[i].base, fh)) return 1;
+    return 0;
+}
 static struct {
     uint64_t opened, created, closed, reads, writes, rbytes, wbytes, dir_entries, renames, deletes, submit_fail;
 } s_st;
@@ -897,33 +914,63 @@ static int do_oplock_break(smb_slot_t *sl)
 static struct { int busy; vfs_op_t op; vfs_cred_t cred; char name[NAME_MAX_ + 1u]; } s_dop[SMB_DROPOPS];
 static uint64_t s_dop_full;
 static void dop_done(vfs_op_t *op) { *(int *)op->ctx = 0; }
-static void drop_doc(open_t *o)
+
+/* 閉じる開いたもの o が消す役(doc / bdoc)を持つとき、渡す先: 消すもの(元のファイルか、o のストリームか)を開いている
+ * ほかの開いたもの。元のファイルなら、そのストリームの開いたものにも渡す(smb2.streams.delete)*/
+static int doc_base(const open_t *o) { return !o->is_stream || o->bdoc; }
+static open_t *doc_heir(const open_t *o)
 {
-    if (!o->doc || o->root) return;
     for (unsigned i = 0; i < SMB_OPENS; i++) {
         open_t *x = &s_open[i];
-        if (x != o && x->in_use && x->fh.ino == o->fh.ino && x->fh.fsid == o->fh.fsid) {   /* 消す役を渡す */
-            x->doc = 1;
-            x->dpend = 1;
-            if (o->is_dir) nt_delete_pending(&o->fh);
-            return;
-        }
+        if (x == o || !x->in_use) continue;
+        if (doc_base(o) ? fh_eq(file_of(x), file_of(o)) : fh_eq(&x->fh, &o->fh)) return x;
     }
+    return NULL;
+}
+static void doc_pass(open_t *o, open_t *x)
+{
+    if (doc_base(o) && x->is_stream) x->bdoc = 1;
+    else {
+        if (!x->doc) { x->docpk_set = o->docpk_set; kmemcpy(x->docpk, o->docpk, 16); }
+        x->doc = 1;
+        x->dpend = 1;
+    }
+    o->doc = 0;
+    o->bdoc = 0;
+    if (o->is_dir) nt_delete_pending(&o->fh);
+}
+/* 消すもの: 元のファイルなら親と名前、ストリームならストリームのディレクトリとストリーム名 */
+static void doc_target(const open_t *o, vfs_fh_t *dir, const char **name, int *rmdir)
+{
+    if (o->bdoc) { *dir = o->parent; *name = o->leaf; *rmdir = o->bdir; }
+    else if (o->is_stream) { *dir = o->sdir; *name = o->sname; *rmdir = 0; }
+    else { *dir = o->parent; *name = o->leaf; *rmdir = o->is_dir; }
+}
+
+static void drop_doc(open_t *o)
+{
+    if (!(o->doc || o->bdoc) || o->root) return;
+    open_t *x = doc_heir(o);
+    if (x) { doc_pass(o, x); return; }   /* 消す役を渡す */
+    vfs_fh_t dir;
+    const char *nm;
+    int rmdir;
+    doc_target(o, &dir, &nm, &rmdir);
     for (unsigned k = 0; k < SMB_DROPOPS; k++) {
         if (s_dop[k].busy) continue;
         kmemset(&s_dop[k].op, 0, sizeof(s_dop[k].op));
         kmemset(&s_dop[k].cred, 0, sizeof(s_dop[k].cred));
-        kstrlcpy(s_dop[k].name, o->leaf, sizeof(s_dop[k].name));
+        kstrlcpy(s_dop[k].name, nm, sizeof(s_dop[k].name));
         vfs_op_t *op = &s_dop[k].op;
-        op->type = o->is_dir ? VFS_OP_RMDIR : VFS_OP_REMOVE;
-        op->fh = o->parent;
+        op->type = rmdir ? VFS_OP_RMDIR : VFS_OP_REMOVE;
+        op->fh = dir;
         op->name = s_dop[k].name;
         op->cred = &s_dop[k].cred;   /* uid 0: 消すことは開いたときに認められている */
         op->done = dop_done;
         op->ctx = &s_dop[k].busy;
         s_dop[k].busy = 1;
         if (vfs_submit(o->fs, op) != 0) s_dop[k].busy = 0;
-        else { s_st.deletes++; nt_name(o, o->path, NA_REMOVED); }
+        else { s_st.deletes++; if (doc_base(o)) nt_name(o, o->path, NA_REMOVED); }
         return;
     }
     s_dop_full++;
@@ -938,10 +985,45 @@ void smb2_file_drop(uint32_t si, uint32_t ti)
 }
 
 /* ---- パス ----
- * name(UTF-16LE)を UTF-8 の r.name へ。'\' を '/' に、先頭と末尾の '\' は落とす。".." / "." / 空の部分・':' は断る */
+ * name(UTF-16LE)を UTF-8 の r.name へ。'\' を '/' に、先頭と末尾の '\' は落とす。".." / "." / 空の部分は断る。
+ * 最後の部分の ':' から後はストリーム("名前:ストリーム名[:$DATA]")で、r.sname / r.st_data へ分ける */
+
+/* ストリームの部分(':' の後ろ)を読む: "名前"、"名前:$DATA"(型は大小文字を区別しない)、":$DATA"(元のファイル)。
+ * 名前の中の ':' と区切り('\' / '/')、型が $DATA でないもの、空の型、空の名前で型も無いものは OBJECT_NAME_INVALID。
+ * 名前にはワイルドカードや制御文字も使える(smb2.streams.names / names2)*/
+static uint32_t st_parse(smb_slot_t *sl, const char *s, uint32_t n)
+{
+    uint32_t c = n;
+    for (uint32_t i = 0; i < n; i++) {
+        if (s[i] == '/') return ST_OBJECT_NAME_INVALID;
+        if (s[i] == ':') { if (c != n) return ST_OBJECT_NAME_INVALID; c = i; }
+    }
+    if (c < n) {
+        static const char dt[] = "$data";
+        if (n - c - 1u != 5u) return ST_OBJECT_NAME_INVALID;
+        for (uint32_t i = 0; i < 5u; i++) {
+            char ch = s[c + 1u + i];
+            if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
+            if (ch != dt[i]) return ST_OBJECT_NAME_INVALID;
+        }
+    }
+    if (c == 0) {
+        if (n == 0) return ST_OBJECT_NAME_INVALID;   /* "名前:" */
+        sl->r.st_data = 1;                           /* "名前::$DATA" */
+        return ST_SUCCESS;
+    }
+    if (c > NAME_MAX_) return ST_OBJECT_NAME_INVALID;
+    if (s[0] == '.' && (c == 1u || (c == 2u && s[1] == '.'))) return ST_OBJECT_NAME_INVALID;   /* FS のディレクトリの "." / ".." */
+    kmemcpy(sl->r.sname, s, c);
+    sl->r.sname[c] = 0;
+    return ST_SUCCESS;
+}
+
 static uint32_t path_in(smb_slot_t *sl, const uint8_t *p, uint32_t n)
 {
     char *out = sl->r.name;
+    sl->r.sname[0] = 0;
+    sl->r.st_data = 0;
     if (n == 0) { out[0] = 0; return ST_SUCCESS; }
     if (smb_utf16_to_utf8(p, n, out, sizeof(sl->r.name)) < 0) return ST_OBJECT_NAME_INVALID;
     uint32_t len = (uint32_t)kstrlen(out);
@@ -950,6 +1032,16 @@ static uint32_t path_in(smb_slot_t *sl, const uint8_t *p, uint32_t n)
     uint32_t s = 0;
     while (out[s] == '/') s++;
     if (s) { kmemmove(out, out + s, len - s + 1u); len -= s; }
+    for (uint32_t i = 0; i < len; i++) {
+        if (out[i] != ':') continue;
+        /* ストリーム: ':' は最後の部分にしか置けない(後ろに区切りがあれば st_parse が断る)*/
+        const uint32_t sst = st_parse(sl, out + i + 1u, len - i - 1u);
+        if (sst != ST_SUCCESS) return sst;
+        if (i == 0 || out[i - 1u] == '/') return ST_OBJECT_NAME_INVALID;   /* 共有の根のストリームは持たない */
+        out[i] = 0;
+        len = i;
+        break;
+    }
     if (len >= PATH_MAX_) return ST_OBJECT_NAME_INVALID;
     /* 部分ごとの検査。"." は取り除き、".." は 1 つ上へ(Samba / Windows と同じく名前の上で畳む。smbtorture notify.tree)。
      * 根より上へ出るものは OBJECT_PATH_SYNTAX_BAD */
@@ -972,7 +1064,7 @@ static uint32_t path_in(smb_slot_t *sl, const uint8_t *p, uint32_t n)
             w += cl;
             st = i + 1u;
         } else if (out[i] == ':' ) {
-            return ST_OBJECT_NAME_INVALID;   /* 名前つきのストリームは持たない */
+            return ST_OBJECT_NAME_INVALID;   /* (ストリームの ':' は上で分けた)*/
         } else if (out[i] == '*' || out[i] == '?' || out[i] == '<' || out[i] == '>' || out[i] == '"' || out[i] == '|') {
             return ST_OBJECT_NAME_INVALID;
         }
@@ -1007,6 +1099,7 @@ static uint32_t sd_parse(smb_slot_t *sl, const vfs_attr_t *at, smb_sd_in_t *in);
 static int sd_begin(smb_slot_t *sl, const vfs_attr_t *at);
 static int create_after_trunc(smb_slot_t *sl);
 static int create_root(smb_slot_t *sl);
+static int st_begin(smb_slot_t *sl, const vfs_fh_t *base, const vfs_fh_t *parent, const vfs_attr_t *ba);
 
 static uint32_t disp_of(smb_slot_t *sl) { return (uint32_t)sl->r.a; }
 static uint32_t copts_of(smb_slot_t *sl) { return (uint32_t)(sl->r.a >> 32); }
@@ -1353,11 +1446,20 @@ static int create_reply(smb_slot_t *sl, const vfs_attr_t *a, const vfs_fh_t *fh,
     if (!root) leaf_of(sl, o->leaf);
     o->act = (uint8_t)act;
     o->chseq = kld_le16(smb_qh(sl) + 8);
+    if (sl->r.sname[0] && !root) {
+        o->is_stream = 1;
+        o->base = sl->r.st_base;
+        o->sdir = sl->r.st_sdir;
+        o->bdir = sl->r.st_battr.type == VFS_DIR;
+        kstrlcpy(o->sname, sl->r.sname, sizeof(o->sname));
+    }
     sl->r.last_fid_p = p;
     sl->r.last_fid_v = v;
     s_st.opened++;
-    if (act == ACT_CREATED) { s_st.created++; nt_name(o, o->path, NA_ADDED); }
-    else if (act == ACT_OVERWRITTEN || act == ACT_SUPERSEDED) nt_event(o->fh.fsid, o->path, NA_MODIFIED, NF_SIZE | NF_LAST_WRITE);
+    if (act == ACT_CREATED) {
+        s_st.created++;
+        if (!o->is_stream || sl->r.st_bmade) nt_name(o, o->path, NA_ADDED);   /* ストリームを作っただけなら知らせない */
+    } else if ((act == ACT_OVERWRITTEN || act == ACT_SUPERSEDED) && !o->is_stream) nt_event(o->fh.fsid, o->path, NA_MODIFIED, NF_SIZE | NF_LAST_WRITE);
     uint8_t *b = smb_rb(sl);
     kmemset(b, 0, 88);
     kst_le16(b, 89);
@@ -1530,14 +1632,24 @@ static int do_create(smb_slot_t *sl)
         if (nl >= 2u && kld_le16(smb_qh(sl) + no) == 0x5Cu) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
         const uint32_t pst = path_in(sl, smb_qh(sl) + no, nl);
         if (pst != ST_SUCCESS) return create_fail_at(sl, pst, __LINE__);
+        /* ストリーム("名前:ストリーム" / "名前::$DATA")はディレクトリとしては開けない(smb2.streams.dir)*/
+        if ((sl->r.sname[0] || sl->r.st_data) && (opts & CO_DIRECTORY_FILE)) return create_fail_at(sl, ST_NOT_A_DIRECTORY, __LINE__);
     } else if (!(nl && smb_in_range(sl, no, nl) && path_in(sl, smb_qh(sl) + no, nl) == ST_SUCCESS)) {
         sl->r.name[0] = 0;   /* 繋ぎ直しの名前はリースのときだけ照らす */
     }
     sl->r.oplock_req = b[3];
     if (sl->r.oplock_req != OPL_LEASE) sl->r.lease_ver = 0;   /* リースは OplockLevel = LEASE のときだけ */
     else if (sl->r.lease_ver == 0) sl->r.oplock_req = OPL_NONE;
+    sl->r.st_bmade = 0;
+    if (sl->r.sname[0] && !sl->r.dh_rc) {
+        /* 名前つきのストリームには oplock / リースを与えず、SecD も置かない(セキュリティは元のファイルのもの)*/
+        sl->r.oplock_req = OPL_NONE;
+        sl->r.lease_ver = 0;
+        sl->r.secd_len = 0;
+    }
     smb2_req_cred(sl, &sl->r.cred);
-    sl->r.a = disp | ((uint64_t)opts << 32);
+    /* "名前::$DATA" はファイルとしてだけ開ける(ディレクトリなら FILE_IS_A_DIRECTORY。smb2.streams.dir)*/
+    sl->r.a = disp | ((uint64_t)(opts | (sl->r.st_data && !sl->r.dh_rc ? CO_NON_DIRECTORY_FILE : 0u)) << 32);
     sl->r.b = smb2_map_access(access) | ((uint64_t)share << 32);
     sl->r.acc_desired = access;
     sl->r.c = 0;
@@ -1646,6 +1758,10 @@ static int create_after_make(smb_slot_t *sl)
     if (sl->r.op.status != VFS_OK) return create_fail_at(sl, st_of(sl->r.op.status), __LINE__);
     const vfs_fh_t fh = sl->r.op.out_fh, parent = sl->r.op.fh;
     const vfs_attr_t a = sl->r.op.attr;
+    if (sl->r.sname[0]) {   /* 無かった元のファイルを作った: ストリームを作りに行く */
+        sl->r.st_bmade = 1;
+        return st_begin(sl, &fh, &parent, &a);
+    }
     if (sl->r.secd_len) {
         sl->r.mk_fh = fh;
         sl->r.mk_parent = parent;
@@ -1672,12 +1788,24 @@ uint32_t smb2_map_access(uint32_t a)
     return m;
 }
 
-static uint32_t share_check(const vfs_fh_t *fh, uint32_t acc, uint32_t share)
+/* 名前つきのストリーム(下の「名前つきのストリーム」)も見る。base = 開くのがストリームならその元のファイル(NULL = ファイルそのもの):
+ *   ストリームを開く: 元のファイルが消える途中なら DELETE_PENDING。同じストリームの開いたものとは普通に照らす
+ *   ファイルを開く: そのストリームの開いたものが元のファイルを消す役を持てば DELETE_PENDING、DELETE を求めて
+ *                   ストリームが SHARE_DELETE で開かれていなければ共有の違反(smb2.streams.delete / sharemodes)*/
+static uint32_t share_check(const vfs_fh_t *fh, uint32_t acc, uint32_t share, const vfs_fh_t *base)
 {
     const uint32_t data = A_READ | A_WRITE | A_APPEND | A_EXECUTE | A_DELETE;
     for (unsigned i = 0; i < SMB_OPENS; i++) {
         const open_t *e = &s_open[i];
-        if (!e->in_use || e->fh.ino != fh->ino || e->fh.fsid != fh->fsid) continue;
+        if (!e->in_use) continue;
+        if (base) {
+            if (fh_eq(file_of(e), base) && (e->is_stream ? e->bdoc : (e->doc && e->dpend))) return ST_DELETE_PENDING;
+        } else if (e->is_stream && fh_eq(&e->base, fh)) {
+            if (e->bdoc) return ST_DELETE_PENDING;
+            if ((acc & A_DELETE) && !(e->share & SH_DELETE)) return ST_SHARING_VIOLATION;
+            continue;
+        }
+        if (e->fh.ino != fh->ino || e->fh.fsid != fh->fsid) continue;
         if (e->doc && e->dpend) return ST_DELETE_PENDING;
         if (!(acc & data) || !(e->access & data)) continue;
         if ((acc & (A_READ | A_EXECUTE)) && !(e->share & SH_READ)) return ST_SHARING_VIOLATION;
@@ -2008,6 +2136,13 @@ static int create_found(smb_slot_t *sl)
 {
     const uint32_t disp = disp_of(sl), opts = copts_of(sl);
     const vfs_attr_t *a = &sl->r.op.attr;
+    if (sl->r.sname[0]) {
+        /* 名前つきのストリーム: 権限は元のファイルで調べ、その後はストリームのディレクトリの中で開く / 作る */
+        if (!sl->r.acc_done) return acc_begin(sl);
+        const vfs_fh_t fh = sl->r.op.out_fh, parent = sl->r.op.fh;
+        const vfs_attr_t at = *a;
+        return st_begin(sl, &fh, &parent, &at);
+    }
     if (disp == DISP_CREATE) return create_fail_at(sl, ST_OBJECT_NAME_COLLISION, __LINE__);
     if ((opts & CO_DIRECTORY_FILE) && a->type != VFS_DIR) return create_fail_at(sl, ST_NOT_A_DIRECTORY, __LINE__);
     if ((opts & CO_NON_DIRECTORY_FILE) && a->type == VFS_DIR) return create_fail_at(sl, ST_FILE_IS_A_DIRECTORY, __LINE__);
@@ -2015,7 +2150,7 @@ static int create_found(smb_slot_t *sl)
     {
         const int ow = disp == DISP_OVERWRITE || disp == DISP_OVERWRITE_IF || disp == DISP_SUPERSEDE;
         const uint32_t sacc = (uint32_t)sl->r.b | (ow ? A_WRITE : 0u);   /* 上書きは書く開きとして照らす */
-        const uint32_t sh = share_check(&sl->r.op.out_fh, sacc, (uint32_t)(sl->r.b >> 32));
+        const uint32_t sh = share_check(&sl->r.op.out_fh, sacc, (uint32_t)(sl->r.b >> 32), NULL);
         uint64_t dl;
         if (sh == ST_DELETE_PENDING) return create_fail_at(sl, sh, __LINE__);   /* 消える途中: ブレークしない(oplock.doc)*/
         if (ol_check(sl, &sl->r.op.out_fh, ow, sh == ST_SHARING_VIOLATION, (opts & CO_DELETE_ON_CLOSE) != 0, &dl) && sl->r.can_park) {
@@ -2029,7 +2164,7 @@ static int create_found(smb_slot_t *sl)
         }
         if (sh != ST_SUCCESS) {
             /* 切れた durable を閉じた(purge)なら、もう一度照らす */
-            const uint32_t sh2 = share_check(&sl->r.op.out_fh, sacc, (uint32_t)(sl->r.b >> 32));
+            const uint32_t sh2 = share_check(&sl->r.op.out_fh, sacc, (uint32_t)(sl->r.b >> 32), NULL);
             if (sh2 != ST_SUCCESS) return create_fail_at(sl, sh2, __LINE__);
         }
     }
@@ -2039,6 +2174,8 @@ static int create_found(smb_slot_t *sl)
         const uint32_t req = (uint32_t)(sl->r.d >> 32);
         if ((a->dosattr & VFS_DOS_SET) && (a->dosattr & (FA_HIDDEN | FA_SYSTEM) & ~req))
             return create_fail_at(sl, ST_ACCESS_DENIED, __LINE__);
+        /* 上書きは名前つきのストリームを全部捨てる: どれかが開かれていれば断る */
+        if (st_open_on(&sl->r.op.out_fh)) return create_fail_at(sl, ST_SHARING_VIOLATION, __LINE__);
         /* 大きさを 0 にし、属性を求めたもの + ARCHIVE にする */
         vfs_fs_t fs; vfs_fh_t root; int ipc; uint64_t vid;
         (void)smb2_req_share(sl, &fs, &root, &ipc, &vid);
@@ -2056,12 +2193,142 @@ static int create_found(smb_slot_t *sl)
     return create_reply(sl, &at, &fh, &parent, ACT_OPENED, 0);
 }
 
+static int create_after_drop(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return create_fail_at(sl, st_of(sl->r.op.status), __LINE__);
+    const vfs_fh_t fh = sl->r.op.fh, parent = sl->r.mk_parent;
+    const vfs_attr_t a = sl->r.op.attr;
+    return create_reply(sl, &a, &fh, &parent, disp_of(sl) == DISP_SUPERSEDE ? ACT_SUPERSEDED : ACT_OVERWRITTEN, 0);
+}
+
 static int create_after_trunc(smb_slot_t *sl)
 {
     if (sl->r.op.status != VFS_OK) return create_fail_at(sl, st_of(sl->r.op.status), __LINE__);
-    const vfs_fh_t fh = sl->r.op.fh, parent = sl->r.op.fh2;
-    const vfs_attr_t a = sl->r.op.attr;
-    return create_reply(sl, &a, &fh, &parent, disp_of(sl) == DISP_SUPERSEDE ? ACT_SUPERSEDED : ACT_OVERWRITTEN, 0);
+    /* 名前つきのストリームを捨てる(無ければ FS はすぐ答える。smb2.streams.create-disposition)*/
+    const vfs_fh_t fh = sl->r.op.fh;
+    sl->r.mk_parent = sl->r.op.fh2;
+    vfs_fs_t fs; vfs_fh_t root; int ipc; uint64_t vid;
+    (void)smb2_req_share(sl, &fs, &root, &ipc, &vid);
+    op_reset(sl);
+    sl->r.op.fh = fh;
+    sl->r.op.flags = VFS_SD_DROP;
+    return submit(sl, fs, VFS_OP_STREAMDIR, create_after_drop);
+}
+
+/* ================================================================
+ * 名前つきのストリーム(MS-FSCC 2.1.4 / MS-FSA の Stream。段階 9)
+ *
+ * "名前:ストリーム名[:$DATA]" で開く。FS では、ファイルごとの隠れたディレクトリ(VFS_OP_STREAMDIR。ZFS / Solaris の
+ * 拡張属性のディレクトリと同じ形)の中の普通のファイルが 1 つのストリーム。名前の大小文字は区別しない(FS が照らす)。
+ * "名前::$DATA" はファイルそのもの。
+ *   - 権限は元のファイルで調べる(acc_*)。無い元のファイルは、作る処分ならファイルとして作ってからストリームを作る
+ *   - 開いたもの: fh = ストリーム、base = 元のファイル。時刻・属性・FileBasicInformation の変更は元のファイルのもの、
+ *     大きさ・中身はストリームのもの。oplock / リースは与えない
+ *   - 共有モード: ストリームごとに照らす。加えて元のファイルを DELETE で開くには、ストリームの開いたもの全部が
+ *     SHARE_DELETE を許していなければならない。元のファイルを消す役は、閉じるときストリームの開いたものにも渡せ、
+ *     その間は元のファイルもストリームも名前では開けない(DELETE_PENDING)
+ *   - 元のファイルの上書きはストリームを全部捨てる(開かれていれば共有の違反)
+ *   - FileStreamInformation は "::$DATA"(ファイルのとき)と各ストリーム ":名前:$DATA"
+ *   - FileRenameInformation の ":新しい名前" でストリームの名前を変える
+ * ================================================================ */
+static int st_after_sdir(smb_slot_t *sl);
+static int st_after_lookup(smb_slot_t *sl);
+static int st_after_make(smb_slot_t *sl);
+static int st_after_trunc(smb_slot_t *sl);
+
+/* 元のファイルが分かった(権限は調べ済み): ストリームのディレクトリを引く(作る処分なら無ければ作る)*/
+static int st_begin(smb_slot_t *sl, const vfs_fh_t *base, const vfs_fh_t *parent, const vfs_attr_t *ba)
+{
+    const uint32_t disp = disp_of(sl);
+    sl->r.st_base = *base;
+    sl->r.st_bparent = *parent;
+    sl->r.st_battr = *ba;
+    vfs_fs_t fs; vfs_fh_t root; int ipc; uint64_t vid;
+    (void)smb2_req_share(sl, &fs, &root, &ipc, &vid);
+    op_reset(sl);
+    sl->r.op.fh = *base;
+    sl->r.op.flags = (disp == DISP_OPEN || disp == DISP_OVERWRITE) ? 0u : VFS_SD_CREATE;
+    return submit(sl, fs, VFS_OP_STREAMDIR, st_after_sdir);
+}
+
+static int st_after_sdir(smb_slot_t *sl)
+{
+    const int st = sl->r.op.status;
+    if (st != VFS_OK) return create_fail_at(sl, st == VFS_ENOENT ? ST_OBJECT_NAME_NOT_FOUND : st_of(st), __LINE__);
+    sl->r.st_sdir = sl->r.op.out_fh;
+    vfs_fs_t fs; vfs_fh_t root; int ipc; uint64_t vid;
+    (void)smb2_req_share(sl, &fs, &root, &ipc, &vid);
+    op_reset(sl);
+    sl->r.op.fh = sl->r.st_sdir;
+    sl->r.op.name = sl->r.sname;
+    return submit(sl, fs, VFS_OP_LOOKUP, st_after_lookup);
+}
+
+/* 開いたストリームを答える: 時刻・属性は元のファイルのもの、大きさはストリームのもの */
+static int st_reply(smb_slot_t *sl, const vfs_attr_t *sa, const vfs_fh_t *sfh, uint32_t act)
+{
+    vfs_attr_t m = sl->r.st_battr;
+    m.type = VFS_REG;
+    m.size = sa->size;
+    m.used = sa->used;
+    const vfs_fh_t fh = *sfh, parent = sl->r.st_bparent;
+    return create_reply(sl, &m, &fh, &parent, act, 0);
+}
+
+static int st_after_lookup(smb_slot_t *sl)
+{
+    const int st = sl->r.op.status;
+    const uint32_t disp = disp_of(sl);
+    vfs_fs_t fs; vfs_fh_t root; int ipc; uint64_t vid;
+    (void)smb2_req_share(sl, &fs, &root, &ipc, &vid);
+    if (st == VFS_OK) {
+        if (disp == DISP_CREATE) return create_fail_at(sl, ST_OBJECT_NAME_COLLISION, __LINE__);
+        const int ow = disp == DISP_OVERWRITE || disp == DISP_OVERWRITE_IF || disp == DISP_SUPERSEDE;
+        const uint32_t sacc = (uint32_t)sl->r.b | (ow ? A_WRITE : 0u);
+        const uint32_t sh = share_check(&sl->r.op.out_fh, sacc, (uint32_t)(sl->r.b >> 32), &sl->r.st_base);
+        if (sh != ST_SUCCESS) return create_fail_at(sl, sh, __LINE__);
+        const vfs_fh_t sfh = sl->r.op.out_fh;
+        if (!ow) {
+            const vfs_attr_t sa = sl->r.op.attr;
+            return st_reply(sl, &sa, &sfh, ACT_OPENED);
+        }
+        op_reset(sl);
+        sl->r.op.fh = sfh;
+        sl->r.op.sattr.mask = VFS_SA_SIZE;
+        sl->r.op.sattr.size = 0;
+        return submit(sl, fs, VFS_OP_SETATTR, st_after_trunc);
+    }
+    if (st != VFS_ENOENT) return create_fail_at(sl, st_of(st), __LINE__);
+    if (disp == DISP_OPEN || disp == DISP_OVERWRITE) return create_fail_at(sl, ST_OBJECT_NAME_NOT_FOUND, __LINE__);
+    {
+        const vfs_fh_t none = { 0 };
+        const uint32_t sh = share_check(&none, 0, 0, &sl->r.st_base);   /* 元のファイルが消える途中か */
+        if (sh != ST_SUCCESS) return create_fail_at(sl, sh, __LINE__);
+    }
+    const vfs_fh_t dir = sl->r.st_sdir;
+    op_reset(sl);
+    sl->r.op.fh = dir;
+    sl->r.op.name = sl->r.sname;
+    sl->r.op.flags = VFS_CF_EXCL;
+    sl->r.op.sattr.mask = VFS_SA_MODE;
+    sl->r.op.sattr.mode = 0666u;   /* 権限は元のファイルで決める */
+    return submit(sl, fs, VFS_OP_CREATE, st_after_make);
+}
+
+static int st_after_make(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return create_fail_at(sl, st_of(sl->r.op.status), __LINE__);
+    const vfs_fh_t sfh = sl->r.op.out_fh;
+    const vfs_attr_t sa = sl->r.op.attr;
+    return st_reply(sl, &sa, &sfh, ACT_CREATED);
+}
+
+static int st_after_trunc(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return create_fail_at(sl, st_of(sl->r.op.status), __LINE__);
+    const vfs_fh_t sfh = sl->r.op.fh;
+    const vfs_attr_t sa = sl->r.op.attr;
+    return st_reply(sl, &sa, &sfh, disp_of(sl) == DISP_SUPERSEDE ? ACT_SUPERSEDED : ACT_OVERWRITTEN);
 }
 
 /* ================================================================
@@ -2093,29 +2360,25 @@ static int close_finish(smb_slot_t *sl)
 {
     open_t *o = open_of(sl);
     const int want_attr = (int)(sl->r.c & 1u);
-    if (o->doc && !o->root) {
-        /* 同じものを開いている人が他にいれば、その人に消す役を渡す */
-        for (unsigned i = 0; i < SMB_OPENS; i++) {
-            open_t *x = &s_open[i];
-            if (x != o && x->in_use && x->fh.ino == o->fh.ino && x->fh.fsid == o->fh.fsid) {
-                if (!x->doc) { x->docpk_set = o->docpk_set; kmemcpy(x->docpk, o->docpk, 16); }
-                x->doc = 1;
-                x->dpend = 1;
-                o->doc = 0;
-                if (o->is_dir) nt_delete_pending(&o->fh);
-                break;
-            }
-        }
+    if ((o->doc || o->bdoc) && !o->root) {
+        /* 同じものを開いている人が他にいれば、その人に消す役を渡す(元のファイルなら、そのストリームを開いている人にも)*/
+        open_t *x = doc_heir(o);
+        if (x) doc_pass(o, x);
     }
-    if (o->doc && !o->root) {
+    if ((o->doc || o->bdoc) && !o->root) {
+        vfs_fh_t dir;
+        const char *nm;
+        int rmdir;
+        doc_target(o, &dir, &nm, &rmdir);
         op_reset(sl);
-        sl->r.op.fh = o->parent;
-        kstrlcpy((char *)sl->scratch, o->leaf, NAME_MAX_ + 1u);
+        sl->r.op.fh = dir;
+        kstrlcpy((char *)sl->scratch, nm, NAME_MAX_ + 1u);
         sl->r.op.name = (const char *)sl->scratch;
         smb2_req_cred(sl, &sl->r.cred);
-        return submit(sl, o->fs, o->is_dir ? VFS_OP_RMDIR : VFS_OP_REMOVE, close_after_remove);
+        if (o->is_stream) sl->r.cred.uid = sl->r.cred.gid = 0;   /* 消すことは開いたときに元のファイルで認められている */
+        return submit(sl, o->fs, rmdir ? VFS_OP_RMDIR : VFS_OP_REMOVE, close_after_remove);
     }
-    if (o->written) {
+    if (o->written && !o->is_stream) {
         nt_event(o->fh.fsid, o->path, NA_MODIFIED, NF_SIZE | NF_LAST_WRITE);
         dl_break_parent(o, pkey_of(o));   /* 書いた開いたものを閉じる(書いたときではなく。dirlease.v2_request)*/
     }
@@ -2150,7 +2413,7 @@ static int close_after_attr(smb_slot_t *sl)
 static int close_after_remove(smb_slot_t *sl)
 {
     open_t *o = open_of(sl);
-    if (sl->r.op.status == VFS_OK) {
+    if (sl->r.op.status == VFS_OK && doc_base(o)) {   /* ストリームを消しただけなら知らせない */
         s_st.deletes++;
         nt_name(o, o->path, NA_REMOVED);
         /* 親のディレクトリのリース: delete-on-close を付けた開いたものと、最後に閉じたこれの ParentLeaseKey が同じなら
@@ -2272,6 +2535,8 @@ static int do_flush(smb_slot_t *sl)
 static int qi_after_attr(smb_slot_t *sl);
 static int qi_after_fsstat(smb_slot_t *sl);
 static int qsec_after_attr(smb_slot_t *sl);
+static int qi_st_after_base(smb_slot_t *sl);
+static int qs_after_attr(smb_slot_t *sl);
 
 /* 情報を書き終えた: 入らなければ固定の大きさのものは INFO_LENGTH_MISMATCH、可変のものは BUFFER_OVERFLOW で切る */
 static int qi_reply(smb_slot_t *sl, uint32_t n, int variable, uint32_t min_fixed)
@@ -2307,6 +2572,12 @@ static uint32_t put_path16(uint8_t *out, const open_t *o, uint32_t cap)
     if (o->path[0] == 0) return 2u;
     uint32_t n = 2u + put_name16(out + 2, o->path, cap - 2u);
     for (uint32_t i = 2; i + 1u < n; i += 2u) if (kld_le16(out + i) == '/') kst_le16(out + i, '\\');
+    if (o->is_stream && n < cap) {   /* ストリームは "名前:ストリーム名"(:$DATA は付けない。smb2.streams.names)*/
+        char t[NAME_MAX_ + 2u];
+        t[0] = ':';
+        kstrlcpy(t + 1, o->sname, sizeof(t) - 1u);
+        n += put_name16(out + n, t, cap - n);
+    }
     return n;
 }
 
@@ -2359,7 +2630,7 @@ static int qsec_xa(smb_slot_t *sl, uint32_t n)
 {
     sl->r.d = n;
     sl->r.sd_kind = 0;
-    sl->r.mk_fh = open_of(sl)->fh;
+    sl->r.mk_fh = *file_of(open_of(sl));
     return sd_xa_submit(sl, VFS_OP_GETXATTR, qsec_after_xa);
 }
 
@@ -2404,15 +2675,19 @@ static int do_query_info(smb_slot_t *sl)
         /* 属性を読む情報は READ_ATTRIBUTES、EA は READ_EA が要る(getinfo.getinfo_access)*/
         if ((cls == 4u || cls == 18u || cls == 34u || cls == 35u) && !(o->access & 0x80u)) return smb_err(sl, ST_ACCESS_DENIED);
         if (cls == 15u && !(o->access & 0x8u)) return smb_err(sl, ST_ACCESS_DENIED);
-        return submit(sl, o->fs, VFS_OP_GETATTR, qi_after_attr);
+        /* ストリームの一覧と、ストリームの開いたもの(元のファイルの属性を先に読む)は別の道 */
+        sl->r.op.fh = *file_of(o);
+        if (cls == 22u) return submit(sl, o->fs, VFS_OP_GETATTR, qs_after_attr);
+        return submit(sl, o->fs, VFS_OP_GETATTR, o->is_stream ? qi_st_after_base : qi_after_attr);
     }
     if (it == IT_FS) return submit(sl, o->fs, VFS_OP_FSSTAT, qi_after_fsstat);
     if (it == IT_SECURITY) {
         /* 持ち主 / グループ / DACL を読むには READ_CONTROL が要る。何も求めなければ中身の無い記述子を返す(sdread)。
-         * SACL は持たない(求められても入れない)*/
+         * SACL は持たない(求められても入れない)。ストリームは元のファイルのもの */
         const uint32_t si = kld_le32(b + 16);
         if ((si & 7u) && !(o->access & 0x20000u)) return smb_err(sl, ST_ACCESS_DENIED);
         sl->r.c = si & 7u;
+        sl->r.op.fh = *file_of(o);
         return submit(sl, o->fs, VFS_OP_GETATTR, qsec_after_attr);
     }
     return smb_err(sl, ST_INVALID_INFO_CLASS);
@@ -2686,6 +2961,118 @@ static int qi_after_attr(smb_slot_t *sl)
     }
 }
 
+/* ---- ストリームの開いたものの情報: 元のファイルの属性に、ストリームの大きさを入れる ---- */
+static int qi_st_after_stream(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
+    vfs_attr_t m = sl->r.acc_attr;
+    m.type = VFS_REG;
+    m.size = sl->r.op.attr.size;
+    m.used = sl->r.op.attr.used;
+    sl->r.op.attr = m;
+    return qi_after_attr(sl);
+}
+
+static int qi_st_after_base(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
+    const open_t *o = open_of(sl);
+    sl->r.acc_attr = sl->r.op.attr;
+    op_reset(sl);
+    sl->r.op.fh = o->fh;
+    smb2_req_cred(sl, &sl->r.cred);
+    return submit(sl, o->fs, VFS_OP_GETATTR, qi_st_after_stream);
+}
+
+/* ---- FileStreamInformation(MS-FSCC 2.4.44): "::$DATA"(ファイルのとき)と、ストリームのディレクトリの項目 ":名前:$DATA" ----
+ *   r.c = 書いた量、r.d = 前の項目の位置(NextEntryOffset を入れる。~0 = 無い)、r.mk_fh = ストリームのディレクトリ */
+static int qs_after_readdir(smb_slot_t *sl);
+
+static void qs_put(smb_slot_t *sl, const char *nm, uint64_t size, uint64_t used)
+{
+    uint8_t *p = smb_rb(sl) + 8;
+    const uint32_t room = smb_rcap(sl) - 8u;
+    const uint32_t off = ((uint32_t)sl->r.c + 7u) & ~7u;
+    if (off + 24u >= room) return;   /* 入らない(項目は数えるほどしか無いので起きない)*/
+    char t[NAME_MAX_ + 8u];
+    t[0] = ':';
+    kstrlcpy(t + 1, nm, NAME_MAX_ + 1u);
+    kstrlcpy(t + kstrlen(t), ":$DATA", 7u);
+    const uint32_t l = put_name16(p + off + 24u, t, room - off - 24u);
+    if (l == 0) return;
+    kst_le32(p + off, 0);
+    kst_le32(p + off + 4u, l);
+    kst_le64(p + off + 8u, size);
+    kst_le64(p + off + 16u, used);
+    if (sl->r.d != ~0ull) kst_le32(p + sl->r.d, off - (uint32_t)sl->r.d);
+    sl->r.d = off;
+    sl->r.c = off + 24u + l;
+}
+
+static int qs_finish(smb_slot_t *sl) { return qi_reply(sl, (uint32_t)sl->r.c, 1, 32u); }
+
+static int qs_read(smb_slot_t *sl, uint64_t cookie)
+{
+    const open_t *o = open_of(sl);
+    op_reset(sl);
+    sl->r.op.fh = sl->r.mk_fh;
+    sl->r.op.off = cookie;
+    sl->r.op.len = sizeof(sl->scratch);
+    sl->r.op.buf = sl->scratch;
+    sl->r.op.flags = VFS_RDF_PLUS;
+    smb2_req_cred(sl, &sl->r.cred);
+    return submit(sl, o->fs, VFS_OP_READDIR, qs_after_readdir);
+}
+
+static int qs_after_readdir(smb_slot_t *sl)
+{
+    const vfs_op_t *op = &sl->r.op;
+    if (op->status != VFS_OK) return qs_finish(sl);
+    const uint8_t *q = sl->scratch;
+    uint64_t last = op->off;
+    for (uint64_t i = 0; i < op->count; i++) {
+        const vfs_direntp_t *e = (const vfs_direntp_t *)(const void *)q;
+        q += VFS_DIRENTP_SIZE(e->namelen);
+        last = e->cookie;
+        if (!e->has_attr || kstrcmp(e->name, ".") == 0 || kstrcmp(e->name, "..") == 0) continue;
+        qs_put(sl, e->name, e->attr.size, e->attr.used);
+    }
+    if (op->eof || op->count == 0) return qs_finish(sl);
+    return qs_read(sl, last);
+}
+
+static int qs_after_sdir(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return qs_finish(sl);   /* ストリームが無い(ENOENT)*/
+    sl->r.mk_fh = sl->r.op.out_fh;
+    return qs_read(sl, 0);
+}
+
+static int qs_after_attr(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
+    const open_t *o = open_of(sl);
+    const vfs_fh_t f = sl->r.op.fh;
+    sl->r.c = 0;
+    sl->r.d = ~0ull;
+    if (sl->r.op.attr.type != VFS_DIR) {
+        /* 元の中身("::$DATA")。ストリームの開いたものからでも元のファイルのもの */
+        const vfs_attr_t a = sl->r.op.attr;
+        uint8_t *p = smb_rb(sl) + 8;
+        kst_le32(p, 0);
+        const uint32_t l = put_name16(p + 24, "::$DATA", smb_rcap(sl) - 8u - 24u);
+        kst_le32(p + 4, l);
+        kst_le64(p + 8, a.size);
+        kst_le64(p + 16, a.used);
+        sl->r.d = 0;
+        sl->r.c = 24u + l;
+    }
+    op_reset(sl);
+    sl->r.op.fh = f;
+    smb2_req_cred(sl, &sl->r.cred);
+    return submit(sl, o->fs, VFS_OP_STREAMDIR, qs_after_sdir);
+}
+
 static int qi_after_fsstat(smb_slot_t *sl)
 {
     if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
@@ -2714,8 +3101,8 @@ static int qi_after_fsstat(smb_slot_t *sl)
         return qi_reply(sl, 8, 0, 0);
     case 5: {                                                                                     /* FileFsAttributeInformation */
         /* FILE_CASE_SENSITIVE_SEARCH(大小文字を区別しない FS では立てない)| CASE_PRESERVED_NAMES | UNICODE_ON_DISK |
-         * PERSISTENT_ACLS | SUPPORTS_SPARSE_FILES */
-        kst_le32(p, ((f->flags & VFS_FS_CASEFOLD) ? 0u : 0x1u) | 0x2u | 0x4u | 0x8u | 0x40u);
+         * PERSISTENT_ACLS | SUPPORTS_SPARSE_FILES | NAMED_STREAMS */
+        kst_le32(p, ((f->flags & VFS_FS_CASEFOLD) ? 0u : 0x1u) | 0x2u | 0x4u | 0x8u | 0x40u | 0x40000u);
         kst_le32(p + 4, f->name_max ? f->name_max : 255u);
         const uint32_t l = put_name16(p + 12, "NTFS", 16);
         kst_le32(p + 8, l);
@@ -2789,7 +3176,7 @@ static int ssec_after_attr(smb_slot_t *sl)
     sl->r.sd_kind = 0;
     sl->r.sd_si = (uint32_t)sl->r.d;
     sl->r.secd_len = (uint32_t)sl->r.c;
-    sl->r.mk_fh = open_of(sl)->fh;
+    sl->r.mk_fh = *file_of(open_of(sl));
     return sd_begin(sl, &at);
 }
 
@@ -2834,6 +3221,110 @@ static int alloc_after_attr(smb_slot_t *sl)
     return submit(sl, o->fs, VFS_OP_SETATTR, si_done);
 }
 
+/* ---- ストリームの名前を変える(FileRenameInformation の ":新しい名前[:$DATA]")----
+ * 同じファイルのストリームのディレクトリの中で RENAME する。行き先が在れば、ReplaceIfExists が無ければ OBJECT_NAME_COLLISION、
+ * 開かれていれば INVALID_PARAMETER(Samba と同じ。smb2.streams.names)。"::$DATA" へは、元の中身もストリームも空のときだけ
+ * (ストリームを消し、開いたものは元のファイルを指すようにする)。"名前:ストリーム" の形は共有の違反(Samba と同じ。rename2)*/
+static int st_ren_after_lookup(smb_slot_t *sl);
+static int st_ren_done(smb_slot_t *sl);
+static int st_def_after_stream(smb_slot_t *sl);
+static int st_def_after_base(smb_slot_t *sl);
+static int st_def_done(smb_slot_t *sl);
+
+static int st_rename(smb_slot_t *sl, open_t *o, const uint8_t *p16, uint32_t nl, uint32_t replace)
+{
+    if (smb_utf16_to_utf8(p16, nl, sl->r.name, sizeof(sl->r.name)) < 0) return smb_err(sl, ST_OBJECT_NAME_INVALID);
+    if (sl->r.name[0] != ':') {
+        const uint32_t pst = path_in(sl, p16, nl);
+        if (pst != ST_SUCCESS) return smb_err(sl, pst);
+        return smb_err(sl, (sl->r.sname[0] || sl->r.st_data) ? ST_SHARING_VIOLATION : ST_INVALID_PARAMETER);
+    }
+    sl->r.sname[0] = 0;
+    sl->r.st_data = 0;
+    const uint32_t pst = st_parse(sl, sl->r.name + 1, (uint32_t)kstrlen(sl->r.name) - 1u);
+    if (pst != ST_SUCCESS) return smb_err(sl, pst);
+    sl->r.a = replace;
+    op_reset(sl);
+    smb2_req_cred(sl, &sl->r.cred);
+    if (sl->r.st_data) {
+        for (unsigned i = 0; i < SMB_OPENS; i++)
+            if (s_open[i].in_use && &s_open[i] != o && fh_eq(&s_open[i].fh, &o->fh)) return smb_err(sl, ST_SHARING_VIOLATION);
+        sl->r.op.fh = o->fh;
+        return submit(sl, o->fs, VFS_OP_GETATTR, st_def_after_stream);
+    }
+    sl->r.op.fh = o->sdir;
+    sl->r.op.name = sl->r.sname;
+    return submit(sl, o->fs, VFS_OP_LOOKUP, st_ren_after_lookup);
+}
+
+static int st_ren_after_lookup(smb_slot_t *sl)
+{
+    open_t *o = open_of(sl);
+    const int st = sl->r.op.status;
+    if (st == VFS_OK) {
+        if (fh_eq(&sl->r.op.out_fh, &o->fh)) return si_ok(sl);   /* 同じストリーム */
+        if (!(sl->r.a & 0xFFu)) return smb_err(sl, ST_OBJECT_NAME_COLLISION);
+        for (unsigned i = 0; i < SMB_OPENS; i++)
+            if (s_open[i].in_use && fh_eq(&s_open[i].fh, &sl->r.op.out_fh)) return smb_err(sl, ST_INVALID_PARAMETER);
+    } else if (st != VFS_ENOENT) return smb_err(sl, st_of(st));
+    op_reset(sl);
+    sl->r.op.fh = o->sdir;
+    sl->r.op.name = o->sname;
+    sl->r.op.fh2 = o->sdir;
+    sl->r.op.name2 = sl->r.sname;
+    smb2_req_cred(sl, &sl->r.cred);
+    sl->r.cred.uid = sl->r.cred.gid = 0;   /* 名前を変えることは元のファイルの権限で認められている */
+    return submit(sl, o->fs, VFS_OP_RENAME, st_ren_done);
+}
+
+static int st_ren_done(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
+    open_t *o = open_of(sl);
+    kstrlcpy(o->sname, sl->r.sname, sizeof(o->sname));
+    return si_ok(sl);
+}
+
+static int st_def_after_stream(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
+    if (sl->r.op.attr.size != 0) return smb_err(sl, ST_NOT_SUPPORTED);   /* 中身を元のファイルへ移すことはしない */
+    const open_t *o = open_of(sl);
+    op_reset(sl);
+    sl->r.op.fh = o->base;
+    smb2_req_cred(sl, &sl->r.cred);
+    return submit(sl, o->fs, VFS_OP_GETATTR, st_def_after_base);
+}
+
+static int st_def_after_base(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
+    if (sl->r.op.attr.type == VFS_DIR) return smb_err(sl, ST_INVALID_PARAMETER);
+    if (sl->r.op.attr.size != 0) return smb_err(sl, (sl->r.a & 0xFFu) ? ST_INVALID_PARAMETER : ST_OBJECT_NAME_COLLISION);
+    const open_t *o = open_of(sl);
+    op_reset(sl);
+    sl->r.op.fh = o->sdir;
+    kstrlcpy((char *)sl->scratch, o->sname, NAME_MAX_ + 1u);
+    sl->r.op.name = (const char *)sl->scratch;
+    smb2_req_cred(sl, &sl->r.cred);
+    sl->r.cred.uid = sl->r.cred.gid = 0;
+    return submit(sl, o->fs, VFS_OP_REMOVE, st_def_done);
+}
+
+static int st_def_done(smb_slot_t *sl)
+{
+    if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
+    open_t *o = open_of(sl);
+    /* 空のストリームを消し、開いたものは元のファイル(既定のストリーム)を指す */
+    o->fh = o->base;
+    o->is_stream = 0;
+    o->doc = o->bdoc;    /* 元のファイルを消す役を受けていれば、そのまま元のファイルの delete-on-close になる */
+    o->dpend = o->bdoc;
+    o->bdoc = 0;
+    o->sname[0] = 0;
+    return si_ok(sl);
+}
+
 static int do_set_info(smb_slot_t *sl)
 {
     const uint8_t *b = smb_qb(sl);
@@ -2855,7 +3346,7 @@ static int do_set_info(smb_slot_t *sl)
         sl->r.c = bl;
         sl->r.d = si;
         op_reset(sl);
-        sl->r.op.fh = o->fh;
+        sl->r.op.fh = *file_of(o);   /* ストリームは元のファイルのもの */
         smb2_req_cred(sl, &sl->r.cred);
         return submit(sl, o->fs, VFS_OP_GETATTR, ssec_after_attr);
     }
@@ -2866,6 +3357,7 @@ static int do_set_info(smb_slot_t *sl)
     switch (cls) {
     case 4: {                                                                                     /* FileBasicInformation */
         if (bl < 36u) return smb_err(sl, ST_INFO_LENGTH_MISMATCH);
+        sl->r.op.fh = *file_of(o);   /* ストリームからは元のファイルの時刻・属性を変える(smb2.streams.attributes1 / 2)*/
         if (o->is_dir && (kld_le32(p + 32) & FA_TEMPORARY)) return smb_err(sl, ST_INVALID_PARAMETER);   /* create.dosattr_tmp_dir */
         /* 時刻: 0 = 変えない、-1 = 自動の更新を止める、-2 = 再開する(MS-FSA 2.1.5.14.2)。書き込みの時刻を入れたときと -1 は、
          * この開いたものからの後の書き込みで mtime を進めない。変える時刻は 1970 年より前も受ける(FS は 1901〜2486 年)*/
@@ -2889,7 +3381,7 @@ static int do_set_info(smb_slot_t *sl)
         const uint32_t fa = kld_le32(p + 32);
         if (fa != 0) {
             s->mask |= VFS_SA_DOSATTR;
-            s->dosattr = dos_new(fa, o->is_dir, 0);
+            s->dosattr = dos_new(fa, o->is_dir || o->bdir, 0);
         }
         if (s->mask == 0) return si_ok(sl);
         return submit(sl, o->fs, VFS_OP_SETATTR, si_done);
@@ -2934,9 +3426,11 @@ static int do_set_info(smb_slot_t *sl)
         const uint32_t nl = kld_le32(p + 16);
         if (nl == 0 || 20u + nl > bl) return smb_err(sl, ST_INVALID_PARAMETER);
         if (o->is_dir) return smb_err(sl, ST_FILE_IS_A_DIRECTORY);
+        if (o->is_stream) return smb_err(sl, ST_INVALID_PARAMETER);   /* ストリームにはハードリンクを作れない */
         const uint32_t pst = path_in(sl, p + 20, nl);
         if (pst != ST_SUCCESS) return smb_err(sl, pst);
         if (sl->r.name[0] == 0) return smb_err(sl, ST_OBJECT_NAME_INVALID);
+        if (sl->r.sname[0] || sl->r.st_data) return smb_err(sl, ST_INVALID_PARAMETER);
         sl->r.a = p[0] | 0x100u;   /* ReplaceIfExists | リンク */
         sl->r.c = 0;
         vfs_fs_t fs; vfs_fh_t root; int ipc; uint64_t vid;
@@ -2950,6 +3444,9 @@ static int do_set_info(smb_slot_t *sl)
         const uint32_t nl = kld_le32(p + 16);
         if (nl == 0 || 20u + nl > bl) return smb_err(sl, ST_INVALID_PARAMETER);
         if (o->root) return smb_err(sl, ST_ACCESS_DENIED);
+        if (o->is_stream) return st_rename(sl, o, p + 20, nl, p[0]);
+        /* ストリームが開かれているファイルの名前は変えられない(smb2.streams.basefile-rename-with-open-stream)*/
+        if (st_open_on(&o->fh)) return smb_err(sl, ST_ACCESS_DENIED);
         /* 親のディレクトリが DELETE で開かれていれば共有の違反(ブレークもしない。oplock.batch19 / exclusive6)*/
         for (unsigned i = 0; i < SMB_OPENS; i++) {
             const open_t *x = &s_open[i];
@@ -3005,6 +3502,7 @@ static int do_set_info(smb_slot_t *sl)
         const uint32_t pst = path_in(sl, p + 20, nl);
         if (pst != ST_SUCCESS) return smb_err(sl, pst);
         if (sl->r.name[0] == 0) return smb_err(sl, ST_OBJECT_NAME_INVALID);
+        if (sl->r.sname[0] || sl->r.st_data) return smb_err(sl, ST_INVALID_PARAMETER);   /* ファイルをストリームにはしない */
         sl->r.a = p[0];          /* ReplaceIfExists */
         sl->r.c = 0;
         vfs_fs_t fs; vfs_fh_t root; int ipc; uint64_t vid;

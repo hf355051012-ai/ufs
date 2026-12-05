@@ -146,7 +146,8 @@ enum { FS_IT_REG = 1, FS_IT_DIR = 2, FS_IT_LNK = 3, FS_IT_CHR = 4, FS_IT_BLK = 5
 #define FS_IT_MAX 7u
 enum { FS_IF_ORPHAN = 1u,     /* nlink 0 で、中身の解放がまだ(mount が続きをする) */
        FS_IF_VERF = 2u,       /* 排他の作成の verifier を持つ(SETATTR で消す)*/
-       FS_IF_LONGLNK = 4u };  /* シンボリックリンクの行き先を root のブロック(FS_MAGIC_SYMLINK)に持つ */
+       FS_IF_LONGLNK = 4u,    /* シンボリックリンクの行き先を root のブロック(FS_MAGIC_SYMLINK)に持つ */
+       FS_IF_STREAMDIR = 8u };/* ストリームのディレクトリ(段階 9。名前の木からはたどれず、parent は持ち主の inode)*/
 #define FS_SYMLINK_MAX 255u   /* inode に直に持つ長さ。これより長い行き先はメタデータのブロック 1 つに持つ(段階 3)*/
 #define FS_SYMLINK_LONG_MAX (FS_BLOCK - 32u - 1u)   /* 4,063 バイト(頭 32 バイトと終わりの 0 の残り)*/
 typedef struct {
@@ -171,7 +172,9 @@ typedef struct {
     uint64_t xattr_blk;                      /* 段階 5: 拡張属性のブロック(0 = 無い。前の像では 0)*/
     uint64_t acl_blk;                        /* 段階 5: ACL のブロック(0 = 無い = mode が全部)*/
     uint32_t dosattr;                        /* 段階 9: SMB の DOS の属性(VFS_DOS_SET が無ければ決めていない。前の像では 0)*/
-    uint8_t  rsv[512 - 120 - 256 - 16 - 8 - 8 - 4];
+    uint32_t rsv0;
+    uint64_t sdir;                           /* 段階 9: ストリームのディレクトリの inode(0 = 無い。前の像では 0)*/
+    uint8_t  rsv[512 - 120 - 256 - 16 - 8 - 8 - 4 - 4 - 8];
 } fs_inode_t;
 _Static_assert(sizeof(fs_inode_t) == 512, "fs_inode_t");
 

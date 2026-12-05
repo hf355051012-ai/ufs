@@ -160,6 +160,12 @@ enum {
      * ACL を持つファイルの権限は ACL で決める(RFC 8881 6.2.1: 先頭から、まだ決まっていないビットを許す / 拒む。
      * 最後まで決まらなければ拒む)。見るのは READ_DATA / WRITE_DATA / EXECUTE(r / w / x に当たるもの)だけ */
     VFS_OP_GETACL, VFS_OP_SETACL,
+    /* 段階 9(SMB の名前つきのストリーム): 普通のファイル / ディレクトリは隠れたディレクトリ(ストリームのディレクトリ)を
+     * 1 つ持てる。中の普通のファイルがストリーム。名前の木からはたどれない(NFS から見えない)。持ち主が消えると中身ごと消える。
+     *   STREAMDIR: fh の持ち主のストリームのディレクトリを out_fh / attr に(dir_attr は持ち主)。無ければ ENOENT、
+     *              flags に VFS_SD_CREATE なら作る(mode 0777、持ち主は元の inode と同じ)。権限は見ない(呼ぶ側が持ち主で判定する)。
+     *              ストリームのディレクトリの中では LOOKUP / CREATE / REMOVE / RENAME / READDIR / READ / WRITE などが普通に使える */
+    VFS_OP_STREAMDIR,
     /* FS の内側で使う(呼び出し側は使わない) */
     VFS_OP_MOUNT_, VFS_OP_UNMOUNT_, VFS_OP_REAP_, VFS_OP_FREEZE_, VFS_OP_THAW_,
     VFS_OP_MAX_
@@ -247,6 +253,7 @@ enum { VFS_CF_EXCL = 1u,        /* あれば EEXIST(NFS の GUARDED)*/
        VFS_CF_VERF = 2u };      /* 排他の作成(NFS の EXCLUSIVE): あって verf が同じなら成功、違えば EEXIST */
 enum { VFS_RDF_PLUS = 1u };
 enum { VFS_XA_CREATE = 1u, VFS_XA_REPLACE = 2u };
+enum { VFS_SD_CREATE = 1u, VFS_SD_DROP = 2u };   /* STREAMDIR の flags。DROP = ストリームを全部捨てる(attr = 元の inode)*/   /* STREAMDIR の flags */
 #define VFS_XA_INTERNAL 0x01u   /* 名前の先頭がこれの拡張属性はサーバの内側で使う(NFS から名前を受けず、LISTXATTR に出さない。fs_ops.c)*/
 
 #define VFS_MAX_IO (1024u * 1024u)   /* 1 回の READ / WRITE の上限 */

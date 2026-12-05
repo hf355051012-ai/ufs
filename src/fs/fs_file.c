@@ -865,6 +865,50 @@ int fs_reap_step(fs_t *fs, vfs_op_t *op)
         orphan_remove(fs, ino);   /* reap_busy は op が本当に終わったとき(fs_ops.c の reap_done)に下ろす */
         FAIL(op, VFS_OK);
     }
+    if (ip->sdir != 0) {
+        /* ストリームのディレクトリ(段階 9)を orphan にして切り離す(中のストリームは、そのディレクトリの reap が片付ける)*/
+        const uint64_t sino = ip->sdir;
+        fs_inode_t *sp;
+        uint32_t scb;
+        TRY(fs, op, fs_iget(fs, sino, &sp, &scb, op));
+        TRY(fs, op, fs_txn_begin(fs, op, 8));
+        if (fs_iget(fs, sino, &sp, &scb, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+        fs_drop_link(fs, sp, scb, 1);
+        if (fs_iget(fs, ino, &ip, &icb, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+        fs_dirty(fs, icb);
+        ip->sdir = 0;
+        fs_txn_end(fs, op);
+        WAIT_EVENT(fs, op);
+    }
+    if ((ip->flags & FS_IF_STREAMDIR) && ip->dir_seq != 0 && ip->root != 0) {
+        /* ストリームのディレクトリ: 中の項目を 1 つずつ外し、ストリームを orphan にする(1 周に 1 つ)*/
+        fs_bt_t dbt;
+        fs_cur_t c;
+        fs_extent_bt(fs, &dbt, ip, icb);
+        const fs_key_t k3 = { 3, 0 };
+        const int sr = fs_bt_seek(&dbt, k3, &c, op);
+        TRY(fs, op, sr);
+        if (sr == 1) {
+            const fs_key_t dk = fs_bt_key(&dbt, &c);
+            const uint64_t tino = ((const fs_dent_t *)fs_bt_val(&dbt, &c))->ino;
+            fs_inode_t *tp;
+            uint32_t tcb;
+            TRY(fs, op, fs_iget(fs, tino, &tp, &tcb, op));
+            TRY(fs, op, fs_iget(fs, ino, &ip, &icb, op));
+            fs_extent_bt(fs, &dbt, ip, icb);
+            TRY(fs, op, fs_bt_prepare(&dbt, dk, op));
+            TRY(fs, op, fs_txn_begin(fs, op, 24));
+            if (fs_iget(fs, ino, &ip, &icb, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+            fs_extent_bt(fs, &dbt, ip, icb);
+            if (fs_bt_delete(&dbt, dk, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+            fs_dirty(fs, icb);
+            ip->dir_seq--;
+            if (fs_iget(fs, tino, &tp, &tcb, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }
+            fs_drop_link(fs, tp, tcb, 0);
+            fs_txn_end(fs, op);
+            WAIT_EVENT(fs, op);
+        }
+    }
     if (ip->acl_blk != 0) {   /* ACL のブロック(段階 5)*/
         TRY(fs, op, fs_txn_begin(fs, op, 8));
         if (fs_iget(fs, ino, &ip, &icb, op) < 0) { fs->ro = 1; FAIL(op, VFS_EIO); }

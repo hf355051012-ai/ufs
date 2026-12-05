@@ -326,6 +326,7 @@ enum { TOK_READ = 1, TOK_WRITE = 2 };
 int      fs_tok_acquire(fs_t *fs, int kind, uint64_t id, int mode, vfs_op_t *op);
 void     fs_tok_release(fs_t *fs, int kind, uint64_t id);
 void     fs_orphan_add(fs_t *fs, uint64_t ino);
+void     fs_drop_link(fs_t *fs, fs_inode_t *ip, uint32_t icb, int is_dir);
 /* 権限(Linux の generic_permission / knfsd の nfsd_permission に合わせる。cred = NULL は root)*/
 int      fs_cred_root(const vfs_cred_t *c);
 int      fs_in_group(const vfs_cred_t *c, uint32_t gid);

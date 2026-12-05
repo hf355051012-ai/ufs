@@ -1202,6 +1202,55 @@ int fs_acl_test(void)
         op.type = VFS_OP_CREATE; op.fh = d; op.name = "w"; op.flags = VFS_CF_EXCL;
         CHK(run_op(&op) == VFS_OK && op.attr.has_acl == 0, "CREATE d/w %d acl %u", op.status, op.attr.has_acl);
     }
+    /* ストリームのディレクトリ(段階 9、VFS_OP_STREAMDIR): 作る・名前は大小文字を区別しない・捨てる・元を消すと reap が片付ける */
+    {
+        vfs_fh_t s, t, sd, st;
+        for (int k = 0; k < 2; k++) {
+            memset(&op, 0, sizeof(op));
+            op.type = VFS_OP_CREATE; op.fh = root; op.name = k ? "t" : "s"; op.flags = VFS_CF_EXCL;
+            op.sattr.mask = VFS_SA_MODE | VFS_SA_UID | VFS_SA_GID; op.sattr.mode = 0644; op.sattr.uid = 1000; op.sattr.gid = 100;
+            CHK(run_op(&op) == VFS_OK, "CREATE %s %d", k ? "t" : "s", op.status);
+            if (k) t = op.out_fh; else s = op.out_fh;
+        }
+        memset(&op, 0, sizeof(op));
+        op.type = VFS_OP_STREAMDIR; op.fh = s;
+        CHK(run_op(&op) == VFS_ENOENT, "無いストリームのディレクトリ %d(ENOENT のはず)", op.status);
+        for (int k = 0; k < 2; k++) {
+            memset(&op, 0, sizeof(op));
+            op.type = VFS_OP_STREAMDIR; op.fh = k ? t : s; op.flags = VFS_SD_CREATE;
+            CHK(run_op(&op) == VFS_OK && op.attr.type == VFS_DIR && op.attr.uid == 1000u, "STREAMDIR 作る %d", op.status);
+            if (k) st = op.out_fh; else sd = op.out_fh;
+        }
+        memset(&op, 0, sizeof(op));
+        op.type = VFS_OP_STREAMDIR; op.fh = s;
+        CHK(run_op(&op) == VFS_OK && op.out_fh.ino == sd.ino && op.dir_attr.ino == s.ino, "STREAMDIR 引き直し %d", op.status);
+        for (int k = 0; k < 2; k++) {
+            memset(&op, 0, sizeof(op));
+            op.type = VFS_OP_CREATE; op.fh = k ? st : sd; op.name = "Alpha"; op.flags = VFS_CF_EXCL; op.cred = &alice;
+            CHK(run_op(&op) == VFS_OK, "ストリーム Alpha を作る %d", op.status);
+        }
+        memset(&op, 0, sizeof(op));
+        op.type = VFS_OP_CREATE; op.fh = sd; op.name = "ALPHA"; op.flags = VFS_CF_EXCL;
+        CHK(run_op(&op) == VFS_EEXIST, "大小文字だけ違うストリーム %d(EEXIST のはず)", op.status);
+        memset(&op, 0, sizeof(op));
+        op.type = VFS_OP_LOOKUP; op.fh = sd; op.name = "aLPHA";
+        CHK(run_op(&op) == VFS_OK, "大小文字を変えた LOOKUP %d", op.status);
+        const vfs_fh_t sa = op.out_fh;
+        memset(&op, 0, sizeof(op));
+        op.type = VFS_OP_WRITE; op.fh = sa; op.len = 4; op.buf = (void *)"strm";
+        CHK(run_op(&op) == VFS_OK, "ストリームに書く %d", op.status);
+        /* t: 捨てる(上書きの形)→ 無くなる */
+        memset(&op, 0, sizeof(op));
+        op.type = VFS_OP_STREAMDIR; op.fh = t; op.flags = VFS_SD_DROP;
+        CHK(run_op(&op) == VFS_OK, "STREAMDIR 捨てる %d", op.status);
+        memset(&op, 0, sizeof(op));
+        op.type = VFS_OP_STREAMDIR; op.fh = t;
+        CHK(run_op(&op) == VFS_ENOENT, "捨てた後 %d(ENOENT のはず)", op.status);
+        /* s: 元を消す(reap がストリームのディレクトリと中身も返す)*/
+        memset(&op, 0, sizeof(op));
+        op.type = VFS_OP_REMOVE; op.fh = root; op.name = "s";
+        CHK(run_op(&op) == VFS_OK, "REMOVE s %d", op.status);
+    }
     /* 置き直してから消す(reap で返す)。d の ACL は残して fsck に見せる */
     CHK(acl_set(&f, &owner, acl, 2, NULL) == VFS_OK, "置き直し");
     memset(&op, 0, sizeof(op));
