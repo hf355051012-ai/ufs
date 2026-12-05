@@ -84,6 +84,9 @@ typedef struct {
     vfs_cred_t cred;
     int (*cont)(smb_slot_t *sl);
     uint64_t a, b, c, d;       /* 続きのための作業の値 */
+    /* CREATE のたどりで、8.3 の短い名前の部分をディレクトリを読んで探す(smb2_file.c の sn_*)*/
+    uint8_t  sn_scan;          /* いまの部分はもう探した */
+    vfs_fh_t sn_dir;
     char name[1024];           /* パスの名前(UTF-8)*/
 } smb_req_t;
 

@@ -972,6 +972,9 @@ static uint32_t comp_at(const char *name, uint32_t c, uint32_t *next)
  * ================================================================ */
 static char s_leaf[NAME_MAX_ + 1u];
 static int create_walk(smb_slot_t *sl);
+static int name83(const char *n, char *out);
+static int sn_start(smb_slot_t *sl);
+static int sn_candidate(const char *c);
 static int create_found(smb_slot_t *sl);
 static int create_after_lookup(smb_slot_t *sl);
 static int create_after_make(smb_slot_t *sl);
@@ -1522,6 +1525,7 @@ static int do_create(smb_slot_t *sl)
         if (opts & CO_NON_DIRECTORY_FILE) return create_fail_at(sl, ST_FILE_IS_A_DIRECTORY, __LINE__);
         return submit(sl, fs, VFS_OP_GETATTR, create_root);
     }
+    sl->r.sn_scan = 0;
     return create_walk(sl);
 }
 
@@ -1563,9 +1567,12 @@ static int create_after_lookup(smb_slot_t *sl)
         (void)comp_at(sl->r.name, (uint32_t)sl->r.c, &nx);
         sl->r.c = nx;
         sl->r.op.fh = next;
+        sl->r.sn_scan = 0;
         return create_walk(sl);
     }
     if (st != VFS_ENOENT) return create_fail_at(sl, st == VFS_ENOTDIR ? ST_OBJECT_PATH_NOT_FOUND : st_of(st), __LINE__);
+    /* 無い名前が作った短い名前の形(~ を含む 8.3)なら、ディレクトリを読んで短い名前の一致する項目を探す */
+    if (!sl->r.sn_scan && sn_candidate(sl->r.op.name)) return sn_start(sl);
     if (!last) return create_fail_at(sl, ST_OBJECT_PATH_NOT_FOUND, __LINE__);
     /* 無い: 作る */
     const uint32_t disp = disp_of(sl);
@@ -2113,9 +2120,10 @@ static uint32_t put_standard(uint8_t *p, const vfs_attr_t *a, int doc)
     return 24u;
 }
 
-/* 8.3 の短い名前(FileAlternateNameInformation)。FS には持たず、名前から計算する。8.3 に収まる名前(基 8 文字・拡張子 3 文字まで、
- * 使える ASCII だけ)は大文字にしたもの、ほかは「基の頭 5 文字 ~ 名前のハッシュ 2 文字 . 拡張子の頭 3 文字」(Samba の hash2 と同じ形。
- * 値は同じではない)。out は 13 バイト以上 */
+/* 8.3 の短い名前(FileAlternateNameInformation、一覧の ShortName)。FS には持たず、名前から計算する。8.3 に収まる名前(基 8 文字・
+ * 拡張子 3 文字まで、使える ASCII だけ)は名前そのもの(別の短い名前を作らない。NTFS と同じ。返した名前でそのまま開ける)で 0 を返す。
+ * ほかは「基の頭 5 文字 ~ 名前のハッシュ 2 文字 . 拡張子の頭 3 文字」(Samba の hash2 と同じ形。値は同じではない)を作って 1 を返す。
+ * 作った短い名前で開くときは、ディレクトリを読んで一致する項目を探す(sn_*)。out は 13 バイト以上 */
 static int is83c(char c)
 {
     if (c >= 'a' && c <= 'z') return 1;
@@ -2124,7 +2132,7 @@ static int is83c(char c)
            c == '@' || c == '^' || c == '`' || c == '{' || c == '}' || c == '~';
 }
 static char up83(char c) { return (c >= 'a' && c <= 'z') ? (char)(c - 32) : c; }
-static void name83(const char *n, char *out)
+static int name83(const char *n, char *out)
 {
     const uint32_t len = (uint32_t)kstrlen(n);
     uint32_t dot = len;
@@ -2133,9 +2141,9 @@ static void name83(const char *n, char *out)
     for (uint32_t i = 0; ok && i < len; i++) if (i != dot && !is83c(n[i])) ok = 0;
     uint32_t k = 0;
     if (ok) {
-        for (uint32_t i = 0; i < len; i++) out[k++] = up83(n[i]);
-        out[k] = 0;
-        return;
+        kmemcpy(out, n, len);
+        out[len] = 0;
+        return 0;
     }
     uint32_t h = 2166136261u;
     for (uint32_t i = 0; i < len; i++) h = (h ^ (uint8_t)n[i]) * 16777619u;
@@ -2155,6 +2163,126 @@ static void name83(const char *n, char *out)
         }
     }
     out[k] = 0;
+    return 1;
+}
+
+/* ---- 作った短い名前で開く ----
+ * (1) 返した短い名前を「ディレクトリ・短い名前 → 長い名前」で覚える(64 件、古いものから上書き)。
+ * (2) CREATE のたどりで、~ を含む 8.3 の形の部分が LOOKUP で無ければ、ディレクトリを読んで短い名前の一致する項目を探し、
+ *     あればその名前で LOOKUP し直す。無ければ (1) を引き、覚えていればその長い名前で作る(短い名前で消したファイルを短い名前で
+ *     作り直すと長い名前になる。Samba の振る舞い。smb2.name-mangling.mangle)。どちらも無ければ、その名前のまま作る。
+ * ハッシュは 2 文字なので、同じディレクトリで短い名前がぶつかると最初に読んだ項目になる */
+#define SN_CACHE 64u
+#define SN_BUF_OFF 1024u
+#define SN_BUF_LEN 16384u
+static struct { uint64_t fsid, dir; char sn[16]; char ln[NAME_MAX_ + 1u]; } s_sn[SN_CACHE];
+static uint32_t s_sn_next;
+static struct { uint64_t scans, found, recalled; } s_snst;
+
+static void sn_remember(const vfs_fh_t *dir, const char *sn, const char *ln)
+{
+    uint32_t k = SN_CACHE;
+    for (uint32_t i = 0; i < SN_CACHE; i++)
+        if (s_sn[i].sn[0] && s_sn[i].fsid == dir->fsid && s_sn[i].dir == dir->ino && ascii_ieq_(s_sn[i].sn, sn)) { k = i; break; }
+    if (k == SN_CACHE) k = s_sn_next++ % SN_CACHE;
+    s_sn[k].fsid = dir->fsid;
+    s_sn[k].dir = dir->ino;
+    kstrlcpy(s_sn[k].sn, sn, sizeof(s_sn[k].sn));
+    kstrlcpy(s_sn[k].ln, ln, sizeof(s_sn[k].ln));
+}
+
+static const char *sn_recall(const vfs_fh_t *dir, const char *sn)
+{
+    for (uint32_t i = 0; i < SN_CACHE; i++)
+        if (s_sn[i].sn[0] && s_sn[i].fsid == dir->fsid && s_sn[i].dir == dir->ino && ascii_ieq_(s_sn[i].sn, sn)) return s_sn[i].ln;
+    return NULL;
+}
+
+static int sn_candidate(const char *c)
+{
+    char t[16];
+    int tilde = 0;
+    for (const char *p = c; *p; p++) tilde |= *p == '~';
+    return tilde && kstrlen(c) <= 12u && name83(c, t) == 0;
+}
+
+/* r.name のいまの部分を nw に置き換える(-1 = 入らない)*/
+static int sn_replace(smb_slot_t *sl, const char *nw)
+{
+    uint32_t nx;
+    const uint32_t c = (uint32_t)sl->r.c, l = comp_at(sl->r.name, c, &nx);
+    const uint32_t nl = (uint32_t)kstrlen(nw), total = (uint32_t)kstrlen(sl->r.name);
+    if (total - l + nl + 1u > sizeof(sl->r.name)) return -1;
+    kmemmove(sl->r.name + c + nl, sl->r.name + c + l, total - (c + l) + 1u);
+    kmemcpy(sl->r.name + c, nw, nl);
+    return 0;
+}
+
+static int sn_after_readdir(smb_slot_t *sl);
+static int sn_read(smb_slot_t *sl, uint64_t cookie)
+{
+    vfs_fs_t fs; vfs_fh_t root; int ipc; uint64_t vid;
+    (void)smb2_req_share(sl, &fs, &root, &ipc, &vid);
+    op_reset(sl);
+    sl->r.op.fh = sl->r.sn_dir;
+    sl->r.op.off = cookie;
+    sl->r.op.len = SN_BUF_LEN;
+    sl->r.op.buf = sl->scratch + SN_BUF_OFF;
+    return submit(sl, fs, VFS_OP_READDIR, sn_after_readdir);
+}
+
+static int sn_start(smb_slot_t *sl)
+{
+    sl->r.sn_scan = 1;
+    sl->r.sn_dir = sl->r.op.fh;
+    s_snst.scans++;
+    return sn_read(sl, 0);
+}
+
+/* 探し終えた: 覚えた長い名前か、元の名前のまま「無い」の続きへ */
+static int sn_done(smb_slot_t *sl, const char *nw)
+{
+    if (nw && sn_replace(sl, nw) != 0) nw = NULL;
+    op_reset(sl);
+    sl->r.op.fh = sl->r.sn_dir;
+    if (nw) return create_walk(sl);   /* 見つけた / 覚えていた名前で LOOKUP し直す */
+    leaf_of(sl, (char *)sl->scratch);
+    sl->r.op.name = (const char *)sl->scratch;
+    sl->r.op.status = VFS_ENOENT;
+    return create_after_lookup(sl);
+}
+
+static int sn_after_readdir(smb_slot_t *sl)
+{
+    const vfs_op_t *op = &sl->r.op;
+    const char *comp = (const char *)sl->scratch;   /* create_walk が置いた部分の名前 */
+    if (op->status != VFS_OK) return sn_done(sl, NULL);
+    const uint8_t *p = sl->scratch + SN_BUF_OFF;
+    uint64_t cookie = op->off;
+    for (uint64_t i = 0; i < op->count; i++) {
+        const vfs_dirent_t *e = (const vfs_dirent_t *)(const void *)p;
+        p += VFS_DIRENT_SIZE(e->namelen);
+        cookie = e->cookie;
+        if ((e->namelen == 1 && e->name[0] == '.') || (e->namelen == 2 && e->name[0] == '.' && e->name[1] == '.')) continue;
+        char s[16];
+        if (name83(e->name, s) && ascii_ieq_(s, comp)) {
+            char nm[NAME_MAX_ + 1u];
+            kstrlcpy(nm, e->name, sizeof(nm));
+            s_snst.found++;
+            return sn_done(sl, nm);
+        }
+    }
+    if (!op->eof && op->count > 0) return sn_read(sl, cookie);
+    char sn[16];
+    kstrlcpy(sn, comp, sizeof(sn));
+    const char *ln = sn_recall(&sl->r.sn_dir, sn);
+    if (ln) {
+        char nm[NAME_MAX_ + 1u];
+        kstrlcpy(nm, ln, sizeof(nm));
+        s_snst.recalled++;
+        return sn_done(sl, nm);
+    }
+    return sn_done(sl, NULL);
 }
 
 static int qi_after_attr(smb_slot_t *sl)
@@ -2222,7 +2350,7 @@ static int qi_after_attr(smb_slot_t *sl)
     case 21: {                                                                                    /* FileAlternateNameInformation */
         if (leaf == NULL) return smb_err(sl, ST_OBJECT_NAME_NOT_FOUND);   /* 共有の根には無い */
         char s83[16];
-        name83(leaf, s83);
+        if (name83(leaf, s83)) sn_remember(&o->parent, s83, leaf);
         const uint32_t l = put_name16(p + 4, s83, room - 4u);
         kst_le32(p, l);
         return qi_reply(sl, 4u + l, 1, 8u);
@@ -2908,7 +3036,9 @@ static int qd_after_readdir(smb_slot_t *sl)
     for (uint64_t i = 0; i < op->count; i++) {
         const vfs_direntp_t *e = (const vfs_direntp_t *)(const void *)p;
         p += VFS_DIRENTP_SIZE(e->namelen);
-        if (!e->has_attr || !wild(o->pattern, e->name)) { o->dir_cookie = e->cookie; continue; }
+        char s83[16];
+        const int mangled = name83(e->name, s83);
+        if (!e->has_attr || !(wild(o->pattern, e->name) || (mangled && wild(o->pattern, s83)))) { o->dir_cookie = e->cookie; continue; }
         uint8_t nm[NAME_MAX_ * 4u];
         const int l16 = smb_utf8_to_utf16(e->name, nm, sizeof(nm));
         if (l16 < 0) { o->dir_cookie = e->cookie; continue; }
@@ -2935,6 +3065,12 @@ static int qd_after_readdir(smb_slot_t *sl)
             kst_le32(q + 60, (uint32_t)l16);
             if (cls == 37) kst_le64(q + 96, e->ino);
             if (cls == 38) kst_le64(q + 72, e->ino);
+            if ((cls == 3 || cls == 37) && mangled) {
+                /* ShortNameLength(68)・ShortName(70 から 24 バイト)。8.3 に収まる名前は空 */
+                const uint32_t sl16 = put_name16(q + 70, s83, 24u);
+                q[68] = (uint8_t)sl16;
+                sn_remember(&o->fh, s83, e->name);
+            }
         }
         kmemcpy(q + fixed, nm, (uint32_t)l16);
         if (sl->r.d != ~0ull) kst_le32(out + sl->r.d, start - (uint32_t)sl->r.d);
@@ -3606,6 +3742,8 @@ void smb2_file_show(void)
              (unsigned long long)s_lock_wait);
     osal_log(OSAL_LOG_INFO, "smb2: サーバの中のコピー: ResumeKey %llu、COPYCHUNK %llu 回 %llu バイト\n",
              (unsigned long long)s_cc.keys, (unsigned long long)s_cc.copies, (unsigned long long)s_cc.bytes);
+    osal_log(OSAL_LOG_INFO, "smb2: 短い名前で開く: ディレクトリを読んだ %llu 回、見つけた %llu、覚えた長い名前を使った %llu\n",
+             (unsigned long long)s_snst.scans, (unsigned long long)s_snst.found, (unsigned long long)s_snst.recalled);
     osal_log(OSAL_LOG_INFO, "smb2: durable: 与えた %llu、切れて残した %llu(いま %u)、繋ぎ直した %llu、期限で閉じた %llu、"
              "ブレークの代わりに閉じた %llu、CREATE の再送に答えた %llu\n",
              (unsigned long long)s_dh.granted, (unsigned long long)s_dh.disconnected, s_disc_n,
