@@ -57,6 +57,7 @@ typedef struct {
     uint8_t  client_guid[16];
     uint8_t  preauth[64];
     uint32_t credits;          /* 客が持っているクレジット */
+    uint8_t  authed;           /* 名前のある認証が通った(MS-SMB2 の ConstrainedConnection が FALSE)*/
     uint32_t ip;
 } conn_t;
 
@@ -153,6 +154,7 @@ typedef struct {
     uint16_t credit_req, charge;
     uint8_t  nocredit;         /* クレジットを渡さない(待った要求の最後の答え・ブレークの知らせ)*/
     uint8_t  chan;             /* PA_CHAN の前認証を足すチャネル(表の番号)*/
+    uint8_t  tomb;             /* 0 でなければ、消したセッションの控え(s_tomb の番号 + 1)の鍵で署名する */
 } chunk_t;
 
 /* 枠ごとの複合の情報。枠と同じ番号で持つ(smb_req_t を大きくしないため)*/
@@ -344,6 +346,49 @@ static const signk_t *sk_for(uint32_t si, uint32_t ci, uint32_t gen)
         if (c->st == CH_VALID && c->si == si && c->sid == s->id && c->ci == ci && c->cgen == gen) return &c->sk;
     }
     return &s->sk;
+}
+
+/* 認証のやり直しに失敗して消したセッションの署名の鍵の控え(接続ごと)。そのセッションへの後の要求の
+ * USER_SESSION_DELETED に署名するため(客は署名を求めたセッションの答えに署名の印が無いと接続を切る。
+ * session.bind_invalid_auth)。古いものから上書きする */
+#define SMB_TOMBS 8u
+typedef struct {
+    uint64_t id;
+    uint32_t ci, cgen;
+    uint8_t  in_use;
+    signk_t  sk;
+} tomb_t;
+static tomb_t s_tomb[SMB_TOMBS];
+static uint32_t s_tomb_next;
+
+static void tomb_put(uint64_t id, uint32_t ci, uint32_t cgen, const signk_t *sk)
+{
+    tomb_t *t = &s_tomb[s_tomb_next++ % SMB_TOMBS];
+    crypto_wipe(t, sizeof(*t));
+    t->id = id;
+    t->ci = ci;
+    t->cgen = cgen;
+    t->sk = *sk;
+    t->in_use = 1;
+}
+
+/* セッション si の鍵を、最初の接続と結び付けた各チャネルの接続の分だけ控える(sess_free の前に呼ぶ)*/
+static void tomb_sess(uint32_t si)
+{
+    const sess_t *s = &s_sess[si];
+    if (!s->has_keys) return;
+    tomb_put(s->id, s->ci, s->cgen, &s->sk);
+    for (unsigned i = 0; i < SMB_CHANS; i++) {
+        const chan_t *c = &s_chan[i];
+        if (c->st == CH_VALID && c->si == si && c->sid == s->id) tomb_put(s->id, c->ci, c->cgen, &c->sk);
+    }
+}
+
+static uint32_t tomb_find(smb_slot_t *sl, uint64_t id)
+{
+    for (unsigned i = 0; i < SMB_TOMBS; i++)
+        if (s_tomb[i].in_use && s_tomb[i].id == id && s_tomb[i].ci == sl->ci && s_tomb[i].cgen == sl->gen) return i;
+    return ~0u;
 }
 
 static void chan_free(chan_t *c)
@@ -669,10 +714,64 @@ static int do_bind(smb_slot_t *sl, uint32_t bi)
     crypto_wipe(k, sizeof(k));
     crypto_wipe(&ch->ntlm, sizeof(ch->ntlm));
     ch->st = CH_VALID;
+    c->authed = 1;
     s_mc.binds++;
     chk->si = bi;
     chk->sign = 1;   /* チャネルの鍵で(sk_for がこの接続のチャネルを選ぶ)*/
     return DONE;
+}
+
+/* 結び付けたチャネルの接続での BINDING の無い SESSION_SETUP(認証のやり直し)。認証は流し、通っても ACCESS_DENIED
+ * (チャネルでのやり直しは受けない。session.bind_negative_*)、通らなければ LOGON_FAILURE でセッションを消す
+ * (最初の接続でのやり直しの失敗と同じ。session.bind_invalid_auth)。答えにはセッションの鍵で署名する
+ * (客は署名の無い答えを ACCESS_DENIED と読む)*/
+static int chan_reauth(smb_slot_t *sl, uint32_t si)
+{
+    sess_t *s = &s_sess[si];
+    chunk_t *bch = &s_fin[slot_no(sl)].ch[s_fin[slot_no(sl)].n];
+    bch->si = si;
+    bch->sign = s->has_keys;
+    chan_t *ch = NULL;
+    for (unsigned i = 0; i < SMB_CHANS; i++) {
+        chan_t *x = &s_chan[i];
+        if (x->st == CH_VALID && x->si == si && x->sid == s->id && x->ci == sl->ci && x->cgen == sl->gen) { ch = x; break; }
+    }
+    if (ch == NULL) return err(sl, ST_ACCESS_DENIED);
+    {
+        /* 署名が付いていればこのチャネルの鍵で確かめ、合わなければすぐ断る(MS-SMB2 3.3.5.2.4。チャネルの鍵を
+         * 持たない客がほかの鍵で署名した要求。session.bind_negative_*)。署名が無ければ認証を流す(bind_invalid_auth)*/
+        uint8_t *h = (uint8_t *)qh(sl);
+        const uint32_t bit = sl->r.raw_idx < 32u ? (1u << sl->r.raw_idx) : 0u;
+        const int bad = (bit && (sl->w.sigdone & bit)) ? (sl->w.sigbad & bit) != 0 : !sign_check(&ch->sk, h, sl->r.in_len);
+        if ((kld_le32(h + 16) & FL_SIGNED) && bad) { s_st.sign_bad++; return err(sl, ST_ACCESS_DENIED); }
+    }
+    const uint8_t *b = qb(sl);
+    const uint32_t sec_off = kld_le16(b + 12), sec_len = kld_le16(b + 14);
+    if (sec_len > 0 && !in_range(sl, sec_off, sec_len)) return err(sl, ST_INVALID_PARAMETER);
+    kst_le64(rh(sl) + 40, s->id);
+    uint8_t *r = rb(sl);
+    uint32_t outlen = 0;
+    const int rc = smb_ntlm_step(&ch->ntlm, qh(sl) + sec_off, sec_len, r + 8, rcap(sl) - 8u, &outlen);
+    if (rc == 1) {
+        kst_le16(r, 9);
+        kst_le16(r + 2, 0);
+        kst_le16(r + 4, (uint16_t)(SMB_HDR + 8u));
+        kst_le16(r + 6, (uint16_t)outlen);
+        set_blen(sl, 8u + (outlen ? outlen : 1u));
+        if (outlen == 0) r[8] = 0;
+        sl->r.status = ST_MORE_PROCESSING_REQUIRED;
+        return DONE;
+    }
+    crypto_wipe(&ch->ntlm, sizeof(ch->ntlm));
+    if (rc < 0) {
+        s_st.logons_fail++;
+        bch->sign = 0;
+        tomb_sess(si);
+        sess_free(si);
+        sl->r.sess_idx = ~0u;
+        return err(sl, rc == -1 ? ST_LOGON_FAILURE : ST_INVALID_PARAMETER);
+    }
+    return err(sl, ST_ACCESS_DENIED);
 }
 
 static int do_session_setup(smb_slot_t *sl)
@@ -740,14 +839,7 @@ static int do_session_setup(smb_slot_t *sl)
             return err(sl, ST_USER_SESSION_DELETED);
         }
         sess_t *s = &s_sess[si];
-        if (!(s->ci == sl->ci && s->cgen == sl->gen)) {
-            /* 結び付けたチャネルの接続での BINDING の無い SESSION_SETUP は、すぐ ACCESS_DENIED(セッションの鍵で署名。
-             * Samba と同じ。session.bind_negative_*)*/
-            chunk_t *bch = &s_fin[slot_no(sl)].ch[s_fin[slot_no(sl)].n];
-            bch->si = si;
-            bch->sign = s->has_keys;
-            return err(sl, ST_ACCESS_DENIED);
-        }
+        if (!(s->ci == sl->ci && s->cgen == sl->gen)) return chan_reauth(sl, si);
         if (s->st == SS_VALID && s->ntlm.state == 2) {
             /* 認証のやり直し: 鍵は変えない(MS-SMB2 3.3.5.5.3)。NTLM の状態は初めから */
             s->reauth = 1;
@@ -776,6 +868,7 @@ static int do_session_setup(smb_slot_t *sl)
     }
     if (rc < 0) {
         s_st.logons_fail++;
+        if (s->reauth) tomb_sess(si);
         sess_free(si);   /* やり直しに失敗したときも消す */
         sl->r.sess_idx = ~0u;
         return err(sl, rc == -1 ? ST_LOGON_FAILURE : ST_INVALID_PARAMETER);
@@ -794,10 +887,12 @@ static int do_session_setup(smb_slot_t *sl)
     s->uid = s->ntlm.uid;
     s->gid = s->ntlm.gid;
     kstrlcpy(s->user, s->ntlm.user, sizeof(s->user));
+    derive_keys(s, c->cipher);   /* 名前の無い客も、0 の 16 バイトの鍵から作る(MS-NLMP 3.2.5.1.2。session.anon-*)*/
     if (s->anonymous) {
+        /* 最後の応答には署名しない。名前の無い客の署名・暗号は求めないが、客が付けてきたら確かめて同じ鍵で答える */
         flags |= SESSF_IS_NULL;
     } else {
-        derive_keys(s, c->cipher);
+        c->authed = 1;
         s->signing_required = s_sign_required || (c->cli_secmode & SECMODE_SIGNING_REQUIRED) != 0;
         if (s_encrypt_all && c->cipher) { s->encrypt_data = 1; flags |= SESSF_ENCRYPT_DATA; }
         ch->si = si;
@@ -933,6 +1028,10 @@ static int dispatch(smb_slot_t *sl)
             ch->sign = 1;
             break;
         }
+        if (!ch->sign) {
+            const uint32_t ti = tomb_find(sl, sid);
+            if (ti != ~0u) { ch->tomb = (uint8_t)(ti + 1u); ch->sign = 1; }
+        }
         return err(sl, ST_USER_SESSION_DELETED);
     }
     sess_t *s = &s_sess[r->sess_idx];
@@ -943,7 +1042,14 @@ static int dispatch(smb_slot_t *sl)
             int bad;
             if (bit && (sl->w.sigdone & bit)) bad = (sl->w.sigbad & bit) != 0;   /* 準備で確かめた(区切って)*/
             else bad = s->has_keys && !sign_check(sk_for(r->sess_idx, sl->ci, sl->gen), h, r->in_len);
-            if (bad) { s_st.sign_bad++; return err(sl, ST_ACCESS_DENIED); }
+            if (bad) {
+                /* 署名の違いの ACCESS_DENIED にもこちらの鍵で署名する(客は署名の印の無い答えで接続を切る。
+                 * session.anon-signing2)*/
+                s_st.sign_bad++;
+                ch->si = r->sess_idx;
+                ch->sign = s->has_keys;
+                return err(sl, ST_ACCESS_DENIED);
+            }
             s_st.sign_ok++;
             ch->sign = s->has_keys;
         } else if (s->signing_required && cmd != CMD_ECHO) {
@@ -1002,7 +1108,9 @@ static void fin_destroy(smb_slot_t *sl)
 
 static int chunk_needs_sign(smb_slot_t *sl, const chunk_t *ch)
 {
-    return !sl->r.encrypted && ch->sign && ch->si != ~0u && s_sess[ch->si].has_keys;
+    if (sl->r.encrypted || !ch->sign) return 0;
+    if (ch->tomb) return 1;
+    return ch->si != ~0u && s_sess[ch->si].has_keys;
 }
 
 /* クレジット: 使った分は引いてある。求められた分(少なくとも 1)を渡す。上限 SMB_CREDITS_MAX */
@@ -1165,12 +1273,18 @@ int smb2_fin_step(smb_slot_t *sl, uint64_t t0, uint32_t budget_us)
         if (w->idx >= s_fin[k].n) { w->phase = 1; w->started = 0; break; }
         chunk_t *ch = &s_fin[k].ch[w->idx];
         if (!chunk_needs_sign(sl, ch)) { w->idx++; continue; }
-        const sess_t *s = &s_sess[ch->si];
-        if (s->st == SS_FREE) { fin_destroy(sl); return -1; }
+        const signk_t *sk;
+        if (ch->tomb) {
+            sk = &s_tomb[ch->tomb - 1u].sk;
+        } else {
+            const sess_t *s = &s_sess[ch->si];
+            if (s->st == SS_FREE) { fin_destroy(sl); return -1; }
+            sk = sk_for(ch->si, sl->ci, sl->gen);
+        }
         const uint32_t end = (w->idx + 1u < s_fin[k].n) ? s_fin[k].ch[w->idx + 1].off : r->out_len;
         uint8_t *h = bd + ch->off;
         uint8_t sig[16];
-        if (mac_run(w, sk_for(ch->si, sl->ci, sl->gen), h, end - ch->off, t0, budget_us, sig) != 0) return 1;
+        if (mac_run(w, sk, h, end - ch->off, t0, budget_us, sig) != 0) return 1;
         kmemcpy(h + 48, sig, 16);
         if (ch->preauth == PA_CHAN) sha512_2(s_chan[ch->chan].preauth, h, end - ch->off);   /* 署名した後のバイトで */
         w->idx++;
@@ -1825,8 +1939,9 @@ int smb2_prep_begin(smb_slot_t *sl)
         const uint32_t olen = kld_le32(m + 36);
         const uint64_t sid = kld_le64(m + 44);
         const uint32_t si = sess_find(sl, sid);
+        /* 名前の無いセッションの暗号は、この接続で名前のある認証が通った後だけ(ConstrainedConnection。session.anon-encryption1 / 2)*/
         if (olen != sl->msg_len - SMB_TF_LEN || kld_le16(m + 42) != 1u || si == ~0u || s_sess[si].st != SS_VALID ||
-            !s_sess[si].has_keys || s_conn[sl->ci].cipher == 0) {
+            !s_sess[si].has_keys || s_conn[sl->ci].cipher == 0 || (s_sess[si].anonymous && !s_conn[sl->ci].authed)) {
             s_st.decrypt_fail++;
             return -1;
         }

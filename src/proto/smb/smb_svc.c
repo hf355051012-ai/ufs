@@ -47,9 +47,17 @@ static struct {
      * どの部分も step の半分に届かなければ「外」(測っている部分の外で時間が消えた: 追い出しなど)*/
     uint32_t   cur_us[9];
     uint64_t   ov_part[10];
+    /* 処理が 30 us 以上かかった回数と最大を、最初のコマンドごとに(19 = 待ちのやり直し)。どの処理が step を延ばすかの切り分け */
+    uint32_t   pslow[20], pmax[20];
 } s;
 enum { PT_RECV, PT_PROC, PT_SEND, PT_WORK, PT_HEAD, PT_COPY, PT_PREP, PT_ACC, PT_TICK, PT_N };
 static void part_add(unsigned k, uint64_t us) { s.cur_us[k] += (uint32_t)us; }
+static void proc_note(unsigned cmd, uint64_t us)
+{
+    if (cmd > 19u) cmd = 19u;
+    if (us >= 30u) s.pslow[cmd]++;
+    if (us > s.pmax[cmd]) s.pmax[cmd] = (uint32_t)us;
+}
 static smb_conn_t s_conns[SMB_CONNS];
 static smb_slot_t s_slots[SMB_SLOTS];
 static uint32_t   s_slots_used, s_slots_max;
@@ -208,11 +216,13 @@ static void wq_push(smb_conn_t *c, smb_slot_t *sl)
 static void process(smb_conn_t *c, smb_slot_t *sl)
 {
     sl->st = SL_PROC;
+    const unsigned cmd = sl->plain_len >= 64u ? (unsigned)(sl->msg[12] | (sl->msg[13] << 8)) : 18u;
     const uint64_t tp = timer_now();
     const uint32_t ret = smb2_process(sl);
     const uint64_t up = get_us_from(tp);
     if (up > s.max_proc_us) s.max_proc_us = up;
     part_add(PT_PROC, up);
+    proc_note(cmd < 19u ? cmd : 18u, up);
     (void)c;
     if (ret != SMB_PENDING) slot_reply(sl, ret);
 }
@@ -258,6 +268,7 @@ static int async_step(smb_conn_t *c, uint64_t t0)
         const uint32_t ret = smb2_async_run(sl);
         const uint64_t up = get_us_from(tp);
         if (up > s.max_proc_us) s.max_proc_us = up;
+        proc_note(19u, up);
     part_add(PT_PROC, up);
         s.async_runs++;
         n++;
@@ -449,6 +460,16 @@ void smb_svc_show(void)
              (unsigned long long)s.ov_part[3], (unsigned long long)s.ov_part[4], (unsigned long long)s.ov_part[5],
              (unsigned long long)s.ov_part[6], (unsigned long long)s.ov_part[7], (unsigned long long)s.ov_part[8],
              (unsigned long long)s.ov_part[9]);
+    char line[512];
+    uint32_t n = 0;
+    line[0] = 0;
+    for (unsigned k = 0; k < 20u; k++) {
+        if (s.pslow[k] == 0) continue;
+        const int w = ksnprintf(line + n, sizeof(line) - n, " %u:%u回/最大%uus", k, s.pslow[k], s.pmax[k]);
+        if (w <= 0 || (uint32_t)w >= sizeof(line) - n) break;
+        n += (uint32_t)w;
+    }
+    osal_log(OSAL_LOG_INFO, "smb: 処理が 30 us 以上(最初のコマンド: 回数 / 最大。19 = 待ちのやり直し):%s\n", n ? line : " なし");
 }
 
 void smb_svc_stat_clear(void)
@@ -458,5 +479,7 @@ void smb_svc_stat_clear(void)
     s.all_steps = s.all_over50 = s.all_max_us = 0;
     s.max_recv_us = s.max_proc_us = s.max_send_us = s.max_work_us = s.work_calls = s.async_runs = 0;
     kmemset(s.ov_part, 0, sizeof(s.ov_part));
+    kmemset(s.pslow, 0, sizeof(s.pslow));
+    kmemset(s.pmax, 0, sizeof(s.pmax));
     s_slots_max = s_slots_used;
 }

@@ -348,7 +348,13 @@ static int check_auth(smb_ntlm_t *n, const uint8_t *a, uint32_t al)
     if (usrl == 0 && ntl == 0) {
         /* 名前の無い客(MS-NLMP 3.2.5.1.2)*/
         n->anonymous = 1;
-        kmemset(n->key, 0, sizeof(n->key));
+        /* SessionBaseKey = KeyExchangeKey = 0 の 16 バイト。KEY_EXCH なら客の乱数の鍵をそれで解いたものが
+         * ExportedSessionKey(MS-NLMP 3.2.5.1.2 / 3.1.5.1.2。名前の無いセッションの署名・暗号はこの鍵から。session.anon-*)*/
+        static const uint8_t zk[16];
+        const uint32_t f = n->flags & (af | NF_UNICODE | NF_TARGET_INFO | NF_NTLM);
+        n->flags = f;
+        if ((f & NF_KEY_EXCH) && ekl == 16u) crypto_rc4(zk, 16, ek, n->key, 16);
+        else kmemset(n->key, 0, sizeof(n->key));
         n->uid = n->gid = 65534u;
         n->user[0] = 0;
         s_st.anonymous++;
