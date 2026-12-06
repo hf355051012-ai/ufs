@@ -36,8 +36,10 @@ enum { SESSF_IS_GUEST = 1u, SESSF_IS_NULL = 2u, SESSF_ENCRYPT_DATA = 4u };
 enum { SHAREF_ENCRYPT_DATA = 0x8000u };
 
 #define DIALECT_311 0x0311u
-#define SMB_SESSIONS 32u
-#define SMB_TREES    64u
+#define SMB_SESSIONS 1088u   /* 1,024 台の客 + 余り(段階 10、PLAN.md 7.1 の区切り C)。SessionId の下 16 ビット = 0x1000 + 番号 */
+#define SMB_TREES    4000u   /* TreeId の下 12 ビット = 番号 + 1(客 1 台で共有と IPC$ の 2 つを張ることがある)*/
+_Static_assert(0x1000u + SMB_SESSIONS <= 0x10000u, "SessionId の下 16 ビットに入る数");
+_Static_assert(SMB_TREES < 0xFFFu, "TreeId の下 12 ビットに入る数");
 #define SMB_SHARES   4u
 #define SMB_CREDITS_MAX 8192u   /* Samba の既定(smb2 max credits)と同じ。メッセージ番号の窓は持たないので、上げても表は要らない */
 #define SMB_COMPOUND_MAX 32u
@@ -111,6 +113,23 @@ typedef struct {
 
 static conn_t  s_conn[SMB_CONNS];
 static sess_t  s_sess[SMB_SESSIONS];
+/* セッションの持ち主の接続の影(段階 10): 接続が切れたときに全部のセッションの大きな構造体(1 つ約 3 KiB)を舐めないため。
+ * cgen = 0 は FREE。s_sess[].ci / cgen / st を書くところで一緒に書く(sess_own()) */
+static struct { uint32_t ci, cgen; } s_sown[SMB_SESSIONS];
+static inline void sess_own(uint32_t si) { s_sown[si].ci = s_sess[si].ci; s_sown[si].cgen = s_sess[si].cgen; }
+static inline void sess_unown(uint32_t si) { s_sown[si].ci = 0; s_sown[si].cgen = 0; }
+/* SessionId から番号(~0 = 範囲の外)。見つけた後で id と状態を確かめること */
+static inline uint32_t sess_idx_of(uint64_t id)
+{
+    const uint32_t lo = (uint32_t)(id & 0xFFFFu);
+    return (lo >= 0x1000u && lo - 0x1000u < SMB_SESSIONS) ? lo - 0x1000u : ~0u;
+}
+/* id の有効なセッション(~0 = 無い)*/
+static inline uint32_t sess_valid_by_id(uint64_t id)
+{
+    const uint32_t i = sess_idx_of(id);
+    return (i != ~0u && s_sess[i].st == SS_VALID && s_sess[i].id == id) ? i : ~0u;
+}
 static tree_t  s_tree[SMB_TREES];
 static share_t s_share[SMB_SHARES];
 
@@ -134,6 +153,7 @@ static void chan_free(chan_t *c);
 static uint8_t s_server_guid[16];
 static uint64_t s_sess_ctr;
 static uint32_t s_tree_ctr;
+static uint32_t s_tree_free_hint;   /* 空いたツリーを探し始める番号 */
 static int     s_encrypt_all, s_sign_required;
 static uint64_t s_boot_ft;
 
@@ -307,7 +327,7 @@ static void sess_free(uint32_t si)
 {
     sess_t *s = &s_sess[si];
     if (s->st == SS_DYING) {
-        if (!async_refs(si)) { crypto_wipe(s, sizeof(*s)); s->st = SS_FREE; }
+        if (!async_refs(si)) { crypto_wipe(s, sizeof(*s)); s->st = SS_FREE; sess_unown(si); }
         return;
     }
     smb2_file_detach(si);   /* LOGOFF でも durable は切れた形で残す(durable-open.reopen4)*/
@@ -318,15 +338,17 @@ static void sess_free(uint32_t si)
     if (async_refs(si)) { s->st = SS_DYING; return; }   /* 待つ要求に答え終えてから消す */
     crypto_wipe(s, sizeof(*s));
     s->st = SS_FREE;
+    sess_unown(si);
 }
 
 /* この接続の、id のセッション(~0 = 無い)。結び付けたチャネルの接続からも引ける */
 static uint32_t sess_find(smb_slot_t *sl, uint64_t id)
 {
     if (id == 0) return ~0u;
-    for (unsigned i = 0; i < SMB_SESSIONS; i++) {
-        const sess_t *s = &s_sess[i];
-        if ((s->st == SS_IN_PROGRESS || s->st == SS_VALID) && s->id == id && s->ci == sl->ci && s->cgen == sl->gen) return i;
+    {
+        const uint32_t i = sess_idx_of(id);   /* 番号は id に入っている(段階 10)*/
+        const sess_t *s = i != ~0u ? &s_sess[i] : NULL;
+        if (s && (s->st == SS_IN_PROGRESS || s->st == SS_VALID) && s->id == id && s->ci == sl->ci && s->cgen == sl->gen) return i;
     }
     for (unsigned i = 0; i < SMB_CHANS; i++) {
         const chan_t *c = &s_chan[i];
@@ -399,7 +421,9 @@ static void chan_free(chan_t *c)
 
 static uint32_t tree_find(uint32_t si, uint32_t id)
 {
-    for (unsigned i = 0; i < SMB_TREES; i++) if (s_tree[i].in_use && s_tree[i].si == si && s_tree[i].id == id) return i;
+    /* 番号は TreeId の下 12 ビットに入っている(段階 10)*/
+    const uint32_t i = (id & 0xFFFu) - 1u;
+    if (i < SMB_TREES && s_tree[i].in_use && s_tree[i].si == si && s_tree[i].id == id) return i;
     return ~0u;
 }
 
@@ -417,8 +441,10 @@ static void async_conn_gone(uint32_t ci, uint32_t gen);
 void smb2_conn_gone(uint32_t ci, uint32_t gen)
 {
     for (unsigned i = 0; i < SMB_CHANS; i++) if (s_chan[i].st != CH_FREE && s_chan[i].ci == ci && s_chan[i].cgen == gen) chan_free(&s_chan[i]);
-    /* セッションの最初の接続が切れても、結び付けたチャネルが残っていればそちらへ移して続ける */
+    /* セッションの最初の接続が切れても、結び付けたチャネルが残っていればそちらへ移して続ける。
+     * 持ち主の影(s_sown、1 つ 8 バイト)で探す(1,088 個の大きな構造体を舐めない)*/
     for (unsigned i = 0; i < SMB_SESSIONS; i++) {
+        if (s_sown[i].cgen != gen || s_sown[i].ci != ci) continue;
         sess_t *s = &s_sess[i];
         if (s->st != SS_VALID || s->ci != ci || s->cgen != gen) continue;
         for (unsigned k = 0; k < SMB_CHANS; k++) {
@@ -426,6 +452,7 @@ void smb2_conn_gone(uint32_t ci, uint32_t gen)
             if (c->st != CH_VALID || c->si != i || c->sid != s->id) continue;
             s->ci = c->ci;
             s->cgen = c->cgen;
+            sess_own(i);
             s->sk = c->sk;
             chan_free(c);
             s_mc.moved++;
@@ -434,9 +461,10 @@ void smb2_conn_gone(uint32_t ci, uint32_t gen)
     }
     async_conn_gone(ci, gen);   /* セッションを移した後で(続くセッションの待つ要求は残す)*/
     for (unsigned i = 0; i < SMB_SESSIONS; i++) {
+        if (s_sown[i].cgen != gen || s_sown[i].ci != ci) continue;
         if (s_sess[i].st == SS_FREE || s_sess[i].ci != ci || s_sess[i].cgen != gen) continue;
         if (s_sess[i].st != SS_DYING) { smb2_file_detach(i); sess_free(i); }   /* durable は切れた形で残す */
-        if (s_sess[i].st == SS_DYING) { crypto_wipe(&s_sess[i], sizeof(s_sess[i])); s_sess[i].st = SS_FREE; }
+        if (s_sess[i].st == SS_DYING) { crypto_wipe(&s_sess[i], sizeof(s_sess[i])); s_sess[i].st = SS_FREE; sess_unown(i); }
     }
     if (s_conn[ci].gen == gen) s_conn[ci].in_use = 0;
 }
@@ -785,8 +813,7 @@ static int do_session_setup(smb_slot_t *sl)
          * REQUEST_OUT_OF_SEQUENCE、こちらだけ GMAC → NOT_SUPPORTED)、暗号の種類が違う → INVALID_PARAMETER
          * (smbtorture session.bind_negative_*)*/
         const uint64_t bid = kld_le64(qh(sl) + 40);
-        uint32_t bi = ~0u;
-        for (unsigned i = 0; i < SMB_SESSIONS; i++) if (s_sess[i].st == SS_VALID && s_sess[i].id == bid) { bi = i; break; }
+        const uint32_t bi = sess_valid_by_id(bid);
         if (bi == ~0u) return err(sl, ST_USER_SESSION_DELETED);
         const sess_t *bs = &s_sess[bi];
         const conn_t *oc = &s_conn[bs->ci];
@@ -813,7 +840,7 @@ static int do_session_setup(smb_slot_t *sl)
     uint32_t si;
     if (id == 0) {
         si = ~0u;
-        for (unsigned i = 0; i < SMB_SESSIONS; i++) if (s_sess[i].st == SS_FREE) { si = i; break; }
+        for (unsigned i = 0; i < SMB_SESSIONS; i++) if (s_sown[i].cgen == 0u && s_sess[i].st == SS_FREE) { si = i; break; }   /* 影で探す */
         if (si == ~0u) return err(sl, ST_INSUFFICIENT_RESOURCES);
         sess_t *s = &s_sess[si];
         kmemset(s, 0, sizeof(*s));
@@ -821,6 +848,7 @@ static int do_session_setup(smb_slot_t *sl)
         s->id = (++s_sess_ctr << 16) | (0x1000u + si);
         s->ci = sl->ci;
         s->cgen = sl->gen;
+        sess_own(si);
         s->sk.alg = c->sign_alg;
         s->t_created = timer_now();
         kmemcpy(s->preauth, c->preauth, 64);
@@ -829,12 +857,13 @@ static int do_session_setup(smb_slot_t *sl)
         si = sess_find(sl, id);
         if (si == ~0u) {
             /* 別の接続のセッション(BINDING なし): 断る答えにそのセッションの鍵で署名する(session.bind_negative_*)*/
-            for (unsigned i = 0; i < SMB_SESSIONS; i++) {
-                if (s_sess[i].st != SS_VALID || s_sess[i].id != id) continue;
-                chunk_t *bch = &s_fin[slot_no(sl)].ch[s_fin[slot_no(sl)].n];
-                bch->si = i;
-                bch->sign = s_sess[i].has_keys;
-                break;
+            {
+                const uint32_t i = sess_valid_by_id(id);
+                if (i != ~0u) {
+                    chunk_t *bch = &s_fin[slot_no(sl)].ch[s_fin[slot_no(sl)].n];
+                    bch->si = i;
+                    bch->sign = s_sess[i].has_keys;
+                }
             }
             return err(sl, ST_USER_SESSION_DELETED);
         }
@@ -902,11 +931,10 @@ static int do_session_setup(smb_slot_t *sl)
     s->st = SS_VALID;
     /* PreviousSessionId: 前の接続の同じ利用者のセッションを消す(繋ぎ直し)*/
     if (prev != 0 && prev != s->id) {
-        for (unsigned i = 0; i < SMB_SESSIONS; i++) {
-            if (i != si && s_sess[i].st == SS_VALID && s_sess[i].id == prev && ascii_ieq(s_sess[i].user, s->user)) {
-                smb2_file_detach(i);   /* 前のセッションの durable は切れた形で残す(durable-open.reopen1a)*/
-                sess_free(i);
-            }
+        const uint32_t i = sess_valid_by_id(prev);
+        if (i != ~0u && i != si && ascii_ieq(s_sess[i].user, s->user)) {
+            smb2_file_detach(i);   /* 前のセッションの durable は切れた形で残す(durable-open.reopen1a)*/
+            sess_free(i);
         }
     }
     return DONE;
@@ -939,12 +967,17 @@ static int do_tree_connect(smb_slot_t *sl)
     sess_t *s = &s_sess[sl->r.sess_idx];
     if (s->anonymous && !s_share[sh].ipc) return err(sl, ST_ACCESS_DENIED);
     uint32_t ti = ~0u;
-    for (unsigned i = 0; i < SMB_TREES; i++) if (!s_tree[i].in_use) { ti = i; break; }
+    for (unsigned k = 0; k < SMB_TREES; k++) {
+        const uint32_t i = (s_tree_free_hint + k) % SMB_TREES;
+        if (!s_tree[i].in_use) { ti = i; break; }
+    }
     if (ti == ~0u) return err(sl, ST_INSUFFICIENT_RESOURCES);
+    s_tree_free_hint = (ti + 1u) % SMB_TREES;
     tree_t *t = &s_tree[ti];
     t->in_use = 1;
-    if (++s_tree_ctr == 0xFFFFFFFFu || s_tree_ctr == 0) s_tree_ctr = 1;
-    t->id = s_tree_ctr;
+    /* TreeId = 数え(上 20 ビット)+ 番号 + 1(下 12 ビット)。tree_find() が直に引く(段階 10)*/
+    if (++s_tree_ctr >= 0xFFFFFu) s_tree_ctr = 1;
+    t->id = (s_tree_ctr << 12) | (ti + 1u);
     t->si = sl->r.sess_idx;
     t->sess_id = s->id;
     t->share = sh;
@@ -1022,11 +1055,9 @@ static int dispatch(smb_slot_t *sl)
         if (r->related) return err(sl, ST_INVALID_PARAMETER);   /* compound.invalid1 / related9 */
         /* 結び付けていない接続からのほかの接続のセッション: その鍵で署名して答える(客は署名の無い答えを ACCESS_DENIED と読む。
          * session.bind2 / bind_invalid_auth)*/
-        for (unsigned i = 0; i < SMB_SESSIONS; i++) {
-            if (s_sess[i].st != SS_VALID || s_sess[i].id != sid || !s_sess[i].has_keys) continue;
-            ch->si = i;
-            ch->sign = 1;
-            break;
+        {
+            const uint32_t i = sess_valid_by_id(sid);
+            if (i != ~0u && s_sess[i].has_keys) { ch->si = i; ch->sign = 1; }
         }
         if (!ch->sign) {
             const uint32_t ti = tomb_find(sl, sid);
@@ -1401,7 +1432,7 @@ static void async_ready_one(async_t *a, uint32_t final)
 {
     if (final && a->final == 0) a->final = final;
     if (a->st == AS_RUN) { a->rewake = 1; return; }
-    if (a->st == AS_WAIT) { a->st = AS_READY; a->seq = ++s_seq; s_as.woken++; }
+    if (a->st == AS_WAIT) { a->st = AS_READY; a->seq = ++s_seq; s_as.woken++; smb_svc_kick(a->ci); }
 }
 
 void smb2_async_wake(int kind, uint32_t oi, uint32_t ogen, uint32_t final)
@@ -1487,6 +1518,7 @@ int smb2_notice_push(uint32_t ci, uint32_t gen, uint32_t si, const uint8_t *body
         n->len = len;
         kmemcpy(n->body, body, len);
         s_notice_n++;
+        smb_svc_kick(ci);
         s_as.notices++;
         return 0;
     }
@@ -2064,9 +2096,10 @@ void smb2_show(void)
         osal_log(OSAL_LOG_INFO, "smb2:   %-16s %llu(誤り %llu)\n", names[i], (unsigned long long)s_st.cmds[i],
                  (unsigned long long)s_st.errs[i]);
     }
-    for (unsigned i = 0; i < SMB_SESSIONS; i++) {
+    for (unsigned i = 0, shown = 0; i < SMB_SESSIONS; i++) {
         const sess_t *s = &s_sess[i];
         if (s->st == SS_FREE) continue;
+        if (++shown > 16u) continue;   /* 1,024 台のときに 1,000 行を出さない(数は上の行にある)*/
         uint32_t ip = s_conn[s->ci].ip;
         osal_log(OSAL_LOG_INFO, "smb2:   セッション %llx %s 利用者 %s(uid %u)%s%s 客 %u.%u.%u.%u\n", (unsigned long long)s->id,
                  s->st == SS_VALID ? "有効" : "認証中", s->anonymous ? "(名前なし)" : s->user, s->uid,

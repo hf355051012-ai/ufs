@@ -184,10 +184,11 @@ static int cb_take(fs_t *fs, uint64_t blkno)
     return -1;
 }
 
-uint32_t fs_bc_free_estimate(fs_t *fs)
+uint32_t fs_bc_free_estimate(fs_t *fs, uint32_t cap)
 {
+    /* cap 個見つかったら止める(多くは追い出せるので、ふつうは cap 個ほどを見て終わる。全部を見ると 4,096 個で約 3 us)*/
     uint32_t n = 0;
-    for (uint32_t i = 0; i < fs->ncb; i++) n += cb_evictable(fs, &fs->cbs[i]) ? 1u : 0u;
+    for (uint32_t i = 0; i < fs->ncb && n < cap; i++) n += cb_evictable(fs, &fs->cbs[i]) ? 1u : 0u;
     return n;
 }
 

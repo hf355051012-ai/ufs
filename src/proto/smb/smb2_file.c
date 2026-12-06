@@ -1684,6 +1684,7 @@ static int do_create(smb_slot_t *sl)
         return submit(sl, fs, VFS_OP_GETATTR, create_root);
     }
     sl->r.sn_scan = 0;
+    sl->r.mk_retry = 0;
     return create_walk(sl);
 }
 
@@ -1755,6 +1756,14 @@ static int create_after_lookup(smb_slot_t *sl)
 
 static int create_after_make(smb_slot_t *sl)
 {
+    /* 引いたときは無かったのに作ろうとしたら在った = 別の要求(別の接続)が間に作った。CREATE 以外の処置なら
+     * 在るものとして最後の部分を 1 回だけ引き直す(smb2.create.mkdir-dup。網を複数のコアにすると 2 本の接続の
+     * 同じ名前の作成がファイル側に続けて届き、引くと作るの間に割り込む)*/
+    if (sl->r.op.status == VFS_EEXIST && disp_of(sl) != DISP_CREATE && !sl->r.mk_retry) {
+        sl->r.mk_retry = 1;
+        sl->r.sn_scan = 1;   /* 8.3 の探しはしない(在る名前をそのまま引く)*/
+        return create_walk(sl);   /* r.op.fh は親のディレクトリのまま、r.c は最後の部分のまま */
+    }
     if (sl->r.op.status != VFS_OK) return create_fail_at(sl, st_of(sl->r.op.status), __LINE__);
     const vfs_fh_t fh = sl->r.op.out_fh, parent = sl->r.op.fh;
     const vfs_attr_t a = sl->r.op.attr;

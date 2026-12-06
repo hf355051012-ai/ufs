@@ -20,9 +20,88 @@ typedef struct {
     uint16_t            port;
     udp_handler_t       handler;
     udp_error_handler_t err;      /* NULL 可。ICMP エラーを受けるとき */
+    unsigned            core;     /* ufs: バインドしたコア。受信のハンドラはこのコアで呼ぶ(SMP)*/
 } udp_binding_t;
 
 static udp_binding_t s_bindings[UDP_MAX_BINDINGS];
+
+/* ufs(SMP): RSS で別のコアに届いたデータグラムは、バインドしたコアの待ち行列へ写し、そのコアの
+ * udp_deliver_poll() がハンドラを呼ぶ(ハンドラは上位の状態をバインドしたコアの上で触る前提)。
+ * 書き手は受信したコア(複数)なのでスピンロックで並べ、読み手はバインドしたコア 1 つだけ。
+ * 受けたインターフェースも写し、ハンドラを呼ぶ間はそれを有効にする(応答の送信元の選択のため)。 */
+#define UDPQ_DEPTH 32u
+#define UDPQ_MAX   NET_BUF_SIZE
+typedef struct {
+    netif_t  *ni;
+    uint32_t  bind;
+    uint16_t  port, sport;
+    uint32_t  len;
+    netaddr_t src, dst;
+    uint8_t   mac[6];
+    uint8_t   has_mac;
+    uint8_t   data[UDPQ_MAX];
+} udpq_ent_t;
+static struct {
+    smp_spinlock_t    lock;
+    volatile uint32_t w, r;
+    udpq_ent_t        e[UDPQ_DEPTH];
+} s_udpq[SMP_MAX_CORES];
+static volatile uint32_t s_udpq_queued, s_udpq_drop;
+
+static void udpq_push(unsigned target, unsigned bi, const uint8_t *data, size_t len, const netaddr_t *src,
+                      uint16_t sport, const netaddr_t *dst, const uint8_t *src_mac)
+{
+    if (len > UDPQ_MAX) { __atomic_add_fetch(&s_udpq_drop, 1u, __ATOMIC_RELAXED); return; }
+    __typeof__(&s_udpq[0]) q = &s_udpq[target];
+    smp_spin_lock(&q->lock);
+    const uint32_t w = q->w;
+    if (w - __atomic_load_n(&q->r, __ATOMIC_ACQUIRE) >= UDPQ_DEPTH) {
+        smp_spin_unlock(&q->lock);
+        __atomic_add_fetch(&s_udpq_drop, 1u, __ATOMIC_RELAXED);
+        return;
+    }
+    udpq_ent_t *e = &q->e[w % UDPQ_DEPTH];
+    e->ni = g_active_ctx;
+    e->bind = bi;
+    e->port = s_bindings[bi].port;
+    e->sport = sport;
+    e->len = (uint32_t)len;
+    e->src = *src;
+    e->dst = *dst;
+    e->has_mac = src_mac != NULL;
+    for (unsigned j = 0; j < 6u; j++) e->mac[j] = src_mac ? src_mac[j] : 0u;
+    for (size_t j = 0; j < len; j++) e->data[j] = data[j];
+    __atomic_store_n(&q->w, w + 1u, __ATOMIC_RELEASE);
+    smp_spin_unlock(&q->lock);
+    __atomic_add_fetch(&s_udpq_queued, 1u, __ATOMIC_RELAXED);
+}
+
+void udp_deliver_poll(void)
+{
+    unsigned core = smp_core_index();
+    if (core >= SMP_MAX_CORES) return;
+    __typeof__(&s_udpq[0]) q = &s_udpq[core];
+    uint32_t r = q->r;
+    if (__atomic_load_n(&q->w, __ATOMIC_ACQUIRE) == r) return;   /* 普段はここだけ */
+    netif_t *prev = g_active_ctx;
+    while (__atomic_load_n(&q->w, __ATOMIC_ACQUIRE) != r) {
+        udpq_ent_t *e = &q->e[r % UDPQ_DEPTH];
+        const udp_binding_t *b = &s_bindings[e->bind];
+        if (b->used && b->port == e->port) {
+            netif_activate(e->ni);
+            b->handler(e->data, e->len, &e->src, e->sport, &e->dst, e->has_mac ? e->mac : NULL);
+        }
+        r++;
+        __atomic_store_n(&q->r, r, __ATOMIC_RELEASE);
+    }
+    netif_activate(prev);
+}
+
+void udp_deliver_stats(uint32_t *queued, uint32_t *dropped)
+{
+    if (queued) *queued = s_udpq_queued;
+    if (dropped) *dropped = s_udpq_drop;
+}
 
 /*=================================================================
  * UDP 層を初期化する(全バインドを解除する)。
@@ -53,6 +132,7 @@ int udp_bind(uint16_t port, udp_handler_t handler)
     for (unsigned i = 0; i < UDP_MAX_BINDINGS; i++) {
         if (s_bindings[i].used && s_bindings[i].port == port) {
             s_bindings[i].handler = handler;
+            s_bindings[i].core    = smp_core_index();
             return 0;
         }
     }
@@ -62,6 +142,7 @@ int udp_bind(uint16_t port, udp_handler_t handler)
             s_bindings[i].port    = port;
             s_bindings[i].handler = handler;
             s_bindings[i].err     = NULL;
+            s_bindings[i].core    = smp_core_index();
             return 0;
         }
     }
@@ -195,6 +276,12 @@ int udp_input_addr(const uint8_t *data, size_t len,
 
     for (unsigned i = 0; i < UDP_MAX_BINDINGS; i++) {
         if (s_bindings[i].used && s_bindings[i].port == dst_port) {
+            if (s_bindings[i].core != smp_core_index() && s_bindings[i].core < SMP_MAX_CORES) {
+                /* ufs(SMP): バインドしたコアへ渡す */
+                udpq_push(s_bindings[i].core, i, data + UDP_HDR_LEN, (size_t)udp_len - UDP_HDR_LEN,
+                          src, src_port, dst, src_mac);
+                return 0;
+            }
             s_bindings[i].handler(data + UDP_HDR_LEN, (size_t)udp_len - UDP_HDR_LEN,
                                    src, src_port, dst, src_mac);
             return 0;

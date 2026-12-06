@@ -10,8 +10,8 @@
 #include "xdr.h"
 
 /* ---- 表の大きさ ---- */
-#define N4_CLIENTS   256u
-#define N4_SESSIONS  256u   /* 1 つ約 100 KiB(スロット 32 x 応答のキャッシュ 3 KiB)*/
+#define N4_CLIENTS   1088u  /* 1,024 台の客 + 余り(段階 10、PLAN.md 7.1 の区切り C)。clientid の下 12 ビット = 番号 */
+#define N4_SESSIONS  1088u  /* 1 つ約 100 KiB(スロット 32 x 応答のキャッシュ 3 KiB)。sessionid の 4〜7 バイト目 = 番号 */
 #define N4_OWNERS    1024u
 #define N4_STATES    4096u
 #define N4_RECLAIM   64u      /* 再起動の前に状態を持っていた client の記録(安定記憶の模擬)*/
@@ -95,6 +95,9 @@ typedef struct {
 
 extern n4_client_t  g_n4_client[N4_CLIENTS];
 extern n4_session_t g_n4_session[N4_SESSIONS];
+/* セッションの持ち主の影(段階 10): client の番号 + 1(0 = 使っていない)。client ごとのセッションを、1 つ約 100 KiB の
+ * セッションの構造体を舐めずに探すため。n4s_session_new / n4s_session_free / n4s_client_free / n4s_restart が書く */
+extern uint32_t     g_n4_sess_cl[N4_SESSIONS];
 extern n4_owner_t   g_n4_owner[N4_OWNERS];
 extern n4_state_t   g_n4_state[N4_STATES];
 extern uint32_t     g_n4_boot;           /* 起動(と再起動の模擬)ごとに変わる値。clientid / stateid / sessionid に入れる */

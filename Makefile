@@ -35,7 +35,7 @@ PLATFORM_OBJS := console hal_timer hal_smp hal_dma vfio osal_linux blk_emul klib
 # vfio_nvme から写した部品(NOTICE_vfio_nvme.md)
 CORE_OBJS := crc32c crc16t10 dif crypto crypto_dh crypto_aes crypto_aes_x86 crypto_x25519 crypto_mlkem crypto_p256 crypto_smb tls13 \
              timer timestamp job net_buf netif mlx5 mlx5_qp mlx5_net \
-             tcp ip ipv6 ipfrag udp arp icmp pmtu
+             tcp ip ipv6 ipfrag udp arp icmp pmtu tcpq
 
 # ファイル側(freestanding)。段階が進むと src/fs / src/vfs / src/proto が増える
 KLIB_OBJS := kmem kfmt kpi ksort

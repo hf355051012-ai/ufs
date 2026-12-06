@@ -12,6 +12,9 @@ uint64_t ticks_to_ns(uint64_t ticks)
 uint64_t ticks_to_us(uint64_t ticks)
 {
     uint64_t freq = timer_freq();
+    /* ufs: 1 tick = 1 ns(x86-linux の hal_timer)なら定数で割るだけにする(64 ビットの割り算 2 回を避ける。
+     * get_us_from() は step の時間の確かめで毎回呼ばれ、ファイル側のコアの 1 割近くを使っていた。段階 10)*/
+    if (freq == 1000000000ull) return ticks / 1000u;
     if (freq == 0) return 0;
     uint64_t sec = ticks / freq;
     uint64_t rem = ticks % freq;

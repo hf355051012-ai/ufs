@@ -178,7 +178,9 @@ typedef struct fs {
     uint32_t        clock_hand;
     uint32_t        lru_tick;
     uint32_t        ndirty_ckpt;
-    uint32_t        free_est;        /* 追い出せるブロックの数の見積もり(step の始めに数え、txn_begin が減らす)*/
+    uint32_t        free_est;        /* 追い出せるブロックの数の見積もり(step で最初の txn_begin が数え、txn_begin が減らす)*/
+    uint32_t        free_est_ok;     /* この step で free_est を数えた(0 = まだ、1 = 256 個まで、2 = 全部。step の始めに 0)*/
+    uint32_t        free_res;        /* この step で txn_begin が見込んだブロックの数の合計(step の始めに 0)*/
     /* 受け渡し */
     uint8_t        *io_mem;          /* FS_IO_SLOTS * 4,160 */
     uint8_t        *io_used;         /* 枠ごと */
@@ -248,7 +250,7 @@ int      fs_hdr_check(const void *blk, uint32_t magic, uint64_t blkno);
 void     fs_hdr_seal(void *blk, uint32_t magic, uint64_t blkno, uint64_t gen, uint64_t owner);
 uint32_t fs_crc_block(const void *blk);
 /* キャッシュの空きを作れるか(汚れていないブロックが十分あるか)*/
-uint32_t fs_bc_free_estimate(fs_t *fs);
+uint32_t fs_bc_free_estimate(fs_t *fs, uint32_t cap);   /* 追い出せるブロックの数(cap 個で数えるのを止める)*/
 /* 受け渡し */
 fs_io_t *fs_io_alloc(fs_t *fs, uint32_t nblocks);
 void     fs_io_free(fs_t *fs, fs_io_t *io);

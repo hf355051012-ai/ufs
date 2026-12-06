@@ -1951,7 +1951,10 @@ static job_result_t fs_job_step(job_t *self)
         fs->st.blk_busy_wakes++;
         fs_wake(fs);
     }
-    if (fs->ops_head != NULL) fs->free_est = fs_bc_free_estimate(fs);   /* 4,096 個を見て約 3 us。操作がある step だけ */
+    /* 追い出せるブロックの数(4,096 個を見て約 3 us)は、この step で最初に txn を始めるときに数える(fs_txn_begin)。
+     * 前は操作のある step で毎回数え、読むだけの負荷でもファイル側のコアの 6 % を使っていた(perf、段階 10)*/
+    fs->free_est_ok = 0;
+    fs->free_res = 0;
     fs_jnl_poll(fs);
     {
         const uint64_t u = get_us_from(t0);

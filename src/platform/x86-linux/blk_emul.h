@@ -25,6 +25,12 @@
 int  blk_emul_init(uint64_t vol0_mib, unsigned done_core);
 const blk_ops_t *blk_emul_ops(void);
 
+/* 実行(PI の照合・写し)を回すコアを変える(SMP、段階 10)。完了の cb は blk_emul_init の done_core のまま
+ * (実行のコアと違えば、完了の待ち行列を done_core のジョブが回す)。待ち行列が空のときだけ変えられる。0 = 成功。
+ * コアを起こすのは呼び手(smp_boot_cores_upto)。 */
+int  blk_emul_set_exec_core(unsigned core);
+unsigned blk_emul_exec_core(void);
+
 /* シェルの `blkemul ...`(引数の文字列) */
 void blk_emul_cmd(const char *args);
 

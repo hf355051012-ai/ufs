@@ -33,6 +33,11 @@ void udp_icmp_error(const netaddr_t *remote, const uint8_t *quoted_udp, size_t q
 
 void udp_init(void);
 
+/* ufs(SMP): 別のコアに届いた、このコアでバインドしたポートのデータグラムを、ハンドラへ渡す。
+ * net_poll_all_and_dispatch() の先頭で呼ぶ(受信を持たないコアでも)。 */
+void udp_deliver_poll(void);
+void udp_deliver_stats(uint32_t *queued, uint32_t *dropped);
+
 int udp_bind(uint16_t port, udp_handler_t handler);
 
 void udp_unbind(uint16_t port);

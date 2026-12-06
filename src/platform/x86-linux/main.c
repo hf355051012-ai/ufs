@@ -47,6 +47,7 @@
 #include "vfs_stable.h"
 #include "tcp.h"
 #include "smb2.h"
+#include "tcpq.h"
 
 #include <stdint.h>
 #include <string.h>
@@ -398,6 +399,34 @@ static int bringup_pf(int slot, mlx5_dev_t *dev, uint8_t pf_index, const char *l
     return rc;
 }
 
+/* netmt N(SMP、段階 10): TCP / UDP の受信を NIC の RSS で core1..coreN へ配る(1 = 全部をコア 0 で。陰性対照)。
+ * ファイル側(SMB / NFS の運び手・FS・ブロック側の模擬)とシェルはコア 0 のまま。TCP の接続は tcpq の
+ * リングで、UDP は udp.c の待ち行列でコア 0 へ渡す。**接続が 1 本も無いときだけ変えられる**
+ * (確立した接続の持ち主のコアは変わらないので、混ざると受信が届かないコアに接続が残る)。 */
+static int set_netmt(unsigned n)
+{
+    if (!s_nic) { uart_printf("netmt: NIC を立てていない\n"); return -1; }
+    if (n < 1u || n > SMP_MAX_CORES - 1u) { uart_printf("usage: netmt [1..%u]\n", SMP_MAX_CORES - 1u); return -1; }
+    if (n == g_net_mt_cores) return 0;
+    if (tcpq_live() != 0u) { uart_printf("[!] netmt: 接続が %u 本ある(切ってから変える)\n", tcpq_live()); return -1; }
+    /* 受信キューを持たせるコアを先に起こす(起きていないコアの RQ は誰も見ない)*/
+    if (n > 1u && smp_boot_cores_upto(n) != 0) { uart_printf("[!] netmt: core1..core%u の起動に失敗\n", n); return -1; }
+    if (mlx5_net_set_rss(n) != 0) { uart_printf("[!] netmt: RSS の切り替えに失敗\n"); return -1; }
+    g_net_mt_cores = n;
+    for (unsigned c = 0; c < SMP_MAX_CORES; c++) g_net_mt_consumed[c].v = 0;
+    return 0;
+}
+
+/* blkcore N(SMP、段階 10): ブロック側の模擬の実行(PI の照合・写し)をコア N へ。製品ではブロック側は
+ * ファイル側のコアの外で動くので、ファイル側のコアの重さを製品に近づける。0 = コア 0(前と同じ)。
+ * netmt の網のコア(1..netmt)と重ねないこと。要求が残っていないときだけ変えられる。 */
+static int set_blkcore(unsigned n)
+{
+    if (n >= SMP_MAX_CORES) { uart_printf("usage: blkcore [0..%u]\n", SMP_MAX_CORES - 1u); return -1; }
+    if (n != 0u && smp_boot_core(n) != 0) { uart_printf("[!] blkcore: core%u を起こせない\n", n); return -1; }
+    return blk_emul_set_exec_core(n);
+}
+
 static int nic_start(const char *bdf0, const char *bdf1)
 {
     uart_printf("\n==== bring-up: %s + %s ====\n", bdf0, bdf1);
@@ -418,6 +447,12 @@ static int nic_start(const char *bdf0, const char *bdf1)
     ipv6_mld_report_all(netif_find("mlx5-pf0"));
     ipv6_mld_report_all(netif_find("mlx5-pf1"));
     s_nic = 1;
+    tcpq_init();   /* 網のコアのジョブ(コアごと)。TCP の接続はファイル側のコアとこれの間のリングで受け渡す */
+    {
+        /* UFS_NETMT=N: 起動のときに受信を core1..coreN へ配る(SMP、段階 10)*/
+        const char *mt = getenv("UFS_NETMT");
+        if (mt != NULL && *mt) (void)set_netmt((unsigned)atoi(mt));
+    }
     /* UFS_NORPC=1: RPC の口を開けない(落ちて戻るで、mount・エクスポートの設定の後に rpc start で開ける。段階 6)*/
     const char *norpc = getenv("UFS_NORPC");
     if (norpc == NULL || *norpc != '1') (void)rpc_services_start();
@@ -495,6 +530,10 @@ static void cmd_help(void)
                 "  uart                     ログを溜める領域の統計\n"
                 "  net                      NIC の受信の統計(NIC を立てたときだけ)\n"
                 "  tcpconns                 TCP の接続の一覧\n"
+                "  netmt [1..8]             受信を NIC の RSS で core1..coreN へ配る(1 = コア 0 だけ。接続が無いときだけ変えられる)\n"
+                "  blkcore [0..8]           ブロック側の模擬の実行を回すコア(0 = コア 0。網のコアと重ねない。要求が無いときだけ)\n"
+                "  tcpq [clear]             網のコアとファイル側のコアの受け渡し(TCP のリング / UDP の待ち行列)の統計\n"
+                "  txdrop <N>               試験: データを持つ送信のセグメントを N 個に 1 個捨てる(0 = 止める)\n"
                 "  fs ...                   FS(fs help)。fsmodel <種> <回数> [間隔] / fscrash <種> <回数> [k の間隔] / fstorn <種> <回数>\n"
                 "  rpc [stat|clear|test|maxrec <n>|syncclose on|off|start]  ONC RPC(rpcbind 111 / NFS 2049)の統計・自己検査\n"
                 "  smb [start|user <名前> <パスワード> [uid gid]|encrypt all|share on|off|sign on|off|drop|clear]  SMB 3.1.1(445)\n"
@@ -515,6 +554,10 @@ static void dispatch(char *line)
     else if (!strcmp(line, "selftest")) uart_printf("self-tests %s\n", selftest_all() == 0 ? "PASSED" : "had FAILURES");
     else if (!strcmp(line, "klib")) (void)klib_selftest();
     else if (!strcmp(line, "blkemul")) blk_emul_cmd(arg);
+    else if (!strcmp(line, "blkcore")) {
+        if (*arg) (void)set_blkcore((unsigned)atoi(arg));
+        uart_printf("blkcore: %u(ブロック側の模擬の実行のコア。完了の cb はコア 0)\n", blk_emul_exec_core());
+    }
     else if (!strcmp(line, "jobs")) job_list_dump();
     else if (!strcmp(line, "uart")) uart_buffer_show();
     else if (!strcmp(line, "osal")) {
@@ -524,6 +567,25 @@ static void dispatch(char *line)
     } else if (!strcmp(line, "net")) {
         if (s_nic) netif_rxstat_show(!strcmp(arg, "clear"));
         else uart_printf("net: NIC を立てていない(./ufs <BDF0> <BDF1> で起動する)\n");
+    } else if (!strcmp(line, "netmt")) {
+        if (*arg) (void)set_netmt((unsigned)atoi(arg));
+        uart_printf("netmt: %u(1 = コア 0 だけ、N = 受信を core1..coreN へ)\n", g_net_mt_cores);
+    } else if (!strcmp(line, "tcpq")) {
+        if (!strcmp(arg, "clear")) tcpq_stat_clear();
+        else {
+            tcpq_show();
+            uint32_t uq = 0, ud = 0;
+            udp_deliver_stats(&uq, &ud);
+            uart_printf("udp: 別のコアに届いてバインドしたコアへ渡した %u、待ち行列が一杯 / 大きすぎて捨てた %u\n", uq, ud);
+            unsigned rt = 0;
+            for (unsigned c = 0; c < SMP_MAX_CORES; c++) rt += g_tcp_retransmit_count[c];
+            uart_printf("tcp: 受信の共有の塊の空き %u 個(借りられなかった %u 回)、再送 %u 回、送信で捨てる %u 個に 1 個\n",
+                        tcp_rxpool_free_count(), g_tcp_rxpool_empty, rt, g_tcp_tx_drop_every);
+        }
+    } else if (!strcmp(line, "txdrop")) {
+        /* 試験: データを持つ送信のセグメントを N 個に 1 個捨てる(0 = 止める)。再送の道を通す */
+        g_tcp_tx_drop_every = (uint32_t)atoi(arg);
+        uart_printf("txdrop: %u(0 = 捨てない)\n", g_tcp_tx_drop_every);
     } else if (!strcmp(line, "fs")) {
         fs_cmd(arg);
     } else if (!strcmp(line, "fsacl")) {
@@ -631,10 +693,15 @@ static void run_shell(void)
     uart_printf("\n==== ufs 常駐シェル(%s)help で一覧 ====\n> ", s_nic ? "NIC あり" : "NIC なし");
     char line[SHELL_LINE_MAX];
     size_t len = 0;
+    /* コア 0 の 1 周を軽くする(SMP、段階 10): 標準入力の read(システムコール)は 1 ms に 1 回、netmt N(受信は
+     * core1..N)のときのコア 0 の tcp_poll() は 10 us に 1 回にする。コア 0 の受信に残るのは UDP の受け渡し・ARP など */
+    uint64_t t_in = 0, t_net = 0;
     for (;;) {
         unsigned char ch;
-        ssize_t r;
-        while ((r = read(0, &ch, 1)) == 1) {
+        ssize_t r = -1;
+        const int read_in = t_in == 0 || get_us_from(t_in) >= 1000u;
+        if (read_in) t_in = timer_now();
+        while (read_in && (r = read(0, &ch, 1)) == 1) {
             if (ch == '\n') {
                 line[len] = 0;
                 dispatch(line);
@@ -650,8 +717,12 @@ static void run_shell(void)
         job_scheduler_tick();
         /* tcp_poll(): 受信に加えて、時間で進む TCP の処理(待たずに閉じた接続の FIN の再送・FIN_WAIT_2 の
          * 時間切れ、TIME_WAIT の掃除など)も回す。net_poll_all_and_dispatch() だけでは進まない。 */
-        if (s_nic) tcp_poll();
-        else usleep(200);
+        if (s_nic) {
+            if (g_net_mt_cores <= 1u || t_net == 0 || get_us_from(t_net) >= 10u) {
+                t_net = timer_now();
+                tcp_poll();
+            }
+        } else usleep(200);
     }
 }
 
@@ -666,6 +737,11 @@ int main(int argc, char **argv)
     const int rc = selftest_all();
     uart_printf("self-tests %s\n", rc == 0 ? "PASSED" : "had FAILURES");
     if (blk_emul_init(BLKEMUL_VOL0_MIB, 0u) != 0) return 1;
+    {
+        /* UFS_BLKCORE=N: ブロック側の模擬の実行をコア N へ(SMP、段階 10)*/
+        const char *bc = getenv("UFS_BLKCORE");
+        if (bc != NULL && *bc) (void)set_blkcore((unsigned)atoi(bc));
+    }
     (void)vfs_stable_attach(blk_emul_ops());   /* 安定記憶(段階 6): 写しの領域から前の起動の記録を読む */
     if (argc >= 3) {
         if (nic_start(argv[1], argv[2]) != 0) app_shutdown("bring-up に失敗", 1);

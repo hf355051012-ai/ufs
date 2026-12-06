@@ -53,6 +53,17 @@ int fs_txn_begin(fs_t *fs, vfs_op_t *op, uint32_t est)
     if (fs->frozen && op->type != VFS_OP_FREEZE_ && op->type != VFS_OP_THAW_) { fs->st.freeze_waits++; return FS_MISS; }
     fs_txn_t *t = &fs->tx[fs->run];
     const int copying = fs->committing >= 0 && fs->tx[fs->committing].state == TX_COPYING;
+    /* 追い出せるブロックの数: step で最初の txn のときに 256 個まで数える。足りないと出たら、そのときだけ全部を
+     * 数え直す(上限で止めた数のせいで待たせない。待つか・チェックポイントを求めるかの判断は前と同じ)。
+     * 前は全部を数えていて、ブロック側を別のコアにすると FS の step が細かくなり、write の負荷でファイル側のコアの
+     * 2 割を使った(perf、段階 10)*/
+    if (!fs->free_est_ok) { fs->free_est = fs_bc_free_estimate(fs, 256u); fs->free_est_ok = 1; }
+    if (fs->free_est < est + 16u && fs->free_est_ok == 1u) {
+        /* この step で先に見込んだ分を引く(汚し終えたブロックはもう数えられないので二重に引くが、待たせる側に倒れるだけ)*/
+        const uint32_t all = fs_bc_free_estimate(fs, ~0u);
+        fs->free_est = all > fs->free_res ? all - fs->free_res : 0u;
+        fs->free_est_ok = 2;
+    }
     if (fs->ckpt_req || copying || t->nblocks + est > FS_TXN_MAX_BLOCKS || t->nfree + 16u > FS_TXN_FREES ||
         fs_busy_room(fs) < 64 || fs->free_est < est + 16u) {
         if (fs->free_est < est + 16u) fs->ckpt_req = 1;
@@ -60,6 +71,7 @@ int fs_txn_begin(fs_t *fs, vfs_op_t *op, uint32_t est)
         return FS_MISS;
     }
     fs->free_est -= est;   /* 同じ step の中のほかの操作の分を見込む(数え直すのは次の step の始め)*/
+    fs->free_res += est;
     t->handles++;
     op->p.handle = 1;
     op->p.txn = t->seq;

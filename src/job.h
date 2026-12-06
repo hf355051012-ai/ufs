@@ -31,16 +31,14 @@ typedef struct job job_t;
 
 typedef job_result_t (*job_step_fn)(job_t *self);
 
+/* ufs: **巡回で読む欄(1 行目)と、step のたびに書く欄(2 行目)を別のキャッシュ行に置く。** 全部のコアの
+ * job_scheduler_tick() が全部のジョブの in_use / pinned_core / idle を読む。網のコア(netmt N)のジョブの claimed
+ * (毎 step の CAS)が同じ行にあると、ファイル側のコアの巡回が毎周その行を取り直していた(段階 10)。
+ * 構造体ごと 64 バイトに揃え、隣のジョブとも行を分ける。 */
 struct job {
+    /* 1 行目: 立てるとき・止めるとき・眠るときだけ書く */
     int         in_use;
-    job_step_fn step;   /* 次に呼ぶステップ関数 */
-    int         state;  /* ジョブ固有のstate(呼び出し元がswitchで解釈する、0で初期化される) */
-    void       *ctx;    /* ジョブ固有のコンテキスト(呼び出し元がstatic領域等で確保すること -- mallocなし環境) */
-    const char *name;   /* `jobs`コマンド等の診断表示用 */
-    volatile int cancel_requested;
-    volatile int claimed;
-    void *affinity_key;
-    int pinned_core;
+    int         pinned_core;
     /* 1=眠っている。スケジューラは起床条件が立つか JOB_IDLE_TICK_DIVISOR 回に
      * 1 回になるまで step を呼ばない。**判定はロックを取らずに行う**ので、
      * 眠っているジョブのコストは 2〜3 回のロードだけになる。
@@ -50,12 +48,20 @@ struct job {
      * そのキャッシュラインがコア間を往復して**受信ポーリングの周期が
      * ジョブ本数に比例して延びる**。 */
     volatile int idle;
+    volatile int cancel_requested;
+    job_step_fn step;   /* 次に呼ぶステップ関数 */
+    void       *ctx;    /* ジョブ固有のコンテキスト(呼び出し元がstatic領域等で確保すること -- mallocなし環境) */
+    void *affinity_key;
     /* 即時の起床条件。両方が非 NULL で値が食い違えば次の tick で必ず起こす。
      * ready-ring の head/tail を指させると「コマンドが届いた」で起きる
      * (取りこぼしても JOB_IDLE_TICK_DIVISOR で拾えるので lost wakeup は無い)。 */
     const volatile uint32_t *wake_a;
     const volatile uint32_t *wake_b;
-};
+    /* 2 行目: step を呼ぶコアが毎回書く */
+    volatile int claimed __attribute__((aligned(64)));
+    int         state;  /* ジョブ固有のstate(呼び出し元がswitchで解釈する、0で初期化される) */
+    const char *name;   /* `jobs`コマンド等の診断表示用 */
+} __attribute__((aligned(64)));
 
 job_t *job_spawn(job_step_fn step, void *ctx, const char *name);
 

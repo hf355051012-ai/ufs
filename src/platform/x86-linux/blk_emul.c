@@ -14,6 +14,8 @@
 #include "osal.h"
 #include "klib.h"
 #include "uart.h"
+#include "job.h"
+#include "smp.h"
 
 #include <stdlib.h>
 #include <stdio.h>
@@ -127,6 +129,18 @@ static ev_torn_t  s_torn[EV_MAX_TORN];
 static int        s_pistrict;
 static ev_stat_t  s_st;
 static job_t     *s_job;
+/* 実行と完了のコア(SMP、段階 10)。同じなら実行のジョブがその場で cb を呼ぶ(前と同じ)。違えば完了を s_cq へ積み、
+ * done_core のジョブ s_djob が cb を呼ぶ。s_cq は書き手 1 つ(実行のコア)・読み手 1 つ(done_core)。
+ * 中身のある数(s_q + s_cq)は s_q_cap を超えない(ev_submit が両方を数える)ので、EV_QD_MAX 個で溢れない */
+typedef struct { blk_done_fn cb; void *arg; int status; } ev_cq_t;
+static ev_cq_t            s_cq[EV_QD_MAX];
+static volatile uint32_t  s_cq_w, s_cq_r;
+static unsigned           s_done_core, s_exec_core;
+static job_t             *s_djob;
+static inline uint32_t ev_cq_n(void)
+{
+    return __atomic_load_n(&s_cq_w, __ATOMIC_ACQUIRE) - __atomic_load_n(&s_cq_r, __ATOMIC_ACQUIRE);
+}
 static uint8_t    s_mirror[EV_MIRROR_BYTES] __attribute__((aligned(64)));   /* 自分の側(プロセスの中。落ちると消える)*/
 /* 相方の側の代わり(段階 6): /dev/shm のファイル。ic_mirror_write は溜めるだけで、ic_fence で初めてここへ写す
  * (ダミーリードより後のライトは落ちたときに消える = ダミーリードを忘れた箇所が分かる)。起動時は自分の側をここから作る */
@@ -413,7 +427,7 @@ static int ev_wl_replay(uint64_t k, blk_vol_t dst)
 static int ev_submit(const ev_req_t *r)
 {
     smp_spin_lock(&s_lock);
-    if (s_q_count >= s_q_cap) {
+    if (s_q_count + ev_cq_n() >= s_q_cap) {   /* 完了を待ち行列に積んで cb を待つ分も数える(SMP)*/
         s_st.busy_rejects++;
         smp_spin_unlock(&s_lock);
         return BLK_EBUSY;
@@ -832,7 +846,16 @@ static job_result_t ev_step(job_t *self)
         s_q_count--;
         smp_spin_unlock(&s_lock);
         s_st.completed[r.op & 7u]++;
-        r.cb(r.arg, r.status);
+        if (s_exec_core == s_done_core) {
+            r.cb(r.arg, r.status);
+        } else {
+            const uint32_t w = s_cq_w;
+            ev_cq_t *e = &s_cq[w % EV_QD_MAX];
+            e->cb = r.cb;
+            e->arg = r.arg;
+            e->status = r.status;
+            __atomic_store_n(&s_cq_w, w + 1u, __ATOMIC_RELEASE);
+        }
         n++;
     }
     if (worked && !untimed) {
@@ -846,6 +869,34 @@ static job_result_t ev_step(job_t *self)
     return JOB_WAITING;
 }
 
+/* 完了の cb を done_core で呼ぶ(実行のコアが別のとき)。空なら眠り、s_cq_w と s_cq_r が食い違えば起きる */
+static job_result_t ev_done_step(job_t *self)
+{
+    if (!self->idle) job_park(self, &s_cq_w, &s_cq_r);
+    const uint64_t t0 = timer_now();
+    while (get_us_from(t0) < EV_STEP_US) {
+        const uint32_t r = s_cq_r;
+        if (__atomic_load_n(&s_cq_w, __ATOMIC_ACQUIRE) == r) break;
+        const ev_cq_t e = s_cq[r % EV_QD_MAX];
+        __atomic_store_n(&s_cq_r, r + 1u, __ATOMIC_RELEASE);
+        e.cb(e.arg, e.status);
+    }
+    return JOB_WAITING;
+}
+
+int blk_emul_set_exec_core(unsigned core)
+{
+    if (s_job == NULL || core >= SMP_MAX_CORES) return -1;
+    smp_spin_lock(&s_lock);
+    const int busy = s_q_count != 0u || ev_cq_n() != 0u || s_active >= 0;
+    smp_spin_unlock(&s_lock);
+    if (busy) { uart_printf("[!] blkemul: 要求が残っている(待ち行列が空のときだけ変えられる)\n"); return -1; }
+    job_pin_to_core(s_job, core);
+    __atomic_store_n(&s_exec_core, core, __ATOMIC_RELEASE);
+    return 0;
+}
+
+unsigned blk_emul_exec_core(void) { return s_exec_core; }
 
 int blk_emul_init(uint64_t vol0_mib, unsigned done_core)
 {
@@ -864,6 +915,10 @@ int blk_emul_init(uint64_t vol0_mib, unsigned done_core)
     s_job = job_spawn(ev_step, NULL, "blk-emul");
     if (s_job == NULL) return -1;
     job_pin_to_core(s_job, done_core);
+    s_done_core = s_exec_core = done_core;
+    s_djob = job_spawn(ev_done_step, NULL, "blk-emul-done");
+    if (s_djob == NULL) return -1;
+    job_pin_to_core(s_djob, done_core);
     uart_printf("[blkemul] ボリューム 0: %llu MiB(%llu LBA x 520 バイト)、完了はコア %u のジョブ\n",
                 (unsigned long long)vol0_mib, (unsigned long long)s_vol[0].nblk, done_core);
     return 0;

@@ -2,6 +2,7 @@
 #include "timer.h"
 #include "job.h"
 #include "netif.h"
+#include "tcp.h"
 
 #include <pthread.h>
 #include <sched.h>
@@ -16,15 +17,17 @@ unsigned smp_core_index(void)
 }
 
 /* smp.h 契約の可視状態(単一ライタ=当該コア、複数リーダ=smpstat 等)。 */
-volatile uint64_t g_core1_heartbeat = 0;
+/* ufs: ハートビートは各コアが巡回の毎周書くので、1 つずつ別のキャッシュ行に置く(詰めて並べると網のコアの
+ * 間で行が往復し、巡回が延びる。段階 10)。 */
+volatile uint64_t g_core1_heartbeat __attribute__((aligned(64))) = 0;
 volatile int      g_core1_alive     = 0;
-volatile uint64_t g_core2_heartbeat = 0;
+volatile uint64_t g_core2_heartbeat __attribute__((aligned(64))) = 0;
 volatile int      g_core2_alive     = 0;
-volatile uint64_t g_core3_heartbeat = 0;
+volatile uint64_t g_core3_heartbeat __attribute__((aligned(64))) = 0;
 volatile int      g_core3_alive     = 0;
 
 /* 終了のときにワーカを止める旗(smp_halt_workers())と、止まったことの返事。 */
-volatile int g_smp_halt_req = 0;
+volatile int g_smp_halt_req __attribute__((aligned(64))) = 0;
 static volatile int s_halt_ack[SMP_MAX_CORES];
 
 /* 性能分析用のコア別注入遅延(smp.h 参照)。 */
@@ -127,7 +130,11 @@ static void *worker_main(void *argp)
         (*a->hb)++;
         sim_delay_tick();  /* 性能切り分け用(g_sim_delay_us[1]=core1、原因特定後は0のまま無害) */
         job_scheduler_tick();
-        net_poll_all_and_dispatch();
+        /* ufs: 受信に加えて、このコアの TCP の接続の時間で進む処理(非同期送信の再送・閉じる途中の FIN の
+         * 再送・TIME_WAIT の掃除など)も回す(tcp_poll() は net_poll_all_and_dispatch() を含む)。vfio_nvme は
+         * 接続のジョブが tcp_recv() の中でポーリングするので要らなかったが、ufs の網のコアのジョブ(tcpq)は
+         * 待たない受信しか使わない。 */
+        tcp_poll();
     }
     return 0; /* 到達しない */
 }
@@ -137,8 +144,8 @@ static void *worker_main(void *argp)
  * core4 以降はこの配列に持つ。 */
 static worker_arg_t      s_core_arg[SMP_MAX_CORES];
 static pthread_t         s_core_thr[SMP_MAX_CORES];
-static volatile uint64_t s_core_hb[SMP_MAX_CORES];
-static volatile int      s_core_alive[SMP_MAX_CORES];
+typedef struct { volatile uint64_t hb; volatile int alive; } __attribute__((aligned(64))) core_slot_t;
+static core_slot_t       s_core_slot[SMP_MAX_CORES];
 
 /*=================================================================
  * コア番号からハートビートと生存フラグの置き場を引く。
@@ -155,7 +162,7 @@ static void core_slots(unsigned core, volatile uint64_t **hb, volatile int **ali
     case 1u: *hb = &g_core1_heartbeat; *alive = &g_core1_alive; break;
     case 2u: *hb = &g_core2_heartbeat; *alive = &g_core2_alive; break;
     case 3u: *hb = &g_core3_heartbeat; *alive = &g_core3_alive; break;
-    default: *hb = &s_core_hb[core];   *alive = &s_core_alive[core]; break;
+    default: *hb = &s_core_slot[core].hb; *alive = &s_core_slot[core].alive; break;
     }
 }
 

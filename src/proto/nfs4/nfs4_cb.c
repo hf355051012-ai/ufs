@@ -44,6 +44,7 @@ void n4cb_init(void)
 uint32_t n4cb_session_of(uint32_t client)
 {
     for (uint32_t i = 0; i < N4_SESSIONS; i++) {
+        if (g_n4_sess_cl[i] != client + 1u) continue;   /* 影で探す(段階 10)*/
         const n4_session_t *s = &g_n4_session[i];
         if (s->in_use && s->client == client && s->back_conn && rpc_svc_conn_alive(s->back_conn)) return i;
     }

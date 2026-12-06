@@ -2515,7 +2515,7 @@ static job_result_t nfs4_step(job_t *self)
 {
     static uint64_t last;
     (void)self;
-    if (last == 0 || get_us_from(last) >= 200000ull) {
+    if (last == 0 || get_us_from(last) >= 20000ull) {   /* n4s_tick は 1 回に client 128 個ずつ(1,088 個で約 170 ms で一回り)*/
         last = timer_now();
         n4s_tick();
         n4cb_tick();

@@ -220,7 +220,7 @@ typedef struct __attribute__((aligned(64))) {
     volatile uint32_t    rcv_seq;      /* 12: 4  次に期待する受信シーケンス番号 */
     volatile uint32_t    snd_win;      /* 16: 4 */
     volatile uint16_t    snd_mss;      /* 20: 2 */
-    uint8_t              pad0[2];      /* 22: 2  owner_core の 4 バイト整列用 */
+    volatile uint16_t    tslot;        /* 22: 2  ufs: 持ち主のコアの表の枠の番号 + 1(0 = 表に無い。tcp.c の内側だけが使う)*/
     volatile unsigned    owner_core;   /* 24: 4 */
     /* IPv4/IPv6 の両方をこの型で持つ。L3 ヘッダを組み立てる直前にだけ
      * family を見て分岐する(tcp_send_segment 系)。 */
@@ -332,6 +332,28 @@ void tcp_close_begin(tcp_conn_t *conn);
 int  tcp_close_done(const tcp_conn_t *conn);
 extern volatile uint32_t g_tcp_close_async_begun, g_tcp_close_async_done, g_tcp_close_fin_retx;
 extern volatile uint32_t g_tcp_close_fin2_timeout, g_tcp_close_retx_abort, g_tcp_close_timewait;
+
+/* ---- ufs で足した: 外の輪で受け、輪を指したまま送る(段階 10、接続を 1,024 本に。NOTICE_vfio_nvme.md)----
+ * どれもこのコネクションの持ち主のコア(conn->owner_core)から呼ぶ。
+ * tcp_rx_ring_bind(): 以後の順番どおりのデータを外の輪 buf(size は 2 の冪)へ直接書く。*w は TCP が書いた位置
+ *   (中身を書いてから release で進める)、*r は読み手の位置(読み手が release で進める)。添字は回しっぱなし。
+ *   窓は輪の空きを超えない。それまで共有の塊に溜まっていた分は輪へ移し、塊を返す。0 = 成功、-1 = 失敗。
+ *   nw が NULL でなければ、輪へ書くたびに *nw へ nb を立てる(読み手が多くの接続から読めるものだけを拾うため)。
+ * tcp_rx_ring_poll(): 読み手が進んだ分を見て、閾値(2 MSS)を超えたら窓の更新を送る。戻り値 1 = FIN を受けた
+ *   (輪には FIN までのデータが全部書いてある)、0 = まだ、-1 = 表に無い。
+ * tcp_send_ref_nowait(): buf を写さずに指したまま、窓と枠の許す分(LSO の上限まで)を 1 つ送る。待たない。
+ *   buf は ACK されるまで書き換えないこと(再送もそこから読む)。戻り値 = 送った量(0 = いまは送れない)、-1 = 失敗。
+ *   長い道(async_slots)だけを使う。同じ接続で短い道(tcp_send_async3() など)と混ぜないこと。
+ * tcp_snd_una(): 相手が確かめた位置(SND.UNA)。ここより前の送ったデータはもう要らない。 */
+int      tcp_rx_ring_bind(tcp_conn_t *conn, uint8_t *buf, uint32_t size, volatile uint32_t *w, const volatile uint32_t *r,
+                          volatile uint64_t *nw, uint64_t nb);
+int      tcp_rx_ring_poll(tcp_conn_t *conn);
+int      tcp_send_ref_nowait(tcp_conn_t *conn, const void *buf, uint32_t len);
+uint32_t tcp_snd_una(const tcp_conn_t *conn);
+unsigned tcp_rxpool_free_count(void);
+unsigned tcp_priv_free_count(void);   /* 接続の私的な状態の置き場の空き */
+extern volatile uint32_t g_tcp_priv_empty;
+extern volatile uint32_t g_tcp_rxpool_empty;
 
 /* src / dst は L3 ヘッダから取り出した送信元・宛先。IPv4 でも IPv6 でも
  * 同じ入口を通る(4-tuple 照合は netaddr_t のまま行う)。dst は

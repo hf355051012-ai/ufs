@@ -7,6 +7,7 @@
 #include "arp.h"
 #include "ipv6.h"
 #include "tcp.h"   /* tcp_ack_flush_deferred(): 相乗りできなかった ACK の返却 */
+#include "udp.h"   /* ufs: udp_deliver_poll() */
 #include "timer.h"
 
 volatile uint32_t g_neigh_cache_ttl_ms = NEIGH_CACHE_TTL_DEFAULT_MS;
@@ -1117,6 +1118,8 @@ int net_poll_all_and_dispatch(void)
     unsigned core = smp_core_index();
     /* HCA の作り直し(R5)で全コアを止めている間は、待ちのループの中のワーカもここで止まる。 */
     if (g_smp_halt_req) smp_halt_point();
+    /* ufs(SMP): 別のコアに届いた、このコアでバインドした UDP を渡す(受信を持たないコアでも)。 */
+    udp_deliver_poll();
     netif_t *prev = g_active_ctx;
     int got_frame = 0;
 

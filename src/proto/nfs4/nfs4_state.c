@@ -23,6 +23,7 @@
 
 n4_client_t  g_n4_client[N4_CLIENTS];
 n4_session_t g_n4_session[N4_SESSIONS];
+uint32_t     g_n4_sess_cl[N4_SESSIONS];
 n4_owner_t   g_n4_owner[N4_OWNERS];
 n4_state_t   g_n4_state[N4_STATES];
 uint32_t     g_n4_boot;
@@ -73,8 +74,8 @@ uint32_t n4s_client_index(const n4_client_t *c) { return (uint32_t)(c - g_n4_cli
 
 n4_client_t *n4s_client_by_id(uint64_t clientid)
 {
-    for (uint32_t i = 0; i < N4_CLIENTS; i++)
-        if (g_n4_client[i].in_use && g_n4_client[i].clientid == clientid) return &g_n4_client[i];
+    const uint32_t i = (uint32_t)(clientid & 0xFFFu);   /* 番号は clientid の下 12 ビット(段階 10)*/
+    if (i < N4_CLIENTS && g_n4_client[i].in_use && g_n4_client[i].clientid == clientid) return &g_n4_client[i];
     return NULL;
 }
 
@@ -89,12 +90,17 @@ n4_client_t *n4s_client_by_owner(const uint8_t *owner, uint32_t len, int confirm
 
 n4_client_t *n4s_client_new(void)
 {
-    for (uint32_t i = 0; i < N4_CLIENTS; i++) {
+    static uint32_t hint;   /* 空きを探し始める番号(1,088 個を毎回頭から舐めない)*/
+    for (uint32_t k = 0; k < N4_CLIENTS; k++) {
+        const uint32_t i = (hint + k) % N4_CLIENTS;
         n4_client_t *c = &g_n4_client[i];
         if (c->in_use) continue;
+        hint = (i + 1u) % N4_CLIENTS;
         kmemset(c, 0, sizeof(*c));   /* 前に使った欄(reclaim_done / cs_reply など)を残さない */
         c->in_use = 1;
-        c->clientid = ((uint64_t)g_n4_boot << 32) | ++s_clid_ctr;
+        /* clientid = 起動(上 32 ビット)+ 数え(20 ビット)+ 番号(下 12 ビット。n4s_client_by_id が直に引く)*/
+        if (++s_clid_ctr >= 0xFFFFFu) s_clid_ctr = 1;
+        c->clientid = ((uint64_t)g_n4_boot << 32) | ((uint64_t)s_clid_ctr << 12) | i;
         c->seq = 1;
         c->renewed = timer_now();
         return c;
@@ -214,7 +220,8 @@ void n4s_client_free(n4_client_t *c)
     (void)vfs_lock_release_if(pred_client_owner, &ci);
     for (uint32_t i = 0; i < N4_STATES; i++) if (g_n4_state[i].in_use && g_n4_state[i].client == ci) g_n4_state[i].in_use = 0;
     for (uint32_t i = 0; i < N4_OWNERS; i++) if (g_n4_owner[i].in_use && g_n4_owner[i].client == ci) g_n4_owner[i].in_use = 0;
-    for (uint32_t i = 0; i < N4_SESSIONS; i++) if (g_n4_session[i].in_use && g_n4_session[i].client == ci) g_n4_session[i].in_use = 0;
+    for (uint32_t i = 0; i < N4_SESSIONS; i++)
+        if (g_n4_sess_cl[i] == ci + 1u) { g_n4_session[i].in_use = 0; g_n4_sess_cl[i] = 0; }
     c->in_use = 0;
 }
 
@@ -229,7 +236,7 @@ uint32_t n4s_client_sessions(const n4_client_t *c)
 {
     const uint32_t ci = n4s_client_index(c);
     uint32_t n = 0;
-    for (uint32_t i = 0; i < N4_SESSIONS; i++) n += g_n4_session[i].in_use && g_n4_session[i].client == ci;
+    for (uint32_t i = 0; i < N4_SESSIONS; i++) n += g_n4_sess_cl[i] == ci + 1u;
     return n;
 }
 
@@ -249,6 +256,7 @@ int n4s_reclaimable(const uint8_t *owner, uint32_t len)
     return 0;
 }
 
+#define N4_TICK_N 128u
 void n4s_tick(void)
 {
     /* 未確認の client は lease の間に確認されなければ消す(RFC 8881 18.35.4)。確認済みは lease の 2 倍延ばさなければ
@@ -257,7 +265,11 @@ void n4s_tick(void)
     vfs_stable_tick();
     if (n4s_in_grace()) return;
     const uint64_t lease = (uint64_t)NFS4_LEASE_S * 1000000ull;
-    for (uint32_t i = 0; i < N4_CLIENTS; i++) {
+    /* 1 回に N4_TICK_N 個ずつ(1,088 個の client を 1 step で舐めると 50 us を超える。段階 10)*/
+    static uint32_t cur;
+    for (uint32_t k = 0; k < N4_TICK_N; k++) {
+        const uint32_t i = cur;
+        cur = (cur + 1u) % N4_CLIENTS;
         n4_client_t *c = &g_n4_client[i];
         if (c->in_use && get_us_from(c->renewed) >= (c->confirmed ? 2ull * lease : lease)) {
             osal_log(OSAL_LOG_INFO, "nfs4: client %llx の lease が切れた。状態を捨てる\n", (unsigned long long)c->clientid);
@@ -284,6 +296,7 @@ void n4s_restart(void)
     (void)vfs_lock_release_if(pred_nfs4, NULL);   /* NFSv4 のロックだけ(NLM は `nlm restart` が別に模擬する)*/
     kmemset(g_n4_client, 0, sizeof(g_n4_client));
     kmemset(g_n4_session, 0, sizeof(g_n4_session));
+    kmemset(g_n4_sess_cl, 0, sizeof(g_n4_sess_cl));
     kmemset(g_n4_owner, 0, sizeof(g_n4_owner));
     kmemset(g_n4_state, 0, sizeof(g_n4_state));
     new_boot();
@@ -294,16 +307,18 @@ void n4s_restart(void)
 /* ---- session ---- */
 n4_session_t *n4s_session_by_id(const uint8_t id[NFS4_SESSIONID])
 {
-    for (uint32_t i = 0; i < N4_SESSIONS; i++)
-        if (g_n4_session[i].in_use && kmemcmp(g_n4_session[i].id, id, NFS4_SESSIONID) == 0) return &g_n4_session[i];
+    const uint32_t i = kld_be32(id + 4);   /* 番号は 4〜7 バイト目(n4s_session_new。段階 10)*/
+    if (i < N4_SESSIONS && g_n4_session[i].in_use && kmemcmp(g_n4_session[i].id, id, NFS4_SESSIONID) == 0) return &g_n4_session[i];
     return NULL;
 }
 
 n4_session_t *n4s_session_new(uint32_t client)
 {
     for (uint32_t i = 0; i < N4_SESSIONS; i++) {
+        if (g_n4_sess_cl[i] != 0u) continue;   /* 影で探す(1 つ約 100 KiB の構造体を舐めない)*/
         n4_session_t *s = &g_n4_session[i];
         if (s->in_use) continue;
+        g_n4_sess_cl[i] = client + 1u;
         kmemset(s, 0, offsetof(n4_session_t, slot));
         for (uint32_t k = 0; k < NFS4_SLOTS; k++) { s->slot[k].seqid = 0; s->slot[k].busy = 0; s->slot[k].cached = 0; }
         s->in_use = 1;
@@ -319,7 +334,7 @@ n4_session_t *n4s_session_new(uint32_t client)
     return NULL;
 }
 
-void n4s_session_free(n4_session_t *s) { s->in_use = 0; }
+void n4s_session_free(n4_session_t *s) { s->in_use = 0; g_n4_sess_cl[s - g_n4_session] = 0; }
 
 /* ---- 持ち主 ---- */
 uint32_t n4s_owner_get(uint32_t client, uint8_t kind, const uint8_t *d, uint32_t len, int create)
@@ -469,9 +484,10 @@ void n4s_show(void)
     osal_log(OSAL_LOG_INFO, "nfs4: 起動の値 %08x、grace %s(%u 秒)、client %u(確認済み %u)、session %u、持ち主 %u、open %u、"
              "lock の stateid %u、範囲ロック %u\n", g_n4_boot, n4s_in_grace() ? "中" : "外", s_grace_s, nc, ncf, ns, no, nop,
              nlk, vfs_lock_count());
-    for (uint32_t i = 0; i < N4_CLIENTS; i++) {
+    for (uint32_t i = 0, shown = 0; i < N4_CLIENTS; i++) {
         const n4_client_t *c = &g_n4_client[i];
         if (!c->in_use) continue;
+        if (++shown > 16u) continue;   /* 1,024 台のときに 1,000 行を出さない(数は上の行にある)*/
         osal_log(OSAL_LOG_INFO, "  client %llx %s 持ち主の長さ %u、lease の残り %u 秒%s%s\n", (unsigned long long)c->clientid,
                  c->confirmed ? "確認済み" : "未確認", c->ownerlen, n4s_lease_left(c), c->reclaim_ok ? " 取り戻せる" : "",
                  c->reclaim_done ? " RECLAIM_COMPLETE 済み" : "");

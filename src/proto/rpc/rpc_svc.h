@@ -17,7 +17,8 @@
 #include <stdint.h>
 
 #define RPC_SVC_MAX_TCP     4u        /* 待ち受けるポートの数 */
-#define RPC_SVC_CONNS       4u        /* 1 ポートの同時の接続 */
+#define RPC_SVC_CONNS       512u      /* 1 ポートの同時の接続(段階 10、PLAN.md 7.1。接続の ID の 12 ビットに入る数)*/
+#define RPC_SVC_TLS_N       16u       /* TLS の状態の置き場(STARTTLS した接続だけが借りる)*/
 #define RPC_SVC_IO_MAX      (64u * 1024u)   /* NFS の READ / WRITE の 1 回の上限(FSINFO の rtmax / wtmax)*/
 #define RPC_SVC_MAX_RECORD  (RPC_SVC_IO_MAX + 4096u)   /* 記録(要求)の上限 = WRITE のデータ + 頭 */
 #define RPC_SVC_REPLY_MAX   (RPC_SVC_IO_MAX + 4096u)   /* 応答の上限 = READ のデータ + 頭 */

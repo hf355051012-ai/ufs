@@ -43,7 +43,8 @@ job_t *job_spawn(job_step_fn step, void *ctx, const char *name)
     smp_spin_lock(&s_job_lock);
     for (unsigned i = 0; i < JOB_MAX; i++) {
         if (!s_jobs[i].in_use) {
-            s_jobs[i].in_use = 1;
+            /* ufs: in_use は欄を全部書いてから最後に release で立てる(job_scheduler_tick() の pin されたジョブの道は
+             * ロックを取らずに in_use を見て step を呼ぶので、書きかけの step / ctx / pinned_core を見せない)*/
             s_jobs[i].step   = step;
             s_jobs[i].state  = 0;
             s_jobs[i].ctx    = ctx;
@@ -55,6 +56,7 @@ job_t *job_spawn(job_step_fn step, void *ctx, const char *name)
             s_jobs[i].idle   = 0;
             s_jobs[i].wake_a = NULL;
             s_jobs[i].wake_b = NULL;
+            __atomic_store_n(&s_jobs[i].in_use, 1, __ATOMIC_RELEASE);
             if (i + 1u > s_job_high) s_job_high = i + 1u;
             smp_spin_unlock(&s_job_lock);
             return &s_jobs[i];
@@ -143,8 +145,15 @@ void job_unpark(job_t *job)
     job->wake_b = NULL;
 }
 
-static volatile int s_ticking[SMP_MAX_CORES];
-static uint32_t     s_tick_count[SMP_MAX_CORES];
+/* ufs: コアごとの巡回の状態は 1 コア 1 キャッシュ行に置く。全部のコアが毎周書くので、詰めて並べると巡回のたびに
+ * 行がコアの間を往復する(段階 10)。 */
+typedef struct {
+    volatile int ticking;
+    uint32_t     tick_count;
+} __attribute__((aligned(64))) job_core_t;
+static job_core_t s_core[SMP_MAX_CORES];
+#define s_ticking(c)    (s_core[(c)].ticking)
+#define s_tick_count(c) (s_core[(c)].tick_count)
 
 /* affinity_key を持ったまま claim されているジョブの数(s_job_lock 下でのみ
  * 触る)。0 のあいだは job_affinity_busy_locked() の全走査を丸ごと飛ばせる。
@@ -202,8 +211,8 @@ static int job_affinity_busy_locked(unsigned skip_index, void *key)
  * コア 1 で行うシェルのジョブ)の中で、同じコアの別のジョブ(RDMA の接続管理など)を回すために使う。
  * 呼んだジョブ自身は claim 済みなので入れ子の巡回では走らない。必ず組で呼ぶこと。
  * ===============================================================*/
-void job_tick_reenter_begin(void) { s_ticking[smp_core_index()] = 0; }
-void job_tick_reenter_end(void)   { s_ticking[smp_core_index()] = 1; }
+void job_tick_reenter_begin(void) { s_ticking(smp_core_index()) = 0; }
+void job_tick_reenter_end(void)   { s_ticking(smp_core_index()) = 1; }
 
 int job_core_has_jobs(unsigned core)
 {
@@ -218,11 +227,11 @@ int job_core_has_jobs(unsigned core)
 void job_scheduler_tick(void)
 {
     unsigned core = smp_core_index();
-    if (s_ticking[core]) {
+    if (s_ticking(core)) {
         return;
     }
-    s_ticking[core] = 1;
-    uint32_t tick = ++s_tick_count[core];
+    s_ticking(core) = 1;
+    uint32_t tick = ++s_tick_count(core);
 
     unsigned high = s_job_high;
     for (unsigned i = 0; i < high; i++) {
@@ -240,14 +249,43 @@ void job_scheduler_tick(void)
             continue;
         }
 
+        /* ufs: **このコアに pin され affinity_key の無いジョブは s_job_lock を取らない**。他のコアは pinned_core を見て
+         * 飛ばすので取り合う相手がいない。claimed は CAS で取る(ジョブごとのキャッシュラインで、ふつうはこのコアしか
+         * 触らない)ので、job_pin_to_core() で動かされた直後でも 2 つのコアが同時に step を呼ぶことはない。
+         * 前は全部のジョブで毎 step ロックを 2 回取り、網のコア(netmt N)も同じロックを回すので、ファイル側のコアの
+         * 時間の 3〜4 割がロックの xchg の待ちになっていた(perf、2026-12-06)。JOB_DONE だけロックを取る。 */
+        if (s_jobs[i].pinned_core == (int)core && s_jobs[i].affinity_key == NULL) {
+            job_t *j = &s_jobs[i];
+            int z = 0;
+            if (!__atomic_compare_exchange_n(&j->claimed, &z, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) continue;
+            if (!__atomic_load_n(&j->in_use, __ATOMIC_ACQUIRE) || j->pinned_core != (int)core || j->affinity_key != NULL) {
+                __atomic_store_n(&j->claimed, 0, __ATOMIC_RELEASE);
+                continue;
+            }
+            s_job_stat[core].steps++;
+            const job_result_t rf = j->step(j);
+            if (rf == JOB_DONE) {
+                smp_spin_lock(&s_job_lock);
+                j->claimed = 0;   /* in_use を落とす前に(落とした後に書くと、使い回した枠の claim を消しうる)*/
+                j->in_use = 0;
+                j->idle   = 0;
+                while (s_job_high > 0u && !s_jobs[s_job_high - 1u].in_use) s_job_high--;
+                smp_spin_unlock(&s_job_lock);
+            } else {
+                __atomic_store_n(&j->claimed, 0, __ATOMIC_RELEASE);
+            }
+            continue;
+        }
+
         smp_spin_lock(&s_job_lock);
-        if (!s_jobs[i].in_use || s_jobs[i].claimed ||
+        int z0 = 0;
+        if (!s_jobs[i].in_use ||
             (s_jobs[i].pinned_core >= 0 && (unsigned)s_jobs[i].pinned_core != core) ||
-            job_affinity_busy_locked(i, s_jobs[i].affinity_key)) {
+            job_affinity_busy_locked(i, s_jobs[i].affinity_key) ||
+            !__atomic_compare_exchange_n(&s_jobs[i].claimed, &z0, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
             smp_spin_unlock(&s_job_lock);
             continue;
         }
-        s_jobs[i].claimed = 1;
         /* step() の中で job_set_affinity() を呼ばれても数が狂わないよう、
          * 増やしたかどうかをローカルに覚えておく。 */
         int aff_counted = (s_jobs[i].affinity_key != NULL);
@@ -269,7 +307,7 @@ void job_scheduler_tick(void)
         smp_spin_unlock(&s_job_lock);
     }
 
-    s_ticking[core] = 0;
+    s_ticking(core) = 0;
 }
 
 /*=================================================================

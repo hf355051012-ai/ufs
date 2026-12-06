@@ -9,7 +9,7 @@
 #include "crypto.h"
 
 /* ---- 大きさ ---- */
-#define SMB_CONNS            64u   /* 暫定(TCP の上限に合わせる。1,024 本へは PLAN.md の計画)*/
+#define SMB_CONNS            1088u /* 1,024 本 + 余り(段階 10、PLAN.md 7.1。セッション・ツリーの表はまだ小さい)*/
 #define SMB_SLOTS            32u
 #define SMB_SLOTS_PER_CONN   16u
 #define SMB_IO_MAX           (64u * 1024u)            /* MaxReadSize / MaxWriteSize / MaxTransactSize */
@@ -86,6 +86,7 @@ typedef struct {
     uint64_t a, b, c, d;       /* 続きのための作業の値 */
     /* CREATE のたどりで、8.3 の短い名前の部分をディレクトリを読んで探す(smb2_file.c の sn_*)*/
     uint8_t  sn_scan;          /* いまの部分はもう探した */
+    uint8_t  mk_retry;         /* 作ろうとして EEXIST(他の接続が先に作った)で、最後の部分を引き直した */
     vfs_fh_t sn_dir;
     /* 作成の文脈 SecD(作るときのセキュリティ記述子): 要求の中の位置と長さ。作った後に置き、置く間は作ったものを覚える */
     uint32_t secd_off, secd_len, secd_n;
@@ -158,6 +159,7 @@ void smb_svc_done(smb_slot_t *sl, uint32_t ret);    /* 後で答える要求が�
 int  smb_svc_conn_alive(uint32_t ci, uint32_t gen);
 void smb_svc_remote(uint32_t ci, uint32_t *ip);      /* 接続の相手の IPv4(表示用)*/
 void smb_svc_local(uint32_t ci, uint32_t *ip);       /* 接続のこちらの IPv4(FSCTL_QUERY_NETWORK_INTERFACE_INFO)*/
+void smb_svc_kick(uint32_t ci);                      /* この接続に仕事ができた(知らせ・待つ要求のやり直し。次の step で見る)*/
 
 /* smb_svc.c → smb2.c */
 /* 要求を処理する。戻り値 = SMB_PENDING / SMB_CLOSE / 0(答えない)/ 1(rep_off / rep_len に応答を作った)*/

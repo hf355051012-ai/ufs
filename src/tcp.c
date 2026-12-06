@@ -114,16 +114,26 @@ void tcp_copy_stats_get(uint64_t *c2_ns, uint64_t *c2_by,
  * イニシエータ(admin+IO の 2 本)が同時に生きうるので 23 本。余裕を見て 32。
  * **`tcp_priv_t` が rx_buf を抱えているのでここは .bss へ直結する** --
  * 増やす前に TCP_RX_BUF_SIZE の見積もりを確認すること。 */
-#define TCP_MAX_CONNS 64u   /* ufs: ファイルの客のため 32 → 64(暫定。1,024 本へは PLAN.md の「接続の本数」の計画で)*/
+/* ufs(段階 10、PLAN.md 7.1): **1 コアの表の枠の数**(ポインタだけ)。私的な状態(tcp_priv_t)は全部のコアで共有する
+ * 置き場(TCP_PRIV_N 個)から表に入れるときに借りる。RSS の偏りや netmt 1(全部コア 0)でも 1 コアで全部を持てる大きさにする。 */
+#define TCP_MAX_CONNS 1280u
+#define TCP_PRIV_N    1280u   /* 全部のコアで同時に持てる接続(握手の途中・閉じる途中を含む)*/
+#define TCP_HASH_N    2048u   /* コアごとの 4 つ組のハッシュの桶(2 の冪)*/
+#define TCP_BUSY_W    ((TCP_MAX_CONNS + 63u) / 64u)
+#define TCP_COLD_BATCH 128u   /* 冷たい検査で 1 回に見る枠の数(1 回の時間を抑える)*/
 
 /* **順番どおり届いたデータの置き場(コネクションごと)。**
  * **広告ウィンドウはここではなく `ooo[]` の容量(64 x MSS = 約 589KB)で
  * 頭打ちになる**(tcp_wire_window())ので、16MB は 27 倍の過剰だった。
- * `s_priv[SMP_MAX_CORES][TCP_MAX_CONNS]` に埋まっているため、16MB のままだと
+ * `(*s_privp[SMP_MAX_CORES][TCP_MAX_CONNS])` に埋まっているため、16MB のままだと
  * **4 コア x 12 本で約 800MB**を .bss に置くことになり、IO キューを
  * 増やすとそれだけで破綻する。ウィンドウの上限(589KB)の 3.5 倍あれば
  * 「アプリが読み出すのが遅れたぶんの余裕」として十分。 */
-#define TCP_RX_BUF_SIZE (1u * 1024u * 1024u)   /* ufs: 2 → 1 MiB(本数を 64 にしても .bss が 2 GB を超えないように。窓の上限 589KB の 1.7 倍)*/
+/* ufs(段階 10、接続を 1,024 本に): **接続ごとの固定の輪をやめ、共有の塊(TCP_RXPOOL_N 個)から借りる。**
+ * ufs の接続は確立の後すぐ tcpq の受信のリングへ直接書く形(tcp_rx_ring_bind())に移るので、この塊を使うのは
+ * 確立してから tcpq が受け取るまでに届いた分だけ。前は 1 本 1 MiB を .bss に埋めていた(64 本 x 9 コアで 0.6 GB)。 */
+#define TCP_RX_BUF_SIZE (64u * 1024u)
+#define TCP_RXPOOL_N    256u
 
 #define TCP_RECV_NOACK_ACK_THRESHOLD_MSS 2u
 
@@ -159,7 +169,13 @@ void tcp_copy_stats_get(uint64_t *c2_ns, uint64_t *c2_by,
 #define TCP_OOO_NODES       (TCP_OOO_SMALL_N + TCP_OOO_BIG_N)
 #define TCP_OOO_NONE        0xFFFFu
 
-#define TCP_ASYNC_SLOTS 16u
+/* ufs: 32(前は 16 + mlx5 の接続 8 本だけ追加 16)。枠は ref だけで小さいので、全部の接続に 32 を持たせ、追加の枠は使わない */
+#define TCP_ASYNC_SLOTS 32u
+
+/* ufs(段階 10、接続を 1,024 本に): 長い道の枠の写しの置き場。ufs の送り手(tcpq)は ref(tcp_send_ref_nowait())だけを
+ * 使うので、写す道は使わない。前は 1 枠 32 KiB を接続ごとに 16 枠(512 KiB)抱えていた。写す道を呼ばれたら断る
+ * (tcp_send_async_enqueue())。 */
+#define TCP_ASYNC_SLOT_COPY_BYTES 64u
 
 #define TCP_ASYNC_SLOTS_MLX5_EXTRA    16u
 #define TCP_ASYNC_MLX5_OVERFLOW_CONNS 8u
@@ -172,7 +188,9 @@ void tcp_copy_stats_get(uint64_t *c2_ns, uint64_t *c2_by,
  * 「NVMe の深さをいくら上げても、ACK されていないセグメントは
  * この本数まで」になる。512B の in-capsule write は**ヘッダとデータで
  * 2 本使う**ので、16 本 = 同時 8 コマンドぶんしかパイプに入らない。 */
-#define TCP_ASYNC_SHORT_SLOTS   64u
+/* ufs(段階 10、接続を 1,024 本に): ufs の送り手(tcpq)は短い道を使わない(長い道の ref だけ)ので 64 -> 2。
+ * 1 枠 9 KiB を接続ごとに 64 枠(576 KiB)抱えていた。 */
+#define TCP_ASYNC_SHORT_SLOTS   2u
 
 /* 実効本数(1..TCP_ASYNC_SHORT_SLOTS)。**ベンチの合間に変えること** --
  * リングに要素が残っている状態で変えると添字がずれて再送内容が壊れる。 */
@@ -180,7 +198,7 @@ void tcp_copy_stats_get(uint64_t *c2_ns, uint64_t *c2_by,
  * 多数のコマンドが送信され、スロットを使い切って ACK 待ちでブロックする
  * (4K write で実測 91k、64 本なら 118k)。配列は最初から
  * TCP_ASYNC_SHORT_SLOTS 本あるので、増やしてもメモリは増えない。 */
-volatile unsigned g_tcp_async_short_cap = 64u;
+volatile unsigned g_tcp_async_short_cap = TCP_ASYNC_SHORT_SLOTS;
 volatile unsigned g_tcp_short_win_len = 1u;
 
 /* 満杯で待たされた回数(`tcpasync` で表示)。**送信側が詰まっているかを
@@ -490,7 +508,7 @@ uint32_t tcp_rx_buf_size(void)
 typedef struct {
     uint32_t seq;      /* このセグメントの先頭seq */
     uint16_t len;
-    uint8_t  buf[TCP_ASYNC_MAX_LEN];
+    uint8_t  buf[TCP_ASYNC_SLOT_COPY_BYTES];   /* ufs: 写す道は使わない(TCP_ASYNC_SLOT_COPY_BYTES)*/
     const uint8_t *ref;
     uint64_t sent_at;  /* 直近の送信(初回または再送)時刻 */
     uint32_t rto_ms;
@@ -550,7 +568,17 @@ typedef struct {
     uint32_t          fr_gen_async;
     uint32_t          fr_gen_short;
 
-    uint8_t           rx_buf[TCP_RX_BUF_SIZE];
+    uint8_t          *rx_buf;      /* ufs: 共有の塊(TCP_RX_BUF_SIZE)。借りられなければ NULL(窓 0)*/
+    /* ufs: 外の受信の輪(tcp_rx_ring_bind())。xr_buf が非 NULL なら in-order のデータはここへ直接書く。
+     * 書き手は網のコア(このコネクションの持ち主)、読み手は別のコア。添字は回しっぱなしで、大きさ(2 の冪)で割った余りが位置 */
+    uint8_t          *xr_buf;
+    uint32_t          xr_mask;
+    volatile uint32_t *xr_w;
+    const volatile uint32_t *xr_r;
+    uint32_t          xr_r_seen;   /* 窓の更新のために前回見た読み手の位置 */
+    volatile uint64_t *xr_nw;      /* 書いたら立てる「読める」印(読み手のコアが見る。NULL = 立てない)*/
+    uint64_t          xr_nb;
+    uint64_t          xr_probe_since;   /* tcp_send_ref_nowait() の窓 0 の探り */
     volatile uint32_t rx_read;
     volatile uint32_t rx_count;
     volatile int      fin_received;
@@ -775,7 +803,28 @@ typedef struct {
 } tcp_priv_t;
 
 static tcp_conn_t *s_conns[SMP_MAX_CORES][TCP_MAX_CONNS];
-static tcp_priv_t  s_priv[SMP_MAX_CORES][TCP_MAX_CONNS];
+/* ufs(段階 10): 表の枠の私的な状態。表に入れるとき(tcp_slot_take())に s_priv_pool から借り、外すとき(tcp_slot_clear())に返す */
+static tcp_priv_t *s_privp[SMP_MAX_CORES][TCP_MAX_CONNS];
+static tcp_priv_t  s_priv_pool[TCP_PRIV_N] __attribute__((aligned(64)));
+static uint16_t    s_priv_free[TCP_PRIV_N];
+static unsigned    s_priv_nfree;
+static int         s_priv_ready;
+static smp_spinlock_t s_priv_lock;
+volatile uint32_t  g_tcp_priv_empty;     /* 置き場が尽きて断った回数 */
+/* コアごとの 4 つ組のハッシュ(持ち主のコアだけが書く)。値は枠の番号 + 1(0 = 無し) */
+static uint16_t    s_hhead[SMP_MAX_CORES][TCP_HASH_N];
+static uint16_t    s_hnext[SMP_MAX_CORES][TCP_MAX_CONNS];
+static uint16_t    s_hbkt[SMP_MAX_CORES][TCP_MAX_CONNS];
+/* 使っている枠の番号の上限(全部を巡る冷たい経路が見る範囲)。持ち主のコアだけが書く */
+static unsigned    s_high[SMP_MAX_CORES];
+/* 再送・RACK・閉じる途中で毎周見る枠(tcp_poll_once_ex())と、借りた ACK を返す枠(tcp_ack_flush_deferred())の印 */
+static uint64_t    s_busy[SMP_MAX_CORES][TCP_BUSY_W];
+static uint64_t    s_ackdef[SMP_MAX_CORES][TCP_BUSY_W];
+static unsigned    s_cold_cur[SMP_MAX_CORES];
+static void tcp_rxpool_put(uint8_t *b);   /* ufs: 受信の共有の塊を返す(下で定義)*/
+static void tcp_slot_clear(unsigned core, unsigned i);
+static void tcp_slot_set(unsigned core, unsigned i, tcp_conn_t *c);
+static tcp_priv_t *tcp_slot_take(unsigned core, unsigned i);
 
 /* TIME_WAIT の表(全コア共有、ロック 1 本)。
  *
@@ -1036,7 +1085,7 @@ static void tcp_backlog_release(tcp_listener_slot_t *l, unsigned p)
         (void)__atomic_sub_fetch(&s_backlog_estab_cnt[core], 1u, __ATOMIC_ACQ_REL);
     if (core < SMP_MAX_CORES) {
         for (unsigned i = 0; i < TCP_MAX_CONNS; i++) {
-            if (s_conns[core][i] == c) { s_conns[core][i] = NULL; break; }
+            if (s_conns[core][i] == c) { tcp_slot_clear(core, (unsigned)i); break; }
         }
     }
     c->state = TCP_CLOSED;
@@ -1112,9 +1161,13 @@ static tcp_listener_slot_t *tcp_listener_for(int listener)
 static tcp_priv_t *tcp_priv_for(tcp_conn_t *conn)
 {
     unsigned core = conn->owner_core;
-    for (unsigned i = 0; i < TCP_MAX_CONNS; i++) {
+    if (core >= SMP_MAX_CORES) return NULL;
+    /* ufs: 表に入れたときに conn->tslot へ枠の番号 + 1 を書いてある(1,024 本で毎回の線形探索を避ける)*/
+    const unsigned ts = conn->tslot;
+    if (ts != 0u && ts <= TCP_MAX_CONNS && s_conns[core][ts - 1u] == conn) return s_privp[core][ts - 1u];
+    for (unsigned i = 0; i < s_high[core]; i++) {
         if (s_conns[core][i] == conn) {
-            return &s_priv[core][i];
+            return s_privp[core][i];
         }
     }
     return NULL;
@@ -1154,7 +1207,10 @@ static unsigned tcp_conn_slot(const tcp_conn_t *conn)
 {
     /* tcp_priv_for()と同じ理由でconn->owner_coreを使う(上記コメント参照)。 */
     unsigned core = conn->owner_core;
-    for (unsigned i = 0; i < TCP_MAX_CONNS; i++) {
+    if (core >= SMP_MAX_CORES) return TCP_MAX_CONNS;
+    const unsigned ts = conn->tslot;
+    if (ts != 0u && ts <= TCP_MAX_CONNS && s_conns[core][ts - 1u] == conn) return ts - 1u;
+    for (unsigned i = 0; i < s_high[core]; i++) {
         if (s_conns[core][i] == conn) {
             return i;
         }
@@ -1174,6 +1230,127 @@ static inline int tcp_seq_gt(uint32_t a, uint32_t b) { return (int32_t)(a - b) >
  * ロスのときだけなので、1 本のロックで足りる(受け取った側のコアと、接続を初期化するコアが
  * 違うことがあるので、コアごとには分けない)。 */
 static smp_spinlock_t s_ooo_lock;
+
+/* ---- ufs(段階 10、PLAN.md 7.1): 表の枠・私的な状態の置き場・4 つ組のハッシュ・巡回の印 ---- */
+static inline unsigned tcp_hash4(const netaddr_t *rip, uint16_t rport, uint16_t lport)
+{
+    uint32_t h = ((uint32_t)rport << 16) ^ lport;
+    /* IPv4 は a[0..3] だけが意味を持つ(残りは受信の度に違うごみでありうる。netaddr_eq() と同じ範囲を混ぜる)*/
+    const unsigned n = (rip->family == NETADDR_V4) ? 4u : 16u;
+    for (unsigned k = 0; k < n; k += 4u)
+        h ^= ((uint32_t)rip->a[k] << 24) | ((uint32_t)rip->a[k + 1u] << 16) | ((uint32_t)rip->a[k + 2u] << 8) | rip->a[k + 3u];
+    h *= 0x9E3779B1u;
+    return (h >> 16) & (TCP_HASH_N - 1u);
+}
+
+static tcp_priv_t *tcp_slot_take(unsigned core, unsigned i)
+{
+    tcp_priv_t *p = NULL;
+    smp_spin_lock(&s_priv_lock);
+    if (!s_priv_ready) {
+        for (unsigned k = 0; k < TCP_PRIV_N; k++) s_priv_free[k] = (uint16_t)(TCP_PRIV_N - 1u - k);
+        s_priv_nfree = TCP_PRIV_N;
+        s_priv_ready = 1;
+    }
+    if (s_priv_nfree > 0u) p = &s_priv_pool[s_priv_free[--s_priv_nfree]];
+    else g_tcp_priv_empty++;
+    smp_spin_unlock(&s_priv_lock);
+    if (p == NULL) return NULL;
+    /* 前に使ったときの外の輪・順序外の列は tcp_slot_clear() で返してある。初期化は呼び手の tcp_priv_init() */
+    p->ooo_head = TCP_OOO_NONE;
+    p->ooo_bytes = 0;
+    s_privp[core][i] = p;
+    return p;
+}
+
+static void tcp_slot_set(unsigned core, unsigned i, tcp_conn_t *c)
+{
+    const unsigned b = tcp_hash4((const netaddr_t *)&c->remote_ip, c->remote_port, c->local_port);
+    s_hbkt[core][i] = (uint16_t)b;
+    s_hnext[core][i] = s_hhead[core][b];
+    s_hhead[core][b] = (uint16_t)(i + 1u);
+    c->tslot = (uint16_t)(i + 1u);
+    s_conns[core][i] = c;
+    if (i + 1u > s_high[core]) s_high[core] = i + 1u;
+}
+
+static void tcp_ooo_release_all(tcp_priv_t *priv);
+
+static void tcp_slot_clear(unsigned core, unsigned i)
+{
+    if (s_conns[core][i] != NULL) {
+        /* ハッシュの鎖から外す */
+        const unsigned b = s_hbkt[core][i];
+        uint16_t *pp = &s_hhead[core][b];
+        while (*pp != 0u && *pp != (uint16_t)(i + 1u)) pp = &s_hnext[core][*pp - 1u];
+        if (*pp != 0u) *pp = s_hnext[core][i];
+        s_hnext[core][i] = 0;
+    }
+    s_conns[core][i] = NULL;
+    s_busy[core][i / 64u] &= ~(1ull << (i & 63u));
+    s_ackdef[core][i / 64u] &= ~(1ull << (i & 63u));
+    while (s_high[core] > 0u && s_conns[core][s_high[core] - 1u] == NULL) s_high[core]--;
+    tcp_priv_t *p = s_privp[core][i];
+    s_privp[core][i] = NULL;
+    if (p == NULL) return;
+    tcp_rxpool_put(p->rx_buf);
+    p->rx_buf = NULL;
+    p->xr_buf = NULL;
+    if (p->ooo_head != TCP_OOO_NONE) tcp_ooo_release_all(p);
+    smp_spin_lock(&s_priv_lock);
+    s_priv_free[s_priv_nfree++] = (uint16_t)(p - s_priv_pool);
+    smp_spin_unlock(&s_priv_lock);
+}
+
+unsigned tcp_priv_free_count(void) { return s_priv_ready ? s_priv_nfree : TCP_PRIV_N; }
+
+static inline void tcp_busy_mark(const tcp_conn_t *conn)
+{
+    const unsigned core = conn->owner_core, ts = conn->tslot;
+    if (core < SMP_MAX_CORES && ts != 0u && ts <= TCP_MAX_CONNS)
+        s_busy[core][(ts - 1u) / 64u] |= 1ull << ((ts - 1u) & 63u);
+}
+
+static inline void tcp_ackdef_mark(const tcp_conn_t *conn, unsigned core)
+{
+    const unsigned ts = conn->tslot;
+    if (core < SMP_MAX_CORES && ts != 0u && ts <= TCP_MAX_CONNS)
+        s_ackdef[core][(ts - 1u) / 64u] |= 1ull << ((ts - 1u) & 63u);
+}
+
+/* ufs: 受信の塊の共有の置き場(TCP_RX_BUF_SIZE x TCP_RXPOOL_N)。確立の前後の短い間だけ借りる。 */
+static uint8_t        s_rxpool[TCP_RXPOOL_N][TCP_RX_BUF_SIZE] __attribute__((aligned(64)));
+static uint16_t       s_rxpool_free[TCP_RXPOOL_N];
+static unsigned       s_rxpool_nfree;
+static int            s_rxpool_ready;
+static smp_spinlock_t s_rxpool_lock;
+volatile uint32_t     g_tcp_rxpool_empty;   /* 借りられなかった回数 */
+
+static uint8_t *tcp_rxpool_get(void)
+{
+    uint8_t *b = NULL;
+    smp_spin_lock(&s_rxpool_lock);
+    if (!s_rxpool_ready) {
+        for (unsigned i = 0; i < TCP_RXPOOL_N; i++) s_rxpool_free[i] = (uint16_t)i;
+        s_rxpool_nfree = TCP_RXPOOL_N;
+        s_rxpool_ready = 1;
+    }
+    if (s_rxpool_nfree > 0u) b = s_rxpool[s_rxpool_free[--s_rxpool_nfree]];
+    else g_tcp_rxpool_empty++;
+    smp_spin_unlock(&s_rxpool_lock);
+    return b;
+}
+
+static void tcp_rxpool_put(uint8_t *b)
+{
+    if (b == NULL) return;
+    const unsigned i = (unsigned)((b - &s_rxpool[0][0]) / TCP_RX_BUF_SIZE);
+    smp_spin_lock(&s_rxpool_lock);
+    s_rxpool_free[s_rxpool_nfree++] = (uint16_t)i;
+    smp_spin_unlock(&s_rxpool_lock);
+}
+
+unsigned tcp_rxpool_free_count(void) { return s_rxpool_ready ? s_rxpool_nfree : TCP_RXPOOL_N; }
 static uint8_t  s_ooo_small[TCP_OOO_SMALL_N][TCP_OOO_SMALL_BYTES] __attribute__((aligned(64)));
 static uint8_t  s_ooo_big[TCP_OOO_BIG_N][TCP_OOO_BIG_BYTES] __attribute__((aligned(64)));
 static uint32_t s_ooo_seq[TCP_OOO_NODES];
@@ -1354,9 +1531,9 @@ static int tcp_ooo_insert(tcp_priv_t *priv, uint32_t seq,
  * ===============================================================*/
 static void tcp_ooo_sweep(unsigned core)
 {
-    for (unsigned i = 0; i < TCP_MAX_CONNS; i++) {
-        tcp_priv_t *pv = &s_priv[core][i];
-        if (pv->ooo_head == TCP_OOO_NONE) continue;
+    for (unsigned i = 0; i < s_high[core]; i++) {
+        tcp_priv_t *pv = s_privp[core][i];
+        if (pv == NULL || pv->ooo_head == TCP_OOO_NONE) continue;
         tcp_conn_t *c = s_conns[core][i];
         if (c == NULL || c->state == TCP_CLOSED || c->state == TCP_TIME_WAIT) {
             tcp_ooo_release_all(pv);
@@ -1385,6 +1562,39 @@ void tcp_ooo_pool_stats(uint32_t *used, uint32_t *total, uint32_t *peak)
  * コール元:
  *   tcp_deliver_data()
  * ===============================================================*/
+/* ufs: 順番どおりのデータを置ける量(外の輪なら輪の空き、無ければ塊の空き。塊も無ければ 0)。 */
+static inline uint32_t tcp_rx_room(const tcp_priv_t *priv)
+{
+    if (priv->xr_buf) return (priv->xr_mask + 1u) - (*priv->xr_w - __atomic_load_n(priv->xr_r, __ATOMIC_ACQUIRE));
+    if (priv->rx_buf == NULL) return 0u;
+    return TCP_RX_BUF_SIZE - priv->rx_count;
+}
+
+/* ufs: 置いてあってまだ読まれていない量。 */
+static inline uint32_t tcp_rx_unread(const tcp_priv_t *priv)
+{
+    if (priv->xr_buf) return *priv->xr_w - __atomic_load_n(priv->xr_r, __ATOMIC_ACQUIRE);
+    return priv->rx_count;
+}
+
+/* ufs: 外の輪へ書く(空きは呼び手が確かめてある)。中身を書いてから添字を release で進める。 */
+static void tcp_xr_push(tcp_priv_t *priv, const volatile uint8_t *data, uint16_t data_len)
+{
+    const uint32_t w = *priv->xr_w;
+    const uint32_t off = w & priv->xr_mask;
+    uint32_t first_len = priv->xr_mask + 1u - off;
+    if (first_len > data_len) first_len = data_len;
+    volatile_fast_copy((volatile uint8_t *)&priv->xr_buf[off], data, (uint16_t)first_len);
+    if (first_len < data_len) {
+        volatile_fast_copy((volatile uint8_t *)&priv->xr_buf[0], data + first_len, (uint16_t)(data_len - first_len));
+    }
+    g_tcp_copy2_bytes += data_len;
+    __atomic_store_n(priv->xr_w, w + data_len, __ATOMIC_RELEASE);
+    /* 読み手に知らせる(立っていれば書かない: 網のコアどうしで同じ語を取り合わないため)*/
+    if (priv->xr_nw != NULL && (__atomic_load_n(priv->xr_nw, __ATOMIC_RELAXED) & priv->xr_nb) == 0u)
+        __atomic_fetch_or(priv->xr_nw, priv->xr_nb, __ATOMIC_RELEASE);
+}
+
 static void tcp_rx_buf_push(tcp_priv_t *priv, const volatile uint8_t *data, uint16_t data_len)
 {
     uint32_t write_pos = (uint32_t)((priv->rx_read + priv->rx_count) % TCP_RX_BUF_SIZE);
@@ -1414,7 +1624,9 @@ static void tcp_rx_buf_push(tcp_priv_t *priv, const volatile uint8_t *data, uint
  * ===============================================================*/
 static void tcp_deliver_data(tcp_priv_t *priv, const volatile uint8_t *data, uint16_t data_len)
 {
-    if (priv->recv_upcall) { // tcp_set_recv_upcall()で設定されるhandler
+    if (priv->xr_buf) {
+        tcp_xr_push(priv, data, data_len);
+    } else if (priv->recv_upcall) { // tcp_set_recv_upcall()で設定されるhandler
         // -> nvmet_io_rx_upcall(nvmet.c) / nvme_read_rx_upcall(nvme.c)
         priv->recv_upcall(priv->recv_upcall_ctx, data, data_len);
     } else {
@@ -1541,14 +1753,20 @@ void tcp_ack_flush_deferred(void)
     unsigned core = smp_core_index();
     if (!s_ack_deferred_any[core]) return;
     uint8_t still = 0;
-    for (unsigned i = 0; i < TCP_MAX_CONNS; i++) {
-        tcp_conn_t *c = s_conns[core][i];
-        if (c == NULL) continue;
-        tcp_priv_t *priv = &s_priv[core][i];
-        if (!priv->ack_deferred) continue;
-        if (--priv->ack_deferred != 0u) { still = 1; continue; }
-        if (priv->ack_hold_thin) tcp_ack_thin_note(priv, core, 1);
-        tcp_send_segment(c, priv, TCP_FLAG_ACK, NULL, 0);
+    /* ufs(段階 10): 借りている枠(s_ackdef の印)だけを見る */
+    for (unsigned w = 0; w < TCP_BUSY_W; w++) {
+        uint64_t bits = s_ackdef[core][w];
+        while (bits) {
+            const unsigned i = w * 64u + (unsigned)__builtin_ctzll(bits);
+            bits &= bits - 1u;
+            tcp_conn_t *c = s_conns[core][i];
+            tcp_priv_t *priv = s_privp[core][i];
+            if (c == NULL || priv == NULL || !priv->ack_deferred) { s_ackdef[core][w] &= ~(1ull << (i & 63u)); continue; }
+            if (--priv->ack_deferred != 0u) { still = 1; continue; }
+            s_ackdef[core][w] &= ~(1ull << (i & 63u));
+            if (priv->ack_hold_thin) tcp_ack_thin_note(priv, core, 1);
+            tcp_send_segment(c, priv, TCP_FLAG_ACK, NULL, 0);
+        }
     }
     s_ack_deferred_any[core] = still;
 }
@@ -1837,7 +2055,7 @@ void tcp_pmtu_update(const netaddr_t *dst, uint16_t pmtu)
             /* Timestamps を載せているぶん、ペイロードの上限はさらに小さい
              * (tcp_parse_syn_options() の末尾と同じ理由)。 */
             uint16_t conn_mss = mss;
-            if (s_priv[c][i].ts_enabled && conn_mss > TCP_TS_OPT_LEN * 4u) {
+            if ((*s_privp[c][i]).ts_enabled && conn_mss > TCP_TS_OPT_LEN * 4u) {
                 conn_mss = (uint16_t)(conn_mss - TCP_TS_OPT_LEN);
             }
             if (cn->snd_mss <= conn_mss) continue;
@@ -1999,7 +2217,7 @@ static uint32_t tcp_rcv_window_bytes(const tcp_conn_t *conn, const tcp_priv_t *p
     if (g_tcp_rwin_cap) cap = g_tcp_rwin_cap;   /* [試験] tcprwin */
     /* upcall の無い接続は、順番どおりのデータを rx_buf に積むので、その空きも上限になる。 */
     if (priv->recv_upcall == NULL) {
-        uint32_t room = TCP_RX_BUF_SIZE - priv->rx_count;
+        uint32_t room = tcp_rx_room(priv);
         if (cap > room) cap = room;
     }
     return cap;
@@ -2050,7 +2268,7 @@ static uint16_t tcp_wire_window(const tcp_conn_t *conn, const tcp_priv_t *priv, 
         }
         if (priv->recv_upcall == NULL) {
             /* pull 型は rx_buf の実際の空きより先を約束しない(下の Window Scale の枝と同じ理由)。 */
-            uint32_t room = TCP_RX_BUF_SIZE - priv->rx_count;
+            uint32_t room = tcp_rx_room(priv);
             if (actual_window > room) actual_window = room;
         }
         if (edge_out) *edge_out = rcv + actual_window;
@@ -2076,7 +2294,7 @@ static uint16_t tcp_wire_window(const tcp_conn_t *conn, const tcp_priv_t *priv, 
          * cwnd を下げる(2 ポートを 1 コアで受ける ESP 越しの iSCSI の書き込みで、捨てが
          * 10 秒に約 600 回起き、書き込みが 13% 落ちた)。Window Scale も同じ理由で切り捨てる
          * (切り上げると空きより最大 2^shift - 1 バイト多く約束する)。 */
-        uint32_t room = TCP_RX_BUF_SIZE - priv->rx_count;
+        uint32_t room = tcp_rx_room(priv);
         if (actual_window > room) actual_window = room;
         scaled = actual_window >> sc;                                /* 切り捨て */
     } else {
@@ -2995,7 +3213,7 @@ static int tcp_port_has_listener(uint16_t port)
 static int tcp_conn_exists_any_core(const netaddr_t *src, uint16_t src_port, uint16_t dst_port)
 {
     for (unsigned c = 0; c < SMP_MAX_CORES; c++) {
-        for (unsigned i = 0; i < TCP_MAX_CONNS; i++) {
+        for (unsigned i = 0; i < s_high[c]; i++) {
             tcp_conn_t *cn = s_conns[c][i];
             if (cn != NULL &&
                 src_port == cn->remote_port &&
@@ -3142,7 +3360,7 @@ static void tcp_conn_unregister(tcp_conn_t *conn)
     const unsigned core = conn->owner_core;
     if (core >= SMP_MAX_CORES) return;
     for (unsigned i = 0; i < TCP_MAX_CONNS; i++) {
-        if (s_conns[core][i] == conn) { s_conns[core][i] = NULL; break; }
+        if (s_conns[core][i] == conn) { tcp_slot_clear(core, (unsigned)i); break; }
     }
 }
 
@@ -3266,7 +3484,7 @@ int tcp_icmp_error(const netaddr_t *local, const netaddr_t *remote,
             if (x->local_port != sport || x->remote_port != dport) continue;
             if (!netaddr_eq(remote, (const netaddr_t *)&x->remote_ip)) continue;
             if (local && !netaddr_eq(local, (const netaddr_t *)&x->local_ip)) continue;
-            cn = x; priv = &s_priv[c][i]; owner = c;
+            cn = x; priv = s_privp[c][i]; owner = c;
             break;
         }
     }
@@ -4327,10 +4545,16 @@ static void tcp_keepalive_one(tcp_conn_t *cn, tcp_priv_t *priv, uint64_t now)
  * ===============================================================*/
 static void tcp_cold_check(unsigned core, uint64_t now)
 {
-    for (unsigned i = 0; i < TCP_MAX_CONNS; i++) {
+    /* ufs(段階 10): 1 回に TCP_COLD_BATCH 枠まで(1,024 本を 1 回で見ると 1 周が 50 us を超える)。続きは次の回 */
+    const unsigned high = s_high[core];
+    unsigned i0 = s_cold_cur[core];
+    if (i0 >= high) i0 = 0;
+    const unsigned i1 = (high - i0 > TCP_COLD_BATCH) ? i0 + TCP_COLD_BATCH : high;
+    s_cold_cur[core] = i1 >= high ? 0u : i1;
+    for (unsigned i = i0; i < i1; i++) {
         tcp_conn_t *cn = s_conns[core][i];
         if (cn == NULL) continue;
-        tcp_priv_t *priv = &s_priv[core][i];
+        tcp_priv_t *priv = s_privp[core][i];
 
         if (priv->icmp_hard) {
             tcp_icmp_hard_close(cn, priv);
@@ -4390,18 +4614,28 @@ static void tcp_poll_once_ex(int check_ctrl_c)
     /* RACK の入れ替わりの窓と TLP の PTO(どちらも ms 前後)は 64 回に 1 回だけ時刻で見る。 */
     const unsigned tick = ++s_rack_tick[core].v;
     const int rack_timed = ((tick & 63u) == 0u);
-    for (unsigned i = 0; i < TCP_MAX_CONNS; i++) {
-        /* **各段の後で表を見直す。** 再送の上限で諦めると(tcp_abort_conn())その場で表から
-         * 外れるので、外れた接続を次の段へ渡さない。 */
-        tcp_conn_t *c = s_conns[core][i];
-        if (c == NULL) continue;
-        tcp_async_poll(c, &s_priv[core][i]);
-        if (s_conns[core][i] != c) continue;
-        tcp_async_short_poll(c, &s_priv[core][i]);
-        if (s_conns[core][i] != c) continue;
-        tcp_rack_tlp_poll(c, &s_priv[core][i], rack_timed);
-        /* ufs: 待たずに閉じている接続を進める(閉じている間だけ。普段は旗 1 つ見るだけ) */
-        if (s_priv[core][i].closing && s_conns[core][i] == c) tcp_close_progress(c, &s_priv[core][i], rack_timed);
+    /* ufs(段階 10): 送ったデータが残っている / 閉じる途中の枠(s_busy の印)だけを見る。何も残っていなければ印を消す
+     * (印は送るとき・閉じ始めるときに tcp_busy_mark() が立てる)。前は表の全部を毎周巡っていた */
+    for (unsigned w = 0; w < TCP_BUSY_W; w++) {
+        uint64_t bits = s_busy[core][w];
+        while (bits) {
+            const unsigned i = w * 64u + (unsigned)__builtin_ctzll(bits);
+            bits &= bits - 1u;
+            /* **各段の後で表を見直す。** 再送の上限で諦めると(tcp_abort_conn())その場で表から
+             * 外れるので、外れた接続を次の段へ渡さない。 */
+            tcp_conn_t *c = s_conns[core][i];
+            if (c == NULL) { s_busy[core][w] &= ~(1ull << (i & 63u)); continue; }
+            tcp_priv_t *pv = s_privp[core][i];
+            tcp_async_poll(c, pv);
+            if (s_conns[core][i] != c) continue;
+            tcp_async_short_poll(c, pv);
+            if (s_conns[core][i] != c) continue;
+            tcp_rack_tlp_poll(c, pv, rack_timed);
+            /* ufs: 待たずに閉じている接続を進める(閉じている間だけ) */
+            if (pv->closing && s_conns[core][i] == c) tcp_close_progress(c, pv, rack_timed);
+            if (s_conns[core][i] == c && pv->async_count == 0u && pv->async_short_count == 0u && !pv->closing)
+                s_busy[core][w] &= ~(1ull << (i & 63u));
+        }
     }
 
     /* TIME_WAIT の掃除・待ち行列の掃除・時間で動く接続ごとの検査は、秒〜時間単位の話なので
@@ -4798,6 +5032,10 @@ static tcp_async_slot_t *tcp_async_slot_at(tcp_priv_t *priv, unsigned core, unsi
 static void tcp_priv_try_grant_mlx5_async_overflow(tcp_priv_t *priv, unsigned core,
                                                     const netaddr_t *local_ip)
 {
+    /* ufs: 追加の枠は使わない(TCP_ASYNC_SLOTS を 32 にした。私的な状態をコアの間で使い回すので、コアごとの
+     * 追加の枠と組にできない)*/
+    (void)priv; (void)core; (void)local_ip;
+    return;
     netif_t *ctx = tcp_netif_for(local_ip);
     if (!ctx || !ctx->hw_csum_offload) {
         return;  /* RP1、または未解決 -- TCP_ASYNC_SLOTSのまま */
@@ -4848,6 +5086,15 @@ static void tcp_priv_init(tcp_priv_t *priv, unsigned core)
     priv->fr_gen_short        = 0;
     priv->rx_read       = 0;
     priv->rx_count      = 0;
+    if (priv->rx_buf == NULL) priv->rx_buf = tcp_rxpool_get();   /* ufs: 共有の塊を借りる(表から外すときに返す)*/
+    priv->xr_buf        = NULL;
+    priv->xr_mask       = 0;
+    priv->xr_w          = NULL;
+    priv->xr_r          = NULL;
+    priv->xr_r_seen     = 0;
+    priv->xr_nw         = NULL;
+    priv->xr_nb         = 0;
+    priv->xr_probe_since = 0;
     priv->fin_received  = 0;
     priv->closing       = 0;   /* ufs: tcp_close_begin() */
     priv->close_retries = 0;
@@ -4999,7 +5246,12 @@ static void tcp_connect_begin_addr(tcp_conn_t *conn, const netaddr_t *local_ip,
         conn->state = TCP_CLOSED;
         return;
     }
-    tcp_priv_t *priv = &s_priv[core][slot];
+    tcp_priv_t *priv = tcp_slot_take(core, (unsigned)slot);
+    if (priv == NULL) {
+        uart_printf("[!] TCP: 接続の私的な状態の置き場が尽きた(最大%u本)\n", TCP_PRIV_N);
+        conn->state = TCP_CLOSED;
+        return;
+    }
 
     conn->state       = TCP_CLOSED;
     conn->local_ip    = *local_ip;
@@ -5028,7 +5280,7 @@ static void tcp_connect_begin_addr(tcp_conn_t *conn, const netaddr_t *local_ip,
     tcp_priv_try_grant_mlx5_async_overflow(priv, core, (const netaddr_t *)&conn->local_ip);
 
     conn->owner_core = core;
-    s_conns[core][slot] = conn;
+    tcp_slot_set(core, (unsigned)slot, conn);
 
     if (dst->family == NETADDR_V6) {
         uart_printf("[TCP] connect: [IPv6]:%u へSYN送信 (local_port=%u, isn=%u, slot=%d)\n",
@@ -5050,7 +5302,7 @@ static void tcp_connect_begin_addr(tcp_conn_t *conn, const netaddr_t *local_ip,
     if (tcp_send_segment(conn, priv, TCP_FLAG_SYN, NULL, 0) != 0) {
         uart_printf("[!] TCP: SYN送信失敗\n");
         conn->state = TCP_CLOSED;
-        s_conns[core][slot] = NULL;
+        tcp_slot_clear(core, (unsigned)slot);
     }
 }
 
@@ -5133,7 +5385,7 @@ int tcp_connect_poll(tcp_conn_t *conn)
     if (tcp_abort_requested()) {
         conn->state = TCP_CLOSED;
         unsigned slot = tcp_conn_slot(conn);
-        if (slot < TCP_MAX_CONNS) s_conns[conn->owner_core][slot] = NULL;
+        if (slot < TCP_MAX_CONNS) tcp_slot_clear(conn->owner_core, slot);
         return -1;
     }
 
@@ -5171,7 +5423,7 @@ int tcp_connect_poll(tcp_conn_t *conn)
         /* RST等でtcp_input()がstateを落としたケース。 */
         uart_printf("[!] TCP: connect失敗 (state=%d)\n", (int)conn->state);
         unsigned slot = tcp_conn_slot(conn);
-        if (slot < TCP_MAX_CONNS) s_conns[conn->owner_core][slot] = NULL;
+        if (slot < TCP_MAX_CONNS) tcp_slot_clear(conn->owner_core, slot);
         return -1;
     }
 
@@ -5188,7 +5440,7 @@ int tcp_connect_poll(tcp_conn_t *conn)
         uart_printf("[!] TCP: SYN送信/再送すべて失敗(%u 秒)\n", (unsigned)(TCP_R2_SYN_MS / 1000u));
         conn->state = TCP_CLOSED;
         unsigned slot = tcp_conn_slot(conn);
-        if (slot < TCP_MAX_CONNS) s_conns[conn->owner_core][slot] = NULL;
+        if (slot < TCP_MAX_CONNS) tcp_slot_clear(conn->owner_core, slot);
         return -1;
     }
 
@@ -5202,7 +5454,7 @@ int tcp_connect_poll(tcp_conn_t *conn)
     if (tcp_send_segment(conn, priv, TCP_FLAG_SYN, NULL, 0) != 0) {
         conn->state = TCP_CLOSED;
         unsigned slot = tcp_conn_slot(conn);
-        if (slot < TCP_MAX_CONNS) s_conns[conn->owner_core][slot] = NULL;
+        if (slot < TCP_MAX_CONNS) tcp_slot_clear(conn->owner_core, slot);
         return -1;
     }
     return 0;
@@ -5763,6 +6015,12 @@ static int tcp_send_async_enqueue(tcp_conn_t *conn, tcp_priv_t *priv,
      * PI を飛ばして写す。 */
     const void *from = buf;
     if (is_ref && dif_region_of(buf)) is_ref = 0;
+    if (!is_ref && len > TCP_ASYNC_SLOT_COPY_BYTES) {
+        /* ufs: 写す道の置き場は持たない(TCP_ASYNC_SLOT_COPY_BYTES)*/
+        static int warned;
+        if (!warned) { warned = 1; uart_printf("[!] tcp: 長い道の写す送信(%u バイト)は ufs では使えない\n", (unsigned)len); }
+        return -1;
+    }
     if (!is_ref) {
         dif_lcopy_out(slot->buf, buf, len);
         from = slot->buf;
@@ -5789,6 +6047,7 @@ static int tcp_send_async_enqueue(tcp_conn_t *conn, tcp_priv_t *priv,
     slot->lost    = 0;
     priv->tlp_tx_at = slot->sent_at;
     priv->async_count++;
+    tcp_busy_mark(conn);
 
     conn->snd_seq = seq + len;  /* ACKを待たず楽観的に進める */
     return 0;
@@ -5911,6 +6170,7 @@ static int tcp_send_async_short3(tcp_conn_t *conn, tcp_priv_t *priv,
     slot->lost    = 0;
     priv->tlp_tx_at = slot->sent_at;
     priv->async_short_count++;
+    tcp_busy_mark(conn);
 
     conn->snd_seq = seq + total;
     return (int)total;
@@ -6258,6 +6518,7 @@ int tcp_send_async_commit(tcp_conn_t *conn, uint16_t len)
     slot->lost    = 0;
     priv->tlp_tx_at = slot->sent_at;
     priv->async_short_count++;
+    tcp_busy_mark(conn);
     conn->snd_seq = seq + len;
     return (int)len;
 }
@@ -6276,6 +6537,107 @@ int tcp_send_async_commit(tcp_conn_t *conn, uint16_t len)
 int tcp_send_async_ref(tcp_conn_t *conn, const void *buf, uint16_t len)
 {
     return tcp_send_async_ex(conn, buf, len, 1);
+}
+
+/*=================================================================
+ * ufs(段階 10、接続を 1,024 本に): 外の受信の輪と、待たない ref の送信。説明は tcp.h。
+ * どれもこのコネクションの持ち主のコア(網のコア)から呼ぶ。
+ * ===============================================================*/
+int tcp_rx_ring_bind(tcp_conn_t *conn, uint8_t *buf, uint32_t size, volatile uint32_t *w, const volatile uint32_t *r,
+                     volatile uint64_t *nw, uint64_t nb)
+{
+    tcp_priv_t *priv = tcp_priv_for(conn);
+    if (!priv || buf == NULL || size == 0u || (size & (size - 1u)) != 0u) return -1;
+    const uint32_t used = *w - __atomic_load_n(r, __ATOMIC_ACQUIRE);
+    if (size - used < priv->rx_count) return -1;
+    priv->xr_buf  = buf;
+    priv->xr_mask = size - 1u;
+    priv->xr_w    = w;
+    priv->xr_r    = r;
+    priv->xr_r_seen = __atomic_load_n(r, __ATOMIC_ACQUIRE);
+    priv->xr_nw   = nw;
+    priv->xr_nb   = nb;
+    /* 塊に溜まっていた分を輪へ移し、塊を返す */
+    if (priv->rx_buf != NULL) {
+        uint32_t n = priv->rx_count, rd = priv->rx_read;
+        while (n > 0u) {
+            uint32_t k = TCP_RX_BUF_SIZE - rd;
+            if (k > n) k = n;
+            if (k > 0xFFFFu) k = 0xFFFFu;
+            tcp_xr_push(priv, &priv->rx_buf[rd], (uint16_t)k);
+            rd = (rd + k) % TCP_RX_BUF_SIZE;
+            n -= k;
+        }
+        priv->rx_count = 0;
+        priv->rx_read  = 0;
+        tcp_rxpool_put(priv->rx_buf);
+        priv->rx_buf = NULL;
+    }
+    /* 置ける量が増えた(塊 64 KiB -> 輪)ので、窓を知らせ直す */
+    if (conn->state == TCP_ESTABLISHED || conn->state == TCP_CLOSE_WAIT) tcp_send_window_update(conn, priv);
+    return 0;
+}
+
+int tcp_rx_ring_poll(tcp_conn_t *conn)
+{
+    tcp_priv_t *priv = tcp_priv_for(conn);
+    if (!priv) return -1;
+    if (priv->xr_buf) {
+        const uint32_t r = __atomic_load_n(priv->xr_r, __ATOMIC_ACQUIRE);
+        const uint32_t n = r - priv->xr_r_seen;
+        if (n != 0u) {
+            priv->xr_r_seen = r;
+            if (conn->state == TCP_ESTABLISHED || conn->state == TCP_CLOSE_WAIT) {
+                /* tcp_recv_nopoll() と同じ閾値方式(読まれた量が 2 MSS を超えたら窓を知らせ直す)*/
+                priv->unacked_consumed_bytes += n;
+                uint32_t threshold = (uint32_t)conn->snd_mss * TCP_RECV_NOACK_ACK_THRESHOLD_MSS;
+                if (threshold == 0) threshold = TCP_RECV_NOACK_ACK_THRESHOLD_MSS * 536u;
+                if (priv->unacked_consumed_bytes >= threshold) {
+                    tcp_send_window_update(conn, priv);
+                    priv->unacked_consumed_bytes = 0;
+                }
+            }
+        }
+    }
+    return priv->fin_received ? 1 : 0;
+}
+
+uint32_t tcp_snd_una(const tcp_conn_t *conn)
+{
+    tcp_priv_t *priv = tcp_priv_for((tcp_conn_t *)conn);
+    return priv ? priv->snd_una : conn->snd_seq;
+}
+
+int tcp_send_ref_nowait(tcp_conn_t *conn, const void *buf, uint32_t len)
+{
+    if (conn->state != TCP_ESTABLISHED && conn->state != TCP_CLOSE_WAIT) return -1;
+    if (len == 0u) return 0;
+    tcp_priv_t *priv = tcp_priv_for(conn);
+    if (!priv) return -1;
+    if (priv->async_count >= priv->async_cap) { g_tcp_async_long_full++; return 0; }
+    const uint32_t outstanding = conn->snd_seq - priv->snd_una;
+    uint32_t usable_window = conn->snd_win;
+    {
+        const uint32_t cw = priv->cwnd + tcp_cwnd_credit(priv);
+        if (cw < usable_window) usable_window = cw;
+    }
+    const uint32_t room = usable_window > outstanding ? usable_window - outstanding : 0u;
+    /* 待つ条件は tcp_send_async_ex() と同じ(窓に余地が無い、または送り手の SWS 回避)。窓 0 の間は探りを送る */
+    if (room == 0u || (outstanding > 0u && room < (uint32_t)conn->snd_mss && room < len)) {
+        g_tcp_async_long_winwait++;
+        tcp_window_probe(conn, priv, &priv->xr_probe_since, conn->snd_win == 0u && outstanding == 0u);
+        return 0;
+    }
+    tcp_window_probe(conn, priv, &priv->xr_probe_since, 0);
+    netif_t *conn_ctx = tcp_netif_for((const netaddr_t *)&conn->local_ip);
+    uint32_t lso_cap = conn_ctx ? conn_ctx->hw_lso_max_bytes : 0u;
+    if (lso_cap > TCP_ASYNC_MAX_LEN) lso_cap = TCP_ASYNC_MAX_LEN;
+    const uint32_t max_chunk = lso_cap > conn->snd_mss ? lso_cap : (uint32_t)conn->snd_mss;
+    uint32_t chunk = len < max_chunk ? len : max_chunk;
+    if (chunk > room) chunk = room;
+    const int use_lso = lso_cap > conn->snd_mss && chunk > conn->snd_mss;
+    if (tcp_send_async_enqueue(conn, priv, buf, (uint16_t)chunk, use_lso, 1) != 0) return -1;
+    return (int)chunk;
 }
 
 /*=================================================================
@@ -6334,7 +6696,7 @@ static int tcp_recv_internal2(tcp_conn_t *conn, void *buf, uint32_t maxlen, uint
             return -1;
         }
 
-        if (priv->rx_count > 0) {
+        if (priv->rx_count > 0 && priv->rx_buf != NULL) {
             uint32_t n = priv->rx_count;
             if (n > maxlen) n = maxlen;
             uint64_t cpt0 = timer_now();
@@ -6468,7 +6830,7 @@ void tcp_close(tcp_conn_t *conn)
         unsigned core = conn->owner_core;
         for (unsigned i = 0; i < TCP_MAX_CONNS; i++) {
             if (s_conns[core][i] == conn) {
-                s_conns[core][i] = NULL;
+                tcp_slot_clear(core, (unsigned)i);
                 break;
             }
         }
@@ -6542,6 +6904,7 @@ void tcp_close_begin(tcp_conn_t *conn)
         }
         priv->close_sent_at = timer_now();
         priv->closing = 1;
+        tcp_busy_mark(conn);
         return;
     }
     /* それ以外(握手の途中・TIME_WAIT・CLOSED)は待つものが無い。tcp_close() と同じくその場で外す */
@@ -6692,7 +7055,8 @@ void tcp_conns_show(void)
         for (unsigned i = 0; i < TCP_MAX_CONNS; i++) {
             const tcp_conn_t *c = s_conns[core][i];
             if (!c || c->state != TCP_ESTABLISHED) continue;
-            const tcp_priv_t *pv = &s_priv[core][i];
+            const tcp_priv_t *pv = s_privp[core][i];
+            if (pv == NULL) continue;
             uart_printf("  core%u %u->%u 未確認=%u cwnd=%u ssthresh=%u 相手の窓=%u(最大 %u)長経路の枠=%u/%u 短経路の枠=%u"
                         " 高速回復=%d rto=%ums snd_seq=%u snd_max=%u 受信窓の右端=+%u keepalive=%s ICMP=%u\n",
                         core, (unsigned)c->local_port, (unsigned)c->remote_port,
@@ -6765,6 +7129,7 @@ void tcp_debug_dump_rx(const tcp_conn_t *conn)
 
     uart_printf("[DEBUG] rx_buf base=%p size=%u (mdコマンドでさらに広い範囲を確認可能)\n",
                 (void *)priv->rx_buf, (unsigned)TCP_RX_BUF_SIZE);
+    if (priv->rx_buf == NULL) return;
 
     uint32_t dump_start = (priv->rx_read + TCP_RX_BUF_SIZE - 32u) % TCP_RX_BUF_SIZE;
     uart_printf("[DEBUG] rx_buf hexdump (rx_read-32 から192バイト、"
@@ -6891,7 +7256,7 @@ static int tcp_backlog_handoff(tcp_listener_slot_t *l, unsigned core)
 
     int moved = 0;
     for (unsigned i = 0; i < TCP_MAX_CONNS; i++) {
-        if (s_conns[core][i] == from) { s_conns[core][i] = to; moved = 1; break; }
+        if (s_conns[core][i] == from) { s_conns[core][i] = to; to->tslot = (uint16_t)(i + 1u); moved = 1; break; }
     }
     if (!moved) {
         /* s_conns[] に居ない = 既に畳まれている。引き渡さずに回収する。 */
@@ -7049,7 +7414,8 @@ void tcp_rack_show(void)
         for (unsigned i = 0; i < TCP_MAX_CONNS; i++) {
             const tcp_conn_t *cn = s_conns[c][i];
             if (cn == NULL || cn->state != TCP_ESTABLISHED) continue;
-            const tcp_priv_t *pv = &s_priv[c][i];
+            const tcp_priv_t *pv = s_privp[c][i];
+            if (pv == NULL) continue;
             if (!pv->sack_enabled) continue;
             uart_printf("  core%u slot%u %u->%u: srtt=%lluus min_rtt=%lluns(窓 %ums) reo_mult=%u 入れ替わり=%s "
                         "回復中=%s PRR=%s cwnd=%u ssthresh=%u pipe=%u lost=%u undo=%s(控え %u%s)\n",
@@ -7095,7 +7461,7 @@ int tcp_urgent_mark(const tcp_conn_t *conn, uint32_t *bytes_ahead)
     tcp_priv_t *priv = tcp_priv_for((tcp_conn_t *)conn);
     if (bytes_ahead) *bytes_ahead = 0;
     if (!priv || !priv->urg_valid) return 0;
-    const uint32_t read_pos = conn->rcv_seq - (priv->recv_upcall ? 0u : priv->rx_count);
+    const uint32_t read_pos = conn->rcv_seq - (priv->recv_upcall ? 0u : tcp_rx_unread(priv));
     if (!tcp_seq_gt(priv->rcv_up, read_pos)) {
         priv->urg_valid = 0;
         return 0;
@@ -7197,8 +7563,14 @@ static int tcp_input_listen(unsigned core, const volatile uint8_t *in, uint16_t 
                     "(local_port=%u, 最大%u本)\n", dst_port, TCP_MAX_CONNS);
         return 1;
     }
+    tcp_priv_t *apriv = tcp_slot_take(core, (unsigned)slot);
+    if (apriv == NULL) {
+        smp_spin_unlock(&s_listener_lock);
+        if (g_tcp_priv_empty <= 8u) uart_printf("[!] TCP: 接続の私的な状態の置き場が尽き、受動openのSYNを破棄 "
+                                                  "(local_port=%u、最大%u本)\n", dst_port, TCP_PRIV_N);
+        return 1;
+    }
     tcp_conn_t *aconn = (backlog_index >= 0) ? &l->pending[backlog_index] : l->accept_conn;
-    tcp_priv_t *apriv = &s_priv[core][slot];
     tcp_priv_init(apriv, core);
 
     const uint32_t seg_seq = rd32be(in + TCP_OFF_SEQ);
@@ -7213,7 +7585,7 @@ static int tcp_input_listen(unsigned core, const volatile uint8_t *in, uint16_t 
     aconn->snd_seq     = tcp_isn_gen((const netaddr_t *)&aconn->local_ip, dst_port, src, src_port);
 
     aconn->owner_core = core;
-    s_conns[core][slot] = aconn;
+    tcp_slot_set(core, (unsigned)slot, aconn);
     if (backlog_index >= 0) {
         l->pending_since[backlog_index] = timer_now();
         l->pending_estab[backlog_index] = 0;
@@ -7427,7 +7799,9 @@ void tcp_input_addr(const uint8_t *pkt, uint16_t len,
 
     tcp_conn_t *conn = NULL;
     tcp_priv_t *priv = NULL;
-    for (unsigned i = 0; i < TCP_MAX_CONNS; i++) {
+    /* ufs(段階 10): 4 つ組のハッシュの桶だけを見る(前は表の全部を線形に)*/
+    for (unsigned h = s_hhead[core][tcp_hash4(src, src_port, dst_port)]; h != 0u; h = s_hnext[core][h - 1u]) {
+        const unsigned i = h - 1u;
         /* ポートを先に見る。ポートは構造体前半(スカラ側)にあり 2 バイトの
          * 比較で済むうえ選択性が高いので、後半にある 17 バイトのアドレスへ
          * 触る回数を最小化できる(アドレスを netaddr_t 化した直後、この順序
@@ -7437,7 +7811,7 @@ void tcp_input_addr(const uint8_t *pkt, uint16_t len,
             dst_port == s_conns[core][i]->local_port &&
             netaddr_eq(src, (const netaddr_t *)&s_conns[core][i]->remote_ip)) {
             conn = s_conns[core][i];
-            priv = &s_priv[core][i];
+            priv = s_privp[core][i];
             break;
         }
     }
@@ -7523,7 +7897,7 @@ void tcp_input_addr(const uint8_t *pkt, uint16_t len,
         conn->state = TCP_CLOSED;
         for (unsigned i = 0; i < TCP_MAX_CONNS; i++) {
             if (s_conns[core][i] == conn) {
-                s_conns[core][i] = NULL;
+                tcp_slot_clear(core, (unsigned)i);
                 break;
             }
         }
@@ -7807,7 +8181,7 @@ void tcp_input_addr(const uint8_t *pkt, uint16_t len,
     int ack_now_req   = 0;   /* すぐ ACK を返す理由がある(順序外 / 穴が埋まった / 受け取れない) */
     int accepted_inorder = 0;
     if (payload_len > 0) {
-        uint32_t free_space = TCP_RX_BUF_SIZE - priv->rx_count;
+        uint32_t free_space = tcp_rx_room(priv);
         /* **先頭が受け取り済みの範囲にかかるセグメントは、新しい部分だけ受け取る**
          * (送り直しの区切りが前回と違うと、こういうセグメントが来る)。 */
         if (tcp_seq_lt(seq, conn->rcv_seq) && tcp_seq_lt(conn->rcv_seq, seq + payload_len)) {
@@ -7841,7 +8215,7 @@ void tcp_input_addr(const uint8_t *pkt, uint16_t len,
                 }
                 uint32_t off = conn->rcv_seq - nseq;
                 uint16_t nlen = (uint16_t)(nend - conn->rcv_seq);
-                free_space = TCP_RX_BUF_SIZE - priv->rx_count;
+                free_space = tcp_rx_room(priv);
                 if (!priv->recv_upcall && nlen > free_space) break;  /* 読まれるのを待つ */
                 tcp_deliver_data(priv, tcp_ooo_data(n) + off, nlen);
                 conn->rcv_seq += nlen;
@@ -7950,7 +8324,7 @@ void tcp_input_addr(const uint8_t *pkt, uint16_t len,
              * 冷たい経路が TCP_DELACK_MAX_MS で必ず返す(tcp_cold_check()、MUST-40)。 */
             priv->ack_deferred = (uint8_t)((g_tcp_ack_hold > 255u) ? 255u : g_tcp_ack_hold);
             priv->ack_hold_thin = 1;
-            s_ack_deferred_any[core] = 1;
+            s_ack_deferred_any[core] = 1; tcp_ackdef_mark(conn, core);
         }
     } else if (g_tcp_ack_piggyback && priv->ack_piggy_ok) {
         /* **応答へ相乗りさせる。** 相乗りを頼んだコネクション(nvmet の IO
@@ -7963,7 +8337,7 @@ void tcp_input_addr(const uint8_t *pkt, uint16_t len,
          * `tcp_ack_flush()` で必ず吐き出す(下の nvmet の排出ループ)。 */
         priv->ack_deferred = (uint8_t)((g_tcp_ack_piggyback > 255u)
                                        ? 255u : g_tcp_ack_piggyback);
-        s_ack_deferred_any[core] = 1;
+        s_ack_deferred_any[core] = 1; tcp_ackdef_mark(conn, core);
         priv->unacked_full_segments = 0;
     } else {
         tcp_send_segment(conn, priv, TCP_FLAG_ACK, NULL, 0);
