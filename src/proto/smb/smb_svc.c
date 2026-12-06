@@ -30,6 +30,9 @@ typedef struct {
     uint32_t    tx_off;
     uint32_t    nslots;
     uint32_t    msgs, replies;
+    uint64_t    prog_t;        /* 最後に受けた / 応答を並べた時刻(止まった接続の見張り)*/
+    uint64_t    pend_t;        /* 見回りで受信が溜まっているのを最初に見た時刻(0 = 溜まっていない)*/
+    uint32_t    stuck_logged;
     uint8_t     rx[SMB_RX];
 } __attribute__((aligned(64))) smb_conn_t;
 
@@ -48,6 +51,7 @@ static struct {
     uint64_t   ov_part[10];
     /* 処理が 30 us 以上かかった回数と最大を、最初のコマンドごとに(19 = 待ちのやり直し)。どの処理が step を延ばすかの切り分け */
     uint32_t   pslow[20], pmax[20];
+    uint32_t   stuck, idle_runs;   /* 止まった接続(受信が溜まって 5 秒進まない)、送るものがあると数えたのに何も作れなかった回数 */
 } s;
 enum { PT_RECV, PT_PROC, PT_SEND, PT_WORK, PT_HEAD, PT_COPY, PT_PREP, PT_ACC, PT_TICK, PT_N };
 static void part_add(unsigned k, uint64_t us) { s.cur_us[k] += (uint32_t)us; }
@@ -175,6 +179,7 @@ static void slot_reply(smb_slot_t *sl, uint32_t ret)
     if (c->txq_tail) c->txq_tail->qnext = sl; else c->txq_head = sl;
     c->txq_tail = sl;
     c->replies++;
+    c->prog_t = timer_now();
     act_set(sl->ci);
 }
 
@@ -292,6 +297,7 @@ static int async_step(smb_conn_t *c, uint64_t t0)
     part_add(PT_PROC, up);
         s.async_runs++;
         n++;
+        if (ret == 0u) s.idle_runs++;   /* 何も作らなかった(数えと鎖が合っていない疑い)*/
         if (ret != SMB_PENDING) slot_reply(sl, ret);
         if (c->st != SC_ACTIVE) return -1;
     }
@@ -346,6 +352,7 @@ static int conn_step(smb_conn_t *c, uint64_t t0)
             part_add(PT_RECV, ur);
             c->rx_len = (uint32_t)n;
             c->rx_off = 0;
+            c->prog_t = timer_now();
             worked = 1;
         }
         if (c->rx_slot == NULL) continue;   /* 届いた: 上で枠を取ってから組み立てる */
@@ -427,6 +434,9 @@ static job_result_t smb_step(job_t *self)
         c->tx_off = 0;
         c->nslots = 0;
         c->msgs = c->replies = 0;
+        c->prog_t = timer_now();
+        c->stuck_logged = 0;
+        c->pend_t = 0;
         s.accepted++;
         smb2_conn_open((uint32_t)(c - s_conns), c->gen);
     }
@@ -465,6 +475,19 @@ static job_result_t smb_step(job_t *self)
             n++;
             s_sweep = ci + 1u;
             if (s_conns[ci].st == SC_ACTIVE && conn_busy(&s_conns[ci])) act_set(ci);
+            smb_conn_t *sc = &s_conns[ci];
+            /* 止まった接続の見張り: 受信が溜まっている(FIN を含む)状態が、見回りで 5 秒続けて見えた。1 本につき 1 回だけ記録する */
+            const int pend = sc->st == SC_ACTIVE && tcpq_rx_pending(sc->q);
+            if (!pend) sc->pend_t = 0;
+            else if (sc->pend_t == 0u) sc->pend_t = timer_now() | 1u;
+            if (pend && !sc->stuck_logged && get_us_from(sc->pend_t) > 5000000u && get_us_from(sc->prog_t) > 5000000u) {
+                sc->stuck_logged = 1;
+                s.stuck++;
+                osal_log(OSAL_LOG_WARN, "smb: 接続 %u 世代 %u が止まっている: 枠 %u、受信 %u/%u(組み立て中 %u)、送る %u、仕事 %u、"
+                         "要求 %u、応答 %u、送信の空き %u\n", ci, sc->gen, sc->nslots, sc->rx_off, sc->rx_len, sc->rx_slot != NULL,
+                         sc->txq_head != NULL, sc->wq_head != NULL, sc->msgs, sc->replies, tcpq_send_room(sc->q));
+                smb2_conn_debug(ci, sc->gen);
+            }
         }
         if (m == 0u) s_sweep = ((wi + 1u) % SMB_W) * 64u;
     }
@@ -528,6 +551,19 @@ void smb_svc_show(void)
         n += (uint32_t)w;
     }
     osal_log(OSAL_LOG_INFO, "smb: 処理が 30 us 以上(最初のコマンド: 回数 / 最大。19 = 待ちのやり直し):%s\n", n ? line : " なし");
+    osal_log(OSAL_LOG_INFO, "smb: 止まった接続 %u(受信が溜まって 5 秒進まない)、送るものを作れなかった 待ちのやり直し %u 回\n",
+             s.stuck, s.idle_runs);
+    /* いま開いている接続(多いときは最初の 8 本): 止まった接続を見分ける */
+    unsigned shown = 0;
+    for (unsigned k = 0; k < SMB_CONNS && shown < 8u; k++) {
+        const smb_conn_t *c = &s_conns[k];
+        if (c->st != SC_ACTIVE) continue;
+        shown++;
+        osal_log(OSAL_LOG_INFO, "smb:   接続 %u 世代 %u: 枠 %u、受信 %u/%u(組み立て中 %u)、送る %u、仕事 %u、要求 %u、応答 %u\n",
+                 k, c->gen, c->nslots, c->rx_off, c->rx_len, c->rx_slot != NULL, c->txq_head != NULL, c->wq_head != NULL,
+                 c->msgs, c->replies);
+        smb2_conn_debug(k, c->gen);
+    }
 }
 
 void smb_svc_stat_clear(void)

@@ -376,11 +376,10 @@ static int op_exchange_id(n4c_t *c)
         cl = n4s_client_new();
         if (cl == NULL) return done_err(c, NFS4ERR_RESOURCE);
         kmemcpy(cl->verf, verf, NFS4_VERIFIER);
-        cl->ownerlen = olen;
-        kmemcpy(cl->owner, own, olen);
+        n4s_client_set_owner(cl, own, olen);   /* 持ち主の鎖と要約も(段階 10、PLAN.md 7.1 の区切り D)*/
         cl->uid = uid;
         cl->gid = rc->flavor == RPC_AUTH_SYS ? rc->gid : 65534u;
-        cl->reclaim_ok = n4s_in_grace() && n4s_reclaimable(own, olen);
+        cl->reclaim_ok = n4s_in_grace() && n4s_reclaimable(cl);
     }
     xdr_enc_t *e = E(c);
     xdr_put_u64(e, cl->clientid);
@@ -918,14 +917,17 @@ static int getattr_done(n4c_t *c)
     if (bm_has(c->bm, FATTR4_CHANGE) || bm_has(c->bm, FATTR4_SIZE)) {
         n4_client_t *me = sess_client(c);
         const uint32_t mi = me ? n4s_client_index(me) : N4_CLIENTS;
-        for (uint32_t i = 0; i < N4_STATES; i++) {
-            n4_state_t *d = &g_n4_state[i];
-            if (!d->in_use || d->kind != N4S_DELEG || d->dtype != 2u || d->revoked || d->client == mi) continue;
-            if (d->key.fsid != c->cur.fh.fsid || d->key.ino != c->cur.fh.ino) continue;
-            c->u32d = i;
+        /* そのファイルの鎖だけを見る。前と同じく番号の一番小さい書きの delegation を相手にする(段階 10、PLAN.md 7.1 の区切り D)*/
+        const vfs_lkey_t fk = { c->cur.fh.fsid, c->cur.fh.ino };
+        n4_state_t *d = NULL;
+        for (n4_state_t *t = n4s_file_next(&fk, NULL); t; t = n4s_file_next(&fk, t)) {
+            if (!t->in_use || t->kind != N4S_DELEG || t->dtype != 2u || t->revoked || t->client == mi) continue;
+            if (d == NULL || t < d) d = t;
+        }
+        if (d) {
+            c->u32d = n4s_state_index(d);
             c->cont = getattr_encode;
             if (n4cb_getattr(d, cb_getattr_done, c) == 0) return N4_ASYNC;
-            break;
         }
     }
     return getattr_encode(c);
@@ -1645,9 +1647,9 @@ static uint32_t deleg_conflict(n4c_t *c, const vfs_lkey_t *k, uint32_t access, u
 {
     (void)c;
     uint32_t st = 0;
-    for (uint32_t i = 0; i < N4_STATES; i++) {
-        n4_state_t *d = &g_n4_state[i];
-        if (!d->in_use || d->kind != N4S_DELEG || d->revoked || d->key.fsid != k->fsid || d->key.ino != k->ino) continue;
+    /* そのファイルの鎖だけを見る(段階 10、PLAN.md 7.1 の区切り D)*/
+    for (n4_state_t *d = n4s_file_next(k, NULL); d; d = n4s_file_next(k, d)) {
+        if (!d->in_use || d->kind != N4S_DELEG || d->revoked) continue;
         /* 自分の delegation と自分の OPEN は衝突しない(DELEG23)。読みの delegation には書きの OPEN、書きには何でも */
         const int conflict = d->client != client && (d->dtype == 2u || (access & OPEN4_SHARE_ACCESS_WRITE) != 0);
         if (!conflict) continue;
@@ -1674,21 +1676,22 @@ static n4_state_t *deleg_grant(n4c_t *c, const vfs_lkey_t *k, uint32_t client, u
     if (c->o_claim == CLAIM_PREVIOUS || n4cb_session_of(client) == N4_SESSIONS) return NULL;
     const int wr = (want == 0x200u || want == 0x300u) && (c->o_access & OPEN4_SHARE_ACCESS_WRITE);
     if (want == 0x200u && !wr) return NULL;
-    for (uint32_t i = 0; i < N4_STATES; i++) {
-        n4_state_t *t = &g_n4_state[i];
-        if (!t->in_use || t->closed || t->key.fsid != k->fsid || t->key.ino != k->ino) continue;
-        if (t->kind == N4S_DELEG) {
-            if (t->revoked || t->recalled) return NULL;
-            if (t->client == client && t->dtype == (wr ? 2u : 1u)) return t;   /* もう持っている */
-            return NULL;
-        }
-        if (t->kind == N4S_OPEN && t->client != client && (wr || (t->access & OPEN4_SHARE_ACCESS_WRITE))) return NULL;
+    /* 決め手になる state(delegation か、衝突するほかの client の open)のうち番号の一番小さいもので決める。前は表を
+     * 頭から舐めて最初に当たったもので決めていたので、ファイルの鎖を全部見て同じものを選ぶ(段階 10、PLAN.md 7.1 の区切り D)*/
+    n4_state_t *first = NULL;
+    for (n4_state_t *t = n4s_file_next(k, NULL); t; t = n4s_file_next(k, t)) {
+        if (!t->in_use || t->closed) continue;
+        const int decides = t->kind == N4S_DELEG ||
+                            (t->kind == N4S_OPEN && t->client != client && (wr || (t->access & OPEN4_SHARE_ACCESS_WRITE)));
+        if (decides && (first == NULL || t < first)) first = t;
     }
-    n4_state_t *d = n4s_state_new(N4S_DELEG);
+    if (first) {
+        if (first->kind != N4S_DELEG || first->revoked || first->recalled) return NULL;
+        if (first->client == client && first->dtype == (wr ? 2u : 1u)) return first;   /* もう持っている */
+        return NULL;
+    }
+    n4_state_t *d = n4s_state_new(N4S_DELEG, client, N4_OWNERS, k, N4_STATES);
     if (d == NULL) return NULL;
-    d->client = client;
-    d->owner = N4_OWNERS;
-    d->key = *k;
     d->fh = c->cur.fh;
     d->exp_id = c->cur.exp_id;
     d->dtype = wr ? 2u : 1u;
@@ -1704,12 +1707,10 @@ static int open_finish(n4c_t *c)
     const uint32_t ci = n4s_client_index(cl);
     const uint32_t oi = n4s_owner_get(ci, N4O_OPEN, c->o_owner, c->o_ownerlen, 1);
     if (oi == N4_OWNERS) return done_err(c, NFS4ERR_RESOURCE);
-    /* 同じ持ち主の open があれば広げる */
+    /* 同じ持ち主の open があれば広げる((持ち主, ファイル) に 1 つ。ファイルの鎖で探す。段階 10)*/
     n4_state_t *s = NULL;
-    for (uint32_t i = 0; i < N4_STATES; i++) {
-        n4_state_t *t = &g_n4_state[i];
-        if (t->in_use && !t->closed && t->kind == N4S_OPEN && t->owner == oi && t->key.fsid == k.fsid && t->key.ino == k.ino) { s = t; break; }
-    }
+    for (n4_state_t *t = n4s_file_next(&k, NULL); t; t = n4s_file_next(&k, t))
+        if (t->in_use && !t->closed && t->kind == N4S_OPEN && t->owner == oi && (s == NULL || t < s)) s = t;
     const uint32_t dst = deleg_conflict(c, &k, c->o_access, ci);
     if (dst) return done_err(c, dst);
     if (n4s_share_conflict(&k, c->o_access, c->o_deny, s)) return done_err(c, NFS4ERR_SHARE_DENIED);
@@ -1718,11 +1719,8 @@ static int open_finish(n4c_t *c)
         s->deny |= c->o_deny;
         if (++s->seqid == 0) s->seqid = 1;
     } else {
-        s = n4s_state_new(N4S_OPEN);
+        s = n4s_state_new(N4S_OPEN, ci, oi, &k, N4_STATES);
         if (s == NULL) return done_err(c, NFS4ERR_RESOURCE);
-        s->client = ci;
-        s->owner = oi;
-        s->key = k;
         s->fh = c->cur.fh;
         s->exp_id = c->cur.exp_id;
         s->access = c->o_access;
@@ -1950,8 +1948,8 @@ static int op_close(n4c_t *c)
     if (st) return done_err(c, st);
     if (s->kind != N4S_OPEN || s->key.ino != c->cur.fh.ino || s->key.fsid != c->cur.fh.fsid) return done_err(c, NFS4ERR_BAD_STATEID);
     if (n4s_open_has_locks(s)) return done_err(c, NFS4ERR_LOCKS_HELD);
-    const uint32_t oi = n4s_state_index(s);
-    for (uint32_t i = 0; i < N4_STATES; i++) if (g_n4_state[i].in_use && g_n4_state[i].kind == N4S_LOCK && g_n4_state[i].open == oi) n4s_state_free(&g_n4_state[i]);
+    /* その open の lock の state を open ごとの鎖で捨てる(段階 10、PLAN.md 7.1 の区切り D)。捨てると鎖から外れるので頭から取る */
+    for (n4_state_t *t = n4s_open_lock_next(s, NULL); t; t = n4s_open_lock_next(s, NULL)) n4s_state_free(t);
     n4s_state_free(s);
     put_stateid(E(c), &s_invalid_sid);
     c->cur_sid_valid = 0;
@@ -2189,19 +2187,14 @@ static int op_lock(n4c_t *c)
         if (open->kind != N4S_OPEN) return done_err(c, NFS4ERR_BAD_STATEID);
         const uint32_t oi = n4s_owner_get(n4s_client_index(cl), N4O_LOCK, own, olen, 1);
         if (oi == N4_OWNERS) return done_err(c, NFS4ERR_RESOURCE);
-        for (uint32_t i = 0; i < N4_STATES; i++) {
-            n4_state_t *t = &g_n4_state[i];
-            if (t->in_use && t->kind == N4S_LOCK && t->owner == oi && t->key.fsid == open->key.fsid && t->key.ino == open->key.ino) { ls = t; break; }
-        }
+        /* (lock-owner, ファイル) の lock の state をファイルの鎖で探す(段階 10、PLAN.md 7.1 の区切り D)*/
+        for (n4_state_t *t = n4s_file_next(&open->key, NULL); t; t = n4s_file_next(&open->key, t))
+            if (t->in_use && t->kind == N4S_LOCK && t->owner == oi && (ls == NULL || t < ls)) ls = t;
         if (ls == NULL) {
-            ls = n4s_state_new(N4S_LOCK);
+            ls = n4s_state_new(N4S_LOCK, n4s_client_index(cl), oi, &open->key, n4s_state_index(open));
             if (ls == NULL) return done_err(c, NFS4ERR_RESOURCE);
-            ls->client = n4s_client_index(cl);
-            ls->owner = oi;
-            ls->key = open->key;
             ls->fh = open->fh;
             ls->exp_id = open->exp_id;
-            ls->open = n4s_state_index(open);
             ls->seqid = 0;   /* 下で 1 にする */
         }
     } else {

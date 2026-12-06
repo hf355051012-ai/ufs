@@ -13,11 +13,27 @@
  *              grace に入る。記録は RECLAIM_COMPLETE で書き(応答の前に RPC が確定する)、client を捨てたら消す。
  *              記録にある client が全部 RECLAIM_COMPLETE を済ませ、NLM も待っていなければ grace を早く終える。
  *              grace が終わったら、戻ってこなかった client の記録を消す。再起動の模擬(n4s_restart)はメモリの中で同じことをする。
+ *
+ * 表の引き方(段階 10、PLAN.md 7.1 の区切り D): 1,024 台の客で state が 16,384 個、持ち主が 4,096 個になると、
+ * 表を頭から舐めるだけで 1 回の要求の 50 us を超える。そこで:
+ *   - stateid は other の中の番号で直に引き、世代(idx_gen。作るたびに進む数)で使い回された番号の古い stateid を弾く。
+ *   - state はファイル((fsid, ino) のハッシュ)・client・親の open(lock の state だけ)の 3 つの鎖に掛ける。
+ *     鎖の鍵の欄(client / owner / open / key)は n4s_state_new でだけ決まり、後から書けない(nfs4_int.h の n4_stkey_t)。
+ *   - 持ち主は (client, 種類, 不透明な値) のハッシュの鎖と、client ごとの鎖に掛け、持ち主ごとの state の数を持つ。
+ *   - client は co_ownerid のハッシュの鎖に掛ける(EXCHANGE_ID / CREATE_SESSION が持ち主で探す)。
+ *   - 空きはビット表の一番小さい番号(前と同じ番号を選ぶ)。表示の数は数えて持つ。
+ *   鎖は「番号 + 1」を 16 ビットで持ち、0 を終わりにする(0 で埋めた表がそのまま空の鎖になる)。
+ *   ファイルの鎖を順にたどる箇所で、前の頭からの順(番号の小さい順)で最初に当たるものに意味があるもの(共有の予約の
+ *   衝突の相手・delegation を渡すかの判断・CB_GETATTR の相手)は、鎖を全部見て番号の一番小さいものを選ぶ(振る舞いを
+ *   前と同じにするため)。
+ * 取り戻しの記録(段階 10): co_ownerid(最大 1 KiB)をそのまま持つと 1,088 件が区画(128 KiB)に入らないので、
+ *   SHA-256 の要約と長さで照らす(1 件 64 バイト)。要約が偶然一致する確率は無視できるので、判定は前と同じ。
  * 1 つのコア(NFS のジョブ)からだけ触る。
  * ===============================================================*/
 #include "nfs4_int.h"
 #include "nlm.h"
 #include "vfs_stable.h"
+#include "crypto.h"
 #include "klib.h"
 #include "osal.h"
 
@@ -33,20 +49,196 @@ static uint32_t s_clid_ctr;
 static uint32_t s_gen;
 static uint32_t s_grace_s = NFS4_LEASE_S;
 
-/* 再起動の前に状態を持っていた client(co_ownerid)*/
-static struct { int in_use; uint32_t len; uint8_t owner[NFS4_OPAQUE_LIMIT]; int seen; } s_rec[N4_RECLAIM];
+/* ---- 鎖とビット表(段階 10、PLAN.md 7.1 の区切り D)---- */
+#define N4_FHASH 4096u   /* ファイルの鎖の頭(2 の冪)*/
+#define N4_OHASH 4096u   /* 持ち主の名前の鎖の頭(2 の冪)*/
+#define N4_CHASH 1024u   /* client の co_ownerid の鎖の頭(2 の冪)*/
+#define N4_RHASH 1024u   /* 取り戻しの記録の要約の鎖の頭(2 の冪)*/
+typedef struct { uint16_t next, prev; } n4_link_t;   /* 番号 + 1(0 = 無い)*/
+
+/* state */
+static uint16_t  s_fhead[N4_FHASH];      /* ファイルごと */
+static n4_link_t s_flink[N4_STATES];
+static uint16_t  s_chead[N4_CLIENTS];    /* client ごと */
+static n4_link_t s_clink[N4_STATES];
+static uint16_t  s_ohead[N4_STATES];     /* open ごとの lock の state(頭は open の state の番号で引く)*/
+static n4_link_t s_olink[N4_STATES];
+static uint64_t  s_olinked[N4_STATES / 64u];   /* lock の state が親の open の鎖に掛かっているか */
+static uint64_t  s_st_used[N4_STATES / 64u];
+static uint16_t  s_cl_nst[N4_CLIENTS];   /* client ごとの state の数(n4s_client_has_state)*/
+static uint16_t  s_own_nst[N4_OWNERS];   /* 持ち主ごとの state の数(n4s_state_free が持ち主を空けるか)*/
+static uint32_t  s_nst_open, s_nst_lock;
+/* 持ち主 */
+static uint16_t  s_nhead[N4_OHASH];      /* (client, 種類, 不透明な値) ごと */
+static n4_link_t s_nlink[N4_OWNERS];
+static uint16_t  s_ochead[N4_CLIENTS];   /* client ごと */
+static n4_link_t s_oclink[N4_OWNERS];
+static uint64_t  s_own_used[N4_OWNERS / 64u];
+static uint32_t  s_nown;
+/* client の co_ownerid */
+static uint16_t  s_cohead[N4_CHASH];
+static n4_link_t s_colink[N4_CLIENTS];
+static uint16_t  s_cobucket[N4_CLIENTS]; /* 掛けた鎖の頭の番号 + 1(0 = 掛けていない)*/
+
+_Static_assert(N4_STATES < 0xFFFFu && N4_OWNERS < 0xFFFFu && N4_CLIENTS < 0xFFFFu && N4_RECLAIM < 0xFFFFu, "鎖の番号 + 1 が 16 ビットに入ること");
+_Static_assert(N4_STATES % 64u == 0 && N4_OWNERS % 64u == 0, "ビット表は 64 の倍数");
+
+static void l_push(uint16_t *head, n4_link_t *L, uint32_t i)
+{
+    const uint16_t h = *head;
+    L[i].prev = 0;
+    L[i].next = h;
+    if (h) L[h - 1u].prev = (uint16_t)(i + 1u);
+    *head = (uint16_t)(i + 1u);
+}
+
+static void l_del(uint16_t *head, n4_link_t *L, uint32_t i)
+{
+    const uint16_t n = L[i].next, p = L[i].prev;
+    if (p) L[p - 1u].next = n; else *head = n;
+    if (n) L[n - 1u].prev = p;
+    L[i].next = L[i].prev = 0;
+}
+
+/* ビット表の一番小さい空き(無ければ n)*/
+static uint32_t bm_first_free(const uint64_t *bm, uint32_t n)
+{
+    for (uint32_t w = 0; w < n / 64u; w++)
+        if (bm[w] != ~0ull) return w * 64u + (uint32_t)__builtin_ctzll(~bm[w]);
+    return n;
+}
+static void bm_on(uint64_t *bm, uint32_t i) { bm[i / 64u] |= 1ull << (i % 64u); }
+static void bm_off(uint64_t *bm, uint32_t i) { bm[i / 64u] &= ~(1ull << (i % 64u)); }
+
+static uint32_t fhash(const vfs_lkey_t *k)
+{
+    const uint64_t h = k->ino * 0x9E3779B97F4A7C15ull ^ k->fsid * 0xC2B2AE3D27D4EB4Full;
+    return (uint32_t)(h >> 40) & (N4_FHASH - 1u);
+}
+
+static uint32_t fnv(uint32_t h, const uint8_t *d, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++) { h ^= d[i]; h *= 16777619u; }
+    return h;
+}
+
+static uint32_t ohash(uint32_t client, uint8_t kind, const uint8_t *d, uint32_t len)
+{
+    uint32_t h = fnv(2166136261u ^ (client * 0x9E3779B1u) ^ kind, d, len);
+    return (h ^ (h >> 16)) & (N4_OHASH - 1u);
+}
+
+static uint32_t cohash(const uint8_t *d, uint32_t len)
+{
+    const uint32_t h = fnv(2166136261u, d, len);
+    return (h ^ (h >> 16)) & (N4_CHASH - 1u);
+}
+
+static void sha256(const uint8_t *d, uint32_t len, uint8_t out[32]) { (void)crypto_hash(CRYPTO_SHA256, d, len, out); }
+
+/* 再起動の前に状態を持っていた client(co_ownerid の要約。段階 10 で要約にした)*/
+typedef struct { uint8_t dig[32]; uint32_t len; uint8_t in_use, seen; uint16_t next; } n4_rec_t;
+static n4_rec_t s_rec[N4_RECLAIM];
+static uint16_t s_rhead[N4_RHASH];
 static uint32_t s_nrec;          /* 起動で読んだ記録の数 */
+static uint32_t s_nseen;         /* s_rec のうち RECLAIM_COMPLETE を済ませた数(grace を早く終えるか。段階 10 で数えて持つ)*/
 static int      s_grace_was;
 static uint64_t s_boot_t;        /* 起動の処理をした時刻(取り戻しにかかった時間を出す)*/
 
-/* 安定記憶の NFSv4 の区画: 取り戻せる client(中身を書いてから印)*/
-typedef struct { uint32_t in_use; uint32_t len; uint8_t owner[NFS4_OPAQUE_LIMIT]; } n4_disk_rec_t;
+static uint32_t rhash(const uint8_t dig[32]) { return kld_be32(dig) & (N4_RHASH - 1u); }
+
+static void rec_clear(void)
+{
+    kmemset(s_rec, 0, sizeof(s_rec));
+    kmemset(s_rhead, 0, sizeof(s_rhead));
+    s_nseen = 0;
+}
+
+static void rec_add(uint32_t i, const uint8_t dig[32], uint32_t len)
+{
+    n4_rec_t *r = &s_rec[i];
+    r->in_use = 1;
+    r->seen = 0;
+    r->len = len;
+    kmemcpy(r->dig, dig, 32);
+    const uint32_t b = rhash(dig);
+    r->next = s_rhead[b];
+    s_rhead[b] = (uint16_t)(i + 1u);
+}
+
+/* 安定記憶の NFSv4 の区画: 取り戻せる client(中身を書いてから印)。段階 10、PLAN.md 7.1 の区切り D で co_ownerid を
+ * SHA-256 の要約に縮めた(1 件 64 バイト、1,088 件で 68 KiB)。印は 1 ではなく形の印 N4_REC_MARK にする(前の形の区画を
+ * 読み違えないため。区画の並び自体も変わったので vfs_stable の見出しの版も進めてあり、前の形の区画は作り直しになる)*/
+#define N4_REC_MARK 0x4E345232u   /* "N4R2" */
+typedef struct { uint32_t mark; uint32_t len; uint8_t dig[32]; uint8_t rsv[24]; } n4_disk_rec_t;
+_Static_assert(sizeof(n4_disk_rec_t) == 64u, "1 件 64 バイト");
 static n4_disk_rec_t *disk_recs(void)
 {
     _Static_assert(N4_RECLAIM * sizeof(n4_disk_rec_t) <= 128u * 1024u, "NFSv4 の区画に入ること");
     return (n4_disk_rec_t *)vfs_stable_area(VFS_ST_NFS4, NULL);
 }
 static void disk_put(uint32_t i, uint32_t len) { vfs_stable_write(VFS_ST_NFS4, i * (uint32_t)sizeof(n4_disk_rec_t), len); }
+
+/* 区画の引き(段階 10): 要約の鎖・空きのビット表・記録ごとに記録済みの生きている client の数(s_dref。0 になったら消す。
+ * 前は client を捨てるたびに、同じ持ち主の記録済みの client が居るかを全部の client で照らしていた)。
+ * 最初に区画を触るときに 1 回だけ区画を読んで作る(1,088 件を読むだけ。起動の処理か最初の RECLAIM_COMPLETE)*/
+static uint16_t s_dhead[N4_RHASH];
+static uint16_t s_dnext[N4_RECLAIM];
+static uint16_t s_dref[N4_RECLAIM];
+static uint64_t s_dused[(N4_RECLAIM + 63u) / 64u];
+static int      s_dbuilt;
+static uint32_t s_purge_cur = N4_RECLAIM, s_purged;   /* grace の後の片付け(N4_RECLAIM = していない)*/
+
+static int disk_used(const n4_disk_rec_t *d, uint32_t i) { return d[i].mark == N4_REC_MARK; }
+
+static void didx_add(const n4_disk_rec_t *d, uint32_t i)
+{
+    const uint32_t b = rhash(d[i].dig);
+    s_dnext[i] = s_dhead[b];
+    s_dhead[b] = (uint16_t)(i + 1u);
+    bm_on(s_dused, i);
+}
+
+static void didx_del(const n4_disk_rec_t *d, uint32_t i)
+{
+    uint16_t *pp = &s_dhead[rhash(d[i].dig)];
+    while (*pp && *pp != i + 1u) pp = &s_dnext[*pp - 1u];
+    if (*pp) *pp = s_dnext[i];
+    s_dnext[i] = 0;
+    s_dref[i] = 0;
+    bm_off(s_dused, i);
+}
+
+static n4_disk_rec_t *disk_index(void)
+{
+    n4_disk_rec_t *d = disk_recs();
+    if (d == NULL || s_dbuilt) return d;
+    s_dbuilt = 1;
+    kmemset(s_dhead, 0, sizeof(s_dhead));
+    kmemset(s_dnext, 0, sizeof(s_dnext));
+    kmemset(s_dref, 0, sizeof(s_dref));
+    kmemset(s_dused, 0, sizeof(s_dused));
+    for (uint32_t i = 0; i < N4_RECLAIM; i++) if (disk_used(d, i)) didx_add(d, i);
+    return d;
+}
+
+/* (要約, 長さ) の記録の番号(無ければ N4_RECLAIM)*/
+static uint32_t disk_find(const n4_disk_rec_t *d, const uint8_t dig[32], uint32_t len)
+{
+    for (uint16_t j = s_dhead[rhash(dig)]; j; j = s_dnext[j - 1u]) {
+        const uint32_t i = j - 1u;
+        if (disk_used(d, i) && d[i].len == len && kmemcmp(d[i].dig, dig, 32) == 0) return i;
+    }
+    return N4_RECLAIM;
+}
+
+/* 記録を消す(印を先に消す)*/
+static void disk_drop(n4_disk_rec_t *d, uint32_t i)
+{
+    didx_del(d, i);
+    d[i].mark = 0;
+    disk_put(i, 4u);
+}
 
 static void new_boot(void)
 {
@@ -79,13 +271,30 @@ n4_client_t *n4s_client_by_id(uint64_t clientid)
     return NULL;
 }
 
+/* 持ち主で探す。同じ持ち主が何人か居れば番号の一番小さいもの(前は頭から舐めて最初のもの。段階 10 で鎖にした)*/
 n4_client_t *n4s_client_by_owner(const uint8_t *owner, uint32_t len, int confirmed)
 {
-    for (uint32_t i = 0; i < N4_CLIENTS; i++) {
-        n4_client_t *c = &g_n4_client[i];
-        if (c->in_use && c->confirmed == confirmed && c->ownerlen == len && kmemcmp(c->owner, owner, len) == 0) return c;
+    n4_client_t *best = NULL;
+    for (uint16_t j = s_cohead[cohash(owner, len)]; j; j = s_colink[j - 1u].next) {
+        n4_client_t *c = &g_n4_client[j - 1u];
+        if (c->in_use && c->confirmed == confirmed && c->ownerlen == len && kmemcmp(c->owner, owner, len) == 0 &&
+            (best == NULL || c < best))
+            best = c;
     }
-    return NULL;
+    return best;
+}
+
+void n4s_client_set_owner(n4_client_t *c, const uint8_t *owner, uint32_t len)
+{
+    const uint32_t ci = n4s_client_index(c);
+    if (len > NFS4_OPAQUE_LIMIT) len = NFS4_OPAQUE_LIMIT;
+    if (s_cobucket[ci]) { l_del(&s_cohead[s_cobucket[ci] - 1u], s_colink, ci); s_cobucket[ci] = 0; }
+    c->ownerlen = len;
+    kmemcpy(c->owner, owner, len);
+    sha256(owner, len, c->odig);   /* 1 KiB でも数 us(EXCHANGE_ID で 1 回)*/
+    const uint32_t b = cohash(owner, len);
+    l_push(&s_cohead[b], s_colink, ci);
+    s_cobucket[ci] = (uint16_t)(b + 1u);
 }
 
 n4_client_t *n4s_client_new(void)
@@ -123,57 +332,60 @@ static int pred_client_owner(uint64_t o, void *arg)
     return oi < N4_OWNERS && g_n4_owner[oi].in_use && g_n4_owner[oi].client == ci;
 }
 
+/* client を捨てるとき、安定記憶の記録を消す。同じ持ち主の別の記録済みの client が居れば残す(記録ごとの数 s_dref で見る)*/
 static void unrecord(const n4_client_t *c)
 {
-    n4_disk_rec_t *d = disk_recs();
+    n4_disk_rec_t *d = disk_index();
     if (d == NULL || !c->recorded) return;
-    for (uint32_t i = 0; i < N4_CLIENTS; i++) {   /* 同じ持ち主の別の記録済みの client が居れば残す */
-        const n4_client_t *o = &g_n4_client[i];
-        if (o != c && o->in_use && o->recorded && o->ownerlen == c->ownerlen && kmemcmp(o->owner, c->owner, c->ownerlen) == 0) return;
-    }
-    for (uint32_t i = 0; i < N4_RECLAIM; i++) {
-        if (d[i].in_use && d[i].len == c->ownerlen && kmemcmp(d[i].owner, c->owner, c->ownerlen) == 0) { d[i].in_use = 0; disk_put(i, 4u); }
-    }
+    const uint32_t i = disk_find(d, c->odig, c->ownerlen);
+    if (i == N4_RECLAIM) return;
+    if (s_dref[i] > 1u) { s_dref[i]--; return; }
+    disk_drop(d, i);
+    /* 同じ (要約, 長さ) の記録が重ねてあれば(前の形では起こらないが)、前と同じく全部消す */
+    for (uint32_t k = disk_find(d, c->odig, c->ownerlen); k != N4_RECLAIM; k = disk_find(d, c->odig, c->ownerlen)) disk_drop(d, k);
 }
 
 void n4s_record(n4_client_t *c)
 {
-    for (uint32_t i = 0; i < N4_RECLAIM; i++)
-        if (s_rec[i].in_use && !s_rec[i].seen && s_rec[i].len == c->ownerlen && kmemcmp(s_rec[i].owner, c->owner, c->ownerlen) == 0) {
-            s_rec[i].seen = 1;
+    for (uint16_t j = s_rhead[rhash(c->odig)]; j; j = s_rec[j - 1u].next) {
+        n4_rec_t *r = &s_rec[j - 1u];
+        if (r->in_use && !r->seen && r->len == c->ownerlen && kmemcmp(r->dig, c->odig, 32) == 0) {
+            r->seen = 1;
+            s_nseen++;
             osal_log(OSAL_LOG_INFO, "nfs4: client %llx が取り戻し終えた(起動の処理から %llu ms)\n", (unsigned long long)c->clientid,
                      (unsigned long long)(get_us_from(s_boot_t) / 1000u));
         }
-    n4_disk_rec_t *d = disk_recs();
-    if (d == NULL || c->recorded) return;
-    uint32_t fr = N4_RECLAIM;
-    for (uint32_t i = 0; i < N4_RECLAIM; i++) {
-        if (d[i].in_use && d[i].len == c->ownerlen && kmemcmp(d[i].owner, c->owner, c->ownerlen) == 0) { c->recorded = 1; return; }
-        if (!d[i].in_use && fr == N4_RECLAIM) fr = i;
     }
-    if (fr == N4_RECLAIM) { osal_log(OSAL_LOG_WARN, "nfs4: 安定記憶の client の記録が満杯(%u)\n", N4_RECLAIM); return; }
+    n4_disk_rec_t *d = disk_index();
+    if (d == NULL || c->recorded) return;
+    const uint32_t have = disk_find(d, c->odig, c->ownerlen);
+    if (have != N4_RECLAIM) { s_dref[have]++; c->recorded = 1; return; }
+    const uint32_t fr = bm_first_free(s_dused, (N4_RECLAIM + 63u) / 64u * 64u);
+    if (fr >= N4_RECLAIM) { osal_log(OSAL_LOG_WARN, "nfs4: 安定記憶の client の記録が満杯(%u)\n", N4_RECLAIM); return; }
+    kmemset(&d[fr], 0, sizeof(d[fr]));
     d[fr].len = c->ownerlen;
-    kmemcpy(d[fr].owner, c->owner, c->ownerlen);
+    kmemcpy(d[fr].dig, c->odig, 32);
     disk_put(fr, (uint32_t)sizeof(n4_disk_rec_t));
-    d[fr].in_use = 1;
+    d[fr].mark = N4_REC_MARK;
     disk_put(fr, 4u);
+    didx_add(d, fr);
+    s_dref[fr] = 1;
     c->recorded = 1;
 }
 
 void n4s_boot(int fresh)
 {
     static int booted;
-    n4_disk_rec_t *d = disk_recs();
+    n4_disk_rec_t *d = disk_index();
     if (d == NULL || booted) return;
     booted = 1;
-    kmemset(s_rec, 0, sizeof(s_rec));
+    rec_clear();
     s_nrec = 0;
+    /* 起動のときに 1 回だけ(1,088 件を読む。要求の途中では呼ばれない)*/
     for (uint32_t i = 0; i < N4_RECLAIM; i++) {
-        if (!d[i].in_use) continue;
-        if (fresh || d[i].len == 0 || d[i].len > NFS4_OPAQUE_LIMIT) { d[i].in_use = 0; disk_put(i, 4u); continue; }
-        s_rec[s_nrec].in_use = 1;
-        s_rec[s_nrec].len = d[i].len;
-        kmemcpy(s_rec[s_nrec].owner, d[i].owner, d[i].len);
+        if (!disk_used(d, i)) continue;
+        if (fresh || d[i].len == 0 || d[i].len > NFS4_OPAQUE_LIMIT) { disk_drop(d, i); continue; }
+        rec_add(s_nrec, d[i].dig, d[i].len);
         s_nrec++;
     }
     vfs_stable_fence();
@@ -182,35 +394,73 @@ void n4s_boot(int fresh)
     osal_log(OSAL_LOG_INFO, "nfs4: 起動: 取り戻せる client %u%s\n", s_nrec, s_nrec ? "、grace に入る" : "");
 }
 
-/* grace の終わり(段階 6): 早く終えてよいか、終わったら戻ってこなかった client の記録を消す */
+/* grace の終わり(段階 6): 早く終えてよいか、終わったら戻ってこなかった client の記録を消す。
+ * 消すのは 1 回に 128 件ずつ(段階 10: 1,088 件の記録を 1 step で見て書くと 50 us を超えうる)*/
+#define N4_PURGE_N 128u
 static void grace_tick(void)
 {
     const int g = n4s_in_grace();
-    if (g && s_nrec) {
-        uint32_t seen = 0;
-        for (uint32_t i = 0; i < N4_RECLAIM; i++) seen += s_rec[i].in_use && s_rec[i].seen;
-        if (seen == s_nrec && nlm_boot_hosts() == 0) {
-            vfs_lock_grace_end();
-            osal_log(OSAL_LOG_INFO, "nfs4: 記録にある client %u が全部 RECLAIM_COMPLETE を済ませた。grace を終える\n", s_nrec);
-        }
+    if (g && s_nrec && s_nseen == s_nrec && nlm_boot_hosts() == 0) {
+        vfs_lock_grace_end();
+        osal_log(OSAL_LOG_INFO, "nfs4: 記録にある client %u が全部 RECLAIM_COMPLETE を済ませた。grace を終える\n", s_nrec);
     }
     if (s_grace_was && !n4s_in_grace()) {
-        n4_disk_rec_t *d = disk_recs();
-        uint32_t purged = 0;
-        for (uint32_t i = 0; d && i < N4_RECLAIM; i++) {
-            if (!d[i].in_use) continue;
-            int live = 0;
-            for (uint32_t k = 0; k < N4_CLIENTS && !live; k++) {
-                const n4_client_t *c = &g_n4_client[k];
-                live = c->in_use && c->recorded && c->ownerlen == d[i].len && kmemcmp(c->owner, d[i].owner, d[i].len) == 0;
-            }
-            if (!live) { d[i].in_use = 0; disk_put(i, 4u); purged++; }
-        }
-        if (purged) osal_log(OSAL_LOG_INFO, "nfs4: grace の間に戻ってこなかった client の記録 %u を消した\n", purged);
-        kmemset(s_rec, 0, sizeof(s_rec));
+        rec_clear();
         s_nrec = 0;
+        s_purge_cur = 0;
+        s_purged = 0;
     }
     s_grace_was = n4s_in_grace();
+    if (s_grace_was) s_purge_cur = N4_RECLAIM;   /* 片付けの途中で grace に入り直した(再起動の模擬): その grace の後にまた片付ける */
+    if (s_purge_cur < N4_RECLAIM) {
+        /* 記録済みの生きている client が居ない記録(s_dref = 0)を消す。前の「記録と同じ持ち主の記録済みの client が
+         * 居なければ消す」と同じ */
+        n4_disk_rec_t *d = disk_index();
+        const uint32_t end = s_purge_cur + N4_PURGE_N < N4_RECLAIM ? s_purge_cur + N4_PURGE_N : N4_RECLAIM;
+        for (uint32_t i = s_purge_cur; d && i < end; i++)
+            if (disk_used(d, i) && s_dref[i] == 0) { disk_drop(d, i); s_purged++; }
+        s_purge_cur = d ? end : N4_RECLAIM;
+        if (s_purge_cur == N4_RECLAIM && s_purged)
+            osal_log(OSAL_LOG_INFO, "nfs4: grace の間に戻ってこなかった client の記録 %u を消した\n", s_purged);
+    }
+}
+
+/* ---- state の鎖(段階 10)---- */
+/* 鎖から外して空ける(持ち主は見ない)*/
+static void state_drop(n4_state_t *s)
+{
+    const uint32_t i = n4s_state_index(s);
+    if (!s->in_use) return;
+    l_del(&s_fhead[fhash(&s->key)], s_flink, i);
+    if (s->client < N4_CLIENTS) { l_del(&s_chead[s->client], s_clink, i); s_cl_nst[s->client]--; }
+    if ((s_olinked[i / 64u] >> (i % 64u)) & 1u) { l_del(&s_ohead[s->open], s_olink, i); bm_off(s_olinked, i); }
+    if (s->kind == N4S_OPEN) {
+        /* 残っている lock の state は鎖から外すだけ(open の欄は前と同じく古い番号のまま。CLOSE は lock の state を先に
+         * 捨て、client を捨てるときは同じ client の lock の state もすぐ後に捨てるので、普通は残っていない)*/
+        while (s_ohead[i]) {
+            const uint32_t k = s_ohead[i] - 1u;
+            l_del(&s_ohead[i], s_olink, k);
+            bm_off(s_olinked, k);
+        }
+    }
+    if (s->owner < N4_OWNERS && s_own_nst[s->owner]) s_own_nst[s->owner]--;
+    if (s->kind == N4S_OPEN) s_nst_open--;
+    if (s->kind == N4S_LOCK) s_nst_lock--;
+    bm_off(s_st_used, i);
+    s->in_use = 0;
+}
+
+/* 持ち主を空ける */
+static void owner_free(uint32_t oi)
+{
+    n4_owner_t *o = &g_n4_owner[oi];
+    if (!o->in_use) return;
+    l_del(&s_nhead[ohash(o->client, o->kind, o->data, o->len)], s_nlink, oi);
+    if (o->client < N4_CLIENTS) l_del(&s_ochead[o->client], s_oclink, oi);
+    s_own_nst[oi] = 0;
+    bm_off(s_own_used, oi);
+    s_nown--;
+    o->in_use = 0;
 }
 
 void n4s_client_free(n4_client_t *c)
@@ -218,19 +468,17 @@ void n4s_client_free(n4_client_t *c)
     unrecord(c);
     uint32_t ci = n4s_client_index(c);
     (void)vfs_lock_release_if(pred_client_owner, &ci);
-    for (uint32_t i = 0; i < N4_STATES; i++) if (g_n4_state[i].in_use && g_n4_state[i].client == ci) g_n4_state[i].in_use = 0;
-    for (uint32_t i = 0; i < N4_OWNERS; i++) if (g_n4_owner[i].in_use && g_n4_owner[i].client == ci) g_n4_owner[i].in_use = 0;
+    /* その client の state と持ち主だけを、client ごとの鎖でたどる(段階 10。前は表を全部舐めていた)*/
+    while (s_chead[ci]) state_drop(&g_n4_state[s_chead[ci] - 1u]);
+    while (s_ochead[ci]) owner_free(s_ochead[ci] - 1u);
     for (uint32_t i = 0; i < N4_SESSIONS; i++)
         if (g_n4_sess_cl[i] == ci + 1u) { g_n4_session[i].in_use = 0; g_n4_sess_cl[i] = 0; }
+    if (s_cobucket[ci]) { l_del(&s_cohead[s_cobucket[ci] - 1u], s_colink, ci); s_cobucket[ci] = 0; }
     c->in_use = 0;
 }
 
-int n4s_client_has_state(const n4_client_t *c)
-{
-    const uint32_t ci = n4s_client_index(c);
-    for (uint32_t i = 0; i < N4_STATES; i++) if (g_n4_state[i].in_use && !g_n4_state[i].closed && g_n4_state[i].client == ci) return 1;
-    return 0;
-}
+/* CLOSE / FREE_STATEID の後の state(closed)は数えない。closed は今は立てる箇所が無いので、数 = client の state の数 */
+int n4s_client_has_state(const n4_client_t *c) { return s_cl_nst[n4s_client_index(c)] != 0; }
 
 uint32_t n4s_client_sessions(const n4_client_t *c)
 {
@@ -249,10 +497,12 @@ uint32_t n4s_lease_left(const n4_client_t *c)
     return us >= lease ? 0u : (uint32_t)((lease - us) / 1000000ull);
 }
 
-int n4s_reclaimable(const uint8_t *owner, uint32_t len)
+int n4s_reclaimable(const n4_client_t *c)
 {
-    for (uint32_t i = 0; i < N4_RECLAIM; i++)
-        if (s_rec[i].in_use && s_rec[i].len == len && kmemcmp(s_rec[i].owner, owner, len) == 0) return 1;
+    for (uint16_t j = s_rhead[rhash(c->odig)]; j; j = s_rec[j - 1u].next) {
+        const n4_rec_t *r = &s_rec[j - 1u];
+        if (r->in_use && r->len == c->ownerlen && kmemcmp(r->dig, c->odig, 32) == 0) return 1;
+    }
     return 0;
 }
 
@@ -265,7 +515,8 @@ void n4s_tick(void)
     vfs_stable_tick();
     if (n4s_in_grace()) return;
     const uint64_t lease = (uint64_t)NFS4_LEASE_S * 1000000ull;
-    /* 1 回に N4_TICK_N 個ずつ(1,088 個の client を 1 step で舐めると 50 us を超える。段階 10)*/
+    /* 1 回に N4_TICK_N 個ずつ見る(1,088 個の client を 1 step で舐めると 50 us を超える。段階 10)。消すのは 1 回に
+     * 1 つまで(消すたびに範囲ロックの表を 1 回なめる。段階 10、PLAN.md 7.1 の区切り D)*/
     static uint32_t cur;
     for (uint32_t k = 0; k < N4_TICK_N; k++) {
         const uint32_t i = cur;
@@ -274,6 +525,7 @@ void n4s_tick(void)
         if (c->in_use && get_us_from(c->renewed) >= (c->confirmed ? 2ull * lease : lease)) {
             osal_log(OSAL_LOG_INFO, "nfs4: client %llx の lease が切れた。状態を捨てる\n", (unsigned long long)c->clientid);
             n4s_client_free(c);
+            break;
         }
     }
 }
@@ -282,15 +534,13 @@ static int pred_nfs4(uint64_t o, void *arg) { (void)arg; return (o >> 56) == (VF
 
 void n4s_restart(void)
 {
-    /* 状態を持っていた確認済みの client を記録に残す */
-    kmemset(s_rec, 0, sizeof(s_rec));
+    /* 状態を持っていた確認済みの client を記録に残す(要約は client が持っている)*/
+    rec_clear();
     uint32_t n = 0;
     for (uint32_t i = 0; i < N4_CLIENTS && n < N4_RECLAIM; i++) {
         const n4_client_t *c = &g_n4_client[i];
         if (!c->in_use || !c->confirmed || !c->had_state) continue;
-        s_rec[n].in_use = 1;
-        s_rec[n].len = c->ownerlen;
-        kmemcpy(s_rec[n].owner, c->owner, c->ownerlen);
+        rec_add(n, c->odig, c->ownerlen);
         n++;
     }
     (void)vfs_lock_release_if(pred_nfs4, NULL);   /* NFSv4 のロックだけ(NLM は `nlm restart` が別に模擬する)*/
@@ -299,6 +549,19 @@ void n4s_restart(void)
     kmemset(g_n4_sess_cl, 0, sizeof(g_n4_sess_cl));
     kmemset(g_n4_owner, 0, sizeof(g_n4_owner));
     kmemset(g_n4_state, 0, sizeof(g_n4_state));
+    /* 鎖・ビット表・数も空に(段階 10)。安定記憶の記録は残し、記録済みの client の数だけ 0 に(grace の後に消す)*/
+    kmemset(s_fhead, 0, sizeof(s_fhead)); kmemset(s_flink, 0, sizeof(s_flink));
+    kmemset(s_chead, 0, sizeof(s_chead)); kmemset(s_clink, 0, sizeof(s_clink));
+    kmemset(s_ohead, 0, sizeof(s_ohead)); kmemset(s_olink, 0, sizeof(s_olink)); kmemset(s_olinked, 0, sizeof(s_olinked));
+    kmemset(s_st_used, 0, sizeof(s_st_used));
+    kmemset(s_cl_nst, 0, sizeof(s_cl_nst)); kmemset(s_own_nst, 0, sizeof(s_own_nst));
+    s_nst_open = s_nst_lock = 0;
+    kmemset(s_nhead, 0, sizeof(s_nhead)); kmemset(s_nlink, 0, sizeof(s_nlink));
+    kmemset(s_ochead, 0, sizeof(s_ochead)); kmemset(s_oclink, 0, sizeof(s_oclink));
+    kmemset(s_own_used, 0, sizeof(s_own_used));
+    s_nown = 0;
+    kmemset(s_cohead, 0, sizeof(s_cohead)); kmemset(s_colink, 0, sizeof(s_colink)); kmemset(s_cobucket, 0, sizeof(s_cobucket));
+    kmemset(s_dref, 0, sizeof(s_dref));
     new_boot();
     vfs_lock_grace_begin(ticks_to_us(timer_now()), s_grace_s);
     osal_log(OSAL_LOG_INFO, "nfs4: 再起動の模擬: 取り戻せる client %u、grace %u 秒\n", n, s_grace_s);
@@ -337,14 +600,15 @@ n4_session_t *n4s_session_new(uint32_t client)
 void n4s_session_free(n4_session_t *s) { s->in_use = 0; g_n4_sess_cl[s - g_n4_session] = 0; }
 
 /* ---- 持ち主 ---- */
+/* (client, 種類, 不透明な値) のハッシュの鎖で探す。作るときは空きのビット表の一番小さい番号(段階 10)*/
 uint32_t n4s_owner_get(uint32_t client, uint8_t kind, const uint8_t *d, uint32_t len, int create)
 {
-    uint32_t fr = N4_OWNERS;
-    for (uint32_t i = 0; i < N4_OWNERS; i++) {
-        n4_owner_t *o = &g_n4_owner[i];
-        if (!o->in_use) { if (fr == N4_OWNERS) fr = i; continue; }
-        if (o->client == client && o->kind == kind && o->len == len && kmemcmp(o->data, d, len) == 0) return i;
+    const uint32_t b = ohash(client, kind, d, len);
+    for (uint16_t j = s_nhead[b]; j; j = s_nlink[j - 1u].next) {
+        const n4_owner_t *o = &g_n4_owner[j - 1u];
+        if (o->in_use && o->client == client && o->kind == kind && o->len == len && kmemcmp(o->data, d, len) == 0) return j - 1u;
     }
+    const uint32_t fr = bm_first_free(s_own_used, N4_OWNERS);
     if (!create || fr == N4_OWNERS || len > NFS4_OPAQUE_LIMIT) return N4_OWNERS;
     n4_owner_t *o = &g_n4_owner[fr];
     o->in_use = 1;
@@ -352,6 +616,11 @@ uint32_t n4s_owner_get(uint32_t client, uint8_t kind, const uint8_t *d, uint32_t
     o->client = client;
     o->len = len;
     kmemcpy(o->data, d, len);
+    l_push(&s_nhead[b], s_nlink, fr);
+    if (client < N4_CLIENTS) l_push(&s_ochead[client], s_oclink, fr);
+    s_own_nst[fr] = 0;
+    bm_on(s_own_used, fr);
+    s_nown++;
     return fr;
 }
 
@@ -368,36 +637,61 @@ void n4s_stateid_of(const n4_state_t *s, nfs4_stateid_t *sid)
     kst_be32(sid->other + 8, s->idx_gen);
 }
 
-n4_state_t *n4s_state_new(uint8_t kind)
+n4_state_t *n4s_state_new(uint8_t kind, uint32_t client, uint32_t owner, const vfs_lkey_t *key, uint32_t open)
 {
-    for (uint32_t i = 0; i < N4_STATES; i++) {
-        n4_state_t *s = &g_n4_state[i];
-        if (s->in_use) continue;
-        kmemset(s, 0, sizeof(*s));
-        s->in_use = 1;
-        s->kind = kind;
-        s->seqid = 1;
-        s->idx_gen = ++s_gen;
-        return s;
-    }
-    /* 一杯: 閉じた番号を使い回す */
-    for (uint32_t i = 0; i < N4_STATES; i++) {
-        n4_state_t *s = &g_n4_state[i];
-        if (s->closed) { s->in_use = 0; return n4s_state_new(kind); }
+    /* 空きの一番小さい番号(前と同じ番号を選ぶ)。前の「一杯なら閉じた番号を使い回す」は、closed を立てる箇所が無く
+     * 使われていなかったので除いた(段階 10)*/
+    const uint32_t i = bm_first_free(s_st_used, N4_STATES);
+    if (i == N4_STATES) return NULL;
+    n4_state_t *s = &g_n4_state[i];
+    kmemset(s, 0, sizeof(*s));
+    s->in_use = 1;
+    s->kind = kind;
+    s->seqid = 1;
+    s->idx_gen = ++s_gen;
+    s->set_.client = client;
+    s->set_.owner = owner;
+    s->set_.open = kind == N4S_LOCK ? open : N4_STATES;
+    s->set_.key = *key;
+    bm_on(s_st_used, i);
+    l_push(&s_fhead[fhash(key)], s_flink, i);
+    if (client < N4_CLIENTS) { l_push(&s_chead[client], s_clink, i); s_cl_nst[client]++; }
+    if (kind == N4S_LOCK && s->open < N4_STATES) { l_push(&s_ohead[s->open], s_olink, i); bm_on(s_olinked, i); }
+    if (owner < N4_OWNERS) s_own_nst[owner]++;
+    if (kind == N4S_OPEN) s_nst_open++;
+    if (kind == N4S_LOCK) s_nst_lock++;
+    return s;
+}
+
+n4_state_t *n4s_file_next(const vfs_lkey_t *k, const n4_state_t *prev)
+{
+    uint16_t j = prev ? s_flink[n4s_state_index(prev)].next : s_fhead[fhash(k)];
+    for (; j; j = s_flink[j - 1u].next) {
+        n4_state_t *t = &g_n4_state[j - 1u];
+        if (t->key.fsid == k->fsid && t->key.ino == k->ino) return t;
     }
     return NULL;
+}
+
+n4_state_t *n4s_open_lock_next(const n4_state_t *open, const n4_state_t *prev)
+{
+    const uint16_t j = prev ? s_olink[n4s_state_index(prev)].next : s_ohead[n4s_state_index(open)];
+    return j ? &g_n4_state[j - 1u] : NULL;
 }
 
 void n4s_state_free(n4_state_t *s)
 {
     /* 閉じたら BAD_STATEID(古い stateid を見分けるのはしない)*/
-    s->in_use = 0;
-    /* その持ち主の state がもう無ければ持ち主も空ける(4.1 では持ち主の seqid を覚えておく要は無い)*/
+    if (!s->in_use) return;
+    state_drop(s);
+    /* その持ち主の state がもう無ければ持ち主も空ける(4.1 では持ち主の seqid を覚えておく要は無い)。
+     * 持ち主ごとの state の数で見る(段階 10)。範囲ロックの持ち主になるのは lock-owner だけなので、open-owner では
+     * 範囲ロックの表(全部をなめる vfs_lock_owner_any)を見ない(見ても必ず「無い」)*/
     const uint32_t oi = s->owner;
-    for (uint32_t i = 0; i < N4_STATES; i++) if (g_n4_state[i].in_use && g_n4_state[i].owner == oi) return;
-    if (oi < N4_OWNERS && g_n4_owner[oi].kind == (s->kind == N4S_OPEN ? N4O_OPEN : N4O_LOCK) &&
-        !vfs_lock_owner_any(n4s_lock_owner_id(oi)))
-        g_n4_owner[oi].in_use = 0;
+    if (oi >= N4_OWNERS || s_own_nst[oi] != 0) return;
+    if (!g_n4_owner[oi].in_use) return;
+    if (s->kind == N4S_OPEN && g_n4_owner[oi].kind == N4O_OPEN) { owner_free(oi); return; }
+    if (s->kind != N4S_OPEN && g_n4_owner[oi].kind == N4O_LOCK && !vfs_lock_owner_any(n4s_lock_owner_id(oi))) owner_free(oi);
 }
 
 int n4s_is_special(const nfs4_stateid_t *sid, int *bypass)
@@ -409,6 +703,7 @@ int n4s_is_special(const nfs4_stateid_t *sid, int *bypass)
     return 0;
 }
 
+/* other の番号で直に引き、世代(idx_gen)で使い回された番号の古い stateid を弾く(表は舐めない)*/
 uint32_t n4s_state_find(const nfs4_stateid_t *sid, uint64_t want_client, n4_state_t **out)
 {
     const uint32_t boot = kld_be32(sid->other);
@@ -444,27 +739,25 @@ int n4s_courtesy_expire(uint32_t client)
 
 int n4s_share_conflict(const vfs_lkey_t *k, uint32_t access, uint32_t deny, const n4_state_t *except)
 {
-    /* 衝突の相手が lease の切れた client なら捨てて見直す(相手が何人いても。client の数で終わる)*/
+    /* 衝突の相手が lease の切れた client なら捨てて見直す(相手が何人いても。client の数で終わる)。
+     * 相手はそのファイルの鎖で探し、前と同じく番号の一番小さい相手を選ぶ(段階 10)*/
     for (uint32_t pass = 0; pass <= N4_CLIENTS; pass++) {
-        uint32_t who = N4_CLIENTS;
-        for (uint32_t i = 0; i < N4_STATES && who == N4_CLIENTS; i++) {
-            const n4_state_t *s = &g_n4_state[i];
+        const n4_state_t *first = NULL;
+        for (const n4_state_t *s = n4s_file_next(k, NULL); s; s = n4s_file_next(k, s)) {
             if (!s->in_use || s->kind != N4S_OPEN || s->closed || s == except) continue;
-            if (s->key.fsid != k->fsid || s->key.ino != k->ino) continue;
-            if ((s->deny & access) || (s->access & deny)) who = s->client;
+            if (((s->deny & access) || (s->access & deny)) && (first == NULL || s < first)) first = s;
         }
-        if (who == N4_CLIENTS) return 0;
-        if (!n4s_courtesy_expire(who)) return 1;
+        if (first == NULL) return 0;
+        if (!n4s_courtesy_expire(first->client)) return 1;
     }
     return 1;
 }
 
 int n4s_open_has_locks(const n4_state_t *open)
 {
-    const uint32_t oi = n4s_state_index(open);
-    for (uint32_t i = 0; i < N4_STATES; i++) {
-        const n4_state_t *s = &g_n4_state[i];
-        if (!s->in_use || s->kind != N4S_LOCK || s->open != oi) continue;
+    /* その open の lock の state だけを open ごとの鎖でたどる(段階 10)*/
+    for (const n4_state_t *s = n4s_open_lock_next(open, NULL); s; s = n4s_open_lock_next(open, s)) {
+        if (!s->in_use || s->kind != N4S_LOCK) continue;
         if (vfs_lock_owner_has(&s->key, n4s_lock_owner_id(s->owner))) return 1;   /* その lock-owner がこのファイルに持つ */
     }
     return 0;
@@ -472,18 +765,13 @@ int n4s_open_has_locks(const n4_state_t *open)
 
 void n4s_show(void)
 {
-    uint32_t nc = 0, ncf = 0, ns = 0, no = 0, nop = 0, nlk = 0;
+    uint32_t nc = 0, ncf = 0, ns = 0;
     for (uint32_t i = 0; i < N4_CLIENTS; i++) { nc += g_n4_client[i].in_use; ncf += g_n4_client[i].in_use && g_n4_client[i].confirmed; }
-    for (uint32_t i = 0; i < N4_SESSIONS; i++) ns += g_n4_session[i].in_use;
-    for (uint32_t i = 0; i < N4_OWNERS; i++) no += g_n4_owner[i].in_use;
-    for (uint32_t i = 0; i < N4_STATES; i++) {
-        if (!g_n4_state[i].in_use || g_n4_state[i].closed) continue;
-        nop += g_n4_state[i].kind == N4S_OPEN;
-        nlk += g_n4_state[i].kind == N4S_LOCK;
-    }
+    for (uint32_t i = 0; i < N4_SESSIONS; i++) ns += g_n4_sess_cl[i] != 0u;   /* 影で数える(1 つ約 100 KiB の構造体を舐めない)*/
+    /* 持ち主・open・lock の stateid の数は数えて持っている(段階 10)。closed は立てる箇所が無いので数に入れたまま */
     osal_log(OSAL_LOG_INFO, "nfs4: 起動の値 %08x、grace %s(%u 秒)、client %u(確認済み %u)、session %u、持ち主 %u、open %u、"
-             "lock の stateid %u、範囲ロック %u\n", g_n4_boot, n4s_in_grace() ? "中" : "外", s_grace_s, nc, ncf, ns, no, nop,
-             nlk, vfs_lock_count());
+             "lock の stateid %u、範囲ロック %u\n", g_n4_boot, n4s_in_grace() ? "中" : "外", s_grace_s, nc, ncf, ns, s_nown,
+             s_nst_open, s_nst_lock, vfs_lock_count());
     for (uint32_t i = 0, shown = 0; i < N4_CLIENTS; i++) {
         const n4_client_t *c = &g_n4_client[i];
         if (!c->in_use) continue;

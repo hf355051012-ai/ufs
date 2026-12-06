@@ -18,8 +18,8 @@
  * ===============================================================*/
 #include <stdint.h>
 
-#define VFS_LOCKS     4096u
-#define VFS_LOCK_HASH 256u
+#define VFS_LOCKS     16384u   /* 1,024 台の客の SMB・NFSv4・NLM のロック(段階 10、PLAN.md 7.1 の区切り D)*/
+#define VFS_LOCK_HASH 4096u
 #define VFS_LEND      0xFFFFFFFFFFFFFFFFull
 
 enum { VFS_LK_READ = 1, VFS_LK_WRITE = 2 };
@@ -50,6 +50,8 @@ int  vfs_lock_held(const vfs_lkey_t *k, uint64_t owner, uint64_t start, uint64_t
 int  vfs_lock_owner_has(const vfs_lkey_t *k, uint64_t owner);
 /* 持ち主がどこかのファイルに 1 つでも持っているか(全部を見る)*/
 int  vfs_lock_owner_any(uint64_t owner);
+/* 上の 32 ビット(種類と NLM の客)が owner と同じ持ち主のロックがあるか(NLM の客の片付け。持ち主の組の鎖だけを見る)*/
+int  vfs_lock_group_any(uint64_t owner);
 void vfs_lock_set_notify(void (*fn)(const vfs_lkey_t *k));
 /* サーバ全体の grace(段階 5): NLM と NFSv4 が同じものを見る(knfsd の locks_in_grace と同じく 1 つ)。
  * 再起動の模擬が始め、sec 秒で終わる。時刻は呼び出し側が渡す(単調時計の us)*/

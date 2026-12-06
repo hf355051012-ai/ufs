@@ -12,7 +12,7 @@
 #include "osal.h"
 #include "klib.h"
 
-#define SMB_OPENS 256u
+#define SMB_OPENS 4096u   /* 1,024 台の客 × 4(段階 10、PLAN.md 7.1 の区切り D。番号は 16 ビットの鎖に入る大きさまで)*/
 #define NAME_MAX_ 255u
 #define PATH_MAX_ 1024u
 
@@ -28,7 +28,8 @@ typedef struct {
     int      in_use;
     uint32_t gen;
     uint64_t vol;              /* FileId の Volatile */
-    uint32_t si, ti;           /* セッション / ツリーの番号 */
+    /* セッション / ツリーの番号・持ち主(hi)・切れた durable(disc と期限)・CreateGuid がある(has_cg)は、表を順に見ずに
+     * 引けるよう open_t の外の配列へ移した(段階 10、PLAN.md 7.1 の区切り D。下の「開いたものを引く仕組み」)*/
     vfs_fs_t fs;
     vfs_fh_t fh;
     vfs_fh_t parent;           /* 名前で消す / 名前を変えるための親 */
@@ -48,17 +49,13 @@ typedef struct {
                                 * リースのどれをブレークしないかを決める。下の「ディレクトリのリース」)*/
     uint8_t  mtime_fixed;      /* 書き込みの時刻を固定した(SET_INFO で時刻を入れた / -1 で止めた。-2 で戻す)。この開いたものからの
                                 * 書き込み・大きさの変更では mtime を進めない(MS-FSA の UserSetModificationTime)*/
-    uint32_t hi;               /* oplock / リースの持ち主(表の番号 + 1、0 = 無し)*/
     /* durable(下の「durable handle」)*/
     uint8_t  dur;              /* 0 = 無し、1 = v1、2 = v2 */
-    uint8_t  disc;             /* 接続が切れて残っている */
-    uint8_t  has_cg;           /* create_guid がある(v2)*/
     uint8_t  act;              /* 開いたときの CreateAction(再送の応答に使う)*/
     uint32_t dur_ms;           /* 切れてから残す長さ */
     uint32_t uid;              /* 開いた利用者(繋ぎ直しで照らす)*/
-    uint64_t disc_deadline;
     uint8_t  cguid[16];        /* 開いた接続の ClientGuid */
-    uint8_t  create_guid[16];
+    uint8_t  create_guid[16];  /* v2 の CreateGuid(あるかどうかは s_o_cg)*/
     uint64_t pos;              /* FilePositionInformation */
     uint8_t  replay_ok;        /* CREATE の再送に同じ開いたものを返せる(ほかの要求で使うまで。replay.replay6)*/
     uint8_t  lseq[64];         /* LOCK の LockSequence(durable のとき。0 = 無効、それ以外 = 番号 + 1)*/
@@ -86,10 +83,150 @@ static uint32_t s_open_gen;
 static int fh_eq(const vfs_fh_t *a, const vfs_fh_t *b) { return a->ino == b->ino && a->fsid == b->fsid; }
 /* 開いたもののファイル(ストリームなら元のファイル)*/
 static const vfs_fh_t *file_of(const open_t *o) { return o->is_stream ? &o->base : &o->fh; }
+
+/* ---- 開いたものを引く仕組み(段階 10、PLAN.md 7.1 の区切り D)----
+ * 1,024 台の客を繋ぐため、開いたもの・持ち主・ロックの表を 4,096 個にした。open_t は 1 個約 2.1 KiB(path などを含む)
+ * あるので、頭から順に全部を触ると 1 回の要求で数十 us かかり 50 us の規則を破る。そこで探し方の種類ごとに引き方を持つ:
+ *   - ファイルの ID(fsid・ino)で探すもの: ハッシュの桶から辿る鎖(表の番号 + 1 でつなぐ)。fh(開いたもの自身)の鎖と、
+ *     ストリームの base(元のファイル)の鎖の 2 本。fh / base を書き換えたら o_link_file() で掛け直す
+ *   - セッション・ツリー・CreateGuid・切れた durable の期限: open_t から外へ移した小さい配列(影)を順に見る。
+ *     open_t の側に欄を残さないので、影を通さない読み書きはコンパイルで分かる
+ *   - 持ち主(hi): 持ち主ごとの開いたものの鎖(下の「oplock とリース」の o_set_hi)
+ *   - パスの頭の一致(ディレクトリの名前の変更): 祖先の各段のパスのハッシュ(o_set_path)
+ *   - 空きの探しと数: 使っている番号のビット表と数
+ * 引いたものには前と同じ条件をもう一度そのまま照らす(ハッシュの衝突で余計に当たっても結果は変わらない)。
+ * 「最初に当たったもの」を返すところは、当たったうちの番号のいちばん小さいものを選ぶ(順に見ていたときと同じもの)*/
+#define FB_BITS 12u
+#define FB_N    (1u << FB_BITS)   /* ファイルの ID の桶の数 */
+typedef struct { uint16_t prev, next; } lnk_t;   /* 鎖の前と次(表の番号 + 1。0 = 無し)*/
+
+static uint32_t fbkt(uint64_t fsid, uint64_t ino)
+{
+    return (uint32_t)(((ino ^ (fsid * 0xC2B2AE3D27D4EB4Full)) * 0x9E3779B97F4A7C15ull) >> (64u - FB_BITS));
+}
+
+/* 鎖へ足す: 番号の小さい順の位置へ(頭から順に見ていたときと同じ順に辿れる。ブレークを送る順などを変えないため)*/
+static void lnk_add(lnk_t *l, uint16_t *head, uint32_t i)
+{
+    uint32_t p = 0, c = *head;
+    while (c != 0 && c - 1u < i) { p = c; c = l[c - 1u].next; }
+    l[i].prev = (uint16_t)p;
+    l[i].next = (uint16_t)c;
+    if (p == 0) *head = (uint16_t)(i + 1u); else l[p - 1u].next = (uint16_t)(i + 1u);
+    if (c != 0) l[c - 1u].prev = (uint16_t)(i + 1u);
+}
+/* 鎖の頭へ足す(順に意味の無い鎖。足すのが速い)*/
+static void lnk_push(lnk_t *l, uint16_t *head, uint32_t i)
+{
+    const uint32_t c = *head;
+    l[i].prev = 0;
+    l[i].next = (uint16_t)c;
+    if (c != 0) l[c - 1u].prev = (uint16_t)(i + 1u);
+    *head = (uint16_t)(i + 1u);
+}
+static void lnk_del(lnk_t *l, uint16_t *head, uint32_t i)
+{
+    const uint32_t p = l[i].prev, n = l[i].next;
+    if (p == 0) *head = (uint16_t)n; else l[p - 1u].next = (uint16_t)n;
+    if (n != 0) l[n - 1u].prev = (uint16_t)p;
+    l[i].prev = l[i].next = 0;
+}
+
+/* ビット表のいちばん小さい空き(無ければ nw * 64)*/
+static unsigned bits_free(const uint64_t *b, unsigned nw)
+{
+    for (unsigned w = 0; w < nw; w++) if (b[w] != ~0ull) return w * 64u + (unsigned)__builtin_ctzll(~b[w]);
+    return nw * 64u;
+}
+
+static uint64_t s_oused[SMB_OPENS / 64u];   /* 使っている開いたもの(in_use と同じ)*/
+static uint32_t s_open_n;                   /* 使っている数(表示)*/
+static uint32_t s_o_si[SMB_OPENS], s_o_ti[SMB_OPENS];   /* セッション / ツリーの番号(open_t の si / ti を移した)*/
+static uint32_t s_o_cg[SMB_OPENS];          /* CreateGuid のハッシュ | 1(0 = CreateGuid が無い。open_t の has_cg を移した)*/
+static uint64_t s_o_dl[SMB_OPENS];          /* 切れた durable を閉じる期限(0 = 切れていない。open_t の disc と期限を移した)*/
+static uint32_t s_o_hi[SMB_OPENS];          /* oplock / リースの持ち主(表の番号 + 1、0 = 無し。open_t の hi を移した)*/
+static lnk_t    s_o_fl[SMB_OPENS], s_o_bl[SMB_OPENS], s_o_hl[SMB_OPENS];   /* fh・base・持ち主の鎖 */
+static uint16_t s_o_fb[SMB_OPENS], s_o_bb[SMB_OPENS];   /* 入っている fh / base の桶 + 1(0 = 入っていない)*/
+static uint16_t s_ofh_head[FB_N], s_obs_head[FB_N];
+#define OPH_LV 8u
+static uint32_t s_oph[OPH_LV][SMB_OPENS];   /* パスの 1〜8 段目までの頭のハッシュ(段ごとに並べる。1 段を見るのは 16 KiB)*/
+static uint16_t s_odep[SMB_OPENS];          /* パスの段の数(0 = 共有の根か、使っていない)*/
+
+static inline uint32_t oix(const open_t *o) { return (uint32_t)(o - s_open); }
+#define O_SI(o) s_o_si[oix(o)]
+#define O_TI(o) s_o_ti[oix(o)]
+static int o_disc(const open_t *o) { return s_o_dl[oix(o)] != 0; }
+static int o_has_cg(const open_t *o) { return s_o_cg[oix(o)] != 0; }
+static uint32_t cg_hash(const uint8_t *g)
+{
+    const uint64_t x = (kld_le64(g) ^ (kld_le64(g + 8) * 0xC2B2AE3D27D4EB4Full)) * 0x9E3779B97F4A7C15ull;
+    return (uint32_t)(x >> 32) | 1u;
+}
+static void o_set_cg(open_t *o) { s_o_cg[oix(o)] = cg_hash(o->create_guid); }   /* create_guid を入れた後に呼ぶ */
+
+/* 候補を辿る: fh(base)の ID がこれの開いたもの(桶が同じだけのものも混じる。条件は呼ぶ側が照らす)。c = 番号 + 1 */
+#define O_FH_EACH(c, k) for (uint32_t c = s_ofh_head[fbkt((k)->fsid, (k)->ino)]; c; c = s_o_fl[c - 1u].next)
+#define O_BS_EACH(c, k) for (uint32_t c = s_obs_head[fbkt((k)->fsid, (k)->ino)]; c; c = s_o_bl[c - 1u].next)
+
+/* fh / base の鎖に掛け直す(作った後と、o->fh / o->base / is_stream を書き換えた後に呼ぶ)*/
+static void o_link_file(open_t *o)
+{
+    const uint32_t i = oix(o);
+    if (s_o_fb[i]) { lnk_del(s_o_fl, &s_ofh_head[s_o_fb[i] - 1u], i); s_o_fb[i] = 0; }
+    if (s_o_bb[i]) { lnk_del(s_o_bl, &s_obs_head[s_o_bb[i] - 1u], i); s_o_bb[i] = 0; }
+    if (!o->in_use) return;
+    const uint32_t fb = fbkt(o->fh.fsid, o->fh.ino);
+    lnk_push(s_o_fl, &s_ofh_head[fb], i);
+    s_o_fb[i] = (uint16_t)(fb + 1u);
+    if (o->is_stream) {
+        const uint32_t bb = fbkt(o->base.fsid, o->base.ino);
+        lnk_push(s_o_bl, &s_obs_head[bb], i);
+        s_o_bb[i] = (uint16_t)(bb + 1u);
+    }
+}
+
+/* パスのハッシュ(FNV-1a)*/
+#define PH_INIT 2166136261u
+static uint32_t ph_step(uint32_t h, char c) { return (h ^ (uint8_t)c) * 16777619u; }
+
+/* o->path の祖先の各段のハッシュを入れ直す(作った後と、o->path を書き換えた後に呼ぶ)。段 k のハッシュは k 個目の区切りの
+ * 手前まで(最後の段はパス全体)。パスが P + '/' で始まる開いたものは、P の段の数より段が多く、P の段のハッシュが P と同じ */
+static void o_set_path(const open_t *o)
+{
+    const uint32_t i = oix(o);
+    uint32_t h = PH_INIT, d = 0;
+    for (const char *q = o->path;; q++) {
+        if ((*q == '/' || *q == 0) && q != o->path) {
+            if (d < OPH_LV) s_oph[d][i] = h;
+            d++;
+        }
+        if (*q == 0) break;
+        h = ph_step(h, *q);
+    }
+    s_odep[i] = (uint16_t)(d < 0xFFFFu ? d : 0xFFFFu);
+}
+
+/* ディレクトリ o の下(パスが o->path + '/' で始まる)を開いているものか。前と同じ文字列の照らしで決め、影はその前のふるい */
+typedef struct { uint32_t d, col, h; } under_t;
+static void under_init(under_t *u, const open_t *o)
+{
+    const uint32_t i = oix(o);
+    u->d = s_odep[i];
+    u->col = u->d == 0 ? 0 : (u->d < OPH_LV ? u->d : OPH_LV) - 1u;
+    u->h = s_oph[u->col][i];
+}
+static int under_hit(const under_t *u, const open_t *o, uint32_t i)
+{
+    if (u->d != 0 && (s_odep[i] <= u->d || s_oph[u->col][i] != u->h)) return 0;   /* 深すぎる(8 段より下)ときは 8 段目で絞り、文字列で決める */
+    const open_t *x = &s_open[i];
+    const uint32_t pl = (uint32_t)kstrlen(o->path);
+    return x->in_use && x != o && kstrlen(x->path) > pl && kmemcmp(x->path, o->path, pl) == 0 && x->path[pl] == '/';
+}
+
 /* ファイル fh の名前つきのストリームが開かれているか */
 static int st_open_on(const vfs_fh_t *fh)
 {
-    for (unsigned i = 0; i < SMB_OPENS; i++) if (s_open[i].in_use && s_open[i].is_stream && fh_eq(&s_open[i].base, fh)) return 1;
+    O_BS_EACH(c, fh) { const open_t *x = &s_open[c - 1u]; if (x->in_use && x->is_stream && fh_eq(&x->base, fh)) return 1; }
     return 0;
 }
 static struct {
@@ -189,28 +326,40 @@ static void nt_release(open_t *o);
 static uint32_t s_disc_n;
 static void open_free(open_t *o)
 {
-    if (o->disc) { o->disc = 0; s_disc_n--; }
-    lk_drop_open((uint32_t)(o - s_open), o->gen);
+    const uint32_t i = oix(o);
+    if (s_o_dl[i]) { s_o_dl[i] = 0; s_disc_n--; }
+    lk_drop_open(i, o->gen);
     ol_release(o);
     nt_release(o);
+    if (o->in_use) {   /* 引く仕組みから外す(段階 10、PLAN.md 7.1 の区切り D)*/
+        s_oused[i >> 6] &= ~(1ull << (i & 63u));
+        s_open_n--;
+    }
     o->in_use = 0;
+    o_link_file(o);   /* in_use = 0 なので外すだけ */
+    s_o_cg[i] = 0;
+    s_odep[i] = 0;
 }
 static open_t *open_new(smb_slot_t *sl, uint64_t *p, uint64_t *v)
 {
-    for (unsigned i = 0; i < SMB_OPENS; i++) {
-        open_t *o = &s_open[i];
-        if (o->in_use) continue;
-        kmemset(o, 0, sizeof(*o));
-        o->in_use = 1;
-        o->gen = ++s_open_gen;
-        (void)osal_random(&o->vol, sizeof(o->vol));
-        o->si = sl->r.sess_idx;
-        o->ti = sl->r.tree_idx;
-        *p = (uint64_t)i | ((uint64_t)o->gen << 32);
-        *v = o->vol;
-        return o;
-    }
-    return NULL;
+    /* 空きは使っている番号のビット表で探す(いちばん小さい空きの番号。前と同じ番号になる。段階 10、PLAN.md 7.1 の区切り D)*/
+    const unsigned i = bits_free(s_oused, SMB_OPENS / 64u);
+    if (i >= SMB_OPENS) return NULL;
+    open_t *o = &s_open[i];
+    kmemset(o, 0, sizeof(*o));
+    o->in_use = 1;
+    s_oused[i >> 6] |= 1ull << (i & 63u);
+    s_open_n++;
+    o->gen = ++s_open_gen;
+    (void)osal_random(&o->vol, sizeof(o->vol));
+    s_o_si[i] = sl->r.sess_idx;
+    s_o_ti[i] = sl->r.tree_idx;
+    s_o_cg[i] = 0;
+    s_o_dl[i] = 0;
+    s_odep[i] = 0;
+    *p = (uint64_t)i | ((uint64_t)o->gen << 32);
+    *v = o->vol;
+    return o;
 }
 
 /* FileId(16 バイト)から。関連する複合なら前の要求のハンドル */
@@ -228,7 +377,7 @@ static open_t *open_get(smb_slot_t *sl, const uint8_t *fid)
     const uint32_t i = (uint32_t)p;
     if (i >= SMB_OPENS) return NULL;
     open_t *o = &s_open[i];
-    if (!o->in_use || o->gen != (uint32_t)(p >> 32) || o->vol != v || o->si != sl->r.sess_idx || o->ti != sl->r.tree_idx) return NULL;
+    if (!o->in_use || o->gen != (uint32_t)(p >> 32) || o->vol != v || O_SI(o) != sl->r.sess_idx || O_TI(o) != sl->r.tree_idx) return NULL;
     sl->r.last_fid_p = p;
     sl->r.last_fid_v = v;
     o->replay_ok = 0;
@@ -256,7 +405,7 @@ static uint32_t disp_of(smb_slot_t *sl);
  *   - 複合の最後でない CHANGE_NOTIFY は INTERNAL_ERROR(Windows と同じ。MS-SMB2 <162>、smbtorture compound.interim2)。
  * 変化を知らせるのはこのサーバを通った操作(作る・消す・名前を変える・書く・属性)。NFS から来た変化は知らせない。
  * ================================================================ */
-#define SMB_WATCHES   64u
+#define SMB_WATCHES   1088u   /* 1,024 台の客 + 余り(段階 10、PLAN.md 7.1 の区切り D。64 の倍数)*/
 #define SMB_WATCH_BUF 4096u
 enum { NA_ADDED = 1, NA_REMOVED = 2, NA_MODIFIED = 3, NA_OLD = 4, NA_NEW = 5 };
 enum { NF_FILE_NAME = 0x1u, NF_DIR_NAME = 0x2u, NF_ATTRIBUTES = 0x4u, NF_SIZE = 0x8u, NF_LAST_WRITE = 0x10u,
@@ -271,14 +420,47 @@ static watch_t s_watch[SMB_WATCHES];
 static uint32_t s_watch_n;
 static struct { uint64_t events, overflows, replies; } s_nt;
 
+/* 見張りを引く仕組み(段階 10、PLAN.md 7.1 の区切り D): 見張りの表を順に見ると、1 つの変化で 1,088 個の見張りと
+ * その開いたもの(path)を触る。そこで、見張るディレクトリの (fsid, パスのハッシュ, パスの長さ) で桶に入れ、変化したパスの
+ * 頭(根と、各 '/' の手前まで)ごとに桶を引く。当たった見張りはビット表に集め、番号の小さい順に前と同じ条件で照らす
+ * (起こす順・知らせを溜める順が前と同じ)。開いたものからはその見張りの番号で直に引く */
+#define WB_N 2048u
+#define SMB_WATCH_W (SMB_WATCHES / 64u)
+static lnk_t    s_w_l[SMB_WATCHES];
+static uint16_t s_wb_head[WB_N];
+static uint16_t s_w_bkt[SMB_WATCHES];     /* 入っている桶 + 1 */
+static struct { uint64_t fsid; uint32_t ph, pl; } s_wkey[SMB_WATCHES];
+static uint64_t s_wused[SMB_WATCH_W];
+static uint16_t s_o_w[SMB_OPENS];         /* 開いたものの見張り(番号 + 1、0 = 無し)*/
+
+static uint32_t wbkt(uint64_t fsid, uint32_t ph)
+{
+    return (uint32_t)(((uint64_t)ph ^ (fsid * 0xC2B2AE3D27D4EB4Full)) * 0x9E3779B97F4A7C15ull >> 53) & (WB_N - 1u);
+}
+
+/* 見張り wi を、その開いたもののいまの (fsid, path) の桶に掛け直す(作った後と、名前を変えて path が変わった後)*/
+static void nt_rekey(uint32_t wi)
+{
+    if (s_w_bkt[wi]) { lnk_del(s_w_l, &s_wb_head[s_w_bkt[wi] - 1u], wi); s_w_bkt[wi] = 0; }
+    const watch_t *w = &s_watch[wi];
+    if (!w->in_use) return;
+    const open_t *o = &s_open[w->oi];
+    uint32_t h = PH_INIT, l = 0;
+    for (; o->path[l]; l++) h = ph_step(h, o->path[l]);
+    s_wkey[wi].fsid = o->fh.fsid;
+    s_wkey[wi].ph = h;
+    s_wkey[wi].pl = l;
+    const uint32_t b = wbkt(o->fh.fsid, h);
+    lnk_push(s_w_l, &s_wb_head[b], wi);
+    s_w_bkt[wi] = (uint16_t)(b + 1u);
+}
+
 static watch_t *watch_of(const open_t *o)
 {
-    const uint32_t oi = (uint32_t)(o - s_open);
-    for (unsigned i = 0; i < SMB_WATCHES && s_watch_n; i++) {
-        watch_t *w = &s_watch[i];
-        if (w->in_use && w->oi == oi && w->ogen == o->gen) return w;
-    }
-    return NULL;
+    const uint32_t oi = oix(o), wi = s_o_w[oi];
+    if (wi == 0 || s_watch_n == 0) return NULL;
+    watch_t *w = &s_watch[wi - 1u];
+    return (w->in_use && w->oi == oi && w->ogen == o->gen) ? w : NULL;
 }
 
 /* 開いたものが閉じる: 見張りを外し、待っている要求を NOTIFY_CLEANUP で答える */
@@ -287,9 +469,22 @@ static void nt_release(open_t *o)
     if (!o->is_dir) return;
     watch_t *w = watch_of(o);
     if (w == NULL) return;
+    const uint32_t wi = (uint32_t)(w - s_watch);
     w->in_use = 0;
+    nt_rekey(wi);   /* 外すだけ */
+    s_wused[wi >> 6] &= ~(1ull << (wi & 63u));
+    s_o_w[w->oi] = 0;
     s_watch_n--;
     smb2_async_wake(AW_NOTIFY, w->oi, w->ogen, ST_NOTIFY_CLEANUP);
+}
+
+/* 見張るディレクトリのパスが path の頭 len バイト(ハッシュ h)である見張りを hit に集める */
+static void nt_collect(uint64_t fsid, uint32_t h, uint32_t len, uint64_t *hit)
+{
+    for (uint32_t c = s_wb_head[wbkt(fsid, h)]; c; c = s_w_l[c - 1u].next) {
+        const uint32_t wi = c - 1u;
+        if (s_wkey[wi].ph == h && s_wkey[wi].pl == len && s_wkey[wi].fsid == fsid) hit[wi >> 6] |= 1ull << (wi & 63u);
+    }
 }
 
 /* 変化を知らせる。path = 共有の根からの名前('/' 区切り)、fsid = その FS */
@@ -297,8 +492,19 @@ static void nt_event(uint64_t fsid, const char *path, uint32_t action, uint32_t 
 {
     if (s_watch_n == 0) return;
     s_nt.events++;
-    for (unsigned i = 0; i < SMB_WATCHES; i++) {
-        watch_t *w = &s_watch[i];
+    /* 候補: 根を見張るもの(パスの長さ 0)と、path の各 '/' の手前までを見張るもの(段階 10、PLAN.md 7.1 の区切り D)*/
+    uint64_t hit[SMB_WATCH_W];
+    kmemset(hit, 0, sizeof(hit));
+    {
+        uint32_t h = PH_INIT;
+        for (uint32_t j = 0;; j++) {
+            if (j == 0 || path[j] == '/') nt_collect(fsid, h, j, hit);
+            if (path[j] == 0) break;
+            h = ph_step(h, path[j]);
+        }
+    }
+    for (unsigned wd = 0; wd < SMB_WATCH_W; wd++) for (uint64_t m = hit[wd]; m; m &= m - 1u) {
+        watch_t *w = &s_watch[wd * 64u + (unsigned)__builtin_ctzll(m)];
         if (!w->in_use || !(w->filter & fbits)) continue;
         const open_t *o = &s_open[w->oi];
         if (!o->in_use || o->gen != w->ogen || o->fh.fsid != fsid) continue;
@@ -341,8 +547,16 @@ static void nt_event(uint64_t fsid, const char *path, uint32_t action, uint32_t 
  * 待ちの要求を DELETE_PENDING で答える(smbtorture notify.rmdir1〜4)*/
 static void nt_delete_pending(const vfs_fh_t *fh)
 {
-    for (unsigned i = 0; i < SMB_WATCHES && s_watch_n; i++) {
-        const watch_t *w = &s_watch[i];
+    if (s_watch_n == 0) return;
+    /* 候補: そのディレクトリを開いているもの(fh の鎖)の見張り。番号の小さい順に照らす(段階 10、PLAN.md 7.1 の区切り D)*/
+    uint64_t hit[SMB_WATCH_W];
+    kmemset(hit, 0, sizeof(hit));
+    O_FH_EACH(c, fh) {
+        const uint32_t wi = s_o_w[c - 1u];
+        if (wi) hit[(wi - 1u) >> 6] |= 1ull << ((wi - 1u) & 63u);
+    }
+    for (unsigned wd = 0; wd < SMB_WATCH_W; wd++) for (uint64_t m = hit[wd]; m; m &= m - 1u) {
+        const watch_t *w = &s_watch[wd * 64u + (unsigned)__builtin_ctzll(m)];
         if (!w->in_use) continue;
         const open_t *o = &s_open[w->oi];
         if (o->in_use && o->gen == w->ogen && o->fh.ino == fh->ino && o->fh.fsid == fh->fsid)
@@ -369,16 +583,20 @@ static int do_notify(smb_slot_t *sl)
     if ((!sl->r.can_park && !sl->r.ai) || kld_le32(smb_qh(sl) + 20) != 0) return smb_err(sl, ST_INTERNAL_ERROR);
     watch_t *w = watch_of(o);
     if (w == NULL) {
-        for (unsigned i = 0; i < SMB_WATCHES; i++) if (!s_watch[i].in_use) { w = &s_watch[i]; break; }
-        if (w == NULL) return smb_err(sl, ST_INSUFFICIENT_RESOURCES);
+        const unsigned wi = bits_free(s_wused, SMB_WATCH_W);   /* いちばん小さい空き(段階 10、PLAN.md 7.1 の区切り D)*/
+        if (wi >= SMB_WATCHES) return smb_err(sl, ST_INSUFFICIENT_RESOURCES);
+        w = &s_watch[wi];
         kmemset(w, 0, offsetof(watch_t, buf));
         w->in_use = 1;
-        w->oi = (uint32_t)(o - s_open);
+        w->oi = oix(o);
         w->ogen = o->gen;
         w->filter = filter;
         w->tree = (flags & 1u) != 0;
         w->maxlen = outlen;
         s_watch_n++;
+        s_wused[wi >> 6] |= 1ull << (wi & 63u);
+        s_o_w[w->oi] = (uint16_t)(wi + 1u);
+        nt_rekey(wi);
     }
     if (w->len == 0 && !w->overflow) {
         sl->r.park_kind = AW_NOTIFY;
@@ -432,7 +650,7 @@ static int do_notify(smb_slot_t *sl)
  *     (元と行き先の両方)、ハードリンク(行き先)、delete-on-close で消す(付けた開いたものと最後に閉じた開いたものの
  *     ParentLeaseKey が同じならそのキーを除く)。smbtorture smb2.dirlease の表に合わせた。
  * ================================================================ */
-#define SMB_HOLDERS   256u
+#define SMB_HOLDERS   4096u   /* 開いたものと同じ数(段階 10、PLAN.md 7.1 の区切り D)*/
 #define OL_BREAK_NS   (35ull * 1000000000ull)        /* ブレークの応答を待つ長さ(Windows の既定と同じ 35 秒)*/
 enum { LS_R = 1u, LS_H = 2u, LS_W = 4u };
 enum { OPL_NONE = 0, OPL_II = 1, OPL_EXCL = 8, OPL_BATCH = 9, OPL_LEASE = 0xFF };
@@ -472,7 +690,69 @@ static int is_stat_open(uint32_t acc)
 }
 static int is_stat_open_oplock(uint32_t acc) { return (acc & ~(0x80u | 0x100u | 0x00100000u)) == 0; }
 
-static holder_t *hold_of(const open_t *o) { return o->hi ? &s_hold[o->hi - 1u] : NULL; }
+/* 持ち主を引く仕組み(段階 10、PLAN.md 7.1 の区切り D): ファイルの鎖(番号の小さい順。ブレークを送る順を前と同じにする)、
+ * リースキーと ClientGuid の鎖、持ち主ごとの開いたものの鎖(開いたものの番号の小さい順)、空きのビット表と数。
+ * ファイル・キーは持ち主を作ったときに決まって変わらないので、作ったときに掛け、hold_free で外す */
+static lnk_t    s_h_fl[SMB_HOLDERS], s_h_kl[SMB_HOLDERS];
+static uint16_t s_hf_head[FB_N], s_hk_head[FB_N];
+static uint16_t s_ho_head[SMB_HOLDERS];
+static uint64_t s_hused[SMB_HOLDERS / 64u];
+static uint32_t s_hold_n, s_hold_nl, s_hold_nb;   /* 使っている数・そのうちリース・応答待ち(表示)*/
+
+static uint32_t kbkt(const uint8_t *key, const uint8_t *guid)
+{
+    const uint64_t x = (kld_le64(key) ^ (kld_le64(key + 8) * 0xC2B2AE3D27D4EB4Full) ^ (kld_le64(guid) * 0x165667B19E3779F9ull) ^
+                        (kld_le64(guid + 8) * 0x27D4EB2F165667C5ull)) * 0x9E3779B97F4A7C15ull;
+    return (uint32_t)(x >> (64u - FB_BITS));
+}
+#define H_FILE_EACH(c, nx, k) for (uint32_t c = s_hf_head[fbkt((k)->fsid, (k)->ino)], nx; c && ((nx = s_h_fl[c - 1u].next), 1); c = nx)
+
+/* 空きを取る(いちばん小さい空きの番号。前と同じ)。戻り値 = 番号(無ければ SMB_HOLDERS)。欄を入れたら hold_link() */
+static unsigned hold_alloc(void)
+{
+    const unsigned k = bits_free(s_hused, SMB_HOLDERS / 64u);
+    if (k >= SMB_HOLDERS) return SMB_HOLDERS;
+    holder_t *h = &s_hold[k];
+    kmemset(h, 0, sizeof(*h));
+    h->in_use = 1;
+    s_hused[k >> 6] |= 1ull << (k & 63u);
+    s_hold_n++;
+    return k;
+}
+static void hold_link(holder_t *h)
+{
+    const uint32_t k = (uint32_t)(h - s_hold);
+    lnk_add(s_h_fl, &s_hf_head[fbkt(h->fsid, h->ino)], k);
+    if (h->is_lease) { lnk_push(s_h_kl, &s_hk_head[kbkt(h->key, h->guid)], k); s_hold_nl++; }
+}
+/* 応答待ち(breaking)を変える。数を合わせる */
+static void hold_brk(holder_t *h, uint8_t v)
+{
+    if (h->in_use && h->breaking != v) { if (v) s_hold_nb++; else s_hold_nb--; }
+    h->breaking = v;
+}
+/* リースキーと ClientGuid が同じ持ち主(当たったうちの番号のいちばん小さいもの。順に見ていたときの最初と同じ)*/
+static holder_t *lease_find(const uint8_t *key, const uint8_t *guid)
+{
+    holder_t *best = NULL;
+    for (uint32_t c = s_hk_head[kbkt(key, guid)]; c; c = s_h_kl[c - 1u].next) {
+        holder_t *h = &s_hold[c - 1u];
+        if (h->in_use && h->is_lease && kmemcmp(h->key, key, 16) == 0 && kmemcmp(h->guid, guid, 16) == 0 && (best == NULL || h < best)) best = h;
+    }
+    return best;
+}
+
+static holder_t *hold_of(const open_t *o) { const uint32_t hi = s_o_hi[oix(o)]; return hi ? &s_hold[hi - 1u] : NULL; }
+static uint32_t ohi(const open_t *o) { return s_o_hi[oix(o)]; }
+/* 開いたものの持ち主を変える(持ち主ごとの鎖を掛け直す。段階 10、PLAN.md 7.1 の区切り D)*/
+static void o_set_hi(open_t *o, uint32_t hi)
+{
+    const uint32_t i = oix(o), old = s_o_hi[i];
+    if (old == hi) return;
+    if (old) lnk_del(s_o_hl, &s_ho_head[old - 1u], i);
+    s_o_hi[i] = hi;
+    if (hi) lnk_add(s_o_hl, &s_ho_head[hi - 1u], i);
+}
 static int same_file(const holder_t *h, const vfs_fh_t *fh) { return h->in_use && h->fsid == fh->fsid && h->ino == fh->ino; }
 
 /* 送る先: リースならそれを使う開いたもののどれか、oplock なら開いたもののセッションの接続 */
@@ -481,19 +761,28 @@ static int hold_dest(const holder_t *h, uint32_t *si)
     if (!h->is_lease) {
         const open_t *o = &s_open[h->oi];
         if (!o->in_use || o->gen != h->ogen) return -1;
-        *si = o->si;
+        *si = O_SI(o);
         return 0;
     }
     /* リース: 同じ ClientGuid の接続のうち最も古いもの(同じ客の別の接続で開いていても。lease.v2_complex1)*/
     if (smb2_guid_sess(h->guid, si) == 0) return 0;
     const uint32_t hi = (uint32_t)(h - s_hold) + 1u;
-    for (unsigned i = 0; i < SMB_OPENS; i++) if (s_open[i].in_use && s_open[i].hi == hi) { *si = s_open[i].si; return 0; }
+    for (uint32_t c = s_ho_head[hi - 1u]; c; c = s_o_hl[c - 1u].next)   /* 番号の小さい順 */
+        if (s_open[c - 1u].in_use && s_o_hi[c - 1u] == hi) { *si = s_o_si[c - 1u]; return 0; }
     return -1;
 }
 
 static void hold_free(holder_t *h)
 {
     const uint64_t fsid = h->fsid, ino = h->ino;
+    if (h->in_use) {   /* 引く仕組みから外す(段階 10、PLAN.md 7.1 の区切り D)*/
+        const uint32_t k = (uint32_t)(h - s_hold);
+        lnk_del(s_h_fl, &s_hf_head[fbkt(h->fsid, h->ino)], k);
+        if (h->is_lease) { lnk_del(s_h_kl, &s_hk_head[kbkt(h->key, h->guid)], k); s_hold_nl--; }
+        if (h->breaking) s_hold_nb--;
+        s_hused[k >> 6] &= ~(1ull << (k & 63u));
+        s_hold_n--;
+    }
     h->in_use = 0;
     ol_wake_file(fsid, ino);
 }
@@ -537,14 +826,14 @@ static int hold_break2(holder_t *h, uint8_t to, int chained)
         }
     }
     if (need_ack) {
-        h->breaking = 1;
+        hold_brk(h, 1);
         h->to = to;
         if (!chained) h->pend = 0xFF;
         h->deadline = osal_wallclock_ns() + OL_BREAK_NS;
         return 1;
     }
     h->state = to;
-    if (!h->is_lease && to == 0) { s_open[h->oi].hi = 0; s_open[h->oi].oplock = 0; hold_free(h); }
+    if (!h->is_lease && to == 0) { o_set_hi(&s_open[h->oi], 0); s_open[h->oi].oplock = 0; hold_free(h); }
     return 0;
 }
 
@@ -553,9 +842,9 @@ static void hold_expire(holder_t *h)
 {
     if (!h->breaking || osal_wallclock_ns() < h->deadline) return;
     s_ol.timeouts++;
-    h->breaking = 0;
+    hold_brk(h, 0);
     h->state = 0;
-    if (!h->is_lease) { s_open[h->oi].hi = 0; s_open[h->oi].oplock = 0; hold_free(h); return; }
+    if (!h->is_lease) { o_set_hi(&s_open[h->oi], 0); s_open[h->oi].oplock = 0; hold_free(h); return; }
     ol_wake_file(h->fsid, h->ino);
 }
 
@@ -570,8 +859,8 @@ static int ol_check(smb_slot_t *sl, const vfs_fh_t *fh, int overwrite, int viola
     const int lease = sl->r.lease_ver != 0 && smb2_sess_conn(sl->r.sess_idx, &ci, &gen, guid) == 0;
     int wait = 0;
     *deadline = 0;
-    for (unsigned i = 0; i < SMB_HOLDERS; i++) {
-        holder_t *h = &s_hold[i];
+    H_FILE_EACH(c, nx, fh) {   /* ファイルの鎖を番号の小さい順に(段階 10、PLAN.md 7.1 の区切り D)*/
+        holder_t *h = &s_hold[c - 1u];
         if (!same_file(h, fh)) continue;
         if (lease && h->is_lease && kmemcmp(h->key, sl->r.lease_key, 16) == 0 && kmemcmp(h->guid, guid, 16) == 0) continue;
         hold_expire(h);
@@ -648,30 +937,24 @@ static uint32_t ol_grant(smb_slot_t *sl, open_t *o, uint8_t *ctx)
     if (smb2_sess_conn(sl->r.sess_idx, &ci, &gen, guid) != 0) kmemset(guid, 0, 16);
     holder_t *mine = NULL;
     if (sl->r.lease_ver && (!o->is_dir || sl->r.lease_ver == 2)) {
-        for (unsigned i = 0; i < SMB_HOLDERS; i++) {
-            holder_t *h = &s_hold[i];
-            if (h->in_use && h->is_lease && kmemcmp(h->key, sl->r.lease_key, 16) == 0 && kmemcmp(h->guid, guid, 16) == 0) { mine = h; break; }
-        }
+        mine = lease_find(sl->r.lease_key, guid);   /* リースキーの鎖(段階 10、PLAN.md 7.1 の区切り D)*/
         if (mine && (mine->fsid != o->fh.fsid || mine->ino != o->fh.ino)) {
             /* 同じキーで別のファイル。切れた durable だけが持っているなら閉じて使えるようにする */
             if (!hold_all_disc(mine)) return ~0u;
             hold_purge(mine);
-            mine = NULL;
-            for (unsigned i = 0; i < SMB_HOLDERS; i++) {
-                holder_t *h = &s_hold[i];
-                if (h->in_use && h->is_lease && kmemcmp(h->key, sl->r.lease_key, 16) == 0 && kmemcmp(h->guid, guid, 16) == 0) { mine = h; break; }
-            }
+            mine = lease_find(sl->r.lease_key, guid);
             if (mine && (mine->fsid != o->fh.fsid || mine->ino != o->fh.ino)) return ~0u;
         }
     }
-    for (unsigned i = 0; i < SMB_OPENS; i++) {
+    O_FH_EACH(c, &o->fh) {   /* fh の鎖(段階 10、PLAN.md 7.1 の区切り D)*/
+        const uint32_t i = c - 1u;
         const open_t *e = &s_open[i];
         if (!e->in_use || i == oi || e->fh.ino != o->fh.ino || e->fh.fsid != o->fh.fsid || e->stat) continue;
-        if (mine && e->hi == (uint32_t)(mine - s_hold) + 1u) continue;
+        if (mine && s_o_hi[i] == (uint32_t)(mine - s_hold) + 1u) continue;
         others = 1;
     }
-    for (unsigned i = 0; i < SMB_HOLDERS; i++) {
-        const holder_t *h = &s_hold[i];
+    H_FILE_EACH(c, nx, &o->fh) {
+        const holder_t *h = &s_hold[c - 1u];
         if (!same_file(h, &o->fh) || h == mine || h->state == 0) continue;
         other_any = 1;
         if (!h->is_lease) other_ii = 1;
@@ -691,18 +974,16 @@ static uint32_t ol_grant(smb_slot_t *sl, open_t *o, uint8_t *ctx)
                                                  disp_of(sl) == DISP_SUPERSEDE) && (others || other_any)) st = 0;
         const uint8_t lv = level_of_st(st);
         if (lv == OPL_NONE) return 0;
-        unsigned k = 0;
-        for (; k < SMB_HOLDERS; k++) if (!s_hold[k].in_use) break;
+        const unsigned k = hold_alloc();
         if (k == SMB_HOLDERS) return 0;
         holder_t *h = &s_hold[k];
-        kmemset(h, 0, sizeof(*h));
-        h->in_use = 1;
         h->state = st_of_level(lv);
         h->fsid = o->fh.fsid;
         h->ino = o->fh.ino;
+        hold_link(h);
         h->oi = oi;
         h->ogen = o->gen;
-        o->hi = k + 1u;
+        o_set_hi(o, k + 1u);
         o->oplock = lv;
         b[2] = lv;
         s_ol.oplocks++;
@@ -724,12 +1005,9 @@ static uint32_t ol_grant(smb_slot_t *sl, open_t *o, uint8_t *ctx)
             if (ok) { mine->state = (uint8_t)req; if (mine->ver == 2) mine->epoch++; }
         }
     } else {
-        unsigned k = 0;
-        for (; k < SMB_HOLDERS; k++) if (!s_hold[k].in_use) break;
+        const unsigned k = hold_alloc();
         if (k == SMB_HOLDERS) { b[2] = OPL_NONE; return 0; }
         mine = &s_hold[k];
-        kmemset(mine, 0, sizeof(*mine));
-        mine->in_use = 1;
         mine->is_lease = 1;
         mine->ver = sl->r.lease_ver;
         kmemcpy(mine->key, sl->r.lease_key, 16);
@@ -737,6 +1015,7 @@ static uint32_t ol_grant(smb_slot_t *sl, open_t *o, uint8_t *ctx)
         if (mine->ver == 2 && (sl->r.lease_flags & LFL_PARENT)) { mine->lflags = LFL_PARENT; kmemcpy(mine->parent, sl->r.lease_parent, 16); }
         mine->fsid = o->fh.fsid;
         mine->ino = o->fh.ino;
+        hold_link(mine);
         uint8_t st = (uint8_t)req;
         if (others || other_any) st &= (uint8_t)~LS_W;
         if (other_ii) st &= (uint8_t)~LS_H;
@@ -746,7 +1025,7 @@ static uint32_t ol_grant(smb_slot_t *sl, open_t *o, uint8_t *ctx)
         s_ol.leases++;
     }
     mine->nopen++;
-    o->hi = (uint32_t)(mine - s_hold) + 1u;
+    o_set_hi(o, (uint32_t)(mine - s_hold) + 1u);
     o->oplock = OPL_LEASE;
     b[2] = OPL_LEASE;
     /* 応答の文脈 RqLs(v1 は 32 バイト、v2 は 52 バイト)*/
@@ -770,7 +1049,7 @@ static uint32_t ol_grant(smb_slot_t *sl, open_t *o, uint8_t *ctx)
 static void ol_release(open_t *o)
 {
     holder_t *h = hold_of(o);
-    o->hi = 0;
+    o_set_hi(o, 0);
     o->oplock = 0;
     if (h == NULL || !h->in_use) return;
     if (h->is_lease) {
@@ -786,8 +1065,8 @@ static void ol_release(open_t *o)
 static void ol_write_break(const open_t *o)
 {
     const holder_t *my = hold_of(o);
-    for (unsigned i = 0; i < SMB_HOLDERS; i++) {
-        holder_t *h = &s_hold[i];
+    H_FILE_EACH(c, nx, &o->fh) {   /* ファイルの鎖を番号の小さい順に(段階 10、PLAN.md 7.1 の区切り D)*/
+        holder_t *h = &s_hold[c - 1u];
         if (!same_file(h, &o->fh) || h->breaking || !(h->state & LS_R)) continue;
         if (h == my && h->is_lease) continue;   /* 自分のリースは落とさない。自分の LEVEL_II の oplock は落とす(oplock.batch1)*/
         if (!h->is_lease && h->state != LS_R) continue;   /* EXCLUSIVE / BATCH は開くときに落としてある */
@@ -801,8 +1080,8 @@ static int ol_h_break_fh(const vfs_fh_t *fh, const holder_t *my, uint64_t *deadl
 {
     int wait = 0;
     *deadline = 0;
-    for (unsigned i = 0; i < SMB_HOLDERS; i++) {
-        holder_t *h = &s_hold[i];
+    H_FILE_EACH(c, nx, fh) {   /* ファイルの鎖を番号の小さい順に(段階 10、PLAN.md 7.1 の区切り D)*/
+        holder_t *h = &s_hold[c - 1u];
         if (!same_file(h, fh) || h == my) continue;
         hold_expire(h);
         if (!h->in_use || !(h->state & LS_H)) continue;
@@ -831,8 +1110,8 @@ static const uint8_t *pkey_of(const open_t *o)
 static struct { uint64_t breaks; } s_dl;
 static void dl_break(const vfs_fh_t *dir, const uint8_t *keep)
 {
-    for (unsigned i = 0; i < SMB_HOLDERS; i++) {
-        holder_t *h = &s_hold[i];
+    H_FILE_EACH(c, nx, dir) {   /* ファイルの鎖を番号の小さい順に(段階 10、PLAN.md 7.1 の区切り D)*/
+        holder_t *h = &s_hold[c - 1u];
         if (!same_file(h, dir) || !h->is_lease) continue;
         hold_expire(h);
         if (!h->in_use || h->state == 0) continue;
@@ -854,18 +1133,14 @@ static int do_oplock_break(smb_slot_t *sl)
         uint8_t guid[16];
         uint32_t ci, gen;
         if (smb2_sess_conn(sl->r.sess_idx, &ci, &gen, guid) != 0) return smb_err(sl, ST_INVALID_PARAMETER);
-        holder_t *h = NULL;
-        for (unsigned i = 0; i < SMB_HOLDERS; i++) {
-            holder_t *x = &s_hold[i];
-            if (x->in_use && x->is_lease && kmemcmp(x->key, b + 8, 16) == 0 && kmemcmp(x->guid, guid, 16) == 0) { h = x; break; }
-        }
+        holder_t *h = lease_find(b + 8, guid);   /* リースキーの鎖(段階 10、PLAN.md 7.1 の区切り D)*/
         if (h == NULL) return smb_err(sl, ST_OBJECT_NAME_NOT_FOUND);
         hold_expire(h);
         if (!h->breaking) return smb_err(sl, ST_UNSUCCESSFUL);
         const uint32_t st = kld_le32(b + 24);
         if (st & ~(uint32_t)h->to) return smb_err(sl, ST_REQUEST_NOT_ACCEPTED);
         h->state = (uint8_t)st;
-        h->breaking = 0;
+        hold_brk(h, 0);
         s_ol.acks++;
         if (h->pend != 0xFF && (h->state & ~h->pend)) {
             /* 途中で求められた分を続けて。H を持っていれば先に H だけ落とす(RH → R → 無し。lease.breaking3)*/
@@ -895,8 +1170,8 @@ static int do_oplock_break(smb_slot_t *sl)
     if (want != OPL_NONE && want != OPL_II) return smb_err(sl, ST_INVALID_PARAMETER);
     const uint8_t lv = want < to ? want : to;
     s_ol.acks++;
-    h->breaking = 0;
-    if (lv == OPL_NONE) { o->hi = 0; o->oplock = 0; hold_free(h); }
+    hold_brk(h, 0);
+    if (lv == OPL_NONE) { o_set_hi(o, 0); o->oplock = 0; hold_free(h); }
     else { h->state = LS_R; o->oplock = OPL_II; ol_wake_file(h->fsid, h->ino); }
     kmemset(r, 0, 24);
     kst_le16(r, 24);
@@ -918,14 +1193,20 @@ static void dop_done(vfs_op_t *op) { *(int *)op->ctx = 0; }
 /* 閉じる開いたもの o が消す役(doc / bdoc)を持つとき、渡す先: 消すもの(元のファイルか、o のストリームか)を開いている
  * ほかの開いたもの。元のファイルなら、そのストリームの開いたものにも渡す(smb2.streams.delete)*/
 static int doc_base(const open_t *o) { return !o->is_stream || o->bdoc; }
+static int doc_heir_ok(const open_t *o, const open_t *x)
+{
+    if (x == o || !x->in_use) return 0;
+    return doc_base(o) ? fh_eq(file_of(x), file_of(o)) : fh_eq(&x->fh, &o->fh);
+}
 static open_t *doc_heir(const open_t *o)
 {
-    for (unsigned i = 0; i < SMB_OPENS; i++) {
-        open_t *x = &s_open[i];
-        if (x == o || !x->in_use) continue;
-        if (doc_base(o) ? fh_eq(file_of(x), file_of(o)) : fh_eq(&x->fh, &o->fh)) return x;
-    }
-    return NULL;
+    /* 候補は fh の鎖と base の鎖(ファイル file_of(o) か o->fh)。当たったうちの番号のいちばん小さいもの(順に見ていたときの
+     * 最初と同じ。段階 10、PLAN.md 7.1 の区切り D)*/
+    uint32_t best = SMB_OPENS;
+    const vfs_fh_t *k = doc_base(o) ? file_of(o) : &o->fh;
+    O_FH_EACH(c, k) if (c - 1u < best && doc_heir_ok(o, &s_open[c - 1u])) best = c - 1u;
+    if (doc_base(o)) O_BS_EACH(c, k) if (c - 1u < best && doc_heir_ok(o, &s_open[c - 1u])) best = c - 1u;
+    return best < SMB_OPENS ? &s_open[best] : NULL;
 }
 static void doc_pass(open_t *o, open_t *x)
 {
@@ -978,9 +1259,12 @@ static void drop_doc(open_t *o)
 
 void smb2_file_drop(uint32_t si, uint32_t ti)
 {
-    for (unsigned i = 0; i < SMB_OPENS; i++) {
+    /* 使っている番号を小さい順に、影(s_o_si / s_o_ti)で見る(段階 10、PLAN.md 7.1 の区切り D)*/
+    for (unsigned w = 0; w < SMB_OPENS / 64u; w++) for (uint64_t m = s_oused[w]; m; m &= m - 1u) {
+        const unsigned i = w * 64u + (unsigned)__builtin_ctzll(m);
+        if (s_o_si[i] != si || (ti != ~0u && s_o_ti[i] != ti)) continue;
         open_t *o = &s_open[i];
-        if (o->in_use && o->si == si && (ti == ~0u || o->ti == ti)) { drop_doc(o); open_free(o); s_st.closed++; }
+        if (o->in_use) { drop_doc(o); open_free(o); s_st.closed++; }
     }
 }
 
@@ -1139,41 +1423,54 @@ static int create_fail_at(smb_slot_t *sl, uint32_t st, int line);
 static struct { uint64_t granted, disconnected, reconnected, expired, purged, replays; } s_dh;
 
 /* 開いたものが切れた durable か */
-static int open_disc(const open_t *o) { return o->in_use && o->disc; }
+static int open_disc(const open_t *o) { return o->in_use && o_disc(o); }
 
-/* 期限を過ぎた切れた開いたものを閉じる(運び手が step ごとに呼ぶ)*/
+/* 期限を過ぎた切れた開いたものを閉じる(運び手が step ごとに呼ぶ)。
+ * いちばん早い期限 s_disc_min より前は表を見ない。見るときは期限の配列(4,096 × 8 バイト)だけを順に見て、過ぎたものだけ
+ * open_t を触り、残りのいちばん早い期限を求め直す(段階 10、PLAN.md 7.1 の区切り D)。s_disc_min は本当のいちばん早い期限
+ * 以下に保つ(繋ぎ直しなどで外れたものは残してよい。早めに見て何も無いだけ)ので、閉じる時刻は前と同じ */
 static void drop_doc(open_t *o);
+static uint64_t s_disc_min;
 void smb2_file_tick(void)
 {
     if (s_disc_n == 0) return;
     const uint64_t now = osal_wallclock_ns();
+    if (now < s_disc_min) return;
+    uint64_t mn = ~0ull;
     for (unsigned i = 0; i < SMB_OPENS; i++) {
+        const uint64_t dl = s_o_dl[i];
+        if (dl == 0) continue;
+        if (now < dl) { if (dl < mn) mn = dl; continue; }
         open_t *o = &s_open[i];
-        if (!open_disc(o) || now < o->disc_deadline) continue;
+        if (!open_disc(o)) continue;
         s_dh.expired++;
         drop_doc(o);
         open_free(o);
         s_st.closed++;
     }
+    s_disc_min = mn;
 }
 
 /* セッションが接続の切れで消える: durable な開いたものを切れた形で残す(残りは smb2_file_drop が閉じる)*/
 void smb2_file_detach(uint32_t si)
 {
     const uint64_t now = osal_wallclock_ns();
-    for (unsigned i = 0; i < SMB_OPENS; i++) {
+    /* 使っている番号を小さい順に、影(s_o_si)で見る(段階 10、PLAN.md 7.1 の区切り D)*/
+    for (unsigned w = 0; w < SMB_OPENS / 64u; w++) for (uint64_t m = s_oused[w]; m; m &= m - 1u) {
+        const unsigned i = w * 64u + (unsigned)__builtin_ctzll(m);
+        if (s_o_si[i] != si) continue;
         open_t *o = &s_open[i];
-        if (!o->in_use || o->si != si || !o->dur || o->disc || o->doc) continue;   /* delete-on-close は残さない(durable-open.delete_on_close1)*/
+        if (!o->in_use || !o->dur || s_o_dl[i] || o->doc) continue;   /* delete-on-close は残さない(durable-open.delete_on_close1)*/
         {
             /* 範囲ロックを持つものは、W(書く)を手元に持つときだけ残す(durable-open.lock-noW-lease)*/
             const holder_t *h = hold_of(o);
             if (lk_of_open(i, o->gen) && !(h && (h->state & LS_W))) continue;
         }
         /* 待っている要求はその接続ごと消える。開いたものは残す */
-        o->disc = 1;
-        o->si = ~0u;
-        o->ti = ~0u;
-        o->disc_deadline = now + (uint64_t)o->dur_ms * 1000000ull;
+        s_o_si[i] = ~0u;
+        s_o_ti[i] = ~0u;
+        s_o_dl[i] = now + (uint64_t)o->dur_ms * 1000000ull;   /* 切れた印を兼ねる(0 にはならない)*/
+        if (s_o_dl[i] < s_disc_min) s_disc_min = s_o_dl[i];
         s_disc_n++;
         s_dh.disconnected++;
     }
@@ -1185,10 +1482,10 @@ static int hold_all_disc(const holder_t *h)
     if (!h->is_lease) return open_disc(&s_open[h->oi]) && s_open[h->oi].gen == h->ogen;
     const uint32_t hi = (uint32_t)(h - s_hold) + 1u;
     int any = 0;
-    for (unsigned i = 0; i < SMB_OPENS; i++) {
-        const open_t *o = &s_open[i];
-        if (!o->in_use || o->hi != hi) continue;
-        if (!o->disc) return 0;
+    for (uint32_t c = s_ho_head[hi - 1u]; c; c = s_o_hl[c - 1u].next) {   /* 持ち主の鎖(段階 10、PLAN.md 7.1 の区切り D)*/
+        const open_t *o = &s_open[c - 1u];
+        if (!o->in_use || ohi(o) != hi) continue;
+        if (!o_disc(o)) return 0;
         any = 1;
     }
     return any;
@@ -1198,9 +1495,10 @@ static int hold_all_disc(const holder_t *h)
 static void hold_purge(holder_t *h)
 {
     const uint32_t hi = (uint32_t)(h - s_hold) + 1u;
-    for (unsigned i = 0; i < SMB_OPENS; i++) {
-        open_t *o = &s_open[i];
-        if (!open_disc(o) || o->hi != hi) continue;
+    /* 持ち主の鎖を番号の小さい順に。閉じると鎖から外れるので次を先に取る(段階 10、PLAN.md 7.1 の区切り D)*/
+    for (uint32_t c = s_ho_head[hi - 1u], nx; c && ((nx = s_o_hl[c - 1u].next), 1); c = nx) {
+        open_t *o = &s_open[c - 1u];
+        if (!open_disc(o) || ohi(o) != hi) continue;
         s_dh.purged++;
         drop_doc(o);
         open_free(o);
@@ -1292,10 +1590,10 @@ static int dh_reconnect(smb_slot_t *sl)
     const uint32_t oi = (uint32_t)p;
     if (oi >= SMB_OPENS) return create_fail_at(sl, ST_OBJECT_NAME_NOT_FOUND, __LINE__);
     open_t *o = &s_open[oi];
-    if (!o->in_use || o->gen != (uint32_t)(p >> 32) || !o->dur || !o->disc) return create_fail_at(sl, ST_OBJECT_NAME_NOT_FOUND, __LINE__);
+    if (!o->in_use || o->gen != (uint32_t)(p >> 32) || !o->dur || !o_disc(o)) return create_fail_at(sl, ST_OBJECT_NAME_NOT_FOUND, __LINE__);
     if (sl->r.dh_rc == 2 && o->dur == 1 && o->oplock != OPL_LEASE)
         return create_fail_at(sl, ST_OBJECT_NAME_NOT_FOUND, __LINE__);   /* oplock の v1 は DH2C では繋ぎ直せない(durable-v2-open.reopen2c)*/
-    if (sl->r.dh_rc == 2 && o->dur == 2 && (!o->has_cg || kmemcmp(o->create_guid, sl->r.dh_cguid, 16) != 0))
+    if (sl->r.dh_rc == 2 && o->dur == 2 && (!o_has_cg(o) || kmemcmp(o->create_guid, sl->r.dh_cguid, 16) != 0))
         return create_fail_at(sl, ST_OBJECT_NAME_NOT_FOUND, __LINE__);   /* v1 の durable は DH2C でも繋ぎ直せる(CreateGuid は無い)*/
     uint8_t guid[16];
     uint32_t ci, gen;
@@ -1310,10 +1608,10 @@ static int dh_reconnect(smb_slot_t *sl)
         return create_fail_at(sl, ST_OBJECT_NAME_NOT_FOUND, __LINE__);
     }
     if (o->uid != sl->r.cred.uid) return create_fail_at(sl, ST_ACCESS_DENIED, __LINE__);
-    o->disc = 0;
+    s_o_dl[oi] = 0;
     s_disc_n--;
-    o->si = sl->r.sess_idx;
-    o->ti = sl->r.tree_idx;
+    O_SI(o) = sl->r.sess_idx;
+    O_TI(o) = sl->r.tree_idx;
     s_dh.reconnected++;
     sl->r.last_fid_p = p;
     sl->r.last_fid_v = o->vol;
@@ -1334,16 +1632,19 @@ static int dh_replay(smb_slot_t *sl, int *ret)
         *ret = create_fail_at(sl, ST_FILE_NOT_AVAILABLE, __LINE__);
         return 1;
     }
+    /* CreateGuid のハッシュの影(4,096 × 4 バイト)を順に見て、当たったものだけ open_t を照らす(段階 10、PLAN.md 7.1 の区切り D)*/
+    const uint32_t cgh = cg_hash(sl->r.dh_cguid);
     for (unsigned i = 0; i < SMB_OPENS; i++) {
+        if (s_o_cg[i] != cgh) continue;
         open_t *o = &s_open[i];
-        if (!o->in_use || !o->has_cg || kmemcmp(o->create_guid, sl->r.dh_cguid, 16) != 0 || kmemcmp(o->cguid, guid, 16) != 0) continue;
+        if (!o->in_use || !o_has_cg(o) || kmemcmp(o->create_guid, sl->r.dh_cguid, 16) != 0 || kmemcmp(o->cguid, guid, 16) != 0) continue;
         const int replay = (kld_le32(smb_qh(sl) + 16) & 0x20000000u) != 0;
-        if (replay && !o->disc && o->si == sl->r.sess_idx && !o->replay_ok) {
+        if (replay && !o_disc(o) && O_SI(o) == sl->r.sess_idx && !o->replay_ok) {
             /* 開いたものは既にほかの要求で使われた: 再送とみなさず新しく開く(replay.replay6)*/
-            o->has_cg = 0;
+            s_o_cg[i] = 0;
             return 0;
         }
-        if (replay && o->disc && o->dur && o->uid == sl->r.cred.uid) {
+        if (replay && o_disc(o) && o->dur && o->uid == sl->r.cred.uid) {
             /* 切れた durable への再送(同じ客が繋ぎ直して送り直した): 付け直してその開いたものを返す(replay.durable-reconnect-replay1)*/
             const holder_t *hh = hold_of(o);
             if ((o->oplock == OPL_LEASE) != (sl->r.lease_ver != 0) ||
@@ -1351,13 +1652,13 @@ static int dh_replay(smb_slot_t *sl, int *ret)
                 *ret = create_fail_at(sl, ST_ACCESS_DENIED, __LINE__);
                 return 1;
             }
-            o->disc = 0;
+            s_o_dl[i] = 0;
             s_disc_n--;
-            o->si = sl->r.sess_idx;
-            o->ti = sl->r.tree_idx;
+            O_SI(o) = sl->r.sess_idx;
+            O_TI(o) = sl->r.tree_idx;
             o->replay_ok = 1;
             s_dh.reconnected++;
-        } else if (!replay || o->disc || o->si != sl->r.sess_idx) {
+        } else if (!replay || o_disc(o) || O_SI(o) != sl->r.sess_idx) {
             *ret = create_fail_at(sl, ST_DUPLICATE_OBJECTID, __LINE__);
             return 1;
         }
@@ -1389,8 +1690,8 @@ static uint32_t dh_grant(smb_slot_t *sl, open_t *o, uint8_t *ctx)
         uint8_t g[16];
         uint32_t c1, g1;
         if (smb2_sess_conn(sl->r.sess_idx, &c1, &g1, g) == 0) kmemcpy(o->cguid, g, 16);
-        o->has_cg = 1;
         kmemcpy(o->create_guid, sl->r.dh_cguid, 16);
+        o_set_cg(o);   /* has_cg = 1 */
         o->replay_ok = 1;
     }
     const holder_t *h = hold_of(o);
@@ -1414,9 +1715,9 @@ static uint32_t dh_grant(smb_slot_t *sl, open_t *o, uint8_t *ctx)
     uint32_t ms = sl->r.dh_timeout ? sl->r.dh_timeout : DH_V1_MS;
     if (ms > DH_V2_MAX_MS) ms = DH_V2_MAX_MS;
     o->dur_ms = ms;
-    o->has_cg = 1;
     o->replay_ok = 1;
     kmemcpy(o->create_guid, sl->r.dh_cguid, 16);
+    o_set_cg(o);   /* has_cg = 1 */
     kmemcpy(ctx + 16, "DH2Q", 4);
     kst_le32(ctx + 12, 8);
     kst_le32(ctx + 24, ms);
@@ -1453,6 +1754,8 @@ static int create_reply(smb_slot_t *sl, const vfs_attr_t *a, const vfs_fh_t *fh,
         o->bdir = sl->r.st_battr.type == VFS_DIR;
         kstrlcpy(o->sname, sl->r.sname, sizeof(o->sname));
     }
+    o_link_file(o);   /* fh / base の鎖とパスのハッシュ(段階 10、PLAN.md 7.1 の区切り D)*/
+    o_set_path(o);
     sl->r.last_fid_p = p;
     sl->r.last_fid_v = v;
     s_st.opened++;
@@ -1801,30 +2104,47 @@ uint32_t smb2_map_access(uint32_t a)
  *   ストリームを開く: 元のファイルが消える途中なら DELETE_PENDING。同じストリームの開いたものとは普通に照らす
  *   ファイルを開く: そのストリームの開いたものが元のファイルを消す役を持てば DELETE_PENDING、DELETE を求めて
  *                   ストリームが SHARE_DELETE で開かれていなければ共有の違反(smb2.streams.delete / sharemodes)*/
-static uint32_t share_check(const vfs_fh_t *fh, uint32_t acc, uint32_t share, const vfs_fh_t *base)
+/* 開いたもの e 1 つとの照らし(前の 1 回りの中身そのまま。ST_SUCCESS = 当たらない)*/
+static uint32_t share_one(const open_t *e, const vfs_fh_t *fh, uint32_t acc, uint32_t share, const vfs_fh_t *base)
 {
     const uint32_t data = A_READ | A_WRITE | A_APPEND | A_EXECUTE | A_DELETE;
-    for (unsigned i = 0; i < SMB_OPENS; i++) {
-        const open_t *e = &s_open[i];
-        if (!e->in_use) continue;
-        if (base) {
-            if (fh_eq(file_of(e), base) && (e->is_stream ? e->bdoc : (e->doc && e->dpend))) return ST_DELETE_PENDING;
-        } else if (e->is_stream && fh_eq(&e->base, fh)) {
-            if (e->bdoc) return ST_DELETE_PENDING;
-            if ((acc & A_DELETE) && !(e->share & SH_DELETE)) return ST_SHARING_VIOLATION;
-            continue;
-        }
-        if (e->fh.ino != fh->ino || e->fh.fsid != fh->fsid) continue;
-        if (e->doc && e->dpend) return ST_DELETE_PENDING;
-        if (!(acc & data) || !(e->access & data)) continue;
-        if ((acc & (A_READ | A_EXECUTE)) && !(e->share & SH_READ)) return ST_SHARING_VIOLATION;
-        if ((acc & (A_WRITE | A_APPEND)) && !(e->share & SH_WRITE)) return ST_SHARING_VIOLATION;
+    if (!e->in_use) return ST_SUCCESS;
+    if (base) {
+        if (fh_eq(file_of(e), base) && (e->is_stream ? e->bdoc : (e->doc && e->dpend))) return ST_DELETE_PENDING;
+    } else if (e->is_stream && fh_eq(&e->base, fh)) {
+        if (e->bdoc) return ST_DELETE_PENDING;
         if ((acc & A_DELETE) && !(e->share & SH_DELETE)) return ST_SHARING_VIOLATION;
-        if ((e->access & (A_READ | A_EXECUTE)) && !(share & SH_READ)) return ST_SHARING_VIOLATION;
-        if ((e->access & (A_WRITE | A_APPEND)) && !(share & SH_WRITE)) return ST_SHARING_VIOLATION;
-        if ((e->access & A_DELETE) && !(share & SH_DELETE)) return ST_SHARING_VIOLATION;
+        return ST_SUCCESS;
     }
+    if (e->fh.ino != fh->ino || e->fh.fsid != fh->fsid) return ST_SUCCESS;
+    if (e->doc && e->dpend) return ST_DELETE_PENDING;
+    if (!(acc & data) || !(e->access & data)) return ST_SUCCESS;
+    if ((acc & (A_READ | A_EXECUTE)) && !(e->share & SH_READ)) return ST_SHARING_VIOLATION;
+    if ((acc & (A_WRITE | A_APPEND)) && !(e->share & SH_WRITE)) return ST_SHARING_VIOLATION;
+    if ((acc & A_DELETE) && !(e->share & SH_DELETE)) return ST_SHARING_VIOLATION;
+    if ((e->access & (A_READ | A_EXECUTE)) && !(share & SH_READ)) return ST_SHARING_VIOLATION;
+    if ((e->access & (A_WRITE | A_APPEND)) && !(share & SH_WRITE)) return ST_SHARING_VIOLATION;
+    if ((e->access & A_DELETE) && !(share & SH_DELETE)) return ST_SHARING_VIOLATION;
     return ST_SUCCESS;
+}
+
+static uint32_t share_check(const vfs_fh_t *fh, uint32_t acc, uint32_t share, const vfs_fh_t *base)
+{
+    /* 当たりうるのは、fh を開いているもの(fh の鎖)と、base(無ければ fh)のファイルそのものかそのストリームを開いているもの
+     * (fh の鎖と base の鎖)。前は頭から順に見て最初に当たったものの答えを返していたので、当たったうちの番号のいちばん小さい
+     * ものの答えを返す(1 つずつの照らしはほかに左右されないので、同じ答えになる。段階 10、PLAN.md 7.1 の区切り D)*/
+    uint32_t best = SMB_OPENS, st = ST_SUCCESS;
+#define SHARE_TRY(c) do { const uint32_t i_ = (c) - 1u; if (i_ < best) { const uint32_t r_ = share_one(&s_open[i_], fh, acc, share, base); \
+                          if (r_ != ST_SUCCESS) { best = i_; st = r_; } } } while (0)
+    O_FH_EACH(c, fh) SHARE_TRY(c);
+    if (base) {
+        O_FH_EACH(c, base) SHARE_TRY(c);
+        O_BS_EACH(c, base) SHARE_TRY(c);
+    } else {
+        O_BS_EACH(c, fh) SHARE_TRY(c);
+    }
+#undef SHARE_TRY
+    return st;
 }
 
 /* ---- CREATE の権限の検査(段階 9、D7)----
@@ -3256,8 +3576,8 @@ static int st_rename(smb_slot_t *sl, open_t *o, const uint8_t *p16, uint32_t nl,
     op_reset(sl);
     smb2_req_cred(sl, &sl->r.cred);
     if (sl->r.st_data) {
-        for (unsigned i = 0; i < SMB_OPENS; i++)
-            if (s_open[i].in_use && &s_open[i] != o && fh_eq(&s_open[i].fh, &o->fh)) return smb_err(sl, ST_SHARING_VIOLATION);
+        O_FH_EACH(c, &o->fh)   /* fh の鎖(段階 10、PLAN.md 7.1 の区切り D)*/
+            if (s_open[c - 1u].in_use && &s_open[c - 1u] != o && fh_eq(&s_open[c - 1u].fh, &o->fh)) return smb_err(sl, ST_SHARING_VIOLATION);
         sl->r.op.fh = o->fh;
         return submit(sl, o->fs, VFS_OP_GETATTR, st_def_after_stream);
     }
@@ -3273,8 +3593,8 @@ static int st_ren_after_lookup(smb_slot_t *sl)
     if (st == VFS_OK) {
         if (fh_eq(&sl->r.op.out_fh, &o->fh)) return si_ok(sl);   /* 同じストリーム */
         if (!(sl->r.a & 0xFFu)) return smb_err(sl, ST_OBJECT_NAME_COLLISION);
-        for (unsigned i = 0; i < SMB_OPENS; i++)
-            if (s_open[i].in_use && fh_eq(&s_open[i].fh, &sl->r.op.out_fh)) return smb_err(sl, ST_INVALID_PARAMETER);
+        O_FH_EACH(c, &sl->r.op.out_fh)   /* fh の鎖(段階 10、PLAN.md 7.1 の区切り D)*/
+            if (s_open[c - 1u].in_use && fh_eq(&s_open[c - 1u].fh, &sl->r.op.out_fh)) return smb_err(sl, ST_INVALID_PARAMETER);
     } else if (st != VFS_ENOENT) return smb_err(sl, st_of(st));
     op_reset(sl);
     sl->r.op.fh = o->sdir;
@@ -3327,6 +3647,7 @@ static int st_def_done(smb_slot_t *sl)
     /* 空のストリームを消し、開いたものは元のファイル(既定のストリーム)を指す */
     o->fh = o->base;
     o->is_stream = 0;
+    o_link_file(o);      /* fh が変わり base の鎖から抜ける: 掛け直す(段階 10、PLAN.md 7.1 の区切り D)*/
     o->doc = o->bdoc;    /* 元のファイルを消す役を受けていれば、そのまま元のファイルの delete-on-close になる */
     o->dpend = o->bdoc;
     o->bdoc = 0;
@@ -3457,20 +3778,24 @@ static int do_set_info(smb_slot_t *sl)
         /* ストリームが開かれているファイルの名前は変えられない(smb2.streams.basefile-rename-with-open-stream)*/
         if (st_open_on(&o->fh)) return smb_err(sl, ST_ACCESS_DENIED);
         /* 親のディレクトリが DELETE で開かれていれば共有の違反(ブレークもしない。oplock.batch19 / exclusive6)*/
-        for (unsigned i = 0; i < SMB_OPENS; i++) {
-            const open_t *x = &s_open[i];
+        O_FH_EACH(c, &o->parent) {   /* fh の鎖(段階 10、PLAN.md 7.1 の区切り D)*/
+            const open_t *x = &s_open[c - 1u];
             if (x->in_use && x != o && x->is_dir && x->fh.ino == o->parent.ino && x->fh.fsid == o->parent.fsid && (x->access & A_DELETE))
                 return smb_err(sl, ST_SHARING_VIOLATION);
         }
         if (o->is_dir) {
             /* ディレクトリの名前を変える: 中で開かれているものがあれば、H のリースなら H を落として(閉じてもらえるように)
              * 応答を待ち、H の無い開きがあれば断る(lease.rename_dir_openfile)*/
-            const uint32_t pl = (uint32_t)kstrlen(o->path);
+            /* 下を開いているものは、使っている番号を小さい順に、祖先の段のハッシュの影でふるってから文字列で照らす
+             * (under_hit。前と同じ順・同じ条件。段階 10、PLAN.md 7.1 の区切り D)*/
+            under_t u;
+            under_init(&u, o);
             int busy = 0, wait = 0;
             uint64_t dl = 0, key = 0;
-            for (unsigned i = 0; i < SMB_OPENS; i++) {
+            for (unsigned w = 0; w < SMB_OPENS / 64u && !busy; w++) for (uint64_t m = s_oused[w]; m; m &= m - 1u) {
+                const unsigned i = w * 64u + (unsigned)__builtin_ctzll(m);
+                if (!under_hit(&u, o, i)) continue;
                 const open_t *x = &s_open[i];
-                if (!x->in_use || x == o || kstrlen(x->path) <= pl || kmemcmp(x->path, o->path, pl) != 0 || x->path[pl] != '/') continue;
                 holder_t *h = hold_of(x);
                 if (h == NULL || !(h->state & LS_H)) { busy = 1; break; }
                 uint64_t d1;
@@ -3489,11 +3814,8 @@ static int do_set_info(smb_slot_t *sl)
                 sl->r.park_deadline = dl;
                 return SMB2_PARK;
             }
-            for (unsigned i = 0; i < SMB_OPENS; i++) {
-                const open_t *x = &s_open[i];
-                if (x->in_use && x != o && kstrlen(x->path) > pl && kmemcmp(x->path, o->path, pl) == 0 && x->path[pl] == '/')
-                    return smb_err(sl, ST_ACCESS_DENIED);
-            }
+            for (unsigned w = 0; w < SMB_OPENS / 64u; w++) for (uint64_t m = s_oused[w]; m; m &= m - 1u)
+                if (under_hit(&u, o, w * 64u + (unsigned)__builtin_ctzll(m))) return smb_err(sl, ST_ACCESS_DENIED);
         }
         {
             /* ほかの持ち主の H を落とし、応答を待つ(lease.rename_wait)*/
@@ -3556,8 +3878,8 @@ static int rename_walk(smb_slot_t *sl)
             /* 名前を変える行き先のディレクトリがほかで DELETE で開かれていれば共有の違反。そのディレクトリのリースが H を
              * 持っていれば H を落として(閉じてもらえるように)応答を待ってから照らす(dirlease.rename_dst_parent)*/
             int busy = 0;
-            for (unsigned i = 0; i < SMB_OPENS; i++) {
-                const open_t *x = &s_open[i];
+            O_FH_EACH(c, &dir) {   /* fh の鎖(段階 10、PLAN.md 7.1 の区切り D)*/
+                const open_t *x = &s_open[c - 1u];
                 if (x->in_use && x != o && x->fh.ino == dir.ino && x->fh.fsid == dir.fsid && (x->access & A_DELETE)) { busy = 1; break; }
             }
             if (busy) {
@@ -3628,8 +3950,8 @@ static int rename_after_check(smb_slot_t *sl)
                 sl->r.park_deadline = dl;
                 return SMB2_PARK;
             }
-            for (unsigned i = 0; i < SMB_OPENS; i++) {
-                const open_t *x = &s_open[i];
+            O_FH_EACH(c, &sl->r.op.out_fh) {   /* fh の鎖(段階 10、PLAN.md 7.1 の区切り D)*/
+                const open_t *x = &s_open[c - 1u];
                 if (x->in_use && x->fh.ino == sl->r.op.out_fh.ino && x->fh.fsid == sl->r.op.out_fh.fsid) return smb_err(sl, ST_ACCESS_DENIED);
             }
         }
@@ -3672,6 +3994,8 @@ static int rename_done(smb_slot_t *sl)
     o->parent = sl->r.op.fh2;
     kstrlcpy(o->leaf, (const char *)sl->scratch + 512, sizeof(o->leaf));
     kstrlcpy(o->path, sl->r.name, sizeof(o->path));
+    o_set_path(o);   /* path が変わった: パスのハッシュと見張りの桶を掛け直す(段階 10、PLAN.md 7.1 の区切り D)*/
+    if (s_o_w[oix(o)]) nt_rekey(s_o_w[oix(o)] - 1u);
     return si_ok(sl);
 }
 
@@ -4019,7 +4343,7 @@ static int do_copychunk(smb_slot_t *sl, uint32_t code)
     const uint32_t si = (uint32_t)p;
     if (si >= SMB_OPENS) return smb_err(sl, ST_OBJECT_NAME_NOT_FOUND);
     open_t *src = &s_open[si];
-    if (!src->in_use || src->gen != (uint32_t)(p >> 32) || src->vol != v || src->disc || kld_le64(in + 16) != 0)
+    if (!src->in_use || src->gen != (uint32_t)(p >> 32) || src->vol != v || o_disc(src) || kld_le64(in + 16) != 0)
         return smb_err(sl, ST_OBJECT_NAME_NOT_FOUND);
     if (src->is_dir || dst->is_dir) return smb_err(sl, ST_INVALID_PARAMETER);
     /* 権限: 元は読む(か実行)、先は書く。COPYCHUNK(_WRITE でない方)は先も読めること */
@@ -4285,7 +4609,7 @@ static int do_ioctl(smb_slot_t *sl)
  *   1 つの要求の中の複数のロックは全部置けるか全部置かないか。
  *   待つロック(FAIL_IMMEDIATELY が無い)は STATUS_PENDING で待ちに回し、ロックが外れるたびにやり直す。
  * ================================================================ */
-#define SMB_LOCKS 1024u
+#define SMB_LOCKS 4096u   /* 開いたものと同じ数(段階 10、PLAN.md 7.1 の区切り D)*/
 enum { LF_SHARED = 1u, LF_EXCLUSIVE = 2u, LF_UNLOCK = 4u, LF_FAIL_IMMEDIATELY = 0x10u };
 
 typedef struct {
@@ -4296,6 +4620,33 @@ typedef struct {
 } slock_t;
 static slock_t s_lock[SMB_LOCKS];
 static uint64_t s_lock_set, s_lock_conflict, s_lock_unlock, s_lock_wait;
+
+/* ロックを引く仕組み(段階 10、PLAN.md 7.1 の区切り D): ファイル(ロックを置いたときの fsid・ino。後で変わらない)ごとの鎖と、
+ * 開いたもの(oi)ごとの鎖、空きのビット表。衝突の検査はそのファイルのロックだけ、外すのはその開いたもののロックだけを見る */
+static lnk_t    s_lk_fl[SMB_LOCKS], s_lk_ol[SMB_LOCKS];
+static uint16_t s_lkf_head[FB_N], s_lko_head[SMB_OPENS];
+static uint64_t s_lkused[SMB_LOCKS / 64u];
+#define LK_FILE_EACH(c, k) for (uint32_t c = s_lkf_head[fbkt((k)->fsid, (k)->ino)]; c; c = s_lk_fl[c - 1u].next)
+#define LK_OPEN_EACH(c, nx, oi) for (uint32_t c = s_lko_head[oi], nx; c && ((nx = s_lk_ol[c - 1u].next), 1); c = nx)
+
+/* 欄を入れたロック k を使い始める / 外す */
+static void lk_put(uint32_t k)
+{
+    slock_t *l = &s_lock[k];
+    l->in_use = 1;
+    s_lkused[k >> 6] |= 1ull << (k & 63u);
+    lnk_push(s_lk_fl, &s_lkf_head[fbkt(l->fsid, l->ino)], k);
+    lnk_push(s_lk_ol, &s_lko_head[l->oi], k);
+}
+static void lk_free(uint32_t k)
+{
+    slock_t *l = &s_lock[k];
+    if (!l->in_use) return;
+    lnk_del(s_lk_fl, &s_lkf_head[fbkt(l->fsid, l->ino)], k);
+    lnk_del(s_lk_ol, &s_lko_head[l->oi], k);
+    s_lkused[k >> 6] &= ~(1ull << (k & 63u));
+    l->in_use = 0;
+}
 
 /* 重なり。長さ 0 のロック(位置 X)は、長さのある範囲 [s, s+len) の**内側**(s < X < s+len)にあるときだけ重なる
  * (先頭の X = s は重ならない。smbtorture lock.zerobytelength / errorcode と Windows の振る舞い)*/
@@ -4310,8 +4661,8 @@ static int lk_overlap(uint64_t a, uint64_t al, uint64_t b, uint64_t bl)
 
 static int lk_conflict(const open_t *o, uint32_t oi, uint64_t off, uint64_t len, int excl)
 {
-    for (unsigned i = 0; i < SMB_LOCKS; i++) {
-        const slock_t *l = &s_lock[i];
+    LK_FILE_EACH(c, &o->fh) {
+        const slock_t *l = &s_lock[c - 1u];
         if (!l->in_use || l->ino != o->fh.ino || l->fsid != o->fh.fsid || !lk_overlap(off, len, l->off, l->len)) continue;
         if (excl) return 1;
         if (l->excl && !(l->oi == oi && l->ogen == o->gen)) return 1;
@@ -4325,8 +4676,8 @@ static int lk_io_conflict(const open_t *o, uint64_t off, uint64_t len, int write
 {
     if (len == 0) return 0;
     const uint32_t oi = (uint32_t)(o - s_open);
-    for (unsigned i = 0; i < SMB_LOCKS; i++) {
-        const slock_t *l = &s_lock[i];
+    LK_FILE_EACH(c, &o->fh) {
+        const slock_t *l = &s_lock[c - 1u];
         if (!l->in_use || l->len == 0 || l->ino != o->fh.ino || l->fsid != o->fh.fsid || !lk_overlap(off, len, l->off, l->len)) continue;
         const int mine = l->oi == oi && l->ogen == o->gen;
         if (l->excl && !mine) return 1;
@@ -4337,21 +4688,21 @@ static int lk_io_conflict(const open_t *o, uint64_t off, uint64_t len, int write
 
 static int lk_of_open(uint32_t oi, uint32_t ogen)
 {
-    for (unsigned i = 0; i < SMB_LOCKS; i++) if (s_lock[i].in_use && s_lock[i].oi == oi && s_lock[i].ogen == ogen) return 1;
+    LK_OPEN_EACH(c, nx, oi) if (s_lock[c - 1u].in_use && s_lock[c - 1u].oi == oi && s_lock[c - 1u].ogen == ogen) return 1;
     return 0;
 }
 
 static int lk_any(const vfs_fh_t *fh)
 {
-    for (unsigned i = 0; i < SMB_LOCKS; i++) if (s_lock[i].in_use && s_lock[i].ino == fh->ino && s_lock[i].fsid == fh->fsid) return 1;
+    LK_FILE_EACH(c, fh) if (s_lock[c - 1u].in_use && s_lock[c - 1u].ino == fh->ino && s_lock[c - 1u].fsid == fh->fsid) return 1;
     return 0;
 }
 
 static void lk_drop_open(uint32_t oi, uint32_t ogen)
 {
     int any = 0;
-    for (unsigned i = 0; i < SMB_LOCKS; i++) {
-        if (s_lock[i].in_use && s_lock[i].oi == oi && s_lock[i].ogen == ogen) { s_lock[i].in_use = 0; any = 1; }
+    LK_OPEN_EACH(c, nx, oi) {
+        if (s_lock[c - 1u].in_use && s_lock[c - 1u].oi == oi && s_lock[c - 1u].ogen == ogen) { lk_free(c - 1u); any = 1; }
     }
     /* この開いたもので待っているロックは RANGE_NOT_LOCKED で答え、外れたロックを待つものはやり直す */
     smb2_async_wake(AW_LOCK, oi, ogen, ST_RANGE_NOT_LOCKED);
@@ -4393,12 +4744,14 @@ static int do_lock(smb_slot_t *sl)
         const uint64_t off = kld_le64(e + 24u * i), len = kld_le64(e + 24u * i + 8);
         if (unlock) {
             if (f != LF_UNLOCK) { st = ST_INVALID_PARAMETER; break; }
-            unsigned k = 0;
-            for (; k < SMB_LOCKS; k++) {
-                slock_t *l = &s_lock[k];
-                if (l->in_use && l->oi == oi && l->ogen == o->gen && l->off == off && l->len == len) { l->in_use = 0; break; }
+            /* 同じ (位置, 長さ) のロックのうち番号のいちばん小さいもの(順に見ていたときの最初と同じ)を外す */
+            unsigned k = SMB_LOCKS;
+            LK_OPEN_EACH(c, nx, oi) {
+                const slock_t *l = &s_lock[c - 1u];
+                if (c - 1u < k && l->in_use && l->oi == oi && l->ogen == o->gen && l->off == off && l->len == len) k = c - 1u;
             }
             if (k == SMB_LOCKS) { st = ST_RANGE_NOT_LOCKED; break; }
+            lk_free(k);
             unlocked = 1;
             s_lock_unlock++;
             continue;
@@ -4423,10 +4776,9 @@ static int do_lock(smb_slot_t *sl)
             break;
         }
         unsigned k = SMB_LOCKS;
-        if (np < 64u) for (k = 0; k < SMB_LOCKS; k++) if (!s_lock[k].in_use) break;
-        if (k == SMB_LOCKS) { st = ST_INSUFFICIENT_RESOURCES; break; }
+        if (np < 64u) k = bits_free(s_lkused, SMB_LOCKS / 64u);   /* いちばん小さい空き */
+        if (k >= SMB_LOCKS) { st = ST_INSUFFICIENT_RESOURCES; break; }
         slock_t *l = &s_lock[k];
-        l->in_use = 1;
         l->excl = (uint8_t)excl;
         l->oi = oi;
         l->ogen = o->gen;
@@ -4434,13 +4786,14 @@ static int do_lock(smb_slot_t *sl)
         l->ino = o->fh.ino;
         l->off = off;
         l->len = len;
+        lk_put(k);
         placed[np++] = k;
         s_lock_set++;
     }
     if (unlocked) smb2_async_wake(AW_LOCK, ~0u, 0, 0);   /* 外れた: 待っているロックをやり直す */
     if (np && st == ST_SUCCESS) ol_write_break(o);   /* 範囲ロックを置いた: ほかの R(と自分の LEVEL_II)を落とす(oplock.brl1 / lease.lock1)*/
     if (st != ST_SUCCESS) {
-        for (uint32_t j = 0; j < np; j++) s_lock[placed[j]].in_use = 0;   /* 全部か無しか */
+        for (uint32_t j = 0; j < np; j++) lk_free(placed[j]);   /* 全部か無しか */
         return smb_err(sl, st);
     }
     if (use_seq) o->lseq[bucket - 1u] = (uint8_t)((lsq & 0xFu) + 1u);
@@ -4490,21 +4843,14 @@ int smb2_file_rerun(smb_slot_t *sl, uint16_t cmd)
 
 void smb2_file_show(void)
 {
-    unsigned n = 0;
-    for (unsigned i = 0; i < SMB_OPENS; i++) n += s_open[i].in_use != 0;
+    const unsigned n = s_open_n;   /* 数は持っている(段階 10、PLAN.md 7.1 の区切り D)*/
     osal_log(OSAL_LOG_INFO, "smb2: 開いたもの %u(開いた %llu / 作った %llu / 閉じた %llu)、READ %llu 回 %llu バイト、"
              "WRITE %llu 回 %llu バイト、ディレクトリの項目 %llu、名前の変え %llu、消した %llu、FS に出せない %llu\n",
              n, (unsigned long long)s_st.opened, (unsigned long long)s_st.created, (unsigned long long)s_st.closed,
              (unsigned long long)s_st.reads, (unsigned long long)s_st.rbytes, (unsigned long long)s_st.writes,
              (unsigned long long)s_st.wbytes, (unsigned long long)s_st.dir_entries, (unsigned long long)s_st.renames,
              (unsigned long long)s_st.deletes, (unsigned long long)s_st.submit_fail);
-    unsigned nh = 0, nl = 0, nb = 0;
-    for (unsigned i = 0; i < SMB_HOLDERS; i++) {
-        if (!s_hold[i].in_use) continue;
-        nh++;
-        nl += s_hold[i].is_lease;
-        nb += s_hold[i].breaking;
-    }
+    const unsigned nh = s_hold_n, nl = s_hold_nl, nb = s_hold_nb;
     osal_log(OSAL_LOG_INFO, "smb2: oplock / リース: いま %u(リース %u、応答待ち %u)、与えた リース %llu / oplock %llu、ブレーク %llu"
              "(書き込みで %llu)、応答 %llu、期限切れ %llu、開く要求を待たせた %llu。ロック: 置いた %llu、衝突 %llu、待たせた %llu\n",
              nh, nl, nb, (unsigned long long)s_ol.leases, (unsigned long long)s_ol.oplocks, (unsigned long long)s_ol.breaks,

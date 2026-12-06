@@ -1,5 +1,19 @@
 /*=================================================================
  * NLM v4 と NSM のサーバ。説明は nlm.h。
+ *
+ * 表の引き方(段階 10、PLAN.md 7.1 の区切り D): 1,024 台の客に合わせて客・待ち・共有の表を 1,088 にした。表を頭から
+ * 舐めると 1 回の要求や 1 回の step で 50 us を超えるので:
+ *   - 客は名前のハッシュの鎖(host_get・SM_NOTIFY の名前)とアドレスのハッシュの鎖(SM_NOTIFY のアドレスの文字列・
+ *     SM_NOTIFY を送る客の重なりを除く)に掛ける。
+ *   - 待ちは (持ち主, ファイル, 範囲) のハッシュの鎖に掛け、状態(st)ごとのビット表を持つ。st は wait_set でだけ書く
+ *     (nlm_wait_t の st は const。直に書けばコンパイラが止める)。待ちの客の番号は影 s_wait_host へ移した。
+ *   - 共有はファイルのハッシュの鎖に掛け、使っているかと客の番号は影(s_share_used / s_share_host)へ移した。
+ *   - 空きはビット表の一番小さい番号(前と同じ番号を選ぶ)。表示の数は数えて持つ。
+ *   - ジョブの見直し(待ちを置き直す・GRANTED の知らせ直し・SM_NOTIFY の送り直し・客の片付け)は、1 回の step で
+ *     見る数と送る数を絞り、続きは次の step で行う。
+ * 客の片付け(段階 10。knfsd の nlm_gc_hosts と同じ考え): ロック・待ち・共有を何も持たない客の欄は、NLM_HOST_IDLE_US の
+ * 間使われなければ空け、NSM の記録(安定記憶の欄)も消す(印を先に消す)。ロックを持つかは範囲ロックの表で確かめる
+ * (LOCK を受けたことのある客だけ。1 回の step で 1 客まで)。grace の間と、SM_NOTIFY を送っている間は片付けない。
  * ===============================================================*/
 #include "nlm.h"
 #include "vfs_stable.h"
@@ -45,13 +59,17 @@ typedef struct {
     int       monitored;      /* LOCK を受けたことがある(再起動で SM_NOTIFY を送る)*/
     int32_t   nsm_state;
     int       stored;         /* 安定記憶に書いた(段階 6)*/
-    /* SM_NOTIFY の送り直し(段階 6: 起動した直後はリンクや ARP がまだで届かないことがある。statd と同じく送り直す)*/
-    uint8_t   notify_pending, notify_inflight;
+    /* SM_NOTIFY の送り直し(段階 6: 起動した直後はリンクや ARP がまだで届かないことがある。statd と同じく送り直す)。
+     * 送り直す印(notify_pending)は段階 10 でビット表 s_host_ntf へ移した */
+    uint8_t   notify_inflight;
+    uint8_t   may_lock;       /* LOCK を受けたことがある(片付ける前に範囲ロックの表で確かめる。段階 10)*/
     uint32_t  notify_tries;
     uint64_t  notify_next;
+    uint64_t  used_t;         /* 最後にこの客の要求を受けた時刻(片付け。段階 10)*/
 } nlm_host_t;
 #define NLM_NOTIFY_RETRY_US 5000000ull
 #define NLM_NOTIFY_TRIES    60u
+#define NLM_HOST_IDLE_US    60000000ull   /* 何も持たない客をこの間使われなければ片付ける(段階 10)*/
 
 /* 安定記憶の NSM の区画(段階 6): [0] 状態番号、[64〜] 見張っている客(s_host と同じ番号)*/
 typedef struct {
@@ -60,12 +78,12 @@ typedef struct {
     netaddr_t addr, local;
     char      name[NLM_NAME_MAX + 1u];
 } nsm_disk_host_t;
-#define NSM_DISK_HOSTS 64u
+#define NSM_DISK_HOSTS NLM_HOSTS   /* 段階 10、PLAN.md 7.1 の区切り D で 64 から(区画は 384 KiB)*/
 
 enum { W_FREE = 0, W_WAIT, W_GRANTING, W_REGRANT };
 typedef struct {
-    int        st;
-    uint32_t   host;
+    union { const int st; int st_; };   /* 書くのは wait_set だけ(ビット表・鎖・数を一緒に直す。段階 10)*/
+    /* 客の番号は影 s_wait_host へ移した(段階 10。客ごとに外すときに 1,088 個の構造体を舐めない)*/
     vfs_lkey_t key;
     uint64_t   owner;
     uint32_t   type;
@@ -81,9 +99,8 @@ typedef struct {
     uint64_t   next;             /* W_REGRANT: 次に知らせる時刻 */
 } nlm_wait_t;
 
+/* 使っているかと客の番号は影 s_share_used / s_share_host へ移した(段階 10)*/
 typedef struct {
-    int        in_use;
-    uint32_t   host;
     vfs_lkey_t key;
     uint32_t   ohlen;
     uint8_t    oh[NLM_OH_MAX];
@@ -93,6 +110,25 @@ typedef struct {
 static nlm_host_t  s_host[NLM_HOSTS];
 static nlm_wait_t  s_wait[NLM_WAITS];
 static nlm_share_t s_share[NLM_SHARES];
+
+/* ---- 鎖・影・ビット表(段階 10、PLAN.md 7.1 の区切り D)。鎖は「番号 + 1」を 16 ビットで持つ(0 = 終わり)---- */
+#define NLM_HASH 1024u   /* どの鎖の頭も(2 の冪)*/
+#define NLM_W(n) (((n) + 63u) / 64u)
+_Static_assert(NLM_HOSTS < 0xFFFFu && NLM_WAITS < 0xFFFFu && NLM_SHARES < 0xFFFFu, "番号 + 1 が 16 ビットに入ること");
+static uint16_t s_hn_head[NLM_HASH], s_hn_next[NLM_HOSTS];   /* 客: 名前 */
+static uint16_t s_ha_head[NLM_HASH], s_ha_next[NLM_HOSTS];   /* 客: アドレス */
+static uint64_t s_host_used[NLM_W(NLM_HOSTS)];
+static uint64_t s_host_ntf[NLM_W(NLM_HOSTS)];                /* SM_NOTIFY を送る(送り直す)印 */
+static uint16_t s_host_nwait[NLM_HOSTS], s_host_nshare[NLM_HOSTS];
+static uint32_t s_nhosts;
+static uint16_t s_wh_head[NLM_HASH], s_wh_next[NLM_WAITS];   /* 待ち: (持ち主, ファイル, 範囲) */
+static uint16_t s_wait_host[NLM_WAITS];
+static uint64_t s_wait_used[NLM_W(NLM_WAITS)], s_wait_w[NLM_W(NLM_WAITS)], s_wait_rg[NLM_W(NLM_WAITS)];
+static uint32_t s_nwait_used, s_nwait_w;
+static uint16_t s_sh_head[NLM_HASH], s_sh_next[NLM_SHARES];  /* 共有: ファイル */
+static uint16_t s_share_host[NLM_SHARES];
+static uint64_t s_share_used[NLM_W(NLM_SHARES)];
+static uint32_t s_nshares;
 static int32_t     s_state = 1;          /* NSM の状態(奇数 = 動いている)*/
 static uint32_t    s_grace_s = NLM_GRACE_S_DEFAULT;
 static int         s_rescan;
@@ -102,7 +138,7 @@ static uint32_t    s_vers = 4;           /* いま処理している呼び出し
 static struct {
     uint64_t calls[NLMPROC4_NPROC], st[10];
     uint32_t nsm_calls[7], granted_sent, granted_ok, granted_denied, granted_fail, notify_sent, notify_ok, notify_fail,
-             notify_rx, freed_by_notify, res_sent, res_fail, no_host, no_wait;
+             notify_rx, freed_by_notify, res_sent, res_fail, no_host, no_wait, host_gc, gc_checks;
 } s_st;
 
 /* ---- 小物 ---- */
@@ -119,19 +155,93 @@ static void ip_str(char *b, uint32_t n, const netaddr_t *a)
     else kstrlcpy(b, "::", n);
 }
 
+/* ---- ビット表と鎖の小物(段階 10)---- */
+static int  bm_get(const uint64_t *bm, uint32_t i) { return (int)((bm[i / 64u] >> (i % 64u)) & 1u); }
+static void bm_on(uint64_t *bm, uint32_t i) { bm[i / 64u] |= 1ull << (i % 64u); }
+static void bm_off(uint64_t *bm, uint32_t i) { bm[i / 64u] &= ~(1ull << (i % 64u)); }
+/* from 以上で立っている一番小さい番号(無ければ n)*/
+static uint32_t bm_next(const uint64_t *bm, uint32_t n, uint32_t from)
+{
+    while (from < n) {
+        const uint64_t w = bm[from / 64u] & (~0ull << (from % 64u));
+        if (w) { const uint32_t i = (from & ~63u) + (uint32_t)__builtin_ctzll(w); return i < n ? i : n; }
+        from = (from & ~63u) + 64u;
+    }
+    return n;
+}
+/* 空いている一番小さい番号(無ければ n)*/
+static uint32_t bm_first_free(const uint64_t *bm, uint32_t n)
+{
+    for (uint32_t w = 0; w < NLM_W(n); w++)
+        if (bm[w] != ~0ull) { const uint32_t i = w * 64u + (uint32_t)__builtin_ctzll(~bm[w]); return i < n ? i : n; }
+    return n;
+}
+/* 単方向の鎖から外す(鎖は短い)*/
+static void chain_del(uint16_t *head, uint16_t *next, uint32_t i)
+{
+    uint16_t *pp = head;
+    while (*pp && *pp != i + 1u) pp = &next[*pp - 1u];
+    if (*pp) *pp = next[i];
+    next[i] = 0;
+}
+static void chain_push(uint16_t *head, uint16_t *next, uint32_t i) { next[i] = *head; *head = (uint16_t)(i + 1u); }
+
+static uint32_t fnv(uint32_t h, const void *p, uint32_t n)
+{
+    const uint8_t *d = (const uint8_t *)p;
+    for (uint32_t i = 0; i < n; i++) { h ^= d[i]; h *= 16777619u; }
+    return h;
+}
+static uint32_t fold(uint32_t h) { return (h ^ (h >> 16)) & (NLM_HASH - 1u); }
+static uint32_t name_hash(const void *name, uint32_t nlen) { return fold(fnv(2166136261u, name, nlen)); }
+/* アドレスの鎖: IPv4 は 4 バイト、ほかは 1 つの頭(ip_str が "::" と書くもの。SM_NOTIFY の "::" で全部を選ぶため)*/
+static uint32_t addr_hash(const netaddr_t *a) { return a->family == NETADDR_V4 ? fold(fnv(2166136261u, a->a, 4)) : NLM_HASH - 1u; }
+static uint32_t key_hash(const vfs_lkey_t *k) { return fold((uint32_t)((k->ino * 0x9E3779B97F4A7C15ull ^ k->fsid) >> 32)); }
+static uint32_t wait_hash(uint64_t owner, const vfs_lkey_t *k, uint64_t s, uint64_t e)
+{
+    const uint64_t v[5] = { owner, k->fsid, k->ino, s, e };
+    return fold(fnv(2166136261u, v, sizeof(v)));
+}
+
 /* 客を引く(無ければ作る)。NLM_HOSTS = 空きが無い */
 static void host_store(uint32_t hi);
+
+/* 客を鎖に掛ける(中身を書いた後)/ 外す */
+static void host_link(uint32_t hi)
+{
+    nlm_host_t *h = &s_host[hi];
+    chain_push(&s_hn_head[name_hash(h->name, (uint32_t)kstrnlen(h->name, NLM_NAME_MAX + 1u))], s_hn_next, hi);
+    chain_push(&s_ha_head[addr_hash(&h->addr)], s_ha_next, hi);
+    bm_on(s_host_used, hi);
+    bm_off(s_host_ntf, hi);
+    h->used_t = timer_now();
+    s_nhosts++;
+}
+static void host_unlink(uint32_t hi)
+{
+    nlm_host_t *h = &s_host[hi];
+    if (!h->in_use) return;
+    chain_del(&s_hn_head[name_hash(h->name, (uint32_t)kstrnlen(h->name, NLM_NAME_MAX + 1u))], s_hn_next, hi);
+    chain_del(&s_ha_head[addr_hash(&h->addr)], s_ha_next, hi);
+    bm_off(s_host_used, hi);
+    bm_off(s_host_ntf, hi);
+    s_nhosts--;
+    h->in_use = 0;
+}
 
 static uint32_t host_get(const char *name, uint32_t nlen, const netaddr_t *addr, const netaddr_t *local)
 {
     if (nlen > NLM_NAME_MAX) nlen = NLM_NAME_MAX;
-    uint32_t fr = NLM_HOSTS;
-    for (uint32_t i = 0; i < NLM_HOSTS; i++) {
-        nlm_host_t *h = &s_host[i];
-        if (!h->in_use) { if (fr == NLM_HOSTS) fr = i; continue; }
-        if (kstrnlen(h->name, NLM_NAME_MAX + 1u) == nlen && kmemcmp(h->name, name, nlen) == 0 && netaddr_eq(&h->addr, addr))
-            return i;
+    /* 名前の鎖で探す(段階 10)。同じ客が何度も居れば前と同じく番号の一番小さいもの */
+    uint32_t hit = NLM_HOSTS;
+    for (uint16_t j = s_hn_head[name_hash(name, nlen)]; j; j = s_hn_next[j - 1u]) {
+        const nlm_host_t *h = &s_host[j - 1u];
+        if (h->in_use && kstrnlen(h->name, NLM_NAME_MAX + 1u) == nlen && kmemcmp(h->name, name, nlen) == 0 &&
+            netaddr_eq(&h->addr, addr) && j - 1u < hit)
+            hit = j - 1u;
     }
+    if (hit != NLM_HOSTS) { s_host[hit].used_t = timer_now(); return hit; }
+    const uint32_t fr = bm_first_free(s_host_used, NLM_HOSTS);
     if (fr == NLM_HOSTS) { s_st.no_host++; return NLM_HOSTS; }
     nlm_host_t *h = &s_host[fr];
     kmemset(h, 0, sizeof(*h));
@@ -140,6 +250,7 @@ static uint32_t host_get(const char *name, uint32_t nlen, const netaddr_t *addr,
     h->name[nlen] = 0;
     h->addr = *addr;
     h->local = *local;
+    host_link(fr);
     return fr;
 }
 
@@ -218,21 +329,49 @@ static uint32_t cast(uint32_t st)
 static uint32_t to_s32(uint64_t v) { return v > 0x7FFFFFFFull ? 0x7FFFFFFFu : (uint32_t)v; }
 
 /* ---- 待ち ---- */
+/* 待ちの状態を変える。ビット表・鎖・客ごとの数を一緒に直す(段階 10)。W_FREE から出すときは、先に鍵の欄
+ * (owner / key / start / end)と s_wait_host を書いておくこと */
+static void wait_set(nlm_wait_t *w, int st)
+{
+    const uint32_t i = (uint32_t)(w - s_wait);
+    const int old = w->st;
+    if (old == st) return;
+    if (old == W_WAIT) { bm_off(s_wait_w, i); s_nwait_w--; }
+    if (old == W_REGRANT) bm_off(s_wait_rg, i);
+    if (st == W_WAIT) { bm_on(s_wait_w, i); s_nwait_w++; }
+    if (st == W_REGRANT) bm_on(s_wait_rg, i);
+    if (old == W_FREE) {
+        chain_push(&s_wh_head[wait_hash(w->owner, &w->key, w->start, w->end)], s_wh_next, i);
+        bm_on(s_wait_used, i);
+        s_nwait_used++;
+        s_host_nwait[s_wait_host[i]]++;
+    }
+    if (st == W_FREE) {
+        chain_del(&s_wh_head[wait_hash(w->owner, &w->key, w->start, w->end)], s_wh_next, i);
+        bm_off(s_wait_used, i);
+        s_nwait_used--;
+        if (s_host_nwait[s_wait_host[i]]) s_host_nwait[s_wait_host[i]]--;
+    }
+    w->st_ = st;
+}
+
 static void wait_free(nlm_wait_t *w)
 {
     rpc_clnt_cancel_ctx(w);
-    w->st = W_FREE;
+    wait_set(w, W_FREE);
 }
 
 static nlm_wait_t *wait_find(uint64_t owner, const vfs_lkey_t *k, uint64_t s, uint64_t e)
 {
-    for (uint32_t i = 0; i < NLM_WAITS; i++) {
-        nlm_wait_t *w = &s_wait[i];
+    /* (持ち主, ファイル, 範囲) の鎖で探す(段階 10)*/
+    nlm_wait_t *hit = NULL;
+    for (uint16_t j = s_wh_head[wait_hash(owner, k, s, e)]; j; j = s_wh_next[j - 1u]) {
+        nlm_wait_t *w = &s_wait[j - 1u];
         if (w->st != W_FREE && w->owner == owner && w->key.fsid == k->fsid && w->key.ino == k->ino && w->start == s &&
-            w->end == e)
-            return w;
+            w->end == e && (hit == NULL || w < hit))
+            hit = w;
     }
-    return NULL;
+    return hit;
 }
 
 static void on_unlock(const vfs_lkey_t *k) { (void)k; s_rescan = 1; }
@@ -242,7 +381,7 @@ static void granted_done(void *ctx, int st, xdr_dec_t *res);
 /* 置けた待ちを客に知らせる(GRANTED。引数は nlm4_testargs)*/
 static void send_granted(nlm_wait_t *w)
 {
-    const nlm_host_t *h = &s_host[w->host];
+    const nlm_host_t *h = &s_host[s_wait_host[w - s_wait]];
     static uint8_t a[RPC_CLNT_ARGS_MAX];
     xdr_enc_t e;
     xdr_enc_init(&e, a, sizeof(a));
@@ -259,11 +398,11 @@ static void send_granted(nlm_wait_t *w)
     xdr_put_u32(&e, (uint32_t)w->svid);
     if (w->vers >= 4u) { xdr_put_u64(&e, w->l_offset); xdr_put_u64(&e, w->l_len); }
     else { xdr_put_u32(&e, (uint32_t)w->l_offset); xdr_put_u32(&e, (uint32_t)w->l_len); }
-    w->st = W_GRANTING;
+    wait_set(w, W_GRANTING);
     w->tries++;
     s_st.granted_sent++;
     if (e.err || rpc_clnt_call(&h->local, &h->addr, 0, NLM_PROG, w->vers, NLMPROC4_GRANTED, a, e.len, granted_done, w) != 0) {
-        w->st = W_REGRANT;
+        wait_set(w, W_REGRANT);
         w->next = timer_now();
         s_st.granted_fail++;
     }
@@ -288,16 +427,27 @@ static void granted_done(void *ctx, int st, xdr_dec_t *res)
     }
     s_st.granted_fail++;
     if (w->tries >= 30u) { wait_free(w); return; }   /* 5 分知らせて答えが無ければ諦める(ロックは残す)*/
-    w->st = W_REGRANT;
+    wait_set(w, W_REGRANT);
     w->next = timer_now();
 }
 
+/* 外れたロックがあったら、待ちを番号の小さい順に置き直してみる。1 回の step で置いてみるのは NLM_RESCAN_N 個まで
+ * (段階 10、PLAN.md 7.1 の区切り D: 1,088 個の待ちを 1 step で全部置き直すと 50 us を超える)。続きは次の step。
+ * 見直しの途中でまた外れたら、今の見直しを終えてから頭からもう 1 回 */
+#define NLM_RESCAN_N 16u
+static uint32_t s_rescan_cur = NLM_WAITS;   /* NLM_WAITS = 見直していない */
 static void rescan(void)
 {
-    s_rescan = 0;
-    for (uint32_t i = 0; i < NLM_WAITS; i++) {
+    if (s_rescan_cur == NLM_WAITS) {
+        if (!s_rescan) return;
+        s_rescan = 0;
+        s_rescan_cur = 0;
+    }
+    for (uint32_t n = 0; n < NLM_RESCAN_N; n++) {
+        const uint32_t i = bm_next(s_wait_w, NLM_WAITS, s_rescan_cur);
+        s_rescan_cur = i == NLM_WAITS ? NLM_WAITS : i + 1u;
+        if (i == NLM_WAITS) return;
         nlm_wait_t *w = &s_wait[i];
-        if (w->st != W_WAIT) continue;
         const int r = vfs_lock_set(&w->key, w->owner, w->type, w->start, w->end, NULL);
         if (r == 0) send_granted(w);
     }
@@ -311,12 +461,46 @@ static int pred_hosts(uint64_t o, void *arg)
     return owner_is_nlm(o) && owner_host(o) < NLM_HOSTS && set[owner_host(o)];
 }
 
+/* 共有を空ける(段階 10: 影と鎖を一緒に直す)*/
+static void share_free(uint32_t i)
+{
+    if (!bm_get(s_share_used, i)) return;
+    chain_del(&s_sh_head[key_hash(&s_share[i].key)], s_sh_next, i);
+    bm_off(s_share_used, i);
+    if (s_host_nshare[s_share_host[i]]) s_host_nshare[s_share_host[i]]--;
+    s_nshares--;
+}
+
 static uint32_t release_hosts(const uint8_t *set)
 {
     uint32_t n = vfs_lock_release_if(pred_hosts, (void *)set);
-    for (uint32_t i = 0; i < NLM_WAITS; i++) if (s_wait[i].st != W_FREE && set[s_wait[i].host]) wait_free(&s_wait[i]);
-    for (uint32_t i = 0; i < NLM_SHARES; i++) if (s_share[i].in_use && set[s_share[i].host]) { s_share[i].in_use = 0; n++; }
+    /* 使っている待ち・共有だけをビット表でたどり、客の番号は影で見る(段階 10)*/
+    for (uint32_t i = bm_next(s_wait_used, NLM_WAITS, 0); i < NLM_WAITS; i = bm_next(s_wait_used, NLM_WAITS, i + 1u))
+        if (set[s_wait_host[i]]) wait_free(&s_wait[i]);
+    for (uint32_t i = bm_next(s_share_used, NLM_SHARES, 0); i < NLM_SHARES; i = bm_next(s_share_used, NLM_SHARES, i + 1u))
+        if (set[s_share_host[i]]) { share_free(i); n++; }
     return n;
+}
+
+/* "a.b.c.d"(数字と点だけ、4 つ、各 0〜255)なら 1。SM_NOTIFY の名前がアドレスの文字列のときの候補の鎖を選ぶだけで、
+ * 当たりの判定は前と同じ ip_str との比べ(先頭の 0 などはそこで外れる)*/
+static int parse_v4(const uint8_t *s, uint32_t n, netaddr_t *out)
+{
+    uint32_t part = 0, v = 0, digits = 0;
+    kmemset(out, 0, sizeof(*out));
+    out->family = NETADDR_V4;
+    for (uint32_t i = 0; i <= n; i++) {
+        if (i == n || s[i] == '.') {
+            if (digits == 0 || part > 3u) return 0;
+            out->a[part++] = (uint8_t)v;
+            v = 0; digits = 0;
+            continue;
+        }
+        if (s[i] < '0' || s[i] > '9' || ++digits > 3u) return 0;
+        v = v * 10u + (uint32_t)(s[i] - '0');
+        if (v > 255u) return 0;
+    }
+    return part == 4u;
 }
 
 /* 名前で客を選んで全部外す: caller_name が同じ客と、アドレスの文字列が同じ客(knfsd は既定で客をアドレスの文字列で
@@ -326,16 +510,25 @@ static uint32_t release_by_name(const uint8_t *name, uint32_t nlen, int32_t stat
 {
     static uint8_t set[NLM_HOSTS];
     kmemset(set, 0, sizeof(set));
+    const uint32_t full = nlen;
     if (nlen > NLM_NAME_MAX) nlen = NLM_NAME_MAX;
     int any = 0;
-    for (uint32_t i = 0; i < NLM_HOSTS; i++) {
-        nlm_host_t *h = &s_host[i];
-        if (!h->in_use) continue;
-        char ip[64];
-        ip_str(ip, sizeof(ip), &h->addr);
-        const int by_name = kstrnlen(h->name, NLM_NAME_MAX + 1u) == nlen && kmemcmp(h->name, name, nlen) == 0;
-        const int by_addr = kstrnlen(ip, sizeof(ip)) == nlen && kmemcmp(ip, name, nlen) == 0;
-        if (by_name || by_addr) { set[i] = 1; any = 1; h->nsm_state = state; }
+    /* 候補は名前の鎖と、名前がアドレスの文字列("a.b.c.d" か "::")ならそのアドレスの鎖だけ(段階 10)。当たりの判定は前と同じ */
+    netaddr_t a;
+    uint16_t heads[2] = { s_hn_head[name_hash(name, nlen)], 0 };
+    if (full == 2u && name[0] == ':' && name[1] == ':') heads[1] = s_ha_head[NLM_HASH - 1u];
+    else if (parse_v4(name, full, &a)) heads[1] = s_ha_head[addr_hash(&a)];
+    for (uint32_t c = 0; c < 2u; c++) {
+        for (uint16_t j = heads[c]; j; j = c == 0 ? s_hn_next[j - 1u] : s_ha_next[j - 1u]) {
+            const uint32_t i = j - 1u;
+            nlm_host_t *h = &s_host[i];
+            if (!h->in_use || set[i]) continue;
+            char ip[64];
+            ip_str(ip, sizeof(ip), &h->addr);
+            const int by_name = kstrnlen(h->name, NLM_NAME_MAX + 1u) == nlen && kmemcmp(h->name, name, nlen) == 0;
+            const int by_addr = kstrnlen(ip, sizeof(ip)) == nlen && kmemcmp(ip, name, nlen) == 0;
+            if (by_name || by_addr) { set[i] = 1; any = 1; h->nsm_state = state; }
+        }
     }
     return any ? release_hosts(set) : 0;
 }
@@ -400,6 +593,7 @@ static void do_lock(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r, int *bad, int nm
     const int grace = nlm_in_grace();
     if ((grace && !reclaim) || (!grace && reclaim)) { put_res(r, ck, ckn, NLM4_DENIED_GRACE_PERIOD); return; }
     if (!nm) { s_host[hi].monitored = 1; s_host[hi].nsm_state = state; host_store(hi); }
+    s_host[hi].may_lock = 1;   /* 片付ける前に範囲ロックの表で確かめる(段階 10)*/
     const uint64_t ow = owner_of(hi, l.svid);
     const uint32_t type = excl ? VFS_LK_WRITE : VFS_LK_READ;
     nlm_wait_t *w = wait_find(ow, &k, s, e);
@@ -412,10 +606,11 @@ static void do_lock(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r, int *bad, int nm
     if (rc < 0) { put_res(r, ck, ckn, NLM4_DENIED_NOLOCKS); return; }
     if (!block) { put_res(r, ck, ckn, NLM4_DENIED); return; }
     if (w == NULL) {
-        for (uint32_t i = 0; i < NLM_WAITS && w == NULL; i++) if (s_wait[i].st == W_FREE) w = &s_wait[i];
-        if (w == NULL) { s_st.no_wait++; put_res(r, ck, ckn, NLM4_DENIED_NOLOCKS); return; }
+        const uint32_t wi = bm_first_free(s_wait_used, NLM_WAITS);   /* 空きの一番小さい番号(段階 10)*/
+        if (wi == NLM_WAITS) { s_st.no_wait++; put_res(r, ck, ckn, NLM4_DENIED_NOLOCKS); return; }
+        w = &s_wait[wi];
         kmemset(w, 0, sizeof(*w));
-        w->host = hi; w->key = k; w->owner = ow; w->start = s; w->end = e;
+        s_wait_host[wi] = (uint16_t)hi; w->key = k; w->owner = ow; w->start = s; w->end = e;
         w->svid = l.svid; w->l_offset = l.l_offset; w->l_len = l.l_len;
         w->fhlen = l.fhlen > sizeof(w->fh) ? (uint32_t)sizeof(w->fh) : l.fhlen;
         kmemcpy(w->fh, l.fh, w->fhlen);
@@ -425,7 +620,7 @@ static void do_lock(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r, int *bad, int nm
         w->vers = s_vers;
     }
     w->type = type;
-    w->st = W_WAIT;
+    wait_set(w, W_WAIT);
     put_res(r, ck, ckn, NLM4_BLOCKED);
 }
 
@@ -511,23 +706,38 @@ static void do_share(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r, int *bad, int u
     }
     const uint32_t ohn = l.ohlen > NLM_OH_MAX ? NLM_OH_MAX : l.ohlen;
     if (stat == NLM4_GRANTED) {
-        nlm_share_t *mine = NULL, *fr = NULL;
-        for (uint32_t i = 0; i < NLM_SHARES; i++) {
-            nlm_share_t *s = &s_share[i];
-            if (!s->in_use) { if (!fr) fr = s; continue; }
+        /* そのファイルの共有だけを鎖で見る(段階 10)。自分のもの(mine)は前と同じく番号の一番大きいもの、空きは一番小さい番号 */
+        uint32_t mine = NLM_SHARES;
+        for (uint16_t j = s_sh_head[key_hash(&k)]; j; j = s_sh_next[j - 1u]) {
+            const uint32_t i = j - 1u;
+            const nlm_share_t *s = &s_share[i];
             if (s->key.fsid != k.fsid || s->key.ino != k.ino) continue;
-            if (s->host == hi && s->ohlen == ohn && kmemcmp(s->oh, l.oh, ohn) == 0) { mine = s; continue; }
+            if (s_share_host[i] == hi && s->ohlen == ohn && kmemcmp(s->oh, l.oh, ohn) == 0) {
+                if (mine == NLM_SHARES || i > mine) mine = i;
+                continue;
+            }
             if (!un && ((s->access & mode) || (s->mode & access))) stat = NLM4_DENIED;
         }
         if (un) {
-            if (mine) mine->in_use = 0;
+            if (mine != NLM_SHARES) share_free(mine);
         } else if (stat == NLM4_GRANTED) {
-            if (!mine) mine = fr;
-            if (!mine) stat = NLM4_DENIED_NOLOCKS;
+            if (mine == NLM_SHARES) {
+                mine = bm_first_free(s_share_used, NLM_SHARES);
+                if (mine != NLM_SHARES) {
+                    s_share[mine].key = k;
+                    s_share_host[mine] = (uint16_t)hi;
+                    chain_push(&s_sh_head[key_hash(&k)], s_sh_next, mine);
+                    bm_on(s_share_used, mine);
+                    s_host_nshare[hi]++;
+                    s_nshares++;
+                }
+            }
+            if (mine == NLM_SHARES) stat = NLM4_DENIED_NOLOCKS;
             else {
-                mine->in_use = 1; mine->host = hi; mine->key = k; mine->ohlen = ohn;
-                kmemcpy(mine->oh, l.oh, ohn);
-                mine->mode = mode; mine->access = access;
+                nlm_share_t *m = &s_share[mine];
+                m->ohlen = ohn;
+                kmemcpy(m->oh, l.oh, ohn);
+                m->mode = mode; m->access = access;
             }
         }
     }
@@ -670,20 +880,33 @@ static const rpc_program_t s_nlm_prog = { NLM_PROG, 1u, 4u, "nlockmgr", nlm_disp
 static const rpc_program_t s_nsm_prog = { NSM_PROG, 1u, 1u, "status", nsm_dispatch, 0 };
 
 static void send_notify(uint32_t hi);
+static void host_gc_step(void);
 
-/* ---- ジョブ: 待ちの見直し、知らせ直し ---- */
+/* ---- ジョブ: 待ちの見直し、知らせ直し、客の片付け ----
+ * 段階 10、PLAN.md 7.1 の区切り D: 知らせ直しと SM_NOTIFY の送り直しは、印のビット表を回る位置から順に、1 回の step で
+ * 見るのは NLM_LOOK_N 個、送るのは NLM_SEND_N 個まで(1,088 個を毎 step 見て、時刻の来たものを全部送ると 50 us を超える)*/
+#define NLM_LOOK_N 64u
+#define NLM_SEND_N 8u
 static job_result_t nlm_step(job_t *self)
 {
     (void)self;
-    if (s_rescan) rescan();
-    for (uint32_t i = 0; i < NLM_WAITS; i++) {
+    rescan();
+    static uint32_t rg_cur, ntf_cur;
+    for (uint32_t n = 0, sent = 0, wrapped = 0; n < NLM_LOOK_N && sent < NLM_SEND_N; n++) {
+        const uint32_t i = bm_next(s_wait_rg, NLM_WAITS, rg_cur);
+        if (i == NLM_WAITS) { rg_cur = 0; if (wrapped++) break; continue; }
+        rg_cur = i + 1u;
         nlm_wait_t *w = &s_wait[i];
-        if (w->st == W_REGRANT && get_us_from(w->next) >= NLM_REGRANT_US) send_granted(w);
+        if (get_us_from(w->next) >= NLM_REGRANT_US) { send_granted(w); sent++; }
     }
-    for (uint32_t i = 0; i < NLM_HOSTS; i++) {
+    for (uint32_t n = 0, sent = 0, wrapped = 0; n < NLM_LOOK_N && sent < NLM_SEND_N; n++) {
+        const uint32_t i = bm_next(s_host_ntf, NLM_HOSTS, ntf_cur);
+        if (i == NLM_HOSTS) { ntf_cur = 0; if (wrapped++) break; continue; }
+        ntf_cur = i + 1u;
         nlm_host_t *h = &s_host[i];
-        if (h->in_use && h->notify_pending && !h->notify_inflight && get_us_from(h->notify_next) >= NLM_NOTIFY_RETRY_US) send_notify(i);
+        if (h->in_use && !h->notify_inflight && get_us_from(h->notify_next) >= NLM_NOTIFY_RETRY_US) { send_notify(i); sent++; }
     }
+    host_gc_step();
     return JOB_WAITING;
 }
 
@@ -714,7 +937,7 @@ static void notify_done(void *ctx, int st, xdr_dec_t *res)
     if (hi >= NLM_HOSTS) return;
     nlm_host_t *h = &s_host[hi];
     h->notify_inflight = 0;
-    if (st == 0 || ++h->notify_tries >= NLM_NOTIFY_TRIES) h->notify_pending = 0;
+    if (st == 0 || ++h->notify_tries >= NLM_NOTIFY_TRIES) bm_off(s_host_ntf, hi);
     else h->notify_next = timer_now();   /* NLM_NOTIFY_RETRY_US 後に nlm_step が送り直す */
 }
 
@@ -740,8 +963,13 @@ static void send_notify(uint32_t hi)
 void nlm_clear(void)
 {
     vfs_lock_clear();
-    for (uint32_t i = 0; i < NLM_WAITS; i++) if (s_wait[i].st != W_FREE) wait_free(&s_wait[i]);
+    for (uint32_t i = bm_next(s_wait_used, NLM_WAITS, 0); i < NLM_WAITS; i = bm_next(s_wait_used, NLM_WAITS, i + 1u)) wait_free(&s_wait[i]);
     kmemset(s_share, 0, sizeof(s_share));
+    kmemset(s_sh_head, 0, sizeof(s_sh_head));
+    kmemset(s_sh_next, 0, sizeof(s_sh_next));
+    kmemset(s_share_used, 0, sizeof(s_share_used));
+    kmemset(s_host_nshare, 0, sizeof(s_host_nshare));
+    s_nshares = 0;
 }
 
 /* 見張っている客へ「再起動した」と知らせる(状態番号は s_state)*/
@@ -749,14 +977,15 @@ void nlm_clear(void)
 static uint32_t notify_all_ex(int now)
 {
     uint32_t n = 0;
-    for (uint32_t i = 0; i < NLM_HOSTS; i++) {
+    for (uint32_t i = bm_next(s_host_used, NLM_HOSTS, 0); i < NLM_HOSTS; i = bm_next(s_host_used, NLM_HOSTS, i + 1u)) {
         nlm_host_t *h = &s_host[i];
         if (!h->in_use || !h->monitored) continue;
-        /* 同じアドレスの客には 1 回だけ */
+        /* 同じアドレスの客には 1 回だけ(番号の小さいほう)。同じアドレスの客はアドレスの鎖で探す(段階 10)*/
         int dup = 0;
-        for (uint32_t j = 0; j < i; j++) if (s_host[j].in_use && s_host[j].monitored && netaddr_eq(&s_host[j].addr, &h->addr)) dup = 1;
+        for (uint16_t j = s_ha_head[addr_hash(&h->addr)]; j && !dup; j = s_ha_next[j - 1u])
+            if (j - 1u < i && s_host[j - 1u].in_use && s_host[j - 1u].monitored && netaddr_eq(&s_host[j - 1u].addr, &h->addr)) dup = 1;
         if (dup) continue;
-        h->notify_pending = 1;
+        bm_on(s_host_ntf, i);
         h->notify_tries = 0;
         h->notify_inflight = 0;
         h->notify_next = 0;   /* nlm_step がすぐに送る */
@@ -765,14 +994,15 @@ static uint32_t notify_all_ex(int now)
     }
     return n;
 }
-static uint32_t notify_all(void) { return notify_all_ex(1); }
 
 void nlm_restart(void)
 {
     nlm_clear();
     s_state += 2;
     vfs_lock_grace_begin(ticks_to_us(timer_now()), s_grace_s);
-    const uint32_t n = notify_all();
+    /* 送るのは nlm_step に任せる(段階 10: 1,088 台へ 1 step で送ると 50 us を超える。nlm_step が次の step から
+     * 1 回に NLM_SEND_N 台ずつ送る。知らせる客と中身は前と同じ)*/
+    const uint32_t n = notify_all_ex(0);
     osal_log(OSAL_LOG_INFO, "nlm: 再起動の模擬: 状態 %d、grace %u 秒、SM_NOTIFY を %u 台へ\n", s_state, s_grace_s, n);
 }
 
@@ -781,7 +1011,7 @@ static nsm_disk_host_t *disk_hosts(void)
 {
     uint32_t sz = 0;
     uint8_t *a = (uint8_t *)vfs_stable_area(VFS_ST_NSM, &sz);
-    _Static_assert(64u + NSM_DISK_HOSTS * sizeof(nsm_disk_host_t) <= 64u * 1024u, "NSM の区画に入ること");
+    _Static_assert(64u + NSM_DISK_HOSTS * sizeof(nsm_disk_host_t) <= 384u * 1024u, "NSM の区画に入ること");
     return a ? (nsm_disk_host_t *)(void *)(a + 64) : NULL;
 }
 
@@ -814,6 +1044,7 @@ void nlm_boot(int fresh)
     nsm_disk_host_t *d = disk_hosts();
     if (a == NULL || d == NULL || s_booted) return;
     s_booted = 1;
+    /* 起動のときに 1 回だけ(1,088 件を読み書きする。要求の途中では呼ばれない)*/
     if (fresh) {
         for (uint32_t i = 0; i < NSM_DISK_HOSTS; i++) d[i].in_use = 0;
         vfs_stable_write(VFS_ST_NSM, 64u, NSM_DISK_HOSTS * (uint32_t)sizeof(nsm_disk_host_t));
@@ -829,6 +1060,7 @@ void nlm_boot(int fresh)
     for (uint32_t i = 0; i < NSM_DISK_HOSTS && i < NLM_HOSTS; i++) {
         if (!d[i].in_use) continue;
         nlm_host_t *h = &s_host[i];
+        host_unlink(i);   /* 起動の前に同じ番号に作った客が居れば鎖から外す(前と同じく上書きする)*/
         kmemset(h, 0, sizeof(*h));
         h->in_use = 1;
         kstrlcpy(h->name, d[i].name, sizeof(h->name));
@@ -836,6 +1068,7 @@ void nlm_boot(int fresh)
         h->local = d[i].local;
         h->monitored = 1;
         h->stored = 1;
+        host_link(i);
         n++;
     }
     vfs_stable_fence();
@@ -848,6 +1081,38 @@ void nlm_boot(int fresh)
 }
 
 void nlm_set_grace(uint32_t sec) { s_grace_s = sec; }
+
+/* ---- 客の片付け(段階 10。knfsd の nlm_gc_hosts と同じ考え)----
+ * 回る位置から 1 回の step で NLM_GC_N 客を見る。ロック・待ち・共有を何も持たず、NLM_HOST_IDLE_US の間要求が無く、
+ * SM_NOTIFY を送っていない客を空ける。LOCK を受けたことのある客は、範囲ロックの持ち主の組の鎖(vfs_lock_group_any。その客の
+ * ロックだけを辿る)でロックが無いことを確かめてから(持っていれば使っている扱いで時刻を進め、次は NLM_HOST_IDLE_US 後)。
+ * grace の間は片付けない(取り戻しの LOCK が来る)*/
+#define NLM_GC_N 32u
+static void host_gc_step(void)
+{
+    static uint32_t cur;
+    if (nlm_in_grace() || s_nhosts == 0) return;
+    for (uint32_t n = 0, wrapped = 0; n < NLM_GC_N; n++) {
+        const uint32_t hi = bm_next(s_host_used, NLM_HOSTS, cur);
+        if (hi == NLM_HOSTS) { cur = 0; if (wrapped++) return; continue; }
+        cur = hi + 1u;
+        nlm_host_t *h = &s_host[hi];
+        if (!h->in_use || bm_get(s_host_ntf, hi) || h->notify_inflight || s_host_nwait[hi] || s_host_nshare[hi]) continue;
+        if (get_us_from(h->used_t) < NLM_HOST_IDLE_US) continue;
+        if (h->may_lock) {
+            s_st.gc_checks++;
+            if (vfs_lock_group_any(owner_of(hi, 0))) { h->used_t = timer_now(); continue; }   /* その客のロックの鎖だけを見る */
+        }
+        /* NSM の記録を消す(印を先に消す。中身は残してよい。次に使う客が中身を書いてから印を立てる)*/
+        nsm_disk_host_t *d = disk_hosts();
+        if (h->stored && d && hi < NSM_DISK_HOSTS) {
+            d[hi].in_use = 0;
+            vfs_stable_write(VFS_ST_NSM, 64u + hi * (uint32_t)sizeof(nsm_disk_host_t), 4u);
+        }
+        host_unlink(hi);
+        s_st.host_gc++;
+    }
+}
 
 /* ---- 表示 ---- */
 static int show_lock(const vfs_lkey_t *k, const vfs_lconf_t *l, void *arg)
@@ -863,12 +1128,10 @@ static int show_lock(const vfs_lkey_t *k, const vfs_lconf_t *l, void *arg)
 
 void nlm_show(void)
 {
-    uint32_t hosts = 0, waits = 0, granting = 0, shares = 0;
-    for (uint32_t i = 0; i < NLM_HOSTS; i++) hosts += s_host[i].in_use;
-    for (uint32_t i = 0; i < NLM_WAITS; i++) { waits += s_wait[i].st == W_WAIT; granting += s_wait[i].st >= W_GRANTING; }
-    for (uint32_t i = 0; i < NLM_SHARES; i++) shares += s_share[i].in_use;
-    osal_log(OSAL_LOG_INFO, "nlm: 状態 %d、grace %s(%u 秒)、ロック %u、待ち %u(知らせ中 %u)、共有 %u、客 %u\n", s_state,
-             nlm_in_grace() ? "中" : "外", s_grace_s, vfs_lock_count(), waits, granting, shares, hosts);
+    /* 数は数えて持っている(段階 10)*/
+    osal_log(OSAL_LOG_INFO, "nlm: 状態 %d、grace %s(%u 秒)、ロック %u、待ち %u(知らせ中 %u)、共有 %u、客 %u(片付けた %u、"
+             "片付けの前にロックを確かめた %u)\n", s_state, nlm_in_grace() ? "中" : "外", s_grace_s, vfs_lock_count(), s_nwait_w,
+             s_nwait_used - s_nwait_w, s_nshares, s_nhosts, s_st.host_gc, s_st.gc_checks);
     char line[512];
     uint32_t o = 0;
     o += (uint32_t)ksnprintf(line + o, sizeof(line) - o, "nlm: 呼び出し");
@@ -886,9 +1149,10 @@ void nlm_show(void)
              "SM_NOTIFY を送った %u(届いた %u、届かない %u)、受けた %u(外した %u)\n", s_st.nsm_calls[0], s_st.nsm_calls[1],
              s_st.nsm_calls[2], s_st.nsm_calls[3], s_st.nsm_calls[4], s_st.nsm_calls[5], s_st.nsm_calls[6], s_st.notify_sent,
              s_st.notify_ok, s_st.notify_fail, s_st.notify_rx, s_st.freed_by_notify);
-    for (uint32_t i = 0; i < NLM_HOSTS; i++) {
+    for (uint32_t i = 0, shown = 0; i < NLM_HOSTS; i++) {
         const nlm_host_t *h = &s_host[i];
         if (!h->in_use) continue;
+        if (++shown > 16u) continue;   /* 1,024 台のときに 1,000 行を出さない(数は上の行にある。段階 10)*/
         char ip[64];
         ip_str(ip, sizeof(ip), &h->addr);
         osal_log(OSAL_LOG_INFO, "  客 %u: %s(%s)%s 状態 %d\n", i, h->name, ip, h->monitored ? " 見張り" : "", h->nsm_state);

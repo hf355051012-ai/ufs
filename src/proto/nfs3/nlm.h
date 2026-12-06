@@ -22,7 +22,8 @@
  * NSM: 客の statd からの SM_NOTIFY(客が再起動した)を受け、mon_name が caller_name か、客のアドレスの文字列と
  * 同じ客のロック・待ち・共有を全部外す。SM_STAT は
  * STAT_FAIL と自分の状態、SM_MON / SM_UNMON / SM_UNMON_ALL / SM_SIMU_CRASH は外からは受けない(Linux の statd と同じ形)。
- * 誰を見張るかの記録はメモリ(安定記憶に置くのは段階 6)。
+ * 誰を見張るかの記録は安定記憶(段階 6)。ロック・待ち・共有を何も持たない客は 60 秒使われなければ片付け、記録も消す
+ * (段階 10。knfsd の nlm_gc_hosts と同じ考え。客が入れ替わっても表を使い切らない)。
  *
  * freestanding(klib / osal / job / rpc / rpc_clnt / vfs_lock / nfs_export)。
  * ===============================================================*/
@@ -33,9 +34,11 @@
 #define NSM_PROG   100024u
 #define NLM_PORT   4045u          /* NLM と NSM を同じポートで(rpcbind が両方を指す)*/
 
-#define NLM_HOSTS  128u
-#define NLM_WAITS  256u
-#define NLM_SHARES 256u
+/* 段階 10、PLAN.md 7.1 の区切り D: 1,024 台の客 + 余り(NFSv4 の client と同じ 1,088)。待ち・共有も客の数に合わせた。
+ * 表は鎖とビット表で引く(nlm4.c の頭の説明)。何も持たない客の欄は 60 秒使われなければ片付け、NSM の記録も消す */
+#define NLM_HOSTS  1088u
+#define NLM_WAITS  1088u
+#define NLM_SHARES 1088u
 #define NLM_NAME_MAX 255u         /* 覚える caller_name の長さ(引数は LM_MAXSTRLEN = 1024 まで受ける)*/
 #define NLM_OH_MAX 64u            /* 覚える oh の長さ */
 #define NLM_GRACE_S_DEFAULT 90u

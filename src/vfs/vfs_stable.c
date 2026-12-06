@@ -4,7 +4,11 @@
  * 写しの領域の中:
  *   [0, 4 KiB)            頭: 印 "UFST"、版、起動の回数
  *   [4 KiB, 4 KiB + 128 KiB)  NFSv4 の client の記録
- *   [132 KiB, 196 KiB)    NSM(状態番号と見張っている客)
+ *   [132 KiB, 516 KiB)    NSM(状態番号と見張っている客)
+ * 段階 10、PLAN.md 7.1 の区切り D: 1,024 台の客に合わせ、NSM の区画を 64 KiB から 384 KiB へ広げ(見張る客 1,088 件)、
+ * NFSv4 の区画の 1 件を co_ownerid の要約に縮めた(1,088 件)。区画の並びと中身の形が変わったので版を 2 に進めた:
+ * 版 1 の領域は「壊れていた / 無かった」と同じく作り直す(前の記録は読まない)。
+ * 全体(516 KiB)はブロック側の写しの領域(模擬では 1 MiB。末尾の 64 バイトは blk_emul の自己試験が使う)に入る。
  * ===============================================================*/
 #include "vfs_stable.h"
 #include "klib.h"
@@ -12,14 +16,15 @@
 #include "timer.h"
 
 #define ST_MAGIC   0x55465354u   /* "UFST" */
-#define ST_VERSION 1u
+#define ST_VERSION 2u   /* 段階 10、PLAN.md 7.1 の区切り D で 1 から(NSM の区画を広げ、NFSv4 の記録の形を変えた)*/
 #define ST_HDR     4096u
 
 static const struct { uint32_t off, size; } s_area[VFS_ST_AREAS_] = {
     { ST_HDR, 128u * 1024u },
-    { ST_HDR + 128u * 1024u, 64u * 1024u },
+    { ST_HDR + 128u * 1024u, 384u * 1024u },
 };
-#define ST_TOTAL (ST_HDR + 128u * 1024u + 64u * 1024u)
+#define ST_TOTAL (ST_HDR + 128u * 1024u + 384u * 1024u)
+_Static_assert(ST_TOTAL <= 1024u * 1024u - 64u, "写しの領域(模擬は 1 MiB、末尾 64 バイトは自己試験)に入ること");
 
 typedef struct {
     uint32_t magic;

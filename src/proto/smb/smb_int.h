@@ -180,7 +180,9 @@ int  smb2_file_rerun(smb_slot_t *sl, uint16_t cmd);
  * 待ちに回した要求は写しを待ちの表に置き、起こされたら(smb2_async_wake)空いた枠でやり直す。
  * 取り消し(CANCEL)・閉じる・ツリー / セッションの終わりは final を置いて起こす(やり直さずにその状態で答える)*/
 enum { AW_NONE = 0, AW_LOCK = 1, AW_NOTIFY = 2, AW_OPEN = 3 };
-#define SMB_ASYNCS     64u
+/* 待つ要求の数: 1,024 台の客がそれぞれ CHANGE_NOTIFY やロック・リースの待ちを持てる数(1 個約 2.3 KiB。
+ * 段階 10、PLAN.md 7.1 の区切り D。AsyncId の下 12 ビットに番号 + 1 を入れるので 4,095 未満)*/
+#define SMB_ASYNCS     2048u
 #define SMB_ASYNC_REQ  2048u
 /* kind の待ちのうち、oi / ogen が合う(oi = ~0 なら全部)ものを起こす。final = 0 ならやり直す、そうでなければその状態で答える */
 void smb2_async_wake(int kind, uint32_t oi, uint32_t ogen, uint32_t final);
@@ -192,6 +194,7 @@ void smb2_async_cancel_tree(uint32_t si, uint32_t ti, uint32_t final);
 void smb2_async_tick(void);
 /* 送るものがあるか(やり直す要求 / ブレークの知らせ)、あれば作る。戻り値は smb2_process と同じ(0 = 何も無い)*/
 int  smb2_async_ready(uint32_t ci, uint32_t gen);
+void smb2_conn_debug(uint32_t ci, uint32_t gen);
 uint32_t smb2_async_run(smb_slot_t *sl);
 /* ブレークの知らせを並べる(ci / gen = 送る接続、si = 暗号に使うセッション、body = 体)。-1 = 表が一杯 */
 int  smb2_notice_push(uint32_t ci, uint32_t gen, uint32_t si, const uint8_t *body, uint32_t len);
