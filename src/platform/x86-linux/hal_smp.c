@@ -7,6 +7,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 static __thread unsigned t_core_index = 0u;
@@ -76,8 +77,27 @@ typedef struct {
  * コール元:
  *   worker_main()
  * ===============================================================*/
+/* 区切り F: 論理のコア番号 → ホストの CPU の表(環境変数 UFS_CPUMAP="0,7,2,3,4,5" のように、コア 0 から順に並べる)。
+ * ホストのカーネルの定期の仕事(psi_avgs_work・pci_pme_list_scan)が CPU1 に住み着いて網の core1 の step を
+ * 伸ばす(PLAN.md 7.1 の区切り C)ので、網のコアをその CPU から外せるようにする。無ければ同じ番号。 */
+static unsigned cpumap_of(unsigned core)
+{
+    const char *m = getenv("UFS_CPUMAP");
+    if (m == NULL || *m == '\0') return core;
+    unsigned idx = 0, v = 0;
+    int have = 0;
+    for (const char *p = m;; p++) {
+        if (*p >= '0' && *p <= '9') { v = v * 10u + (unsigned)(*p - '0'); have = 1; continue; }
+        if (idx == core) return have ? v : core;
+        if (*p == '\0') break;
+        idx++; v = 0; have = 0;
+    }
+    return core;
+}
+
 static void set_affinity(unsigned cpu)
 {
+    cpu = cpumap_of(cpu);
     /* **コア番号が論理 CPU の数を超えたら折り返す。** OptiPlex(4 CPU)で
      * core4..core8 を起こしたとき、存在しない CPU へ pin しようとして失敗し
      * どこへでも流れるより、決まった CPU に載るほうが測定が再現する

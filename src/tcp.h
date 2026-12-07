@@ -330,6 +330,9 @@ void tcp_close(tcp_conn_t *conn);
  * 状態(conn->state)は「閉じ始めた」= FIN_WAIT_1 / FIN_WAIT_2 / CLOSING / LAST_ACK、「閉じ終わった」= CLOSED。 */
 void tcp_close_begin(tcp_conn_t *conn);
 int  tcp_close_done(const tcp_conn_t *conn);
+/* conn を指す表の枠をどのコアの表からでも探す(ufs、区切り F の確かめ)。1 = 見つけた */
+int  tcp_conn_registered_any(const tcp_conn_t *conn, unsigned *core, unsigned *slot);
+extern volatile uint32_t g_tcp_stale_reg;
 extern volatile uint32_t g_tcp_close_async_begun, g_tcp_close_async_done, g_tcp_close_fin_retx;
 extern volatile uint32_t g_tcp_close_fin2_timeout, g_tcp_close_retx_abort, g_tcp_close_timewait;
 

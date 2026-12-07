@@ -133,6 +133,10 @@ struct smb_slot {
     uint32_t  ci;              /* 接続の番号(SMB_CONNS 未満)*/
     uint32_t  gen;             /* 接続の世代(閉じて使い回したかを見分ける)*/
     uint8_t   orphan;          /* 接続が閉じた(応答を捨てる)*/
+    uint8_t   old_logged;      /* 長く返らない枠として記録した(区切り F の見張り)*/
+    uint16_t  cmd;             /* 処理している最初のコマンド(0xFFFF = まだ受けている、0xFFFE = 待ちのやり直し)*/
+    uint64_t  mid;             /* その MessageId */
+    uint64_t  t_get;           /* 枠を取った時刻 */
     uint32_t  msg_len;         /* req に入っている要求の長さ(Direct TCP の頭を除く)*/
     uint32_t  plain_len;       /* 暗号を解いた後の長さ(msg がそれを指す)*/
     uint8_t  *msg;             /* 処理する要求(req か plain)*/

@@ -52,6 +52,8 @@ static struct {
     /* 処理が 30 us 以上かかった回数と最大を、最初のコマンドごとに(19 = 待ちのやり直し)。どの処理が step を延ばすかの切り分け */
     uint32_t   pslow[20], pmax[20];
     uint32_t   stuck, idle_runs;   /* 止まった接続(受信が溜まって 5 秒進まない)、送るものがあると数えたのに何も作れなかった回数 */
+    uint32_t   slot_old;           /* 10 秒を超えて返らない枠(区切り F の見張り。1 回の使いにつき 1 回だけ数える)*/
+    uint32_t   slw;                /* その見張りが次に見る枠 */
 } s;
 enum { PT_RECV, PT_PROC, PT_SEND, PT_WORK, PT_HEAD, PT_COPY, PT_PREP, PT_ACC, PT_TICK, PT_N };
 static void part_add(unsigned k, uint64_t us) { s.cur_us[k] += (uint32_t)us; }
@@ -89,6 +91,10 @@ static smb_slot_t *slot_get(smb_conn_t *c)
         sl->ci = (uint32_t)(c - s_conns);
         sl->gen = c->gen;
         sl->orphan = 0;
+        sl->old_logged = 0;
+        sl->cmd = 0xFFFFu;
+        sl->mid = 0;
+        sl->t_get = timer_now();
         sl->qnext = NULL;
         sl->rep_len = 0;
         sl->tail_len = 0;
@@ -240,6 +246,8 @@ static void process(smb_conn_t *c, smb_slot_t *sl)
 {
     sl->st = SL_PROC;
     const unsigned cmd = sl->plain_len >= 64u ? (unsigned)(sl->msg[12] | (sl->msg[13] << 8)) : 18u;
+    sl->cmd = (uint16_t)cmd;
+    sl->mid = sl->plain_len >= 64u ? kld_le64(sl->msg + 24) : 0u;
     const uint64_t tp = timer_now();
     const uint32_t ret = smb2_process(sl);
     const uint64_t up = get_us_from(tp);
@@ -289,6 +297,7 @@ static int async_step(smb_conn_t *c, uint64_t t0)
         smb_slot_t *sl = slot_get(c);
         if (sl == NULL) { s.slot_wait++; break; }
         sl->st = SL_PROC;
+        sl->cmd = 0xFFFEu;
         const uint64_t tp = timer_now();
         const uint32_t ret = smb2_async_run(sl);
         const uint64_t up = get_us_from(tp);
@@ -547,7 +556,8 @@ static job_result_t smb_step(job_t *self)
             if (s_conns[ci].st == SC_ACTIVE && conn_busy(&s_conns[ci])) act_set(ci);
             smb_conn_t *sc = &s_conns[ci];
             /* 止まった接続の見張り: 受信が溜まっている(FIN を含む)状態が、見回りで 5 秒続けて見えた。1 本につき 1 回だけ記録する */
-            const int pend = sc->st == SC_ACTIVE && tcpq_rx_pending(sc->q);
+            /* 区切り F: 自分の受信の置き場(rx)に読み残しがあるのも溜まっているとみなす(枠が取れずに止まった形も拾う)*/
+            const int pend = sc->st == SC_ACTIVE && (tcpq_rx_pending(sc->q) || sc->rx_off < sc->rx_len);
             if (!pend) sc->pend_t = 0;
             else if (sc->pend_t == 0u) sc->pend_t = timer_now() | 1u;
             if (pend && !sc->stuck_logged && get_us_from(sc->pend_t) > 5000000u && get_us_from(sc->prog_t) > 5000000u) {
@@ -562,6 +572,18 @@ static job_result_t smb_step(job_t *self)
         if (m == 0u) s_sweep = ((wi + 1u) % SMB_W) * 64u;
     }
     s_sweep %= SMB_W * 64u;
+    /* 長く返らない枠の見張り(区切り F): 毎 step 枠を 1 つずつ見る。枠は要求 1 つの間だけ持つもので、
+     * 待つ要求は枠を放して(park)待つので、10 秒を超えて持たれている枠は FS の完了が来ていないか、漏れている */
+    if (!over) {
+        smb_slot_t *x = &s_slots[s.slw++ % SMB_SLOTS];
+        if (x->st != SL_FREE && !x->old_logged && get_us_from(x->t_get) > 10000000u) {
+            x->old_logged = 1;
+            s.slot_old++;
+            osal_log(OSAL_LOG_WARN, "smb: 枠 %u が %llu 秒返らない: 状態 %d、接続 %u 世代 %u(いまの世代 %u、持ち主なし %u)、"
+                     "コマンド 0x%x、MessageId %llu、仕事 %u\n", x->idx, (unsigned long long)(get_us_from(x->t_get) / 1000000u),
+                     x->st, x->ci, x->gen, s_conns[x->ci].gen, x->orphan, x->cmd, (unsigned long long)x->mid, x->w.kind);
+        }
+    }
     const uint64_t us = get_us_from(t0);
     s.all_steps++;
     if (us > s.all_max_us) s.all_max_us = us;
@@ -621,8 +643,16 @@ void smb_svc_show(void)
         n += (uint32_t)w;
     }
     osal_log(OSAL_LOG_INFO, "smb: 処理が 30 us 以上(最初のコマンド: 回数 / 最大。19 = 待ちのやり直し):%s\n", n ? line : " なし");
-    osal_log(OSAL_LOG_INFO, "smb: 止まった接続 %u(受信が溜まって 5 秒進まない)、送るものを作れなかった 待ちのやり直し %u 回\n",
-             s.stuck, s.idle_runs);
+    osal_log(OSAL_LOG_INFO, "smb: 止まった接続 %u(受信が溜まって 5 秒進まない)、送るものを作れなかった 待ちのやり直し %u 回、"
+             "10 秒を超えて返らない枠 %u\n", s.stuck, s.idle_runs, s.slot_old);
+    /* 使っている枠の全部(32 個): 枠が尽きて受けられない形を見分ける */
+    for (unsigned i = 0; i < SMB_SLOTS; i++) {
+        const smb_slot_t *x = &s_slots[i];
+        if (x->st == SL_FREE) continue;
+        osal_log(OSAL_LOG_INFO, "smb:   枠 %u: 状態 %d、接続 %u 世代 %u(いまの世代 %u)、持ち主なし %u、コマンド 0x%x、MessageId %llu、"
+                 "%llu ms、仕事 %u\n", i, x->st, x->ci, x->gen, s_conns[x->ci].gen, x->orphan, x->cmd,
+                 (unsigned long long)x->mid, (unsigned long long)(get_us_from(x->t_get) / 1000u), x->w.kind);
+    }
     unsigned rej_now = 0;
     for (unsigned i = 0; i < SMB_REJ; i++) rej_now += s_rej[i].q != NULL;
     osal_log(OSAL_LOG_INFO, "smb: 接続の表が一杯で断った: 受けた %llu(いま %u)、INSUFFICIENT_RESOURCES で答えた %llu、答えずに閉じた %llu\n",

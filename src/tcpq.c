@@ -103,6 +103,7 @@ static volatile uint32_t s_core_n[SMP_MAX_CORES];   /* コアごとの LIVE / CL
 static tcpq_core_stat_t  s_cst[SMP_MAX_CORES];
 static job_t            *s_job[SMP_MAX_CORES];
 static uint32_t          s_arm_wait;                /* 受け皿にする枠が無かった回数 */
+static uint32_t          s_arm_stale;               /* 空いた枠を TCP の表がまだ指していた回数(区切り F の確かめ)*/
 
 static inline uint32_t ld_acq(const volatile uint32_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 static inline void st_rel(volatile uint32_t *p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
@@ -213,6 +214,12 @@ static void q_service(tcpq_conn_t *q, unsigned core, tcpq_core_stat_t *cs, uint6
 static int q_visit(tcpq_conn_t *q, unsigned core, tcpq_core_stat_t *cs, uint64_t t0)
 {
     const uint32_t st = ld_acq(&q->st);
+    /* **持ち主のコアだけが扱う**(区切り F で直した)。前は CLOSING を見たコアが持ち主かを確かめずに FREE にしていた。
+     * 前の一生の古い印(own / kick / pend)を持つ別のコアが FREE にすると、そのコアの数(s_core_n)を引き、
+     * そのコアの own の印を消す(持ち主の印は残る)。数が 0 になったコアは step で何もしなくなり、
+     * 生きている接続の応答が、同じコアに次の接続が来るまで送られなかった(smbtorture の止まり、ufs58・62・66・67・70)。
+     * 残った古い印は次の一生で同じ誤りを生んでいた。 */
+    if (q->core != core) return 0;
     if (st == TQ_CLOSING) {
         if (tcp_close_done(&q->tcp)) {
             const unsigned i = q_idx(q);
@@ -380,6 +387,13 @@ tcpq_conn_t *tcpq_accept_n(int l, volatile uint64_t *nw, uint64_t nb)
     if (L->armed == NULL) {
         tcpq_conn_t *q = q_take_free();
         if (q == NULL) { s_arm_wait++; return NULL; }
+        /* 区切り F の確かめ: 空いた枠の tcp_conn_t を TCP の表がまだ指していれば使わない(枠は外したまま、記録だけ残す)*/
+        unsigned sc = 0, ss = 0;
+        if (tcp_conn_registered_any(&q->tcp, &sc, &ss)) {
+            if (++s_arm_stale <= 16u)
+                uart_printf("[!] tcpq: 空いた枠 %u の接続を TCP の表(コア %u の %u)がまだ指している。使わない\n", q_idx(q), sc, ss);
+            return NULL;
+        }
         __builtin_memset(&q->tcp, 0, sizeof(q->tcp));
         q->st = TQ_ARMED;
         tcp_accept_begin(L->tl, &q->tcp);
@@ -473,9 +487,19 @@ void tcpq_show(void)
         armed += st == TQ_ARMED;
     }
     uart_printf("tcpq: 接続の枠 %u(生きている %u / 閉じている途中 %u / 受け皿 %u)、リング 1 方向 %u KiB x %u 本・%u KiB x %u 本、"
-                "受け皿の枠が無かった %u 回\n",
+                "受け皿の枠が無かった %u 回、閉じ終えたのに表に残っていた接続 %u 回\n",
                 TCPQ_CONNS, live, closing, armed, TCPQ_RING / 1024u, TCPQ_BIG_N, TCPQ_RING_S / 1024u,
-                TCPQ_CONNS - TCPQ_BIG_N, s_arm_wait);
+                TCPQ_CONNS - TCPQ_BIG_N, s_arm_wait, g_tcp_stale_reg + s_arm_stale);
+    uart_printf("tcpq: 枠の番地 %p から %u バイトずつ(TCP の記録の conn と比べる)\n", (void *)&s_q[0], (unsigned)sizeof(s_q[0]));
+    /* 区切り F: コアごとの数(s_core_n)と、実際にそのコアが持つ LIVE / CLOSING の枠の数を比べる(食い違えば止まりの元)*/
+    for (unsigned c = 0; c < SMP_MAX_CORES; c++) {
+        unsigned real = 0;
+        for (unsigned i = 0; i < TCPQ_CONNS; i++) {
+            const uint32_t st = ld_acq(&s_q[i].st);
+            real += (st == TQ_LIVE || st == TQ_CLOSING) && s_q[i].core == c;
+        }
+        if (real != s_core_n[c]) uart_printf("[!] tcpq: core%u の数 %u が実際の枠の数 %u と違う\n", c, s_core_n[c], real);
+    }
     for (unsigned c = 0; c < SMP_MAX_CORES; c++) {
         const tcpq_core_stat_t *cs = &s_cst[c];
         if (cs->steps == 0u && cs->accepted == 0u) continue;

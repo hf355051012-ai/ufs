@@ -6911,9 +6911,37 @@ void tcp_close_begin(tcp_conn_t *conn)
     tcp_close_finish(conn, priv, 0);
 }
 
+/* ufs(区切り F): conn を指す表の枠を、持ち主のコアに限らず全部のコアで探す。見つけたら 1(*core / *slot に場所)。
+ * smbtorture の止まり: tcpq が使い回した枠の tcp_conn_t を、別のコアの表が古い接続として指したまま残り、
+ * その古い接続が新しい接続の送信のリングの中身を古い 4 つ組で送っていた(パケットで確かめた)。 */
+volatile uint32_t g_tcp_stale_reg;
+int tcp_conn_registered_any(const tcp_conn_t *conn, unsigned *core, unsigned *slot)
+{
+    for (unsigned c = 0; c < SMP_MAX_CORES; c++) {
+        const unsigned hi = __atomic_load_n(&s_high[c], __ATOMIC_RELAXED);
+        for (unsigned i = 0; i < hi && i < TCP_MAX_CONNS; i++) {
+            if (__atomic_load_n(&s_conns[c][i], __ATOMIC_RELAXED) != conn) continue;
+            if (core) *core = c;
+            if (slot) *slot = i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int tcp_close_done(const tcp_conn_t *conn)
 {
-    return tcp_priv_for((tcp_conn_t *)conn) == NULL;
+    if (tcp_priv_for((tcp_conn_t *)conn) != NULL) return 0;
+    /* 持ち主のコアの表から外れた。ほかのコアの表に残っていないかも確かめる(閉じ終わる 1 回だけ走る)*/
+    unsigned c = 0, i = 0;
+    if (tcp_conn_registered_any(conn, &c, &i)) {
+        if (++g_tcp_stale_reg <= 16u)
+            uart_printf("[!] TCP: 閉じ終えたはずの接続がコア %u の表の %u に残っている(持ち主のコア %u、枠 %u、状態 %d、"
+                        "port %u -> %u)。使い回させない\n", c, i, (unsigned)conn->owner_core, (unsigned)conn->tslot,
+                        (int)conn->state, (unsigned)conn->local_port, (unsigned)conn->remote_port);
+        return 0;
+    }
+    return 1;
 }
 
 static void tcp_close_progress(tcp_conn_t *conn, tcp_priv_t *priv, int timed)
@@ -7277,6 +7305,8 @@ static int tcp_backlog_handoff(tcp_listener_slot_t *l, unsigned core)
     l->accept_ready = 1;
     g_tcp_backlog_accept_count++;
     smp_spin_unlock(&s_listener_lock);
+    uart_printf("[TCP] backlog: 引き渡した(%p -> %p、コア %u 枠 %u port %u)\n", (void *)from, (void *)to, core,
+                (unsigned)to->tslot, (unsigned)to->remote_port);
     return 1;
 }
 
@@ -7699,7 +7729,7 @@ static void tcp_fin_accept(tcp_conn_t *conn, tcp_priv_t *priv)
     switch (conn->state) {
     case TCP_ESTABLISHED:
         conn->state = TCP_CLOSE_WAIT;
-        uart_printf("[TCP] FIN受信、ACK返送してCLOSE_WAITへ遷移\n");
+        uart_printf("[TCP] FIN受信、ACK返送してCLOSE_WAITへ遷移(conn %p port %u)\n", (void *)conn, (unsigned)conn->remote_port);
         break;
     case TCP_FIN_WAIT_1:
         conn->state = TCP_CLOSING;
@@ -7893,7 +7923,9 @@ void tcp_input_addr(const uint8_t *pkt, uint16_t len,
         }
         if (!rst_ok) return;
 
-        uart_printf("[TCP] RST受信、コネクションを閉じる\n");
+        /* ufs(区切り F): 止まりの調べ。どの tcp_conn_t か(tcpq の枠かどうかは tcpq の表示の番地と比べる)*/
+        uart_printf("[TCP] RST受信、コネクションを閉じる(conn %p コア %u 枠 %u 状態 %d port %u -> %u)\n", (void *)conn,
+                    core, (unsigned)conn->tslot, (int)conn->state, (unsigned)conn->local_port, (unsigned)conn->remote_port);
         conn->state = TCP_CLOSED;
         for (unsigned i = 0; i < TCP_MAX_CONNS; i++) {
             if (s_conns[core][i] == conn) {
@@ -8032,8 +8064,8 @@ void tcp_input_addr(const uint8_t *pkt, uint16_t len,
                 break;
             }
         }
-        uart_printf("[TCP] accept: ESTABLISHED (peer MSS=%u, 初期cwnd=%u)\n",
-                    conn->snd_mss, priv->cwnd);
+        uart_printf("[TCP] accept: ESTABLISHED (peer MSS=%u, 初期cwnd=%u、conn %p コア %u 枠 %u port %u)\n",
+                    conn->snd_mss, priv->cwnd, (void *)conn, core, (unsigned)conn->tslot, (unsigned)conn->remote_port);
         /* **この ACK に載ったデータと FIN も続けて処理する**(RFC 9293 3.10.7.4 SYN-RECEIVED:
          * "continue processing")。以前はここで終わり、データは相手の再送を待っていた。 */
     }
