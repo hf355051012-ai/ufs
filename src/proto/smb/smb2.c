@@ -175,6 +175,16 @@ static uint8_t s_server_guid[16];
 static uint64_t s_sess_ctr;
 static uint32_t s_tree_ctr;
 static uint32_t s_tree_free_hint;   /* 空いたツリーを探し始める番号 */
+/* ツリーの持ち主のセッションの影(区切り E): 番号 + 1(0 = 空き)。セッションを消すときに 4,000 個のツリーの構造体
+ * (125 KiB)を舐めず、2 バイトの配列だけを見る。s_tcnt = セッションごとのツリーの数(0 なら見ない)*/
+static uint16_t s_tsi[SMB_TREES];
+static uint16_t s_tcnt[SMB_SESSIONS];
+_Static_assert(SMB_SESSIONS < 0xFFFFu, "s_tsi はセッションの番号 + 1 を 16 ビットに");
+static void tree_release(uint32_t ti)
+{
+    if (s_tsi[ti] != 0u) { s_tcnt[s_tsi[ti] - 1u]--; s_tsi[ti] = 0; }
+    s_tree[ti].in_use = 0;
+}
 static int     s_encrypt_all, s_sign_required;
 static uint64_t s_boot_ft;
 
@@ -364,7 +374,7 @@ static void sess_free(uint32_t si)
     smb2_file_detach(si);   /* LOGOFF でも durable は切れた形で残す(durable-open.reopen4)*/
     smb2_file_drop(si, ~0u);
     smb2_async_cancel_tree(si, ~0u, ST_CANCELLED);
-    for (unsigned t = 0; t < SMB_TREES; t++) if (s_tree[t].in_use && s_tree[t].si == si) s_tree[t].in_use = 0;
+    for (unsigned t = 0; s_tcnt[si] != 0u && t < SMB_TREES; t++) if (s_tsi[t] == si + 1u) tree_release(t);   /* 影だけを見る(区切り E)*/
     while (s_chead[si] != 0u) chan_free(&s_chan[s_chead[si] - 1u]);   /* このセッションの鎖の全部(区切り D)*/
     if (async_refs(si)) { s->st = SS_DYING; return; }   /* 待つ要求に答え終えてから消す */
     crypto_wipe(s, sizeof(*s));
@@ -1045,6 +1055,8 @@ static int do_tree_connect(smb_slot_t *sl)
     if (++s_tree_ctr >= 0xFFFFFu) s_tree_ctr = 1;
     t->id = (s_tree_ctr << 12) | (ti + 1u);
     t->si = sl->r.sess_idx;
+    s_tsi[ti] = (uint16_t)(sl->r.sess_idx + 1u);
+    s_tcnt[sl->r.sess_idx]++;
     t->sess_id = s->id;
     t->share = sh;
     s_st.trees++;
@@ -1068,7 +1080,7 @@ static int do_tree_disconnect(smb_slot_t *sl)
     if (qblen(sl) < 4u || kld_le16(qb(sl)) != 4u) return err(sl, ST_INVALID_PARAMETER);
     smb2_file_drop(sl->r.sess_idx, sl->r.tree_idx);
     smb2_async_cancel_tree(sl->r.sess_idx, sl->r.tree_idx, ST_CANCELLED);
-    s_tree[sl->r.tree_idx].in_use = 0;
+    tree_release(sl->r.tree_idx);
     uint8_t *r = rb(sl);
     kst_le16(r, 4);
     kst_le16(r + 2, 0);
@@ -1479,6 +1491,11 @@ static uint64_t s_aused[SMB_ASYNCS / 64u], s_nused[SMB_NOTICES / 64u];
 static uint32_t s_async_hi;
 static uint16_t s_ahead[SMB_CONNS], s_nhead[SMB_CONNS], s_ntail[SMB_CONNS];
 static uint16_t s_asess_n[SMB_SESSIONS];
+/* 起こす・取り消すときに見る値だけを詰めた配列(区切り E): 種類(0xFF = 空き)とセッションの番号(0xFFFF = 無い)。
+ * 表の番号の順に見るのは前と同じ(同じ接続で一緒に起きたものの seq の順を変えない)。64 バイトの影の代わりに
+ * 1〜2 バイトを舐める。as_set_kind・park・async_free が影と一緒に書く */
+static uint8_t  s_akind[SMB_ASYNCS];
+static uint16_t s_asi[SMB_ASYNCS];
 static uint32_t s_akind_n[AS_KINDS];
 static uint64_t s_async_dlmin = ~0ull;
 static struct { uint64_t parked, interim, quiet, reruns, reparked, cancels, cancel_miss, woken, finals, notices, notice_full, timeouts; } s_as;
@@ -1534,6 +1551,7 @@ static void as_set_kind(uint32_t i, uint8_t kind)
     as_sh_t *x = &s_ash[i];
     if (x->kind < AS_KINDS) s_akind_n[x->kind]--;
     x->kind = kind;
+    s_akind[i] = kind;
     if (kind < AS_KINDS) s_akind_n[kind]++;
 }
 
@@ -1570,6 +1588,8 @@ static void async_free(uint32_t i)
     if (x->deadline) s_async_dl--;
     as_unlink(i);
     x->st = AS_FREE;
+    s_akind[i] = 0xFFu;
+    s_asi[i] = 0xFFFFu;
     bm_clr(s_aused, i);
     if (x->si < SMB_SESSIONS) s_asess_n[x->si]--;
     if (x->kind < AS_KINDS) s_akind_n[x->kind]--;
@@ -1631,6 +1651,7 @@ void smb2_async_wake(int kind, uint32_t oi, uint32_t ogen, uint32_t final)
     if (s_async_n == 0) return;
     if ((unsigned)kind < AS_KINDS && s_akind_n[kind] == 0u) return;   /* この種類の待ちが無い */
     for (unsigned i = 0; i < s_async_hi; i++) {
+        if (s_akind[i] != (uint8_t)kind) continue;   /* 詰めた配列で先に弾く(区切り E)*/
         const as_sh_t *x = &s_ash[i];
         if (x->st == AS_FREE || x->kind != kind) continue;
         if (oi != ~0u && (x->oi != oi || x->ogen != ogen)) continue;
@@ -1643,6 +1664,7 @@ void smb2_async_wake_key(int kind, uint64_t key, uint32_t final)
     if (s_async_n == 0) return;
     if ((unsigned)kind < AS_KINDS && s_akind_n[kind] == 0u) return;
     for (unsigned i = 0; i < s_async_hi; i++) {
+        if (s_akind[i] != (uint8_t)kind) continue;   /* 区切り E */
         const as_sh_t *x = &s_ash[i];
         if (x->st != AS_FREE && x->kind == kind && x->key == key) async_ready_one(i, final);
     }
@@ -1653,6 +1675,7 @@ void smb2_async_cancel_tree(uint32_t si, uint32_t ti, uint32_t final)
     if (s_async_n == 0) return;
     if (si < SMB_SESSIONS && s_asess_n[si] == 0u) return;   /* このセッションの待ちが無い */
     for (unsigned i = 0; i < s_async_hi; i++) {
+        if (si < SMB_SESSIONS && s_asi[i] != si) continue;   /* 区切り E */
         const as_sh_t *x = &s_ash[i];
         if (x->st != AS_FREE && x->si == si && (ti == ~0u || x->ti == ti)) async_ready_one(i, final);
     }
@@ -1925,6 +1948,8 @@ static uint32_t park(smb_slot_t *sl)
     /* 使っている印・接続の鎖・セッションと種類ごとの数・最も大きい番号(区切り D)*/
     x->kind = r->park_kind;
     if (x->kind < AS_KINDS) s_akind_n[x->kind]++;
+    s_akind[ai] = x->kind;
+    s_asi[ai] = x->si < SMB_SESSIONS ? (uint16_t)x->si : 0xFFFFu;
     x->st = AS_WAIT;
     as_link(ai);
     bm_set(s_aused, ai);
@@ -2330,6 +2355,8 @@ int smb2_init(void)
 {
     (void)osal_random(s_server_guid, sizeof(s_server_guid));
     s_boot_ft = smb_now_filetime();
+    kmemset(s_akind, 0xFF, sizeof(s_akind));   /* 空き(区切り E)*/
+    kmemset(s_asi, 0xFF, sizeof(s_asi));
     if (smb2_share_add("IPC$", 0, NULL) >= 0) s_share[0].ipc = 1;
     return 0;
 }

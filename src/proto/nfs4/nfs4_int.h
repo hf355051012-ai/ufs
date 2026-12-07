@@ -11,7 +11,7 @@
 
 /* ---- 表の大きさ ---- */
 #define N4_CLIENTS   1088u  /* 1,024 台の客 + 余り(段階 10、PLAN.md 7.1 の区切り C)。clientid の下 12 ビット = 番号 */
-#define N4_SESSIONS  1088u  /* 1 つ約 100 KiB(スロット 32 x 応答のキャッシュ 3 KiB)。sessionid の 4〜7 バイト目 = 番号 */
+#define N4_SESSIONS  1088u  /* 1 つ 1 KiB 足らず(応答のキャッシュは共有の置き場。区切り E)。sessionid の 4〜7 バイト目 = 番号 */
 /* 段階 10、PLAN.md 7.1 の区切り D: 1,024 台の客がそれぞれ数個の持ち主と十数個の stateid を持てるように広げた。
  * 表を頭から舐めると 1 回の要求で 50 us を超えるので、引き方は ID(stateid の other・持ち主の番号)で直に、
  * ファイル・client・open・持ち主の名前ごとの鎖で、空きはビット表で探す(nfs4_state.c の頭の説明)*/
@@ -46,9 +46,9 @@ typedef struct {
 typedef struct {
     uint32_t seqid;
     uint8_t  busy;               /* 処理中 */
-    uint8_t  cached;             /* 0 = 何も無い、1 = SEQUENCE だけ、2 = 全部 */
+    uint8_t  cached;             /* 0 = 何も無い、1 = SEQUENCE だけ、2 = 全部(rc の塊に)*/
     uint16_t len;
-    uint8_t  data[NFS4_CACHE_MAX];
+    uint16_t rc;                 /* 借りている応答のキャッシュの塊の番号 + 1(0 = 借りていない。n4s_rc_*)*/
 } n4_slot_t;
 
 typedef struct {
@@ -146,6 +146,11 @@ void     n4s_boot(int fresh);                 /* 起動したとき: 安定記�
 n4_session_t *n4s_session_by_id(const uint8_t id[NFS4_SESSIONID]);
 n4_session_t *n4s_session_new(uint32_t client);
 void     n4s_session_free(n4_session_t *s);
+/* 応答のキャッシュの置き場(区切り E): スロットに塊を借りる(借りていればそのまま。無ければ NULL)/ 返す / 中身 */
+uint8_t *n4s_rc_get(n4_slot_t *sl);
+void     n4s_rc_put(n4_slot_t *sl);
+uint8_t *n4s_rc_data(const n4_slot_t *sl);
+void     n4s_rc_set_limit(uint32_t n);
 
 uint32_t n4s_owner_get(uint32_t client, uint8_t kind, const uint8_t *d, uint32_t len, int create);   /* N4_OWNERS = 無い */
 

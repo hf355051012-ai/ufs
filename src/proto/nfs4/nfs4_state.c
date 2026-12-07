@@ -74,6 +74,8 @@ static n4_link_t s_nlink[N4_OWNERS];
 static uint16_t  s_ochead[N4_CLIENTS];   /* client ごと */
 static n4_link_t s_oclink[N4_OWNERS];
 static uint64_t  s_own_used[N4_OWNERS / 64u];
+static uint64_t  s_rc_used[NFS4_RCACHE / 64u];   /* 応答のキャッシュの塊の使っている印(区切り E)*/
+static uint32_t  s_rc_n;                         /* 使っている塊の数 */
 static uint32_t  s_nown;
 /* client の co_ownerid */
 static uint16_t  s_cohead[N4_CHASH];
@@ -472,7 +474,7 @@ void n4s_client_free(n4_client_t *c)
     while (s_chead[ci]) state_drop(&g_n4_state[s_chead[ci] - 1u]);
     while (s_ochead[ci]) owner_free(s_ochead[ci] - 1u);
     for (uint32_t i = 0; i < N4_SESSIONS; i++)
-        if (g_n4_sess_cl[i] == ci + 1u) { g_n4_session[i].in_use = 0; g_n4_sess_cl[i] = 0; }
+        if (g_n4_sess_cl[i] == ci + 1u) n4s_session_free(&g_n4_session[i]);   /* 応答のキャッシュの塊も返す */
     if (s_cobucket[ci]) { l_del(&s_cohead[s_cobucket[ci] - 1u], s_colink, ci); s_cobucket[ci] = 0; }
     c->in_use = 0;
 }
@@ -547,6 +549,8 @@ void n4s_restart(void)
     kmemset(g_n4_client, 0, sizeof(g_n4_client));
     kmemset(g_n4_session, 0, sizeof(g_n4_session));
     kmemset(g_n4_sess_cl, 0, sizeof(g_n4_sess_cl));
+    kmemset(s_rc_used, 0, sizeof(s_rc_used));   /* セッションを全部捨てたので、応答のキャッシュの塊も全部空く */
+    s_rc_n = 0;
     kmemset(g_n4_owner, 0, sizeof(g_n4_owner));
     kmemset(g_n4_state, 0, sizeof(g_n4_state));
     /* 鎖・ビット表・数も空に(段階 10)。安定記憶の記録は残し、記録済みの client の数だけ 0 に(grace の後に消す)*/
@@ -582,8 +586,7 @@ n4_session_t *n4s_session_new(uint32_t client)
         n4_session_t *s = &g_n4_session[i];
         if (s->in_use) continue;
         g_n4_sess_cl[i] = client + 1u;
-        kmemset(s, 0, offsetof(n4_session_t, slot));
-        for (uint32_t k = 0; k < NFS4_SLOTS; k++) { s->slot[k].seqid = 0; s->slot[k].busy = 0; s->slot[k].cached = 0; }
+        kmemset(s, 0, sizeof(*s));   /* 1 KiB 足らず(区切り E)。塊は n4s_session_free で返してある */
         s->in_use = 1;
         s->client = client;
         kst_be32(s->id, g_n4_boot);
@@ -597,7 +600,44 @@ n4_session_t *n4s_session_new(uint32_t client)
     return NULL;
 }
 
-void n4s_session_free(n4_session_t *s) { s->in_use = 0; g_n4_sess_cl[s - g_n4_session] = 0; }
+void n4s_session_free(n4_session_t *s)
+{
+    for (uint32_t k = 0; k < NFS4_SLOTS; k++) n4s_rc_put(&s->slot[k]);
+    s->in_use = 0;
+    g_n4_sess_cl[s - g_n4_session] = 0;
+}
+
+/* ---- 応答のキャッシュの置き場(段階 10、PLAN.md 7.1 の区切り E)----
+ * 空きは印の表の一番小さい番号(64 語を見る。1 us に届かない)。s_rc_lim は陰性対照で使ってよい数を絞る */
+static uint8_t  s_rc[NFS4_RCACHE][NFS4_CACHE_MAX] __attribute__((aligned(64)));
+static uint32_t s_rc_lim = NFS4_RCACHE, s_rc_max;
+static uint64_t s_rc_miss, s_rc_takes;
+_Static_assert(NFS4_RCACHE % 64u == 0u && NFS4_RCACHE < 0xFFFFu, "印は 64 個ずつ、番号 + 1 を 16 ビットに");
+
+uint8_t *n4s_rc_data(const n4_slot_t *sl) { return sl->rc ? s_rc[sl->rc - 1u] : NULL; }
+
+uint8_t *n4s_rc_get(n4_slot_t *sl)
+{
+    if (sl->rc) return s_rc[sl->rc - 1u];
+    const uint32_t i = s_rc_n < s_rc_lim ? bm_first_free(s_rc_used, NFS4_RCACHE) : ~0u;
+    if (i >= NFS4_RCACHE) { s_rc_miss++; return NULL; }
+    bm_on(s_rc_used, i);
+    sl->rc = (uint16_t)(i + 1u);
+    if (++s_rc_n > s_rc_max) s_rc_max = s_rc_n;
+    s_rc_takes++;
+    return s_rc[i];
+}
+
+void n4s_rc_put(n4_slot_t *sl)
+{
+    if (sl->rc == 0u) return;
+    bm_off(s_rc_used, sl->rc - 1u);
+    sl->rc = 0;
+    if (sl->cached == 2u) sl->cached = 1;
+    s_rc_n--;
+}
+
+void n4s_rc_set_limit(uint32_t n) { s_rc_lim = n < NFS4_RCACHE ? n : NFS4_RCACHE; }
 
 /* ---- 持ち主 ---- */
 /* (client, 種類, 不透明な値) のハッシュの鎖で探す。作るときは空きのビット表の一番小さい番号(段階 10)*/
@@ -767,11 +807,13 @@ void n4s_show(void)
 {
     uint32_t nc = 0, ncf = 0, ns = 0;
     for (uint32_t i = 0; i < N4_CLIENTS; i++) { nc += g_n4_client[i].in_use; ncf += g_n4_client[i].in_use && g_n4_client[i].confirmed; }
-    for (uint32_t i = 0; i < N4_SESSIONS; i++) ns += g_n4_sess_cl[i] != 0u;   /* 影で数える(1 つ約 100 KiB の構造体を舐めない)*/
+    for (uint32_t i = 0; i < N4_SESSIONS; i++) ns += g_n4_sess_cl[i] != 0u;   /* 影で数える */
     /* 持ち主・open・lock の stateid の数は数えて持っている(段階 10)。closed は立てる箇所が無いので数に入れたまま */
     osal_log(OSAL_LOG_INFO, "nfs4: 起動の値 %08x、grace %s(%u 秒)、client %u(確認済み %u)、session %u、持ち主 %u、open %u、"
              "lock の stateid %u、範囲ロック %u\n", g_n4_boot, n4s_in_grace() ? "中" : "外", s_grace_s, nc, ncf, ns, s_nown,
              s_nst_open, s_nst_lock, vfs_lock_count());
+    osal_log(OSAL_LOG_INFO, "nfs4: 応答のキャッシュの置き場: 塊 %u 個(使ってよい %u)、いま %u、最大 %u、借りた %llu、足りなかった %llu\n",
+             NFS4_RCACHE, s_rc_lim, s_rc_n, s_rc_max, (unsigned long long)s_rc_takes, (unsigned long long)s_rc_miss);
     for (uint32_t i = 0, shown = 0; i < N4_CLIENTS; i++) {
         const n4_client_t *c = &g_n4_client[i];
         if (!c->in_use) continue;

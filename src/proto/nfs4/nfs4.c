@@ -618,11 +618,11 @@ static int op_sequence(n4c_t *c)
     xdr_enc_t *e = E(c);
     if (seq == sl->seqid && sl->seqid != 0) {   /* 再送 */
         if (sl->busy) return done_err(c, NFS4ERR_DELAY);
-        if (sl->cached == 2u) {
+        if (sl->cached == 2u && n4s_rc_data(sl) != NULL) {
             /* 前の応答をそのまま(COMPOUND の頭から)返す */
             s_st.replays++;
             if (c->st_pos + sl->len > e->cap) return done_err(c, NFS4ERR_SERVERFAULT);
-            kmemcpy(e->p + c->st_pos, sl->data, sl->len);
+            kmemcpy(e->p + c->st_pos, n4s_rc_data(sl), sl->len);
             e->len = c->st_pos + sl->len;
             c->replayed = 1;
             return N4_DONE;
@@ -651,6 +651,7 @@ static int op_sequence(n4c_t *c)
     if (c->nops > s->maxops) return done_err(c, NFS4ERR_TOO_MANY_OPS);
     if (c->reqlen > s->maxreq) return done_err(c, NFS4ERR_REQ_TOO_BIG);
     sl->busy = 1;
+    if (!cachethis) n4s_rc_put(sl);   /* 前の応答の塊を返す(cachethis なら同じ塊に書き直す。区切り E)*/
     sl->cached = 0;
     sl->seqid = seq;
     c->sess = (int)(s - g_n4_session);
@@ -2403,12 +2404,15 @@ static void finish(n4c_t *c)
         if (s->in_use && (uint32_t)c->slot < s->nslots) {
             n4_slot_t *sl = &s->slot[c->slot];
             const uint32_t n = e->len - c->st_pos;
-            if (c->cachethis && !e->err && n <= NFS4_CACHE_MAX && n <= c->maxresp_cached) {
-                kmemcpy(sl->data, e->p + c->st_pos, n);
+            uint8_t *buf = NULL;
+            if (c->cachethis && !e->err && n <= NFS4_CACHE_MAX && n <= c->maxresp_cached && (buf = n4s_rc_get(sl)) != NULL) {
+                kmemcpy(buf, e->p + c->st_pos, n);
                 sl->len = (uint16_t)n;
                 sl->cached = 2;
             } else {
-                if (c->cachethis) s_st.cache_too_big++;
+                /* 入らない・置き場が足りない(n4s_rc_get が数える): 写さない。再送には RETRY_UNCACHED_REP */
+                if (c->cachethis && buf == NULL && (e->err || n > NFS4_CACHE_MAX || n > c->maxresp_cached)) s_st.cache_too_big++;
+                n4s_rc_put(sl);
                 sl->cached = 1;
             }
             sl->busy = 0;
@@ -2531,6 +2535,7 @@ int nfs4_init(void)
 void nfs4_restart(void) { n4s_restart(); }
 void nfs4_boot(int fresh) { n4s_boot(fresh); }
 void nfs4_set_grace(uint32_t sec) { n4s_set_grace(sec); }
+void nfs4_set_rcache(uint32_t n) { n4s_rc_set_limit(n); }
 
 static const char *op_name(uint32_t op)
 {

@@ -90,6 +90,10 @@ enum { NF4REG = 1, NF4DIR = 2, NF4BLK = 3, NF4CHR = 4, NF4LNK = 5, NF4SOCK = 6, 
 #define NFS4_MAX_OPS      32u    /* セッションの maxoperations の上限 */
 #define NFS4_SLOTS        32u    /* セッションの maxrequests の上限 */
 #define NFS4_CACHE_MAX    3072u  /* 1 スロットの応答のキャッシュ(maxresponsesize_cached)*/
+/* 応答のキャッシュの置き場(段階 10、PLAN.md 7.1 の区切り E): スロットごとに持たず(1 セッション約 100 KiB、1,088 個で 107 MiB)、
+ * 全体で共有する。cachethis の応答を写すときに借り、同じスロットの次の要求かセッションを消すときに返す。
+ * 足りなければ写さない(再送には NFS4ERR_RETRY_UNCACHED_REP。RFC 8881 2.10.6.1.3)*/
+#define NFS4_RCACHE       4096u  /* 3 KiB の塊の数(12 MiB)。番号 + 1 を 16 ビットに入れる */
 #define NFS4_MAX_REQ      (NFS4_IO_MAX + 4096u)
 #define NFS4_MAX_RESP     (NFS4_IO_MAX + 4096u)
 
@@ -107,6 +111,8 @@ void nfs4_restart(void);
 /* 起動したとき(段階 6): 安定記憶から取り戻せる client を読み、あれば grace に入る。fresh なら記録を捨てる */
 void nfs4_boot(int fresh);
 void nfs4_set_grace(uint32_t sec);
+/* 応答のキャッシュの置き場で使ってよい塊の数(陰性対照。NFS4_RCACHE を超える値は NFS4_RCACHE)*/
+void nfs4_set_rcache(uint32_t n);
 void nfs4_show(void);
 void nfs4_stat_clear(void);
 

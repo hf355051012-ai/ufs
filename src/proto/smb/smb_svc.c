@@ -408,6 +408,73 @@ static int conn_busy(smb_conn_t *c)
     return smb2_async_ready((uint32_t)(c - s_conns), c->gen);
 }
 
+/* ---- 断り口(段階 10、PLAN.md 7.1 の区切り E)----
+ * 接続の表(SMB_CONNS)が一杯のとき、TCP の接続をここで受け、最初の要求が SMB2 なら同じコマンド・MessageId の頭に
+ * STATUS_INSUFFICIENT_RESOURCES を付けた誤りの応答(MS-SMB2 2.2.2)を返して閉じる。SMB1 の要求・壊れた頭なら答えずに閉じる。
+ * 何も来なければ SMB_REJ_MS で閉じる。客の mount はすぐ失敗する(黙って待たせない)。TCP の層は変えない
+ * (断り口も埋まれば、今までどおり TCP の待ち行列に残り、それも溢れれば SYN を黙って捨てる。tcp.c の段階 1 の教訓)*/
+#define SMB_REJ     4u
+#define SMB_REJ_MS  5000u
+#define ST_INSUFFICIENT_RESOURCES 0xC000009Au
+static struct { tcpq_conn_t *q; uint64_t t0; uint32_t got; uint8_t b[4u + 64u]; } s_rej[SMB_REJ];
+static struct { uint64_t accepted, answered, closed_quiet; } s_rejst;
+
+static void rej_accept(void)
+{
+    for (unsigned i = 0; i < SMB_REJ; i++) {
+        if (s_rej[i].q != NULL) continue;
+        tcpq_conn_t *q = tcpq_accept_n(s.listener, NULL, 0u);   /* 印は立てない(断り口は毎 step 見る。高々 4 本)*/
+        if (q == NULL) return;
+        s_rej[i].q = q;
+        s_rej[i].t0 = timer_now();
+        s_rej[i].got = 0;
+        s_rejst.accepted++;
+        return;
+    }
+}
+
+static void rej_close(unsigned i, int answered)
+{
+    tcpq_close(s_rej[i].q, 0);
+    s_rej[i].q = NULL;
+    if (answered) s_rejst.answered++; else s_rejst.closed_quiet++;
+}
+
+static void rej_step(void)
+{
+    for (unsigned i = 0; i < SMB_REJ; i++) {
+        if (s_rej[i].q == NULL) continue;
+        tcpq_conn_t *q = s_rej[i].q;
+        uint8_t *b = s_rej[i].b;
+        if (s_rej[i].got < sizeof(s_rej[i].b)) {
+            const int n = tcpq_recv(q, b + s_rej[i].got, (uint32_t)sizeof(s_rej[i].b) - s_rej[i].got);
+            if (n == 0 || tcpq_dead(q)) { rej_close(i, 0); continue; }
+            if (n > 0) s_rej[i].got += (uint32_t)n;
+        }
+        if (s_rej[i].got >= sizeof(s_rej[i].b)) {
+            const uint8_t *h = b + 4;
+            if (b[0] != 0 || kmemcmp(h, "\xFESMB", 4) != 0) { rej_close(i, 0); continue; }   /* SMB1 / 壊れた頭 */
+            uint8_t r[4u + 64u + 9u];
+            kmemset(r, 0, sizeof(r));
+            r[3] = 64u + 9u;                            /* Direct TCP の長さ */
+            uint8_t *m = r + 4;
+            kmemcpy(m, "\xFESMB", 4);
+            kst_le16(m + 4, 64);
+            kst_le16(m + 6, kld_le16(h + 6));           /* CreditCharge */
+            kst_le32(m + 8, ST_INSUFFICIENT_RESOURCES);
+            kst_le16(m + 12, kld_le16(h + 12));         /* Command */
+            kst_le16(m + 14, 1);                        /* CreditResponse */
+            kst_le32(m + 16, 1u);                       /* Flags: SERVER_TO_REDIR */
+            kmemcpy(m + 24, h + 24, 8);                 /* MessageId */
+            kst_le16(m + 64, 9);                        /* ERROR の StructureSize */
+            if (tcpq_send(q, r, sizeof(r)) != 0) { rej_close(i, 0); continue; }
+            rej_close(i, 1);   /* 閉じると網のコアが送り切ってから FIN(TCPQ_CLOSE_DRAIN_MS)*/
+            continue;
+        }
+        if (get_us_from(s_rej[i].t0) > SMB_REJ_MS * 1000u) rej_close(i, 0);
+    }
+}
+
 static job_result_t smb_step(job_t *self)
 {
     (void)self;
@@ -439,7 +506,10 @@ static job_result_t smb_step(job_t *self)
         c->pend_t = 0;
         s.accepted++;
         smb2_conn_open((uint32_t)(c - s_conns), c->gen);
+    } else if (c == NULL) {
+        rej_accept();   /* 接続の表が一杯: 断り口で受けて答えて閉じる(区切り E)*/
     }
+    rej_step();
     part_add(PT_ACC, get_us_from(ta));
     const uint64_t tk = timer_now();
     smb2_async_tick();
@@ -553,6 +623,11 @@ void smb_svc_show(void)
     osal_log(OSAL_LOG_INFO, "smb: 処理が 30 us 以上(最初のコマンド: 回数 / 最大。19 = 待ちのやり直し):%s\n", n ? line : " なし");
     osal_log(OSAL_LOG_INFO, "smb: 止まった接続 %u(受信が溜まって 5 秒進まない)、送るものを作れなかった 待ちのやり直し %u 回\n",
              s.stuck, s.idle_runs);
+    unsigned rej_now = 0;
+    for (unsigned i = 0; i < SMB_REJ; i++) rej_now += s_rej[i].q != NULL;
+    osal_log(OSAL_LOG_INFO, "smb: 接続の表が一杯で断った: 受けた %llu(いま %u)、INSUFFICIENT_RESOURCES で答えた %llu、答えずに閉じた %llu\n",
+             (unsigned long long)s_rejst.accepted, rej_now, (unsigned long long)s_rejst.answered,
+             (unsigned long long)s_rejst.closed_quiet);
     /* いま開いている接続(多いときは最初の 8 本): 止まった接続を見分ける */
     unsigned shown = 0;
     for (unsigned k = 0; k < SMB_CONNS && shown < 8u; k++) {

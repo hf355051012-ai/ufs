@@ -635,6 +635,10 @@ static void dispatch(char *line)
         else if (!strncmp(arg, "grace", 5)) {
             nfs4_set_grace((uint32_t)strtoul(arg + 5, NULL, 0));
             uart_printf("nfs4: grace %lu 秒(次の restart から)\n", strtoul(arg + 5, NULL, 0));
+        } else if (!strncmp(arg, "rcache", 6)) {
+            /* 陰性対照(区切り E): 応答のキャッシュの置き場で使ってよい塊の数 */
+            nfs4_set_rcache((uint32_t)strtoul(arg + 6, NULL, 0));
+            nfs4_show();
         } else if (!strncmp(arg, "stat clear", 10)) nfs4_stat_clear();
         else nfs4_show();
     } else if (!strcmp(line, "stable")) {
