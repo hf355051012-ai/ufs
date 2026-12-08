@@ -28,9 +28,11 @@
 #define EV_QD_MAX        256u
 /* 1 回の step の費用の上限。書き込み 1 ブロック(PI の照合 + 写し)= EV_COST_WRITE、読み出し 1 ブロック = 1。
  * Precision で書き込み 1 ブロックが約 1.7 us(表引きの CRC16 + 520 バイトの写し)だったので、書き込み 16 ブロック
- * (FS のブロック 2 個)で約 27 us、残りを cb(ファイル側の続き)に残す。大きい要求は途中で区切って次の step へ回す。 */
-#define EV_STEP_COST     128u
-#define EV_COST_WRITE    8u
+ * (FS のブロック 2 個)で約 27 us、残りを cb(ファイル側の続き)に残す。大きい要求は途中で区切って次の step へ回す。
+ * 2026-12-08: CRC16 を 8 バイトずつの表引きにして書き込み 1 ブロックが軽くなったので、費用の上限は粗い歯止めに下げ、
+ * 区切りは主に時間(EV_STEP_US)で決める(書き込み 256 / 読み出し 512 ブロックまで)。 */
+#define EV_STEP_COST     512u
+#define EV_COST_WRITE    2u
 /* **時間の上限**(費用の上限と両方で区切る)。Precision は cpufreq が powersave で 1.2〜4.7 GHz を動き、
  * 費用だけで区切ると遅いときに 75〜116 us の step が出た(2026-11-29)。時刻は書き込み 1 ブロックごと・
  * 読み出し 8 ブロックごとに読む(clock_gettime は約 20 ns で、書き込み 1 ブロックの 1〜2 % 程度)。 */
@@ -178,20 +180,36 @@ static uint16_t ev_crc16_bitwise(const uint8_t *p, size_t n)
     return crc;
 }
 
-static uint16_t s_crc16_tab[256];
+/* 8 バイトずつの表引き(slice-by-8)。s_crc16_tab[k][x] = バイト x の後に 0 が k バイト続く並びの CRC(初期値 0)。
+ * CRC は線形なので、8 バイトの塊の CRC は各バイトの寄与の xor。頭の 2 バイトに前の crc を混ぜる。
+ * 1 バイトずつの表引きでは 1 ブロック(512 バイト)に約 1 us かかり、模擬の書き込みが約 430 MiB/s で頭打ちになって
+ * ファイル側の速さを測れなかった(2026-12-08、段階 10 の knfsd / Samba との比べ)。 */
+static uint16_t s_crc16_tab[8][256];
 static void ev_crc16_init(void)
 {
     for (unsigned i = 0; i < 256u; i++) {
         uint16_t c = (uint16_t)(i << 8);
         for (int b = 0; b < 8; b++) c = (c & 0x8000u) ? (uint16_t)((c << 1) ^ 0x8BB7u) : (uint16_t)(c << 1);
-        s_crc16_tab[i] = c;
+        s_crc16_tab[0][i] = c;
     }
+    for (unsigned k = 1; k < 8u; k++)
+        for (unsigned i = 0; i < 256u; i++) {
+            const uint16_t p = s_crc16_tab[k - 1][i];
+            s_crc16_tab[k][i] = (uint16_t)((p << 8) ^ s_crc16_tab[0][p >> 8]);
+        }
 }
 
 static uint16_t ev_crc16(const uint8_t *p, size_t n)
 {
     uint16_t crc = 0;
-    while (n--) crc = (uint16_t)((crc << 8) ^ s_crc16_tab[((crc >> 8) ^ *p++) & 0xFFu]);
+    while (n >= 8u) {
+        crc = (uint16_t)(s_crc16_tab[7][p[0] ^ (crc >> 8)] ^ s_crc16_tab[6][p[1] ^ (crc & 0xFFu)] ^
+                         s_crc16_tab[5][p[2]] ^ s_crc16_tab[4][p[3]] ^ s_crc16_tab[3][p[4]] ^
+                         s_crc16_tab[2][p[5]] ^ s_crc16_tab[1][p[6]] ^ s_crc16_tab[0][p[7]]);
+        p += 8;
+        n -= 8u;
+    }
+    while (n--) crc = (uint16_t)((crc << 8) ^ s_crc16_tab[0][((crc >> 8) ^ *p++) & 0xFFu]);
     return crc;
 }
 
@@ -1280,7 +1298,9 @@ int blk_emul_selftest(void)
             const uint16_t g = ev_crc16(b, sizeof(b));
             ok = g == ev_crc16_bitwise(b, sizeof(b)) && g == osal_crc16_t10dif(b, sizeof(b));
         }
-        st_report("CRC16: 表引き・1 ビットずつ・osal_crc16_t10dif の 3 つが一致(\"123456789\" = 0xD0DB と 64 ブロック)", ok, NULL);
+        for (unsigned k = 1; k <= 40u && ok; k++)   /* 8 バイトの塊と端の残りの組み合わせ */
+            ok = ev_crc16(b + 3, k) == ev_crc16_bitwise(b + 3, k);
+        st_report("CRC16: 表引き(8 バイトずつ)・1 ビットずつ・osal_crc16_t10dif の 3 つが一致(\"123456789\" = 0xD0DB と 64 ブロック、1〜40 バイト)", ok, NULL);
     }
 
     /* 1. 非同期: 受けた関数の中では cb を呼ばない */
@@ -1595,7 +1615,9 @@ int blk_emul_selftest(void)
                  okA, okB, wc, okD, (unsigned long long)steps, (unsigned long long)split, (unsigned long long)mx,
                  (unsigned long long)over);
         st_report("step の区切り(大きい要求も途中で区切り、どの step も 50 us 以内、区切っても中身が正しい)",
-                  okA && okB && wc == BLK_EPI && okD && split >= 100 && over == 0, msg);
+                  /* 区切りの数: 1,024 LBA の 3 件(B・C の照合と写し・D)はどれも 1 step に収まらない(費用の上限で書き込み 256 /
+                   * 読み出し 512 ブロック)。2026-12-08 に費用の上限を広げる前は 100 回以上、広げた後は約 60 回 */
+                  okA && okB && wc == BLK_EPI && okD && split >= 10 && over == 0, msg);
     }
 
     snprintf(msg, sizeof(msg), "step %llu 回、最大 %llu us、50 us 超 %llu 回",
