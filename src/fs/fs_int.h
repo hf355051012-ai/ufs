@@ -28,10 +28,10 @@
 #define FS_TXN_OP_BLOCKS   48u       /* 1 回の「変える」で汚す上限の見積もり(足りなければ次の txn を待つ)*/
 #define FS_TXN_FREES       512u
 #define FS_BUSY_MAX        2048u     /* 解放して確定 / checkpoint を待っている範囲 */
-#define FS_LOCKS           64u
+#define FS_LOCKS           256u
 #define FS_BT_MAXH         8u
 #define FS_EXT_MAXLEN      2048u     /* 1 extent の上限(8 MiB)*/
-#define FS_IO_SLOTS        1024u     /* 4,160 バイトの受け渡しの枠(4 MiB)*/
+#define FS_IO_SLOTS        4096u     /* 4,160 バイトの受け渡しの枠(区切り J: 4 MiB では大きい WRITE が 16 個しか同時に進まない)*/
 #define FS_STEP_US         25u
 #define FS_CHUNK_BLOCKS    16u       /* READ / WRITE の 1 回で扱うブロック数(PI の付け外し込みで 50 us に収める)*/
 #define FS_ORPHANS         256u
@@ -89,7 +89,9 @@ typedef struct {
 } fs_cur_t;
 
 /* ---- inode の錠(ロックの代わりの待ち。PLAN.md 4.3)---- */
-typedef struct { uint64_t ino; vfs_op_t *owner; } fs_lock_t;
+/* 錠。rng = 0: inode 全体(何とでもぶつかる)。rng = 1: READ / WRITE のブロックの範囲 [lo, hi)(区切り J。重なって、どちらかが
+ * 書くときだけぶつかる。前は READ / WRITE も inode 全体を取り、同じファイルへの要求が 1 つずつしか進まなかった)*/
+typedef struct { uint64_t ino; vfs_op_t *owner; uint64_t lo, hi; uint8_t rng, wr; } fs_lock_t;
 
 /* ---- 受け渡しの枠(4,160 バイト)---- */
 typedef struct fs_io {
@@ -108,7 +110,7 @@ typedef struct fs_io {
     int        in_use;
     uint32_t   next_free;
 } fs_io_t;
-#define FS_IOS 256u
+#define FS_IOS 1024u
 
 /* ---- 統計(fsstat)---- */
 typedef struct {
@@ -123,6 +125,10 @@ typedef struct {
     uint64_t ckpts, ckpt_blocks;
     uint64_t meta_reads, meta_read_err, crc_err, pi_err, self_err;
     uint64_t data_read_blocks, data_write_blocks, unmaps;
+    uint64_t data_read_ios, data_write_ios;
+    uint64_t wr_seg[4];
+    uint64_t lat_sum_us[2], lat_n[2], lat_max_us[2];   /* READ / WRITE の受けてから答えるまで(区切り J の調べ)*/
+    uint64_t nops_sum, nops_samples;                    /* 仕事をした step の始めの操作の数 */                       /* WRITE の区間の種類(1 書いてある / 2 書いてない印 / 3 穴)*/   /* データの I/O の数(1 回あたりのブロック数を見る。区切り J)*/
     uint64_t replay_txns, replay_blocks;
     uint64_t reaped;
     uint64_t jnl_retries;    /* ジャーナルの書きを出し直した回数(枠 / 待ち行列が一杯)*/
@@ -186,6 +192,7 @@ typedef struct fs {
     uint8_t        *io_used;         /* 枠ごと */
     fs_io_t         ios[FS_IOS];
     uint32_t        io_free_head;
+    uint32_t        io_rotor;         /* 次に枠を探し始める位置(区切り J: 先頭から毎回探さない)*/
     uint32_t        io_inflight;
     /* ブロック側に断られた(BLK_EBUSY): どの FS かの I/O が終わるか、FS_BLK_BUSY_RETRY_US 経ったら fs_wake する */
     int             blk_busy;
@@ -294,6 +301,11 @@ uint32_t fs_bt_leaf_cap(uint16_t vsize);
 int      fs_alloc_prepare(fs_t *fs);    /* ビットマップは mount で揃えてある。空きの見積もり */
 /* 1 個以上 want 個までの続いたブロックを取る(goal の近くから)。0 = 取れた(*got)、-VFS_ENOSPC */
 int      fs_alloc(fs_t *fs, uint64_t goal, uint32_t want, uint64_t *pblk, uint32_t *got, int meta);
+/* データ: goal が取られていたら丸ごと空いている揃った窓の頭から(区切り J)*/
+int      fs_lock_range(fs_t *fs, vfs_op_t *op, uint64_t ino, uint64_t lo, uint64_t hi, int wr);
+extern uint32_t g_fs_range_lock;
+int      fs_alloc_data(fs_t *fs, uint64_t goal, uint32_t want, uint64_t *pblk, uint32_t *got);
+extern uint32_t g_fs_data_win;
 /* 解放する(txn の中。確定 / checkpoint まで再利用しない。確定の後に UNMAP)*/
 void     fs_free(fs_t *fs, uint64_t pblk, uint32_t len, int meta);
 int      fs_alloc_ino(fs_t *fs, uint64_t *ino);

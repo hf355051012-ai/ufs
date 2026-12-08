@@ -269,6 +269,12 @@ volatile uint32_t g_tcp_ack_adapt = 50u;
 volatile uint32_t g_tcp_ack_by_count[SMP_MAX_CORES];
 volatile uint32_t g_tcp_ack_by_expiry[SMP_MAX_CORES];
 volatile uint32_t g_tcp_ack_thin_off[SMP_MAX_CORES];
+/* ufs(段階 10 の区切り J): 間引きをやめた接続でも、TCP_ACK_THIN_RETRY 個の大きいセグメントを受けたら間引きを試し直す
+ * (判定をやり直す)。NFS の READ の負荷では、客が小さい要求をまとめて送っては止まるので期限切れが 5 割を超えて
+ * 間引きが止まり、同じ接続の後の WRITE でも 1 セグメントごとに ACK を返し続けて 1 MiB の書き込みが 3.1 → 2.0 GB/s
+ * に落ちていた(客が受けたセグメントが 2.4 倍)。小さい送信バッファの送り手なら、試し直しても 256 回で再びやめる */
+#define TCP_ACK_THIN_RETRY 16384u
+volatile uint32_t g_tcp_ack_thin_retry[SMP_MAX_CORES];
 /* [試験] 受信窓の上限を手で決める(`tcprwin <バイト>`、0 = 既定の上限 = 順序外の枠と受信キューの容量)。
  * 1,048,560 を超えるときは、次に張る接続から Window Scale を 6 にする(4 では 65535 << 4 で頭打ち)。 */
 volatile uint32_t g_tcp_rwin_cap = 0u;
@@ -8336,6 +8342,12 @@ void tcp_input_addr(const uint8_t *pkt, uint16_t len,
      * (`g_tcp_ack_min_seg` で調整可能。0 = 大きさを見ない)。 */
     uint32_t ack_min = (g_tcp_ack_min_seg != 0u)
                      ? g_tcp_ack_min_seg : (uint32_t)(conn->snd_mss / 8u);
+    if (priv->ack_thin_off && accepted_inorder && payload_len >= ack_min && ++priv->thin_n >= TCP_ACK_THIN_RETRY) {
+        priv->ack_thin_off = 0;   /* 試し直す(thin_n はやめている間の数に使った)*/
+        priv->thin_n = 0;
+        priv->thin_exp = 0;
+        g_tcp_ack_thin_retry[core]++;
+    }
     uint32_t ack_th = priv->ack_thin_off ? 1u : g_tcp_ack_threshold;
     if (priv->dsack_valid || ack_now_req) {
         /* **DSACK はすぐ純 ACK で返す。** SACK のブロックはデータを運ばないセグメントにしか

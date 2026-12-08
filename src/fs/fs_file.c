@@ -13,7 +13,7 @@
 #define SLOT_BYTES (FS_BLOCK_LBAS * KPI_STRIDE)
 #define FS_MAX_FILE_BYTES (1ull << 44)
 
-enum { W_NONE = 0, W_EVENT = 1, W_COMMIT = 2, W_IO = 3 };
+enum { W_NONE = 0, W_EVENT = 1, W_COMMIT = 2, W_IO = 3, W_PAR = 4 };
 enum { SEG_WRITTEN = 1, SEG_UNWRITTEN = 2, SEG_HOLE = 3 };
 
 #define WAIT_EVENT(fs, op) do { (op)->p.wait = W_EVENT; (op)->p.wait_gen = (fs)->event_gen; return 0; } while (0)
@@ -72,8 +72,10 @@ void fs_file_io_done(fs_t *fs, fs_io_t *io, int status)
             if (lo < hi) kmemcpy((uint8_t *)op->buf + (lo - op->off), s_tmp + (lo - bs), (size_t)(hi - lo));
         }
         fs->st.data_read_blocks += io->dst_len;
+        fs->st.data_read_ios++;
     } else {
         fs->st.data_write_blocks += io->dst_len;
+        fs->st.data_write_ios++;
     }
     if (op->p.io_pending) op->p.io_pending--;
     if (io != (fs_io_t *)op->p.iop) fs_io_free(fs, io);
@@ -91,6 +93,8 @@ typedef struct {
     fs_key_t pkey;
     fs_ext_t pext;
 } seg_t;
+
+uint32_t g_fs_seg_merge = 1u;   /* 0 = 続いた書いてある extent をまとめない(`segmerge 0`)*/
 
 /* fb から始まる区間(最大 maxn)を調べる。0 / FS_MISS / 負 */
 static int seg_find(fs_t *fs, fs_bt_t *bt, uint64_t fb, uint64_t maxn, seg_t *s, vfs_op_t *op)
@@ -112,6 +116,20 @@ static int seg_find(fs_t *fs, fs_bt_t *bt, uint64_t fb, uint64_t maxn, seg_t *s,
             s->pblk = e->pblk + (fb - ek.a);
             const uint64_t left = ek.a + e->len - fb;
             s->n = left < maxn ? left : maxn;
+            /* 区切り J: 書いてある extent の後ろに、論理でも置き場でも続いた書いてある extent があれば 1 つの区間にまとめる
+             * (未書き込みの extent に 4 KiB ずつ書くと extent が細かく割れ、大きい READ / WRITE が 1〜2 ブロックずつの I/O に
+             * なっていた)。続きの節を読む必要があるときはまとめない(待たない)*/
+            if (s->kind == SEG_WRITTEN && g_fs_seg_merge) {
+                uint64_t lend = ek.a + e->len, pend = e->pblk + e->len;
+                while (s->n < maxn && fs_bt_next(bt, &c, op) == 1) {
+                    const fs_key_t nk = fs_bt_key(bt, &c);
+                    const fs_ext_t *ne = (const fs_ext_t *)fs_bt_val(bt, &c);
+                    if (nk.a != lend || ne->pblk != pend || (ne->flags & FS_EXT_UNWRITTEN)) break;
+                    lend += ne->len;
+                    pend += ne->len;
+                    s->n = lend - fb < maxn ? lend - fb : maxn;
+                }
+            }
             return 0;
         }
         s->have_prev = 1;
@@ -163,7 +181,7 @@ static int ext_fill_hole(fs_t *fs, fs_bt_t *bt, fs_inode_t *ip, uint32_t icb, co
                          uint64_t *pblk, uint32_t *got, vfs_op_t *op)
 {
     const uint64_t goal = s->have_prev ? s->pext.pblk + s->pext.len + (s->fb - (s->pkey.a + s->pext.len)) : 0;
-    if (fs_alloc(fs, goal, (uint32_t)s->n, pblk, got, 0) != 0) return -VFS_ENOSPC;
+    if (fs_alloc_data(fs, goal, (uint32_t)s->n, pblk, got) != 0) return -VFS_ENOSPC;
     fs_dirty(fs, icb);
     ip->blocks += *got;
     if (s->have_prev && !(s->pext.flags & FS_EXT_UNWRITTEN) == !(flags & FS_EXT_UNWRITTEN) &&
@@ -200,8 +218,8 @@ static int do_read(fs_t *fs, vfs_op_t *op)
             if (m == -VFS_EACCES) m = fs_may(fs, op->cred, ip, 1);
             TRY(fs, op, m);
         }
-        const uint64_t me[1] = { ip->ino };
-        TRY(fs, op, fs_lock(fs, op, me, 1));
+        /* 区切り J: 読む範囲のブロックだけを錠に(READ どうしはぶつからない)*/
+        TRY(fs, op, fs_lock_range(fs, op, ip->ino, op->off / FS_BLOCK, (op->off + op->len + FS_BLOCK - 1u) / FS_BLOCK, 0));
         (void)fs_tok_acquire(fs, TOK_INODE, ip->ino, TOK_READ, op);
         const uint64_t end = op->off + op->len < ip->size ? op->off + op->len : ip->size;
         p->f = op->off;
@@ -264,7 +282,14 @@ static int do_read(fs_t *fs, vfs_op_t *op)
 }
 
 /* ---- WRITE / ALLOCATE ---- */
-enum { WR_START = 0, WR_SEG, WR_RMW_WAIT, WR_FILL, WR_DATA_WAIT, WR_META, WR_DONE };
+enum { WR_START = 0, WR_SEG, WR_RMW_WAIT, WR_FILL, WR_FILL_WAIT, WR_DATA_WAIT, WR_META, WR_DONE };
+
+/* 段階 10 の区切り J: この数以上のブロックを書く区間は、PI を付ける写しを手伝いのコアへ配る(kpar。0 = 配らない)。
+ * 1 つの仕事は続いたブロック FS_PAR_CHUNK 個まで。 */
+uint32_t g_fs_par_min = 2u;
+uint32_t g_fs_lazy_mtime = 1u;   /* 0 = 上書きでも時刻の確定を待つ(前の形、`lazymtime 0`)*/
+#define FS_PAR_CHUNK 4u
+
 
 static int do_write(fs_t *fs, vfs_op_t *op)
 {
@@ -280,9 +305,15 @@ static int do_write(fs_t *fs, vfs_op_t *op)
         if (op->len > VFS_MAX_IO && !alloc_only) FAIL(op, VFS_EINVAL);
         if (op->off + op->len > FS_MAX_FILE_BYTES) FAIL(op, VFS_EFBIG);
         if (!fs_cred_root(op->cred) && op->cred->uid != ip->uid) TRY(fs, op, fs_may(fs, op->cred, ip, 2));
-        const uint64_t me[1] = { ip->ino };
-        TRY(fs, op, fs_lock(fs, op, me, 1));
+        if (alloc_only) {
+            const uint64_t me[1] = { ip->ino };
+            TRY(fs, op, fs_lock(fs, op, me, 1));
+        } else {
+            /* 区切り J: 書く範囲のブロックだけを錠に(重ならない WRITE は同時に進む。部分のブロックの読んで混ぜるも範囲の中)*/
+            TRY(fs, op, fs_lock_range(fs, op, ip->ino, op->off / FS_BLOCK, (op->off + op->len + FS_BLOCK - 1u) / FS_BLOCK, 1));
+        }
         p->pos = op->off;
+        p->g = 0;   /* 1 = データを引くのに要るメタデータを変えた(割り当て・変換・大きさ・権限)*/
         p->state = op->len ? WR_SEG : WR_META;
         return 0;
     }
@@ -298,6 +329,7 @@ static int do_write(fs_t *fs, vfs_op_t *op)
         if (left > FS_CHUNK_BLOCKS) left = FS_CHUNK_BLOCKS;
         seg_t s;
         TRY(fs, op, seg_find(fs, &bt, fb, left, &s, op));
+        fs->st.wr_seg[s.kind & 3u]++;
         if (alloc_only && s.kind != SEG_HOLE) {   /* 割り当て済み: 飛ばす */
             p->pos = (fb + s.n) * FS_BLOCK;
             return 0;
@@ -312,6 +344,7 @@ static int do_write(fs_t *fs, vfs_op_t *op)
             if (wio == NULL) WAIT_EVENT(fs, op);
         }
         if (s.kind != SEG_WRITTEN) {
+            p->g = 1;
             /* root でない人は予約(全体の 5%)に食い込めない(ext4 と同じ)*/
             const uint64_t need = s.n + 16u + (fs_cred_root(op->cred) ? 0u : fs_reserved_blocks(fs));
             if (fs_free_blocks(fs) < need) { if (wio) fs_io_free(fs, wio); FAIL(op, VFS_ENOSPC); }
@@ -392,6 +425,8 @@ static int do_write(fs_t *fs, vfs_op_t *op)
         fs_io_t *wio = (fs_io_t *)p->iop;
         static uint8_t s_blk[FS_BLOCK];
         const uint64_t wbeg = p->pos, wend = op->off + op->len;
+        const int par = g_fs_par_min != 0u && p->c >= g_fs_par_min && kpar_workers() != 0u;
+        p->par_left = 0;
         for (uint64_t i = 0; i < p->c; i++) {
             uint8_t *slot = fs_io_buf(fs, wio) + (size_t)i * SLOT_BYTES;
             const uint64_t bs = (p->b + i) * FS_BLOCK;
@@ -409,10 +444,28 @@ static int do_write(fs_t *fs, vfs_op_t *op)
                 const uint64_t hi = wend < bs + FS_BLOCK ? wend : bs + FS_BLOCK;
                 kmemcpy(s_blk + (lo - bs), (const uint8_t *)op->buf + (lo - op->off), (size_t)(hi - lo));
                 kpi_copy_in(slot, s_blk, FS_BLOCK_LBAS, (p->a + i) * FS_BLOCK_LBAS);
+            } else if (par) {
+                /* 続いた丸ごとのブロック(枠も要求のデータも続いている)を FS_PAR_CHUNK 個までまとめて手伝いへ */
+                uint64_t n = 1;
+                while (n < FS_PAR_CHUNK && i + n < p->c) {
+                    const uint64_t bn = (p->b + i + n) * FS_BLOCK;
+                    if (wbeg > bn || wend < bn + FS_BLOCK) break;
+                    n++;
+                }
+                const uint8_t *src = (const uint8_t *)op->buf + (bs - op->off);
+                if (kpar_pi_copy_in(&p->par_left, slot, src, (uint32_t)n * FS_BLOCK_LBAS, (p->a + i) * FS_BLOCK_LBAS) != 0)
+                    kpi_copy_in(slot, src, (uint32_t)n * FS_BLOCK_LBAS, (p->a + i) * FS_BLOCK_LBAS);
+                i += n - 1u;
             } else {
                 kpi_copy_in(slot, (const uint8_t *)op->buf + (bs - op->off), FS_BLOCK_LBAS, (p->a + i) * FS_BLOCK_LBAS);
             }
         }
+        p->state = WR_FILL_WAIT;
+    }
+        /* fallthrough */
+    case WR_FILL_WAIT: {
+        if (__atomic_load_n(&p->par_left, __ATOMIC_ACQUIRE) != 0u) { p->wait = W_PAR; return 0; }
+        fs_io_t *wio = (fs_io_t *)p->iop;
         p->io_pending = 1;
         if (fs_io_submit_write(fs, wio, p->a, (uint32_t)p->c) != BLK_OK) {
             p->io_pending = 0;
@@ -441,7 +494,8 @@ static int do_write(fs_t *fs, vfs_op_t *op)
         (void)fs_tok_acquire(fs, TOK_INODE, ip->ino, TOK_WRITE, op);
         fs_dirty(fs, icb);
         fs_wcc_of(ip, &op->pre);
-        if (op->off + op->len > ip->size) ip->size = op->off + op->len;
+        if (op->off + op->len > ip->size) { ip->size = op->off + op->len; p->g = 1; }
+        const uint32_t mode0 = ip->mode;
         /* root でない人が書いたら suid と(グループ実行つきの)sgid を落とす(file_remove_privs)*/
         if (!fs_cred_root(op->cred)) {   /* fallocate も(file_modified。xfstests generic/683)*/
             ip->mode &= ~04000u;
@@ -450,6 +504,9 @@ static int do_write(fs_t *fs, vfs_op_t *op)
         fs_touch(fs, ip, (alloc_only || (op->sattr.mask & VFS_SA_KEEP_MTIME)) ? 0 : 1, 1);
         fs_attr_of(fs, ip, &op->attr);
         op->count = op->len;
+        /* 区切り J: 書いてある所の上書きで、変えたのが時刻だけなら、データの書き込みの完了(WR_DATA_WAIT)で答えてよい
+         * (FILE_SYNC = fdatasync と同じく、データを引くのに要らない時刻は後の txn で確定する。PLAN.md 3.4 の「必要なら」)*/
+        p->lazy = (uint8_t)(g_fs_lazy_mtime && !alloc_only && !p->g && ip->mode == mode0);
         FAIL(op, VFS_OK);
     }
     default:

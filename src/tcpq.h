@@ -35,6 +35,27 @@ tcpq_conn_t *tcpq_accept_n(int l, volatile uint64_t *nw, uint64_t nb);
 
 /* 受信のリングから読む。> 0 = 読んだ量、0 = 相手が閉じた(FIN、全部読み終えた)、-1 = いまは無い。 */
 int tcpq_recv(tcpq_conn_t *q, void *buf, uint32_t max);
+/* 写さずに見る(段階 10 の区切り I)。*p に受信のリングの中の読める所を指させ、続いている長さ(リングの端までで切り、max を超えない)を
+ * 返す。0 = 相手が閉じた(FIN、全部読み終えた)、-1 = いまは無い。見た所は tcpq_consume() で返すまでリングに残り、網のコアは
+ * 上書きしない(返すまで窓は空かない)。tcpq_recv() と混ぜてよい(どちらも読み手の位置から読む)。 */
+int  tcpq_peek(tcpq_conn_t *q, const uint8_t **p, uint32_t max);
+/* 読み手の位置を n だけ進めて、リングの空きを網のコアに返す(窓を知らせ直させる)。n は tcpq_peek() が返した長さ以下。
+ * = tcpq_skip() + tcpq_release_to(読んだ位置)。留めているデータがある接続では使わない。 */
+void tcpq_consume(tcpq_conn_t *q, uint32_t n);
+/* 留める(段階 10 の区切り I、写しを 1 回に): 読んだ位置だけを進め(tcpq_skip)、リングを返すのは後で(tcpq_release_to。
+ * 位置は読んだ位置と同じ数え方で、前に返した位置から読んだ位置までの間)。返すまで網のコアはそこを上書きしない。
+ * tcpq_rd_pos = 読んだ位置、tcpq_rx_avail = 届いていて読んでいない量、tcpq_rx_contig = 読んだ位置からリングの端までの長さ
+ * (まだ届いていない所も含む)、tcpq_rx_ptr = 読んだ位置のアドレス。
+ * tcpq_hold / tcpq_unhold: 留めている要求の数。tcpq_close() の後も、0 になるまでリングの枠を使い回さない
+ * (閉じた後に完了する要求がリングを読み続けるので)。tcpq_unhold() の後は q に触らない。 */
+void tcpq_skip(tcpq_conn_t *q, uint32_t n);
+void tcpq_release_to(tcpq_conn_t *q, uint32_t pos);
+uint32_t tcpq_rd_pos(const tcpq_conn_t *q);
+uint32_t tcpq_rx_avail(const tcpq_conn_t *q);
+uint32_t tcpq_rx_contig(const tcpq_conn_t *q);
+const uint8_t *tcpq_rx_ptr(const tcpq_conn_t *q);
+void tcpq_hold(tcpq_conn_t *q);
+void tcpq_unhold(tcpq_conn_t *q);
 /* 読めるものがある(データ・FIN・切断)。1 = ある。読み手が「読める」印を取った後に読み残したかを見る。 */
 int tcpq_rx_pending(const tcpq_conn_t *q);
 /* 接続が切れた(RST・再送の上限など)。1 = 切れた。 */

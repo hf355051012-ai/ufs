@@ -115,6 +115,7 @@ void fs_bc_reset(fs_t *fs)
         fs->ios[i].next_free = i + 1u;
     }
     fs->io_free_head = 0;
+    fs->io_rotor = 0;
     fs->io_inflight = 0;
     fs->blk_busy = 0;
     fs->clock_hand = 0;
@@ -201,12 +202,23 @@ fs_io_t *fs_io_alloc(fs_t *fs, uint32_t nblocks)
     uint32_t start = 0xFFFFFFFFu;
     if (nblocks) {
         /* 続いた nblocks 個の枠を探す(最初に合うもの)*/
+        /* 前に取った所の後ろから探し、端まで行ったら先頭から(続いた枠は端をまたがない)*/
         uint32_t run = 0;
-        for (uint32_t i = 0; i < FS_IO_SLOTS; i++) {
+        const uint32_t from = fs->io_rotor < FS_IO_SLOTS ? fs->io_rotor : 0u;
+        for (uint32_t i = from; i < FS_IO_SLOTS; i++) {
             if (fs->io_used[i]) { run = 0; continue; }
             if (++run == nblocks) { start = i + 1u - nblocks; break; }
         }
+        if (start == 0xFFFFFFFFu) {
+            run = 0;
+            const uint32_t to = from + nblocks - 1u < FS_IO_SLOTS ? from + nblocks - 1u : FS_IO_SLOTS;
+            for (uint32_t i = 0; i < to; i++) {
+                if (fs->io_used[i]) { run = 0; continue; }
+                if (++run == nblocks) { start = i + 1u - nblocks; break; }
+            }
+        }
         if (start == 0xFFFFFFFFu) return NULL;
+        fs->io_rotor = start + nblocks;
         for (uint32_t i = 0; i < nblocks; i++) fs->io_used[start + i] = 1;
     }
     fs_io_t *io = &fs->ios[fs->io_free_head];

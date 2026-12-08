@@ -143,6 +143,60 @@ int fs_alloc(fs_t *fs, uint64_t goal, uint32_t want, uint64_t *pblk, uint32_t *g
     return -VFS_ENOSPC;
 }
 
+/* ---- データの割り当て(段階 10 の区切り J)----
+ * 前の extent の続き(goal)が空いていればそこから。空いていない(ほかのファイルが先に取った)ときは、丸ごと空いている
+ * FS_DATA_WIN ブロックの揃った窓の頭から取る。goal が無い(ファイルの最初のブロック)ときは前の形。
+ * 前は goal の次の空きを取っていたので、8 本のジョブが 8 つのファイルを 4 KiB ずつ同時に伸ばすと、ファイルどうしが
+ * 1 ブロックずつ交互に並び、extent が 1 ブロックずつに割れた(WRITE が 1 ブロックずつの I/O になって 1 MiB の write が 3 割遅い)。
+ * ほかのファイルは「丸ごと空いている」窓しか選ばないので、伸ばしている途中のファイルの窓には入ってこない。 */
+#define FS_DATA_WIN 256u
+uint32_t g_fs_data_win = 1u;   /* 0 = 前の形(`fs datawin 0`、陰性対照)*/
+static uint64_t s_win_rotor;   /* 次に見る窓(ブロック番号)*/
+
+static int win_free(fs_t *fs, uint32_t ag, uint32_t off)
+{
+    const uint8_t *m = bmap_of(fs, ag);
+    for (uint32_t k = 0; k < FS_DATA_WIN / 8u; k++)
+        if (m[(off >> 3) + k]) return 0;
+    const uint64_t b = (uint64_t)ag * fs->sbc.ag_blocks + off;
+    if (b + FS_DATA_WIN > fs->nblocks) return 0;
+    for (uint32_t k = 0; k < FS_DATA_WIN; k++)
+        if (busy_get(b + k)) return 0;
+    return 1;
+}
+
+int fs_alloc_data(fs_t *fs, uint64_t goal, uint32_t want, uint64_t *pblk, uint32_t *got)
+{
+    const uint32_t n = fs->sbc.ag_blocks;
+    /* goal が無い(ファイルの最初のブロック)ときは前の形(解放したばかりのブロックも使い回す)*/
+    if (!g_fs_data_win || n < FS_DATA_WIN || goal == 0) return fs_alloc(fs, goal, want, pblk, got, 0);
+    if (goal < fs->nblocks) {
+        const uint32_t ag = (uint32_t)(goal / n);
+        uint32_t cb;
+        if (agd_of(fs, ag, &cb)->owner == (uint32_t)fs->self && usable(fs, bmap_of(fs, ag), ag, (uint32_t)(goal % n)))
+            return fs_alloc(fs, goal, want, pblk, got, 0);
+    }
+    /* 揃った窓を rotor から探す(自分の AG だけ。見つからなければ前の形)*/
+    const uint32_t nag = fs->sbc.ag_count;
+    const uint32_t per = n / FS_DATA_WIN;
+    uint64_t r = s_win_rotor < fs->nblocks ? s_win_rotor : 0;
+    uint32_t ag0 = (uint32_t)(r / n), w0 = (uint32_t)((r % n) / FS_DATA_WIN);
+    for (uint32_t k = 0; k <= nag; k++) {
+        const uint32_t ag = (ag0 + k) % nag;
+        uint32_t cb;
+        fs_agd_t *d = agd_of(fs, ag, &cb);
+        if (d->owner != (uint32_t)fs->self || d->free < FS_DATA_WIN) { w0 = 0; continue; }
+        for (uint32_t w = (k == 0 ? w0 : 0); w < per; w++) {
+            if (!win_free(fs, ag, w * FS_DATA_WIN)) continue;
+            const uint64_t b = (uint64_t)ag * n + (uint64_t)w * FS_DATA_WIN;
+            s_win_rotor = b + FS_DATA_WIN;
+            return fs_alloc(fs, b, want, pblk, got, 0);
+        }
+        w0 = 0;
+    }
+    return fs_alloc(fs, goal, want, pblk, got, 0);
+}
+
 void fs_free(fs_t *fs, uint64_t pblk, uint32_t len, int meta)
 {
     const uint32_t n = fs->sbc.ag_blocks;

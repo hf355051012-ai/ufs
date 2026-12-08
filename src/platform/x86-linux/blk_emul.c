@@ -129,6 +129,11 @@ static uint64_t s_reorder_overtakes;   /* 先に受けた要求より先に完�
 static ev_fail_t  s_fail[EV_MAX_FAIL];
 static ev_torn_t  s_torn[EV_MAX_TORN];
 static int        s_pistrict;
+/* 書き込みの PI をブロック側でも照合するか(`blkemul picheck on|off`、既定 off)。PI はファイル側が付けて渡し
+ * (kpi_copy_in / kpi_gen)、読むときにファイル側と fsck が照合するので、ここを飛ばしても壊れた PI は見つかる。
+ * 失うのは「別の実装でも照合する」ことだけなので、模擬の自己検査と pistrict on のときは照合する。
+ * 2026-12-08: 照合が書き込みの上限を作っていた(knfsd / Samba との比べ、段階 10 の区切り G・H)ので既定を off にした。 */
+static int        s_picheck;
 static ev_stat_t  s_st;
 static job_t     *s_job;
 /* 実行と完了のコア(SMP、段階 10)。同じなら実行のジョブがその場で cb を呼ぶ(前と同じ)。違えば完了を s_cq へ積み、
@@ -748,7 +753,7 @@ static int ev_run(ev_req_t *r, unsigned *budget)
         if (!r->wl_begun && n) r->wl_begun = 1, r->wl_idx = ev_wl_begin(OP_WRITE, r->vol, r->lba, n, &r->wl_gen);
         while (r->prog < n && ev_more(budget, EV_COST_WRITE, 1)) {
             const uint8_t *src = ev_sgl_blk(r->sgl, r->prog);
-            if (!s_pistrict) (void)ev_pi_note(src, r->lba + r->prog);   /* strict なら照合は済んでいる */
+            if (s_picheck && !s_pistrict) (void)ev_pi_note(src, r->lba + r->prog);   /* strict なら照合は済んでいる */
             memcpy(ev_blk(v, r->lba + r->prog), src, BLK_LBA_STRIDE);
             ev_wl_put(r->wl_idx, r->wl_gen, r->prog, src);
             r->prog++;
@@ -788,7 +793,7 @@ static int ev_run(ev_req_t *r, unsigned *budget)
         if (!r->wl_begun) r->wl_begun = 1, r->wl_idx = ev_wl_begin(OP_CPUT, r->vol, r->lba, n, &r->wl_gen);
         while (r->prog < n && ev_more(budget, EV_COST_WRITE, 1)) {
             const uint8_t *b = ev_blk(v, r->lba + r->prog);
-            (void)ev_pi_note(b, r->lba + r->prog);
+            if (s_picheck) (void)ev_pi_note(b, r->lba + r->prog);
             ev_wl_put(r->wl_idx, r->wl_gen, r->prog, b);
             r->prog++;
             *budget -= EV_COST_WRITE;
@@ -947,8 +952,8 @@ int blk_emul_init(uint64_t vol0_mib, unsigned done_core)
  * ===============================================================*/
 static void ev_show(void)
 {
-    uart_printf("blkemul: delay %u us、待ち行列 %u / %u、pistrict %s\n", (unsigned)s_delay_us, s_q_count, s_q_cap,
-                s_pistrict ? "on" : "off");
+    uart_printf("blkemul: delay %u us、待ち行列 %u / %u、picheck %s、pistrict %s\n", (unsigned)s_delay_us, s_q_count, s_q_cap,
+                s_picheck ? "on" : "off", s_pistrict ? "on" : "off");
     for (unsigned i = 0; i < BLKEMUL_MAX_VOLS; i++) {
         const ev_vol_t *v = &s_vol[i];
         if (!v->in_use) continue;
@@ -1085,6 +1090,7 @@ void blk_emul_cmd(const char *args)
         uart_flush();
         _exit(137);
     }
+    if (ev_word(&p, "picheck")) { s_picheck = ev_word(&p, "on"); uart_printf("blkemul: picheck %s\n", s_picheck ? "on" : "off"); return; }
     if (ev_word(&p, "pistrict")) { s_pistrict = ev_word(&p, "on"); uart_printf("blkemul: pistrict %s\n", s_pistrict ? "on" : "off"); return; }
     if (ev_word(&p, "fail")) {
         if (ev_word(&p, "clear")) { smp_spin_lock(&s_lock); memset(s_fail, 0, sizeof(s_fail)); smp_spin_unlock(&s_lock); return; }
@@ -1165,7 +1171,7 @@ void blk_emul_cmd(const char *args)
     if (ev_word(&p, "clear")) { ev_clear_inject(); memset(&s_st, 0, sizeof(s_st)); return; }
     if (ev_word(&p, "selftest")) { (void)blk_emul_selftest(); return; }
     uart_printf("blkemul [stat] | delay <us> | fail <lba> <n> [vol] | fail clear | pibad <lba> [vol] |\n"
-                "        torn <lba> <k> [vol] | torn clear | busy <qd> | pistrict on|off |\n"
+                "        torn <lba> <k> [vol] | torn clear | busy <qd> | picheck on|off | pistrict on|off |\n"
                 "        create <vol> <MiB> | delete <vol> | log on [vol]|off|show|replay <k> <dst> | clear | selftest\n");
 }
 
@@ -1282,6 +1288,8 @@ int blk_emul_selftest(void)
     if (R < 0 || ev_vol_create((blk_vol_t)R, (4u << 20) / BLK_LBA_DATA) != 0) { ev_vol_delete((blk_vol_t)T); return -1; }
     const blk_vol_t t = (blk_vol_t)T, rv = (blk_vol_t)R;
     ev_clear_inject();
+    const int picheck0 = s_picheck;
+    s_picheck = 1;   /* 照合の陽性 / 陰性の対を見るので、既定(off)に関わらず照合する */
     const ev_stat_t st0 = s_st;
     s_st_fail = 0;
     char msg[160];
@@ -1626,6 +1634,7 @@ int blk_emul_selftest(void)
     uart_printf("  (参考)%s\n", msg);
 
     ev_clear_inject();
+    s_picheck = picheck0;
     ev_vol_delete(t);
     ev_vol_delete(rv);
     if (s_wl_vol == t) { s_wl_on = 0; s_wl_n = 0; }

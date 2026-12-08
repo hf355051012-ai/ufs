@@ -23,6 +23,9 @@
  * (1 枠 10KB)が L3 に収まらなくなり、遅延の無い直結では遅くなる(512 枠で iSCSI の 256KiB 書き込みが
  * 約 7%、1024 枠で約 12%)。往復時間の長い経路で使うときは `make EXTRA_CFLAGS=-DMLX5_RQ_NUM_WQES=1024u`。
  * WQE は 1 個 16 バイトで、その領域を 1 ページとして渡す(mlx5_create_rq())。 */
+/* ufs(段階 10 の区切り J): MTU 1500(MSS 1448)の網では 256 枠で窓が 185 KB しかなく、大きい WRITE で客が窓の空きを
+ * 待っていた(ss の rwnd_limited 6 割)。1024 枠(窓 741 KB)で待ちは 1 割に減ったが速さは変わらなかった(上限は網のコアの
+ * 1 パケットあたりの手間)ので 256 のまま。1024 を超えるなら受信の完了キュー(MLX5_CQ_BUF_SIZE = 1,024 個)も広げる */
 #ifndef MLX5_RQ_NUM_WQES
 #define MLX5_RQ_NUM_WQES    256u
 #endif

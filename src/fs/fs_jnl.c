@@ -354,8 +354,10 @@ static void ckpt_poll(fs_t *fs)
     }
         /* fallthrough */
     case CK_WRITE: {
-        unsigned k = 0;
-        while (fs->ckpt_pos < fs->ncb && k < 8u) {   /* 1 回に 8 ブロック(PI を付けて写す分で 50 us に収める)*/
+        unsigned k = 0, scan = 0;
+        /* 1 回に 8 ブロック(PI を付けて写す分で 50 us に収める)。見るのも 4,096 個まで(キャッシュが大きいと、
+         * 印の少ないときに全部を 1 回で見ると 50 us を超える)*/
+        while (fs->ckpt_pos < fs->ncb && k < 8u && scan++ < 4096u) {
             fs_cb_t *c = &fs->cbs[fs->ckpt_pos];
             if (c->ckpt && c->state == CB_VALID) {
                 if (write_home(fs, fs->ckpt_pos) != 0) return;   /* 枠が空いたら続き */
@@ -366,12 +368,17 @@ static void ckpt_poll(fs_t *fs)
         }
         if (fs->ckpt_pos < fs->ncb) return;
         fs->ckpt_state = CK_WAIT;
+        fs->ckpt_pos = 0;   /* 次は印を消す位置 */
     }
         /* fallthrough */
-    case CK_WAIT:
+    case CK_WAIT: {
         if (fs->ckpt_inflight) return;
         if (fs->ckpt_err) { fs->failed = 1; osal_log(OSAL_LOG_ERR, "fs: checkpoint の書きが失敗した\n"); }
-        for (uint32_t i = 0; i < fs->ncb; i++) fs->cbs[i].ckpt = 0;
+        /* 印を消すのも 1 回に 4,096 個まで(前は 1 回で全部。間に確定した txn の印が消し終えた側に付けば、次の checkpoint で書く)*/
+        const uint32_t end = fs->ncb - fs->ckpt_pos > 4096u ? fs->ckpt_pos + 4096u : fs->ncb;
+        for (; fs->ckpt_pos < end; fs->ckpt_pos++) fs->cbs[fs->ckpt_pos].ckpt = 0;
+        if (fs->ckpt_pos < fs->ncb) return;
+    }
         fs->ndirty_ckpt = 0;
         if (write_jsb(fs, 0) != 0) return;
         fs->ckpt_state = CK_JSB_WAIT;

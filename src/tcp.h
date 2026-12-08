@@ -38,6 +38,7 @@ extern volatile uint32_t g_tcp_ack_adapt;
 extern volatile uint32_t g_tcp_ack_by_count[];
 extern volatile uint32_t g_tcp_ack_by_expiry[];
 extern volatile uint32_t g_tcp_ack_thin_off[];
+extern volatile uint32_t g_tcp_ack_thin_retry[];
 
 /* ロス注入(シェルの `txdrop <N>`)。0=無効、N ならデータセグメント N 個に 1 個を
  * 送らずに捨てる。ループバックではロスが起きないため、高速再送の検証に要る。 */

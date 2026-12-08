@@ -10,9 +10,11 @@
 
 /* ---- 大きさ ---- */
 #define SMB_CONNS            1088u /* 1,024 本 + 余り(段階 10、PLAN.md 7.1。セッション・ツリーの表はまだ小さい)*/
-#define SMB_SLOTS            32u
-#define SMB_SLOTS_PER_CONN   16u
-#define SMB_IO_MAX           (64u * 1024u)            /* MaxReadSize / MaxWriteSize / MaxTransactSize */
+#define SMB_SLOTS            128u   /* 区切り J: 32 では 64 KiB x 32 = 2 MiB しか同時に進まない */
+#define SMB_SLOTS_PER_CONN   32u
+/* MaxReadSize / MaxWriteSize / MaxTransactSize。区切り J で 256 KiB(LARGE_MTU)も試したが、1 MiB の write は変わらず
+ * (上限は網のコアの 1 本あたりの受信)、1 MiB の read は 3.4 → 3.1 GB/s に下がったので 64 KiB のまま */
+#define SMB_IO_MAX           (64u * 1024u)
 #define SMB_MSG_MAX          (SMB_IO_MAX + 4096u)     /* 1 つの要求(複合を含む、暗号を解いた後)の上限 */
 #define SMB_TF_LEN           52u                      /* 暗号の頭(SMB2 TRANSFORM_HEADER)*/
 #define SMB_REQ_MAX          (SMB_MSG_MAX + SMB_TF_LEN)
@@ -144,6 +146,11 @@ struct smb_slot {
     uint32_t  tail_len;        /* その後ろに続ける、頭(Direct TCP)まで付いた別の応答(中間応答)の長さ */
     smb_req_t r;
     smb_slot_t *qnext;
+    /* 受けた要求の場所(段階 10 の区切り I、写しを 1 回に): ふつうは req。大きい WRITE を受信のリングに留めたときはリングの中を
+     * 指し、hq = その接続(要求を使い終えたら留めを外す)、hidx = 接続の留めの並びの番号 */
+    uint8_t  *rqp;
+    struct tcpq_conn *hq;
+    uint32_t  hidx;
     uint8_t   req[SMB_REQ_MAX];
     uint8_t   plain[SMB_MSG_MAX];
     uint8_t   rep[SMB_REP_BODY + SMB_REP_MAX];

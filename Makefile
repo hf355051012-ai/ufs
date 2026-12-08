@@ -38,7 +38,7 @@ CORE_OBJS := crc32c crc16t10 dif crypto crypto_dh crypto_aes crypto_aes_x86 cryp
              tcp ip ipv6 ipfrag udp arp icmp pmtu tcpq
 
 # ファイル側(freestanding)。段階が進むと src/fs / src/vfs / src/proto が増える
-KLIB_OBJS := kmem kfmt kpi ksort
+KLIB_OBJS := kmem kfmt kpi ksort kpar
 PROTO_OBJS := xdr rpc_rm rpc rpcbind rpc_svc rpc_clnt nfs_export nfs3 mount3 nlm4 nfs4 nfs4_state nfs4_attr nfs4_cb \
               smb_svc smb2 smb2_ntlm smb2_file smb2_sec
 VFS_OBJS   := vfs_lock vfs_stable vfs_acl

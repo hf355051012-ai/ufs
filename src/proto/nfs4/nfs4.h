@@ -88,7 +88,7 @@ enum { NF4REG = 1, NF4DIR = 2, NF4BLK = 3, NF4CHR = 4, NF4LNK = 5, NF4SOCK = 6, 
 #define NFS4_LEASE_S      90u
 #define NFS4_IO_MAX       (64u * 1024u)
 #define NFS4_MAX_OPS      32u    /* セッションの maxoperations の上限 */
-#define NFS4_SLOTS        32u    /* セッションの maxrequests の上限 */
+#define NFS4_SLOTS        128u   /* セッションの maxrequests の上限(区切り J: 32 → 128)*/
 #define NFS4_CACHE_MAX    3072u  /* 1 スロットの応答のキャッシュ(maxresponsesize_cached)*/
 /* 応答のキャッシュの置き場(段階 10、PLAN.md 7.1 の区切り E): スロットごとに持たず(1 セッション約 100 KiB、1,088 個で 107 MiB)、
  * 全体で共有する。cachethis の応答を写すときに借り、同じスロットの次の要求かセッションを消すときに返す。

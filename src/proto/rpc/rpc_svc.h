@@ -23,8 +23,8 @@
 #define RPC_SVC_MAX_RECORD  (RPC_SVC_IO_MAX + 4096u)   /* 記録(要求)の上限 = WRITE のデータ + 頭 */
 #define RPC_SVC_REPLY_MAX   (RPC_SVC_IO_MAX + 4096u)   /* 応答の上限 = READ のデータ + 頭 */
 #define RPC_SVC_SCRATCH     (32u * 1024u)   /* 手続きの作業の場所(READDIR の FS の結果)*/
-#define RPC_SVC_SLOTS       32u       /* 同時に進む呼び出しの枠(全部の接続で)*/
-#define RPC_SVC_SLOTS_PER_CONN 16u
+#define RPC_SVC_SLOTS       128u      /* 同時に進む呼び出しの枠(全部の接続で。区切り J: 32 では 64 KiB x 32 = 2 MiB しか同時に進まず、書き込みが 2 GiB/s で頭打ち)*/
+#define RPC_SVC_SLOTS_PER_CONN 64u
 #define RPC_SVC_RX          (16u * 1024u)
 #define RPC_SVC_UDP_MAX     1400u     /* UDP の応答の上限(IP の断片にしない) */
 #define RPC_SVC_STEP_US     30u
@@ -58,5 +58,8 @@ void rpc_svc_set_max_record(uint32_t bytes);
 /* 試験用(陰性対照): 1 = 閉じるときに tcp_close()(その場で待つ)を使う。既定 0 = tcp_close_begin()。 */
 void rpc_svc_set_sync_close(int on);
 int  rpc_svc_sync_close(void);
+/* 受信のリングに留める記録の最小の長さ(段階 10 の区切り I。0 = 留めない)。 */
+void rpc_svc_set_hold_min(uint32_t bytes);
+uint32_t rpc_svc_hold_min(void);
 
 #endif /* RPC_SVC_H */

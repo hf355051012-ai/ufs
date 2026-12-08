@@ -33,8 +33,26 @@ typedef struct {
     uint64_t    prog_t;        /* 最後に受けた / 応答を並べた時刻(止まった接続の見張り)*/
     uint64_t    pend_t;        /* 見回りで受信が溜まっているのを最初に見た時刻(0 = 溜まっていない)*/
     uint32_t    stuck_logged;
-    uint8_t     rx[SMB_RX];
+    /* 受信は tcpq のリングを指す(写さない。段階 10 の区切り I)。rx_off が rx_len に届いたら tcpq_consume() で返す */
+    const uint8_t *rx;
+    /* 留めている WRITE の並び(区切り I)。古い順の輪(hold_h から hold_n 個)。start = 要求の先頭のリングの位置、done = 使い終えた */
+    struct { uint32_t start; uint32_t done; } hold[SMB_SLOTS_PER_CONN];
+    uint32_t    hold_h, hold_n;
 } __attribute__((aligned(64))) smb_conn_t;
+
+/* リングを返す: いちばん古い留めの先頭か、読んだ位置の手前まで(区切り I)*/
+static void hold_release(smb_conn_t *c)
+{
+    const uint32_t pos = c->hold_n ? c->hold[c->hold_h].start : tcpq_rd_pos(c->q);
+    tcpq_release_to(c->q, pos);
+}
+
+/* 見ている区間を読み終えたら、リングへ返す(窓を空ける)。読んだ位置は使った分ずつ tcpq_skip() で進めてある */
+static inline void rx_done(smb_conn_t *c)
+{
+    hold_release(c);
+    if (c->rx_off >= c->rx_len) c->rx_len = c->rx_off = 0;
+}
 
 static struct {
     int        in_use;
@@ -80,6 +98,11 @@ static inline void act_set(uint32_t ci) { s_act[ci >> 6] |= 1ull << (ci & 63u); 
 void smb_svc_kick(uint32_t ci) { if (ci < SMB_CONNS) act_set(ci); }
 static smb_slot_t s_slots[SMB_SLOTS];
 static uint32_t   s_slots_used, s_slots_max;
+/* 受信のリングに留める WRITE の最小の長さ(区切り I。0 = 留めない = 前の形で写す。`smb hold <バイト>`)*/
+static uint32_t   s_hold_min = 8192u;
+static uint64_t   s_held, s_hold_wait;
+void smb_svc_set_hold_min(uint32_t bytes) { s_hold_min = bytes; }
+uint32_t smb_svc_hold_min(void) { return s_hold_min; }
 static uint32_t   s_gen;
 
 static smb_slot_t *slot_get(smb_conn_t *c)
@@ -98,6 +121,8 @@ static smb_slot_t *slot_get(smb_conn_t *c)
         sl->qnext = NULL;
         sl->rep_len = 0;
         sl->tail_len = 0;
+        sl->rqp = sl->req;
+        sl->hq = NULL;
         c->nslots++;
         if (++s_slots_used > s_slots_max) s_slots_max = s_slots_used;
         return sl;
@@ -105,8 +130,29 @@ static smb_slot_t *slot_get(smb_conn_t *c)
     return NULL;
 }
 
+/* 要求を使い終えた: 留めを外し、古い方から使い終えた分のリングを返す。接続が閉じた後(持ち主の無い枠)は数を減らすだけ。
+ * slot_reply / slot_put の頭で必ず呼ぶ(2 回目は何もしない)*/
+static void hold_done(smb_slot_t *sl)
+{
+    tcpq_conn_t *q = sl->hq;
+    if (q == NULL) return;
+    sl->hq = NULL;
+    sl->rqp = sl->req;
+    smb_conn_t *c = &s_conns[sl->ci];
+    if (!sl->orphan && c->st == SC_ACTIVE && c->gen == sl->gen && c->q == q) {
+        c->hold[sl->hidx].done = 1;
+        while (c->hold_n && c->hold[c->hold_h].done) {
+            c->hold_h = (c->hold_h + 1u) % SMB_SLOTS_PER_CONN;
+            c->hold_n--;
+        }
+        hold_release(c);
+    }
+    tcpq_unhold(q);   /* この後 q に触らない */
+}
+
 static void slot_put(smb_slot_t *sl)
 {
+    hold_done(sl);
     if (!sl->orphan) s_conns[sl->ci].nslots--;
     sl->st = SL_FREE;
     s_slots_used--;
@@ -127,6 +173,7 @@ static void conn_close(smb_conn_t *c, uint32_t *why)
         else slot_put(sl);
     }
     c->rx_slot = NULL;
+    c->hold_h = c->hold_n = 0;   /* 留めている持ち主の無い枠は、完了で数(tcpq の holds)だけを減らす */
     c->txq_head = c->txq_tail = NULL;
     c->wq_head = c->wq_tail = NULL;
     c->tx_off = 0;
@@ -154,6 +201,7 @@ void smb_svc_remote(uint32_t ci, uint32_t *ip) { *ip = conn_ip(ci, 1); }
 /* 応答を並べる(FS の完了の中からも呼ばれる: TCP には触らない)*/
 static void slot_reply(smb_slot_t *sl, uint32_t ret)
 {
+    hold_done(sl);   /* 処理が済んだ = 要求(リングの中かもしれない)はもう読まない(仕上げは応答だけを使う)*/
     smb_conn_t *c = &s_conns[sl->ci];
     if (ret == SMB_CLOSE && !sl->orphan && c->st == SC_ACTIVE && c->gen == sl->gen) {
         slot_put(sl);
@@ -353,7 +401,7 @@ static int conn_step(smb_conn_t *c, uint64_t t0)
         }
         if (c->rx_off >= c->rx_len) {
             const uint64_t tr = timer_now();
-            const int n = tcpq_recv(c->q, c->rx, SMB_RX);
+            const int n = tcpq_peek(c->q, &c->rx, SMB_RX);
             if (n == 0) { conn_close(c, &s.closed_fin); return -1; }
             if (n < 0) break;
             const uint64_t ur = get_us_from(tr);
@@ -366,7 +414,12 @@ static int conn_step(smb_conn_t *c, uint64_t t0)
         }
         if (c->rx_slot == NULL) continue;   /* 届いた: 上で枠を取ってから組み立てる */
         smb_slot_t *sl = c->rx_slot;
-        while (c->hdr_got < 4u && c->rx_off < c->rx_len) c->hdr[c->hdr_got++] = c->rx[c->rx_off++];
+        {
+            const uint32_t o0 = c->rx_off;
+            while (c->hdr_got < 4u && c->rx_off < c->rx_len) c->hdr[c->hdr_got++] = c->rx[c->rx_off++];
+            tcpq_skip(c->q, c->rx_off - o0);
+            rx_done(c);
+        }
         if (c->hdr_got < 4u) continue;
         if (c->need == 0) {
             const uint32_t len = ((uint32_t)c->hdr[1] << 16) | ((uint32_t)c->hdr[2] << 8) | c->hdr[3];
@@ -378,6 +431,29 @@ static int conn_step(smb_conn_t *c, uint64_t t0)
             c->need = len;
             c->got = 0;
         }
+        /* 大きい WRITE を受信のリングに留める(区切り I、写しを 1 回に)。要求の頭から、リングの端で折り返さずに収まるなら、
+         * 届き切るのを待って、要求の置き場の代わりにリングの中を指す(FS はそこから PI を付けながら 1 回で写す)*/
+        if (c->got == 0 && s_hold_min != 0u && c->need >= s_hold_min && c->hold_n < SMB_SLOTS_PER_CONN &&
+            c->need <= tcpq_rx_contig(c->q)) {
+            const uint32_t avail = tcpq_rx_avail(c->q);
+            if (avail < 16u) { s_hold_wait++; break; }   /* コマンドを見るまで待つ */
+            const uint8_t *p = tcpq_rx_ptr(c->q);
+            if (kmemcmp(p, "\xFESMB", 4) == 0 && (p[12] | (p[13] << 8)) == 0x0009) {   /* SMB2 WRITE(暗号の頭は留めない)*/
+                if (avail < c->need) { s_hold_wait++; break; }   /* 届き切るのを待つ(届けば網のコアが印を立てる)*/
+                const uint32_t idx = (c->hold_h + c->hold_n) % SMB_SLOTS_PER_CONN;
+                c->hold[idx].start = tcpq_rd_pos(c->q);
+                c->hold[idx].done = 0;
+                c->hold_n++;
+                tcpq_skip(c->q, c->need);
+                tcpq_hold(c->q);
+                sl->rqp = (uint8_t *)(uintptr_t)p;
+                sl->hq = c->q;
+                sl->hidx = idx;
+                c->got = c->need;
+                c->rx_len = c->rx_off = 0;   /* 見ていた区間は読んだ位置より前になった: 次は見直す */
+                s_held++;
+            }
+        }
         uint32_t k = c->rx_len - c->rx_off;
         if (k > c->need - c->got) k = c->need - c->got;
         const uint64_t tc = timer_now();
@@ -385,6 +461,8 @@ static int conn_step(smb_conn_t *c, uint64_t t0)
         part_add(PT_COPY, get_us_from(tc));
         c->got += k;
         c->rx_off += k;
+        tcpq_skip(c->q, k);
+        rx_done(c);
         if (c->got < c->need) continue;
         /* 要求が揃った */
         c->rx_slot = NULL;
@@ -627,6 +705,8 @@ void smb_svc_show(void)
              (unsigned long long)s.all_steps, (unsigned long long)s.all_max_us, (unsigned long long)s.all_over50,
              (unsigned long long)s.max_recv_us, (unsigned long long)s.max_proc_us, (unsigned long long)s.max_send_us,
              (unsigned long long)s.max_work_us, (unsigned long long)s.work_calls, (unsigned long long)s.async_runs);
+    osal_log(OSAL_LOG_INFO, "smb: 受信のリングに留める WRITE: %u バイト以上(0 = 留めない)、留めた %llu、待った %llu\n",
+             s_hold_min, (unsigned long long)s_held, (unsigned long long)s_hold_wait);
     osal_log(OSAL_LOG_INFO, "smb: 50 us 超えの step で一番長かった部分: 受信 %llu / 処理 %llu / 送信 %llu / 暗号の仕事 %llu / "
              "閉じる確認 %llu / 要求の写し %llu / 準備の始め %llu / 受け付け %llu / 待ちの見回り %llu / 部分の外 %llu\n",
              (unsigned long long)s.ov_part[0], (unsigned long long)s.ov_part[1], (unsigned long long)s.ov_part[2],

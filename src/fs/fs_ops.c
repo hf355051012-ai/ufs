@@ -14,7 +14,7 @@
 
 fs_t g_fs[FS_MAX_MOUNTS];
 
-enum { W_NONE = 0, W_EVENT = 1, W_COMMIT = 2, W_IO = 3 };
+enum { W_NONE = 0, W_EVENT = 1, W_COMMIT = 2, W_IO = 3, W_PAR = 4 };
 enum { ST_FINAL = 1000 };   /* 確定を待っている(答える直前)*/
 
 int  fs_alloc_mount(fs_t *fs, const uint32_t *bmap_cb, uint32_t n);
@@ -57,12 +57,36 @@ static int lock_check(fs_t *fs, vfs_op_t *op, const uint64_t *inos, unsigned n, 
         if (k == FS_LOCKS) return FS_MISS;
         fs->locks[k].ino = inos[i];
         fs->locks[k].owner = op;
+        fs->locks[k].rng = 0;
         op->p.locks[op->p.nlocks++] = inos[i];
     }
     return 0;
 }
 
 int fs_lock(fs_t *fs, vfs_op_t *op, const uint64_t *inos, unsigned n) { return lock_check(fs, op, inos, n, 1); }
+
+uint32_t g_fs_range_lock = 1u;   /* 0 = READ / WRITE も inode 全体を取る(前の形、`rangelock 0`)*/
+
+/* READ / WRITE の範囲の錠(ブロック [lo, hi)、wr = 書く)。ぶつかれば FS_MISS */
+int fs_lock_range(fs_t *fs, vfs_op_t *op, uint64_t ino, uint64_t lo, uint64_t hi, int wr)
+{
+    if (!g_fs_range_lock) return fs_lock(fs, op, &ino, 1);
+    int have = 0;
+    for (unsigned i = 0; i < FS_LOCKS; i++) {
+        const fs_lock_t *l = &fs->locks[i];
+        if (l->owner == NULL || l->ino != ino) continue;
+        if (l->owner == op) { have = 1; continue; }
+        if (l->rng == 0 || (lo < l->hi && l->lo < hi && (wr || l->wr))) { fs->st.lock_waits++; return FS_MISS; }
+    }
+    if (have || op->p.nlocks >= 4) return 0;
+    unsigned k = 0;
+    while (k < FS_LOCKS && fs->locks[k].owner) k++;
+    if (k == FS_LOCKS) return FS_MISS;
+    fs_lock_t *l = &fs->locks[k];
+    l->ino = ino; l->owner = op; l->lo = lo; l->hi = hi; l->rng = 1; l->wr = (uint8_t)(wr ? 1 : 0);
+    op->p.locks[op->p.nlocks++] = ino;
+    return 0;
+}
 
 void fs_unlock(fs_t *fs, vfs_op_t *op)
 {
@@ -1420,12 +1444,15 @@ static int readdir_plus(fs_t *fs, vfs_op_t *op)
     uint64_t used = 0, n = 0;
     const uint64_t cookie = op->off;
     const uint64_t self = dp->ino, parent = dp->parent;
+    /* 読みが要った項目から先は書かずに、先の項目の inode の読みも出してから待つ(冷えたときに 1 項目ずつ待たない)*/
+    int missed = 0, in_loop = 0;
+    uint32_t ahead_n = 0, miss_n = 0;
 #define EMITP(ck, ino_, type_, name_, len_) do { \
         const uint32_t _sz = (uint32_t)VFS_DIRENTP_SIZE(len_); \
         if (used + _sz > op->len || n >= VFS_RDPLUS_MAX) goto full; \
         fs_inode_t *_ip; uint32_t _icb; \
         const int _r = fs_iget(fs, (ino_), &_ip, &_icb, op); \
-        if (_r == FS_MISS) WAIT_EVENT(fs, op); \
+        if (_r == FS_MISS || missed) { miss_n += _r == FS_MISS; missed = 1; if (!in_loop) WAIT_EVENT(fs, op); goto ahead; } \
         vfs_direntp_t *_e = (vfs_direntp_t *)(void *)(out + used); \
         kmemset(_e, 0, sizeof(*_e)); \
         _e->cookie = (ck); _e->ino = (ino_); _e->type = (uint8_t)(type_); _e->namelen = (uint8_t)(len_); \
@@ -1442,16 +1469,23 @@ static int readdir_plus(fs_t *fs, vfs_op_t *op)
         const fs_key_t k = { cookie < 3 ? 3 : cookie + 1u, 0 };
         int r = fs_bt_seek(&dbt, k, &c, op);
         TRY(fs, op, r);
+        in_loop = 1;
         while (r == 1) {
             const fs_key_t key = fs_bt_key(&dbt, &c);
             /* 項目を写してから inode を引く(引いた後の項目の場所は使わない)*/
             static fs_dent_t dc;
             dc = *(const fs_dent_t *)fs_bt_val(&dbt, &c);
             EMITP(key.a, dc.ino, dc.type, dc.name, dc.namelen);
+            if (0) {
+ahead:
+                if (++ahead_n >= VFS_RDPLUS_AHEAD || miss_n >= VFS_RDPLUS_AHEAD_MISS) WAIT_EVENT(fs, op);
+            }
             r = fs_bt_next(&dbt, &c, op);
+            if (r != 1 && missed) WAIT_EVENT(fs, op);
             TRY(fs, op, r);
         }
     }
+    if (missed) WAIT_EVENT(fs, op);
     op->eof = 1;
     op->count = n;
     TRY(fs, op, iget_fh(fs, &op->fh, &dp, &dcb, op));
@@ -1880,6 +1914,7 @@ static int runnable(fs_t *fs, vfs_op_t *op)
     case W_EVENT:  return op->p.wait_gen != fs->event_gen;
     case W_COMMIT: return fs->committed_seq >= op->p.wait_txn || fs->failed;
     case W_IO:     return op->p.io_pending == 0;
+    case W_PAR:    return __atomic_load_n(&op->p.par_left, __ATOMIC_ACQUIRE) == 0u;
     default:       return 1;
     }
 }
@@ -1912,7 +1947,7 @@ static void op_step(fs_t *fs, vfs_op_t *op)
     if (!done) return;
     if (op->p.state != ST_FINAL) {
         fs_op_done(fs, op, op->status);
-        if (op->p.dirtied && op->status == VFS_OK && fs->committed_seq < op->p.txn && !fs->failed) {
+        if (op->p.dirtied && !op->p.lazy && op->status == VFS_OK && fs->committed_seq < op->p.txn && !fs->failed) {
             /* 変えた: 入った txn が確定するまで答えない */
             op->p.state = ST_FINAL;
             op->p.wait = W_COMMIT;
@@ -1922,6 +1957,13 @@ static void op_step(fs_t *fs, vfs_op_t *op)
     }
     if (op->p.state == ST_FINAL && fs->failed && fs->committed_seq < op->p.txn) op->status = VFS_EIO;
     list_remove(fs, op);
+    if (op->type == VFS_OP_READ || op->type == VFS_OP_WRITE) {
+        const unsigned k = op->type == VFS_OP_WRITE;
+        const uint64_t u = get_us_from(op->p.t_submit);
+        fs->st.lat_sum_us[k] += u;
+        fs->st.lat_n[k]++;
+        if (u > fs->st.lat_max_us[k]) fs->st.lat_max_us[k] = u;
+    }
     fs_wake(fs);   /* 操作が減ったのを待つもの(unmount など)を起こす */
     fs->st.op_count[op->type]++;
     if (op->status != VFS_OK) fs->st.op_err[op->type]++;
@@ -1970,6 +2012,7 @@ static job_result_t fs_job_step(job_t *self)
         fs->reap_busy = 1;
         list_add(fs, &fs->reap_op);
     }
+    if (fs->nops) { fs->st.nops_sum += fs->nops; fs->st.nops_samples++; }
     vfs_op_t *op = fs->ops_head;
     while (op != NULL) {
         vfs_op_t *next = op->p.next;

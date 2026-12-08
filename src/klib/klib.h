@@ -69,4 +69,13 @@ int  kpi_copy_out(void *data, const void *blk, uint32_t nblk, uint64_t lba, uint
 void kpi_gen(void *blk, uint32_t nblk, uint64_t lba);
 int  kpi_check(const void *blk, uint32_t nblk, uint64_t lba, uint32_t *bad);
 
+/* ---- 手伝いのコアで PI を付けながら写す(kpar.c、段階 10 の区切り J)----
+ * kpar_start: cores[0..n-1] にジョブを 1 本ずつ立てる(コアは呼び出し側が起こしておく)。kpar_workers = 立てた数(0 = 使わない)。
+ * kpar_pi_copy_in: kpi_copy_in と同じ仕事を手伝いへ入れ、*left を 1 増やす。終わると手伝いが 1 減らす。
+ * 0 = 入れた、-1 = 手伝いが無いか一杯(呼び出し側が自分で写す)。*left が 0 になるまで blk・data・left を持つこと。 */
+int      kpar_start(const unsigned *cores, unsigned n);
+unsigned kpar_workers(void);
+int      kpar_pi_copy_in(volatile uint32_t *left, void *blk, const void *data, uint32_t nblk, uint64_t lba);
+void     kpar_show(void);
+
 #endif /* KLIB_H */

@@ -20,6 +20,9 @@
 
 int  smb_svc_start(uint16_t port);
 void smb_svc_show(void);
+/* 受信のリングに留める WRITE の最小の長さ(段階 10 の区切り I。0 = 留めない)。 */
+void smb_svc_set_hold_min(uint32_t bytes);
+uint32_t smb_svc_hold_min(void);
 void smb_svc_stat_clear(void);
 /* 接続を全部閉じる。戻り値 = 閉じた数 */
 uint32_t smb_svc_drop(void);

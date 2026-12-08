@@ -589,13 +589,21 @@ static void stat_show(void)
     for (int t = 1; t < VFS_OP_MAX_; t++) if (s->op_max_us[t]) uart_printf("、%s %llu", vfs_op_name(t), (unsigned long long)s->op_max_us[t]);
     uart_printf(" us\n");
     uart_printf("          txn の確定 %llu 回(%llu ブロック、最大 %llu)、checkpoint %llu 回(%llu ブロック)、読みの待ち %llu、txn 待ち %llu、錠待ち %llu、"
-                "メタデータの読み %llu、データ %llu 読み / %llu 書き、UNMAP %llu、再生 %llu txn、orphan の解放 %llu、トークン %llu 回、ジャーナルの書きの出し直し %llu\n",
+                "メタデータの読み %llu、データ %llu 読み / %llu 書き(I/O %llu / %llu 回)、UNMAP %llu、再生 %llu txn、orphan の解放 %llu、トークン %llu 回、ジャーナルの書きの出し直し %llu\n",
                 (unsigned long long)s->commits, (unsigned long long)s->commit_blocks, (unsigned long long)s->commit_max_blocks,
                 (unsigned long long)s->ckpts, (unsigned long long)s->ckpt_blocks, (unsigned long long)s->misses,
                 (unsigned long long)s->txn_waits, (unsigned long long)s->lock_waits, (unsigned long long)s->meta_reads,
-                (unsigned long long)s->data_read_blocks, (unsigned long long)s->data_write_blocks, (unsigned long long)s->unmaps,
+                (unsigned long long)s->data_read_blocks, (unsigned long long)s->data_write_blocks,
+                (unsigned long long)s->data_read_ios, (unsigned long long)s->data_write_ios, (unsigned long long)s->unmaps,
                 (unsigned long long)s->replay_txns, (unsigned long long)s->reaped, (unsigned long long)ufs_tok_calls(),
                 (unsigned long long)s->jnl_retries);
+    uart_printf("          WRITE の区間: 書いてある %llu、書いてない印 %llu、穴 %llu\n", (unsigned long long)s->wr_seg[1],
+                (unsigned long long)s->wr_seg[2], (unsigned long long)s->wr_seg[3]);
+    uart_printf("          受けてから答えるまで: READ 平均 %llu us 最大 %llu us(%llu 回)、WRITE 平均 %llu us 最大 %llu us(%llu 回)、操作の数の平均 %llu\n",
+                (unsigned long long)(s->lat_n[0] ? s->lat_sum_us[0] / s->lat_n[0] : 0), (unsigned long long)s->lat_max_us[0],
+                (unsigned long long)s->lat_n[0], (unsigned long long)(s->lat_n[1] ? s->lat_sum_us[1] / s->lat_n[1] : 0),
+                (unsigned long long)s->lat_max_us[1], (unsigned long long)s->lat_n[1],
+                (unsigned long long)(s->nops_samples ? s->nops_sum / s->nops_samples : 0));
 }
 
 /* 試験のボリューム: T(FS)と R(作り直し先)*/
@@ -1624,6 +1632,7 @@ void fs_cmd(const char *args)
     else if (!strcmp(tok[0], "umount")) uart_printf("fs umount: %d\n", do_unmount());
     else if (!strcmp(tok[0], "fsck")) (void)fsck_vol(n > 1 ? (blk_vol_t)atoi(tok[1]) : s_T, 0, NULL);
     else if (!strcmp(tok[0], "stat")) stat_show();
+    else if (!strcmp(tok[0], "clear")) { ufs_fs_stat_clear(0); uart_printf("fs: 統計を消した\n"); }
     else if (!strcmp(tok[0], "nojournal")) { g_fs_test_nojournal = n > 1 && !strcmp(tok[1], "on"); uart_printf("fs: nojournal %d\n", g_fs_test_nojournal); }
     else if (!strcmp(tok[0], "verbose")) s_verbose = n > 1 && !strcmp(tok[1], "on");
     else if (!strcmp(tok[0], "unordered")) { g_fs_test_unordered = n > 1 && !strcmp(tok[1], "on"); uart_printf("fs: unordered %d\n", g_fs_test_unordered); }

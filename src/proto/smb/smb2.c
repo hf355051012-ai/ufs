@@ -2249,9 +2249,9 @@ int smb2_prep_begin(smb_slot_t *sl)
 {
     smb_work_t *w = &sl->w;
     kmemset(w, 0, offsetof(smb_work_t, gst));
-    sl->msg = sl->req;
+    sl->msg = sl->rqp;
     sl->plain_len = sl->msg_len;
-    const uint8_t *m = sl->req;
+    const uint8_t *m = sl->rqp;
     if (sl->msg_len >= 4u && kmemcmp(m, "\xFDSMB", 4) == 0) {
         /* 暗号の頭(MS-SMB2 2.2.41): 開けなければ接続を閉じる(3.3.5.2.1)*/
         s_st.encrypted_in++;
@@ -2298,7 +2298,7 @@ int smb2_prep_begin(smb_slot_t *sl)
 int smb2_prep_step(smb_slot_t *sl, uint64_t t0, uint32_t budget_us)
 {
     smb_work_t *w = &sl->w;
-    const uint8_t *m = sl->req;
+    const uint8_t *m = sl->rqp;
     if (w->phase == 0) {
         sess_t *s = &s_sess[w->si];
         if (s->st == SS_FREE || s->id != w->sid) { s_st.decrypt_fail++; return -1; }
@@ -2323,7 +2323,7 @@ int smb2_prep_step(smb_slot_t *sl, uint64_t t0, uint32_t budget_us)
     uint32_t off = 0;
     uint64_t last = 0;
     for (uint32_t idx = 0; idx < 32u && off + SMB_HDR <= sl->plain_len; idx++) {
-        uint8_t *h = sl->req + off;
+        uint8_t *h = sl->rqp + off;
         const uint32_t next = kld_le32(h + 20);
         const uint32_t len = (next && next <= sl->plain_len - off) ? next : sl->plain_len - off;
         uint64_t sid = kld_le64(h + 40);

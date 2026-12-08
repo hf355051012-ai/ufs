@@ -193,6 +193,9 @@ typedef struct {
 } vfs_direntp_t;
 #define VFS_DIRENTP_SIZE(namelen) ((sizeof(vfs_direntp_t) + (namelen) + 1u + 7u) & ~7u)
 #define VFS_RDPLUS_MAX 16u
+/* 冷えた READDIR+ で、待つ前に inode の読みを出しておく項目の数 */
+#define VFS_RDPLUS_AHEAD 24u
+#define VFS_RDPLUS_AHEAD_MISS 2u   /* 読みを出すのは 2 つまで(読みを出す手間で 1 回の step が 50 us を超えないように)*/
 
 /* FS の内側の進行の状態(呼び出し側は触らない) */
 typedef struct {
@@ -200,6 +203,7 @@ typedef struct {
     int      wait;
     uint64_t wait_gen, wait_txn;
     uint32_t io_pending;
+    volatile uint32_t par_left;   /* 手伝いのコアへ出した写しの残り(kpar、段階 10 の区切り J)*/
     int      io_err;
     uint32_t restarts;
     uint64_t a, b, c, d, e, f, g;
@@ -210,6 +214,7 @@ typedef struct {
     uint8_t  handle;         /* txn の handle を持っている */
     uint8_t  in_list;
     uint8_t  dirtied;        /* 何かを txn に入れた(確定を待つ)*/
+    uint8_t  lazy;           /* 変えたのが時刻だけ: 確定を待たずに答える(区切り J、WRITE の上書き)*/
     uint64_t txn;
     uint64_t t_submit;
     struct vfs_op *next, *prev;

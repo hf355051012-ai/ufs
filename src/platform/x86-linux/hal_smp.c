@@ -197,6 +197,16 @@ static void core_slots(unsigned core, volatile uint64_t **hb, volatile int **ali
  * コール元:
  *   smp_boot_core1/2/3(), smp_boot_cores_upto()
  * ===============================================================*/
+/* 区切り J: メインのスレッド(コア 0 = ファイル側のコア)も UFS_CPUMAP の 0 番目の CPU に固定する。
+ * 前は固定しておらず、ホストが網のコアや blkcore の HT の相方(例 CPU 13 = CPU 5 の相方)へ載せると、
+ * 1 つの物理コアを 2 つのスレッドで分け合って 1 割〜3 割遅くなり、測るたびに数字が揺れた。UFS_PINMAIN=0 で前の形。 */
+void smp_pin_main(void)
+{
+    const char *e = getenv("UFS_PINMAIN");
+    if (e != NULL && *e == '0') return;
+    set_affinity(0);
+}
+
 int smp_boot_core(unsigned core)
 {
     if (core == 0u || core >= SMP_MAX_CORES) {
