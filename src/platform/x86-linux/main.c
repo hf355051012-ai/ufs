@@ -53,6 +53,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <setjmp.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -699,6 +700,22 @@ static void dispatch(char *line)
         else if (!strncmp(arg, "deadms", 6)) g_core0_dead_ms = (uint32_t)strtoul(arg + 6, NULL, 0);
         core0_show();
     }
+    else if (!strcmp(line, "coreback")) {   /* 段階 12: 止めたコアを戻す。coreback <コア> */
+        extern int core0_back(void);
+        const unsigned c = (unsigned)strtoul(arg, NULL, 0);
+        if (!*arg || c >= SMP_MAX_CORES || !smp_core_halted(c)) uart_printf("coreback: core%u は止まっていない\n", c);
+        else if (smp_core_resume(c) != 0) uart_printf("coreback: core%u が動き出さない\n", c);
+        else {
+            const blk_ops_t *bo = blk_emul_ops();
+            if (bo && bo->core_unfence) bo->core_unfence(c);   /* ブロック側の締め出しを外す(FS のノードが戻ってくる前に)*/
+            const int net = (c >= 1u && c <= g_net_mt_cores) ? net_core_back(c) : -1;
+            extern int fs_node_core_back(unsigned core);
+            const uint32_t nn = c ? (uint32_t)fs_node_core_back(c) : 0u;
+            if (c == 0u) (void)core0_back();
+            uart_printf("coreback: core%u を戻した(受信キュー%s、FS のノード %u 個を戻す%s)\n", c, net == 0 ? "を返させる" : "なし", nn,
+                        c == 0u ? "、プロトコルを戻す" : "");
+        }
+    }
     else if (!strcmp(line, "core0stop")) {   /* 段階 12: コア 0 を止める試験。core0stop [lock](lock = 網のコアと分け合うロックを持ったまま)*/
         if (smp_core_index() != 0u) uart_printf("core0stop: core0 はもう止まっている(殻は core%u)\n", smp_core_index());
         else if (strstr(arg, "lock")) tcp_test_stop_holding_lock();
@@ -924,11 +941,14 @@ static void run_shell(void)
 
 /* 段階 12: コア 0 が止まった後の殻(core0.c が立て直した後に、立て直したコアのジョブとして回す)。読むのは 1 ms に 1 回。
  * コマンドの中でスケジューラを回して待つもの(mount など)のために、dispatch の間は入れ子の tick を許す */
+static char   s_sh_line[SHELL_LINE_MAX];
+static size_t s_sh_len;
+static job_t *s_sh_job;
 static job_result_t shell_job_step(job_t *self)
 {
     (void)self;
-    static char line[SHELL_LINE_MAX];
-    static size_t len;
+    char *const line = s_sh_line;
+    size_t len = s_sh_len;
     static uint64_t t_in;
     if (t_in != 0u && get_us_from(t_in) < 1000u) return JOB_WAITING;
     t_in = timer_now();
@@ -938,15 +958,18 @@ static job_result_t shell_job_step(job_t *self)
         if (ch == '\n') {
             line[len] = 0;
             job_tick_reenter_begin();
+            s_sh_len = 0;   /* 先に空ける(この行の途中でコアが止まると、引き継いだ殻がこの行を続けて読む)*/
             dispatch(line);
             job_tick_reenter_end();
-            len = 0;
+            len = s_sh_len;
             uart_printf("> ");
-        } else if (len + 1u < sizeof(line)) {
+        } else if (len + 1u < sizeof(s_sh_line)) {
             line[len++] = (char)ch;
         }
+        s_sh_len = len;
         if (s_stop_sig) break;
     }
+    s_sh_len = len;
     if (s_stop_sig) app_shutdown(s_stop_sig == SIGINT ? "SIGINT" : s_stop_sig == SIGTERM ? "SIGTERM" : "SIGHUP", 0);
     if (r == 0 && !isatty(0)) app_shutdown("標準入力が閉じた", 0);
     return JOB_WAITING;
@@ -954,7 +977,15 @@ static job_result_t shell_job_step(job_t *self)
 
 void shell_start_on(unsigned core)
 {
+    s_sh_len = 0;   /* 止まったコアが打ちかけていた行は捨てる */
+    if (s_sh_job != NULL) {   /* 2 度目から: 止まったコアに残った殻のジョブを移す(新しく作ると、コアが戻ったときに 2 つの殻が読む)*/
+        static const char *const nm[] = { "shell" };
+        (void)job_repin_halted(0u, core, nm, 1u);
+        uart_printf("\n==== 殻を core%u へ移した ====\n> ", core);
+        return;
+    }
     job_t *j = job_spawn(shell_job_step, NULL, "shell");
+    s_sh_job = j;
     if (j == NULL) { uart_printf("[!] 殻のジョブを作れない\n"); return; }
     job_pin_to_core(j, core);
     uart_printf("\n==== 殻を core%u へ移した ====\n> ", core);
@@ -985,6 +1016,23 @@ int main(int argc, char **argv)
     } else if (argc == 2) {
         uart_printf("使い方: ./ufs(NIC なし)| sudo ./ufs <BDF0> <BDF1>\n");
         return 2;
+    }
+    /* 段階 12: コア 0 を止めて戻すと、ここから立ち上げ直す。殻はほかのコアのジョブ(core0.c が移した)のままなので、ここでは
+     * ワーカと同じくジョブと TCP の時間の仕事だけを回す(殻のジョブはプロトコルと一緒にコア 0 へ戻る)*/
+    {
+        extern sigjmp_buf g_smp_rejoin[];
+        extern volatile int g_smp_rejoin_ok[];
+        if (sigsetjmp(g_smp_rejoin[0], 1)) {
+            uart_printf("[コアを戻す] core0 が動き出した\n");
+            uint64_t t_net = 0;
+            for (;;) {
+                job_scheduler_tick();
+                if (s_nic) {
+                    if (t_net == 0 || get_us_from(t_net) >= 10u) { t_net = timer_now(); tcp_poll(); }
+                } else usleep(200);
+            }
+        }
+        g_smp_rejoin_ok[0] = 1;
     }
     run_shell();
     return 0;

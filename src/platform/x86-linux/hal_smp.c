@@ -3,6 +3,10 @@
 #include "job.h"
 #include "netif.h"
 #include "tcp.h"
+#include "uart.h"
+#include <setjmp.h>
+extern sigjmp_buf    g_smp_rejoin[];      /* 段階 12: 止めたコアを戻すときに跳ぶ所(下の halt_handler)*/
+extern volatile int  g_smp_rejoin_ok[];
 
 #include <pthread.h>
 #include <sched.h>
@@ -129,6 +133,9 @@ static void *worker_main(void *argp)
     set_affinity(a->core_index);
 
     *a->alive = 1;
+    /* 段階 12: 止めたコアを戻すと、ここから立ち上げ直す(止まる前の続きはしない)*/
+    if (sigsetjmp(g_smp_rejoin[a->core_index], 1)) uart_printf("[コアを戻す] core%u が動き出した\n", a->core_index);
+    g_smp_rejoin_ok[a->core_index] = 1;
     /* **手の空いたワーカは眠らせる。** ジョブも受信も持たないコアが回り続けると、CPU の数より多くコアを
      * 起こしたとき(OptiPlex の core4 = CPU 0)に同じ CPU のコアの時間を半分奪う(イニシエータの x<N> の後に
      * 従来の 2 ポートが半分に落ちた)。働いている間は 256 周に 1 回だけ確かめる。眠っている間は毎周確かめ、
@@ -396,13 +403,38 @@ int smp_core_progress(unsigned core, uint64_t *hb)
  *   osal_core_halt()(fs_node.c の引き継ぎ・試験の止め)
  * ===============================================================*/
 #include <signal.h>
+#include <setjmp.h>
 static volatile uint32_t s_halted;
+/* 段階 12: 戻す。止めたスレッドはハンドラの中で s_resume を待ち、立ったらループの頭(s_rejoin。sigsetjmp で覚えた)へ跳ぶ。
+ * siglongjmp は止める前の信号の覆いも戻す(ハンドラの中のまま回り続けると、2 度目の SIGUSR2 が届かない)*/
+sigjmp_buf               g_smp_rejoin[SMP_MAX_CORES];
+volatile int             g_smp_rejoin_ok[SMP_MAX_CORES];
+static volatile int      s_resume[SMP_MAX_CORES];
 static void halt_handler(int sig)
 {
     (void)sig;
     const unsigned c = smp_core_index();
     if (c < 32u) __atomic_or_fetch(&s_halted, 1u << c, __ATOMIC_ACQ_REL);
-    for (;;) usleep(100000);
+    for (;;) {
+        if (c < SMP_MAX_CORES && __atomic_load_n(&s_resume[c], __ATOMIC_ACQUIRE) && g_smp_rejoin_ok[c]) {
+            __atomic_store_n(&s_resume[c], 0, __ATOMIC_RELEASE);
+            job_core_rejoin(c);
+            __atomic_and_fetch(&s_halted, ~(1u << c), __ATOMIC_ACQ_REL);
+            siglongjmp(g_smp_rejoin[c], 1);
+        }
+        usleep(1000);
+    }
+}
+
+int smp_core_resume(unsigned core)
+{
+    if (core >= SMP_MAX_CORES || !(__atomic_load_n(&s_halted, __ATOMIC_ACQUIRE) & (1u << core)) || !g_smp_rejoin_ok[core]) return -1;
+    __atomic_store_n(&s_resume[core], 1, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < 1000u; i++) {
+        if (!(__atomic_load_n(&s_halted, __ATOMIC_ACQUIRE) & (1u << core))) return 0;
+        usleep(1000);
+    }
+    return -1;
 }
 void smp_core_halt(unsigned core)
 {

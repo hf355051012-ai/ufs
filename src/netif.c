@@ -646,6 +646,29 @@ typedef struct {
     uint32_t pending;   /* 止めた、止まるのを待っている */
 } __attribute__((aligned(64))) net_watch_t;
 static net_watch_t s_watch[SMP_MAX_CORES];
+static volatile uint32_t s_net_back_req;   /* 戻ったコア(預かっているコアが受信キューを返す)*/
+
+int net_core_back(unsigned d)
+{
+    if (d == 0u || d >= SMP_MAX_CORES || !(__atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE) & (1u << d))) return -1;
+    __atomic_or_fetch(&s_net_back_req, 1u << d, __ATOMIC_ACQ_REL);
+    return 0;
+}
+int net_core_back_done(unsigned d) { return d < 32u && !(__atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE) & (1u << d)); }
+
+/* 預かっているコア me が、戻ったコア d に受信キューを返す(me のコアで、受信のポーリングの外)。d のキューから受けた自分の接続は RST で閉じる
+ * (d はその接続を知らないので、残すと客の次のセグメントに d が RST を返すまで宙に浮く)。客は張り直し、d が受ける */
+static void net_core_give_back(unsigned d, unsigned me)
+{
+    __atomic_and_fetch(&g_net_adopt[me], ~(1u << d), __ATOMIC_ACQ_REL);
+    const unsigned n = tcp_core_rxq_abort(d);
+    for (unsigned c = 0; c < SMP_MAX_CORES; c++) s_watch[c].t[d] = 0;
+    g_net_alias[d] = (uint8_t)d;
+    __atomic_store_n(&s_net_claim[d], 0u, __ATOMIC_RELEASE);
+    __atomic_and_fetch(&g_net_dead_mask, ~(1u << d), __ATOMIC_ACQ_REL);
+    __atomic_and_fetch(&s_net_back_req, ~(1u << d), __ATOMIC_ACQ_REL);
+    uart_printf("[網のコア] core%u が戻った。core%u が受信キューを返した(そのキューから受けた接続 %u 本を RST で閉じた)\n", d, me, n);
+}
 
 unsigned net_core_live(unsigned core)
 {
@@ -687,6 +710,8 @@ static void net_core_watch(unsigned me)
     w->last = now;
     const uint32_t lim = g_net_dead_ms;
     const unsigned n = g_net_mt_cores;
+    for (uint32_t b = __atomic_load_n(&s_net_back_req, __ATOMIC_ACQUIRE) & __atomic_load_n(&g_net_adopt[me], __ATOMIC_ACQUIRE); b != 0u; b &= b - 1u)
+        net_core_give_back((unsigned)__builtin_ctz(b), me);
     const uint32_t dead = __atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE);
     for (unsigned k = 1u; k <= n && k < SMP_MAX_CORES; k++) {
         if (k == me || (dead & (1u << k)) || s_net_claim[k] != 0u) continue;
@@ -1229,6 +1254,11 @@ int net_poll_all_and_dispatch(void)
     unsigned n = g_net_mt_cores;
     if (n > 1u) {
         if (core == 0u || core > n) {
+            netif_activate(prev);
+            return 0;
+        }
+        /* 段階 12: 止まって引き継がれたコアが戻った後、預かったコアが受信キューを返すまでは自分のキューを見ない */
+        if (__builtin_expect((__atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE) >> core) & 1u, 0)) {
             netif_activate(prev);
             return 0;
         }

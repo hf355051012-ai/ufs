@@ -228,7 +228,8 @@ typedef struct __attribute__((aligned(64))) {
      * family を見て分岐する(tcp_send_segment 系)。 */
     netaddr_t            local_ip;     /* 28:17 */
     netaddr_t            remote_ip;    /* 45:17 */
-    uint8_t              pad1[2];      /* 62: 2  64 バイトちょうどに揃える */
+    uint8_t              rxq_core;     /* 62: 1  ufs(段階 12): 受けた受信キューのコア(受け付けた接続だけ。0 = 分からない)*/
+    uint8_t              pad1[1];      /* 63: 1  64 バイトちょうどに揃える */
 } tcp_conn_t;
 
 _Static_assert(sizeof(tcp_conn_t) == 64,
@@ -391,6 +392,8 @@ int  tcp_accept_ready_poll(int listener);
 void tcp_backlog_service(void);
 /* 段階 12: 止まった網のコアの表を捨てる(netif.c の引き継ぎ)と、ロックを持ったまま止まる試験 */
 unsigned tcp_core_abandon(unsigned d);
+/* 段階 12(止まったコアを戻す): コア me(呼ぶコア)の接続のうち、受信キュー d から受けたものを RST で閉じる。戻り値 = 閉じた数 */
+unsigned tcp_core_rxq_abort(unsigned d);
 void tcp_test_stop_holding_lock(void);
 
 /* 用意した受け皿を取り下げる。1=取り下げた時点で既に使われていた(確立済み、

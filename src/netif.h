@@ -396,6 +396,10 @@ extern void (*g_net_core_lost_hook)(unsigned dead, unsigned adopter, int again);
 unsigned net_core_live(unsigned core);
 /* `netcore` の表示 */
 void net_core_watch_dump(void);
+/* 段階 12: 止まった網のコア d が戻った。預かっていたコアに受信キューを返させる(返し終えたら 1 を返す net_core_back_done)*/
+int  net_core_back(unsigned d);
+int  net_core_back_done(unsigned d);
+extern __thread int t_net_rxq;
 
 /* RSS の鍵と表の長さ(mlx5.c の TIR / RQT と同じ値)。 */
 #define NET_RSS_TABLE_SIZE 64u

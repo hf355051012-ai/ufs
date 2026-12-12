@@ -77,6 +77,8 @@ static struct {
     uint32_t pos, k;
     uint32_t wrote, zeroed;
     uint64_t steps, max_us, over50;
+    volatile int back_req;      /* コア 0 が戻った(coreback 0)*/
+    uint32_t backs;
 } s_c0;
 
 static void *c0_mem(size_t n)
@@ -265,6 +267,25 @@ static job_result_t c0_step(job_t *self)
             s_c0.st = C0_DONE;
         }
         break;
+    case C0_DONE:
+        if (!__atomic_load_n(&s_c0.back_req, __ATOMIC_ACQUIRE)) break;
+        {
+            /* コア 0 が戻った(段階 12、2026-12-13)。プロトコルの状態はそのまま使えるので、立て直さずにジョブごとコア 0 へ戻す。
+             * 移すものは全部このコアのジョブなので、この step の間はどれも走っていない(step の途中のものは無い)*/
+            static const char *const names[] = { "rpc-tcp", "rpc-clnt", "nlm", "nfs4", "smb-tcp", "shell", "uart-drain" };
+            const unsigned nj = job_repin_halted(me, 0u, names, sizeof(names) / sizeof(names[0]));
+            fs_node_sub_move(0u);
+            const unsigned nu = udp_rebind_core(me, 0u);
+            blk_emul_set_done_core(0u);
+            const int nn = fs_node_core_back(0u);   /* ノード 0 は自分の step で I/O が空いたときに移る */
+            s_c0.back_req = 0;
+            s_c0.backs++;
+            s_c0.t_hb = s_c0.t_check = 0;
+            s_c0.st = C0_WATCH;   /* また見張る(像は設定を終えた時点のままで使える)*/
+            uart_printf("[コアを戻す] core0 へプロトコルを戻した(ジョブ %u、UDP の受け口 %u、FS の送り手、ノード %d 個を戻す)。また見張る\n",
+                        nj, nu, nn);
+        }
+        break;
     default:
         return JOB_WAITING;
     }
@@ -273,6 +294,14 @@ static job_result_t c0_step(job_t *self)
     if (us > s_c0.max_us) s_c0.max_us = us;
     if (us > 50u) s_c0.over50++;
     return JOB_WAITING;
+}
+
+/* `coreback 0`: コア 0 のスレッドが動き出した後に呼ぶ(役のコアのジョブが戻す)*/
+int core0_back(void)
+{
+    if (s_c0.st != C0_DONE) { uart_printf("core0: 立て直した後ではない(戻すものが無い)\n"); return -1; }
+    __atomic_store_n(&s_c0.back_req, 1, __ATOMIC_RELEASE);
+    return 0;
 }
 
 /* `core0 arm [コア]`: 像を取り、見張りを置く */

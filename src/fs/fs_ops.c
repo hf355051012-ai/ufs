@@ -2658,6 +2658,7 @@ static job_result_t fs_job_step(job_t *self)
     if (fs->node != 0 || fs->multi) {
         /* 複数コア(段階 12): 自分のコアでだけ進める(pin する前に別のコアで 1 回走らないように)*/
         if (smp_core_index() != fs->core) return JOB_WAITING;
+        if (__builtin_expect(fs->move_core1 != 0u, 0) && fs_node_move_step(fs)) return JOB_WAITING;   /* 段階 12: 戻ったコアへ移す */
         if (fs->abandon) {
             /* 捨てる: 操作を捨て、出した I/O の完了を待ってジョブを終える(ufs_abandon が待つ)*/
             while (fs->ops_head) list_remove(fs, fs->ops_head);

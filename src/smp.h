@@ -42,6 +42,9 @@ int smp_core_progress(unsigned core, uint64_t *hb);
 /* 段階 12: コアを止める(試験と引き継ぎ。シグナルで回り続けさせる)*/
 void smp_core_halt(unsigned core);
 int  smp_core_halted(unsigned core);
+/* 段階 12(止まったコアを戻す): 止めたコアを動かし直す。そのコアは止まる前の続きをせず、ループの頭から(コアを立ち上げ直したのと
+ * 同じ)。戻り値 0 = 動き出した、-1 = 止まっていない / 戻れない(1 秒で動き出さない)*/
+int  smp_core_resume(unsigned core);
 
 #if defined(__x86_64__)
 /* **core0(シェル)+ RSS で受信を配る core1..core8 の 9 本。**

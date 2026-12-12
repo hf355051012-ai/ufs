@@ -72,6 +72,10 @@ void job_pin_to_core(job_t *job, unsigned core);
  * ジョブの claimed も下ろす)。戻り値 = 移した数 */
 unsigned job_repin_halted(unsigned from, unsigned to, const char *const *names, unsigned n);
 uint32_t job_tick_count(unsigned core);
+/* 段階 12: 止まったコアが戻った(そのコアの中で、ループの頭へ跳ぶ前に呼ぶ)。止まったときに tick の途中だった印を下ろす */
+void job_core_rejoin(unsigned core);
+/* どのコアでも走らせない(止まったコアに残った古いジョブを、そのコアが戻っても走らせないため)*/
+#define JOB_CORE_NOWHERE SMP_MAX_CORES
 void job_tick_reenter_begin(void);
 void job_tick_reenter_end(void);
 /* このコアに pin されたジョブが 1 本でもあれば 1(手の空いたワーカを眠らせる判定に使う)。 */

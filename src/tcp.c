@@ -5308,6 +5308,7 @@ static void tcp_connect_begin_addr(tcp_conn_t *conn, const netaddr_t *local_ip,
     tcp_priv_try_grant_mlx5_async_overflow(priv, core, (const netaddr_t *)&conn->local_ip);
 
     conn->owner_core = core;
+    conn->rxq_core = 0;   /* 張った接続の応答はどのキューに来るか分からない(段階 12)*/
     tcp_slot_set(core, (unsigned)slot, conn);
 
     if (dst->family == NETADDR_V6) {
@@ -7650,6 +7651,7 @@ static int tcp_input_listen(unsigned core, const volatile uint8_t *in, uint16_t 
     aconn->snd_seq     = tcp_isn_gen((const netaddr_t *)&aconn->local_ip, dst_port, src, src_port);
 
     aconn->owner_core = core;
+    aconn->rxq_core = (uint8_t)(t_net_rxq >= 0 ? (unsigned)t_net_rxq + 1u : core);   /* 段階 12: 止まったコアのキューを預かって受けたか */
     tcp_slot_set(core, (unsigned)slot, aconn);
     if (backlog_index >= 0) {
         l->pending_since[backlog_index] = timer_now();
@@ -8454,7 +8456,7 @@ void tcp_input(const uint8_t *pkt, uint16_t len, uint32_t src_ip)
  * ===============================================================*/
 unsigned tcp_core_abandon(unsigned d)
 {
-    if (d == 0u || d >= SMP_MAX_CORES) return 0;
+    if (d >= SMP_MAX_CORES) return 0;   /* 0 も(段階 12: コア 0 の停止。クライアントとして張った接続)*/
     smp_spin_lock(&s_listener_lock);
     for (unsigned li = 0; li < TCP_LISTENER_TOTAL; li++) {
         tcp_listener_slot_t *l = &s_listeners[li];
@@ -8478,6 +8480,20 @@ unsigned tcp_core_abandon(unsigned d)
     s_high[d] = 0;
     s_ack_deferred_any[d] = 0;
     s_backlog_estab_cnt[d] = 0;
+    return n;
+}
+
+unsigned tcp_core_rxq_abort(unsigned d)
+{
+    const unsigned me = smp_core_index();
+    if (me >= SMP_MAX_CORES || d == 0u || d >= SMP_MAX_CORES) return 0;
+    unsigned n = 0;
+    for (unsigned i = 0; i < s_high[me]; i++) {
+        tcp_conn_t *c = s_conns[me][i];
+        if (c == NULL || c->rxq_core != d || c->state == TCP_CLOSED) continue;
+        tcp_abort(c);
+        n++;
+    }
     return n;
 }
 

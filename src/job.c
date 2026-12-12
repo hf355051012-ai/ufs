@@ -252,6 +252,22 @@ unsigned job_repin_halted(unsigned from, unsigned to, const char *const *names, 
     return moved;
 }
 
+/* 止まったコアが戻る(そのコアのスレッドで、ループの頭へ跳ぶ前)。止まったときに step の途中だったジョブは claimed が立ったまま
+ * なので下ろす(このコアに pin されたジョブを取るのはこのコアだけ)。その step の続きはしない(ジョブの状態は step の頭からやり直せる
+ * 形であることを前提にする: 網のコアの tcpq-N と完了のジョブは、止まった時点で状態を引き継がれ、空になっている)*/
+void job_core_rejoin(unsigned core)
+{
+    if (core >= SMP_MAX_CORES) return;
+    s_ticking(core) = 0;
+    for (unsigned i = 0; i < s_job_high; i++) {
+        job_t *j = &s_jobs[i];
+        if (__atomic_load_n(&j->in_use, __ATOMIC_ACQUIRE) && j->pinned_core == (int)core) {
+            j->idle = 0;
+            __atomic_store_n(&j->claimed, 0, __ATOMIC_RELEASE);
+        }
+    }
+}
+
 uint32_t job_tick_count(unsigned core) { return core < SMP_MAX_CORES ? __atomic_load_n(&s_tick_count(core), __ATOMIC_RELAXED) : 0u; }
 
 void job_tick_reenter_begin(void) { s_ticking(smp_core_index()) = 0; }

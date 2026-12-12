@@ -1189,6 +1189,56 @@ int fs_node_core0_drained(void)
 
 void fs_node_core0_resume(void) { __atomic_store_n(&s_sub_drain, 0, __ATOMIC_RELEASE); }
 
+/* ---- 止まったコアを戻す(段階 12、2026-12-13)----
+ * 戻ったコアが元々載せていたノードを、預かっているコアから戻す。預かっているコアのノードの step で、出した I/O が全部終わった所
+ * (完了は出したコアの完了のジョブが呼ぶので、終わる前に移すと 2 つのコアが同じノードを触る)で、ジョブの pin を変えるだけにする
+ * (止めて mount し直すのではないので、操作は出し直さない)。移す先が送り手のコアなら、送り手への知らせ(輪と待ち)が空になってから
+ * (送り手のコアの上では知らせを輪に通さず直に呼ぶので、残った知らせより先に届く)。待っている間はノードは操作を進めない。 */
+static unsigned node_home(uint32_t k) { return k == 0u ? 0u : fs_node_cfg_core(k); }
+
+int fs_node_core_back(unsigned core)
+{
+    int n = 0;
+    for (uint32_t k = 0; k < s_nn; k++) {
+        if (node_home(k) != core || s_host[k] == core || s_state[k] != NS_UP) continue;
+        fs_t *f = fs_node_fs(k);
+        f->move_t0 = timer_now();
+        __atomic_store_n(&f->move_core1, core + 1u, __ATOMIC_RELEASE);
+        n++;
+    }
+    return n;
+}
+
+int fs_node_move_step(fs_t *fs)
+{
+    const unsigned c = fs->move_core1 - 1u;
+    __atomic_store_n(&s_hb[fs->node].v, s_hb[fs->node].v + 1u, __ATOMIC_RELEASE);   /* 待っている間も心拍は進める */
+    const fs_ring_t *r = &s_ring[EP_SUB][fs->node];
+    const int quiet = fs->io_inflight == 0u &&
+                      (c != s_sub_core || (fs->nsubq == 0u && __atomic_load_n(&r->w, __ATOMIC_ACQUIRE) == __atomic_load_n(&r->r, __ATOMIC_ACQUIRE)));
+    if (!quiet) {
+        if (get_us_from(fs->move_t0) / 1000u < 2000u) return 1;
+        osal_log(OSAL_LOG_WARN, "fs: ノード %d を core%u へ戻せない(2 秒で I/O が空かない)。このまま core%u で続ける\n", fs->node, c, fs->core);
+        fs->move_core1 = 0;
+        return 0;
+    }
+    const unsigned from = fs->core;
+    fs->core = c;
+    s_host[fs->node] = c;
+    fs->move_core1 = 0;
+    job_pin_to_core(fs->job, c);
+    osal_log(OSAL_LOG_INFO, "fs: ノード %d を core%u から core%u へ戻した(%llu us 待った)\n", fs->node, from, c,
+             (unsigned long long)get_us_from(fs->move_t0));
+    return 1;
+}
+
+/* 送り手を core へ移す(送り手のコアの上で、step の外から呼ぶ。コア 0 が戻ったとき)*/
+void fs_node_sub_move(unsigned core)
+{
+    s_sub_core = core;
+    if (s_sub_job) job_pin_to_core(s_sub_job, core);
+}
+
 /* ---- 引き継ぎ(リーダのノードの step で進める)---- */
 static uint32_t s_rec_node = 0xFFFFFFFFu;
 static int s_rec_st;
@@ -1261,7 +1311,9 @@ static void leader_step(fs_t *fs)
         /* このコアで mount し直す(自分のジャーナルの再生 → AG の読み込み → 解放の記録)*/
         s_rec_mount_done = 0;
         s_rec_mount_err = 0;
-        nf->job = NULL;   /* 前のジョブは止まったコアに残る(もう走らない)*/
+        /* 前のジョブは止まったコアに残る。そのコアが戻っても走らないように、どのコアにも載せない(段階 12)*/
+        if (nf->job) job_pin_to_core(nf->job, JOB_CORE_NOWHERE);
+        nf->job = NULL;
         s_host[n] = fs->core;
         const int r = fs_mount_node(nf, n, fs->core, 1, rec_mount_cb, NULL);
         if (r != 0) {

@@ -384,6 +384,8 @@ typedef struct fs {
         volatile uint64_t ops_done;   /* 送り手から受けて終えた操作(コア 0 の停止で流し切りを待つ、段階 12)*/
         uint64_t mk_remote, mk_local, mk_collide, rm_remote, fi_ino;   /* 作成・削除をほかのノードへ頼んだ(区切り 3)*/
     } ns;
+    volatile uint32_t move_core1;     /* 段階 12: 戻すコア + 1(0 = 移さない)。fs_node_core_back が立て、ノードの step が移す */
+    uint64_t move_t0;
 } fs_t;
 
 extern fs_t g_fs[FS_MAX_MOUNTS];
@@ -552,6 +554,9 @@ uint64_t fs_node_heartbeat(uint32_t k);
 int      fs_node_core0_lost(unsigned core);
 int      fs_node_core0_drained(void);
 void     fs_node_core0_resume(void);
+int      fs_node_core_back(unsigned core);         /* 止まったコアが戻った: そのコアのノードを戻させる(数を返す)*/
+int      fs_node_move_step(fs_t *fs);              /* ノードの step の頭: 1 = この step は何もしない */
+void     fs_node_sub_move(unsigned core);
 int      fs_node_config(uint32_t n, const unsigned *cores);
 fs_t    *fs_node_fs(uint32_t k);
 int      fs_node_up(uint32_t k);
