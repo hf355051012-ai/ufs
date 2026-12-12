@@ -12,11 +12,18 @@
 #include <stdint.h>
 #include <stddef.h>
 
+/* 読む側。ふつうは p から len バイトが続いている。区切り O: 受信のリングの端で折り返した記録は 2 片で、[0, split) が p、
+ * [split, len) が p2(リングの先頭)にある。2 片をまたぐ値は、数なら手元へ、opaque / 固定長なら scr(要求の枠の置き場。
+ * 呼び手が渡す)へ集めて返す。scr が無いか足りなければ誤り。WRITE のデータは xdr_get_opaque_split で 2 片のまま受ける */
 typedef struct {
     const uint8_t *p;
     uint32_t       len;
     uint32_t       off;
     int            err;
+    const uint8_t *p2;       /* NULL = 1 片 */
+    uint32_t       split;
+    uint8_t       *scr;
+    uint32_t       scr_cap, scr_len;
 } xdr_dec_t;
 
 typedef struct {
@@ -31,7 +38,18 @@ typedef struct {
 static inline void xdr_dec_init(xdr_dec_t *d, const void *p, uint32_t len)
 {
     d->p = (const uint8_t *)p; d->len = len; d->off = 0; d->err = 0;
+    d->p2 = NULL; d->split = len; d->scr = NULL; d->scr_cap = d->scr_len = 0;
 }
+/* 2 片の記録(区切り O): [0, split) が p、[split, len) が p2。scr はまたぐ値を集める置き場 */
+static inline void xdr_dec_init_split(xdr_dec_t *d, const void *p, uint32_t split, const void *p2, uint32_t len,
+                                      uint8_t *scr, uint32_t scr_cap)
+{
+    xdr_dec_init(d, p, len);
+    if (p2 != NULL && split < len) { d->p2 = (const uint8_t *)p2; d->split = split; }
+    d->scr = scr; d->scr_cap = scr_cap;
+}
+/* src の読んだ位置から後ろを、新しい読み手 dst にする(2 片も引き継ぐ)*/
+void xdr_dec_rest(xdr_dec_t *dst, const xdr_dec_t *src);
 static inline void xdr_enc_init(xdr_enc_t *e, void *p, uint32_t cap)
 {
     e->p = (uint8_t *)p; e->cap = cap; e->len = 0; e->err = 0;
@@ -46,6 +64,8 @@ int      xdr_get_bool(xdr_dec_t *d);
 /* 可変長の opaque / string。長さが max を超えたら誤り。*out は d の中を指す(写さない)。
  * 戻り値 = 長さ(誤りなら 0)。 */
 uint32_t xdr_get_opaque(xdr_dec_t *d, const uint8_t **out, uint32_t max);
+/* opaque を 2 片のまま受ける(区切り O。写さない)。*p1 から *n1 バイト、残り(長さ - *n1)は *p2 から。1 片なら *p2 = NULL。 */
+uint32_t xdr_get_opaque_split(xdr_dec_t *d, const uint8_t **p1, uint32_t *n1, const uint8_t **p2, uint32_t max);
 /* string を buf(0 で終える。bufsz は 0 を含む大きさ)へ写す。max は XDR の長さの上限。
  * 長さが bufsz - 1 を超えたら誤り。戻り値 = 長さ。 */
 uint32_t xdr_get_string(xdr_dec_t *d, char *buf, uint32_t bufsz, uint32_t max);

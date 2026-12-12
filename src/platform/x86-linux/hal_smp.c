@@ -164,6 +164,7 @@ static void *worker_main(void *argp)
  * core4 以降はこの配列に持つ。 */
 static worker_arg_t      s_core_arg[SMP_MAX_CORES];
 static pthread_t         s_core_thr[SMP_MAX_CORES];
+static int               s_main_thr_ok;   /* s_core_thr[0] = メインのスレッド(smp_pin_main)*/
 typedef struct { volatile uint64_t hb; volatile int alive; } __attribute__((aligned(64))) core_slot_t;
 static core_slot_t       s_core_slot[SMP_MAX_CORES];
 
@@ -202,6 +203,8 @@ static void core_slots(unsigned core, volatile uint64_t **hb, volatile int **ali
  * 1 つの物理コアを 2 つのスレッドで分け合って 1 割〜3 割遅くなり、測るたびに数字が揺れた。UFS_PINMAIN=0 で前の形。 */
 void smp_pin_main(void)
 {
+    s_core_thr[0] = pthread_self();   /* 段階 12: コア 0 も止められるように(smp_core_halt)*/
+    s_main_thr_ok = 1;
     const char *e = getenv("UFS_PINMAIN");
     if (e != NULL && *e == '0') return;
     set_affinity(0);
@@ -382,4 +385,84 @@ int smp_core_progress(unsigned core, uint64_t *hb)
     core_slots(core, &h, &alive);
     if (hb) *hb = *h;
     return *alive ? 1 : 0;
+}
+
+/*=================================================================
+ * コアを止める(段階 12 の試験と引き継ぎ)。そのコアのスレッドへシグナルを送り、ハンドラの中で回り続けさせる
+ * (RTOS ではプロセッサ間割り込みで止める)。止めたコアのジョブは二度と進まない。
+ * 引数:
+ *   core - 0..SMP_MAX_CORES-1(0 = 殻とプロトコルのコア。段階 12 で止められるようにした: ほかのコアが立て直す。core0.c)
+ * コール元:
+ *   osal_core_halt()(fs_node.c の引き継ぎ・試験の止め)
+ * ===============================================================*/
+#include <signal.h>
+static volatile uint32_t s_halted;
+static void halt_handler(int sig)
+{
+    (void)sig;
+    const unsigned c = smp_core_index();
+    if (c < 32u) __atomic_or_fetch(&s_halted, 1u << c, __ATOMIC_ACQ_REL);
+    for (;;) usleep(100000);
+}
+void smp_core_halt(unsigned core)
+{
+    if (core >= SMP_MAX_CORES || (core == 0u && !s_main_thr_ok)) return;
+    static int s_inst;
+    if (!s_inst) {
+        struct sigaction sa;
+        __builtin_memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = halt_handler;
+        sigaction(SIGUSR2, &sa, 0);
+        s_inst = 1;
+    }
+    if (core < 32u && (__atomic_load_n(&s_halted, __ATOMIC_ACQUIRE) & (1u << core))) return;
+    pthread_kill(s_core_thr[core], SIGUSR2);
+}
+int smp_core_halted(unsigned core) { return core < 32u && (__atomic_load_n(&s_halted, __ATOMIC_ACQUIRE) & (1u << core)) != 0; }
+
+/*=================================================================
+ * smp_spin_lock() の遅い道: ロックが空くまで待つ(段階 12)。持ち主のコアが止められている、または
+ * `g_smp_lock_dead_ms` 待っても空かないときは、コントローラの障害として止まる(ロックが守る表は途中の形かもしれず、
+ * ほかのコアで作り直す仕組みは持たない。製品では相手のコントローラへの切り替えに任せる)。
+ * 引数:
+ *   lock - ロックの語(持ち主のコア + 1、0 = 空き)
+ *   me   - 自分のコア + 1
+ * コール元:
+ *   smp_spin_lock()
+ * ===============================================================*/
+#include "uart.h"
+#include "osal.h"
+volatile uint32_t g_smp_lock_dead_ms = 3000u;   /* FW のコマンド 1 つの上限(2 秒)より長く */
+void smp_lock_wait(smp_spinlock_t *lock, uint32_t me)
+{
+    uint64_t start = 0;
+    uint32_t spins = 0;
+    for (;;) {
+        uint32_t exp = 0u;
+        if (__atomic_load_n(lock, __ATOMIC_RELAXED) == 0u &&
+            __atomic_compare_exchange_n(lock, &exp, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+        __builtin_ia32_pause();
+        if (++spins < 4096u) continue;
+        spins = 0;
+        const uint32_t own = __atomic_load_n(lock, __ATOMIC_RELAXED);
+        if (own == 0u) continue;
+        if (start == 0u) start = timer_now();
+        const int halted = own <= SMP_MAX_CORES && smp_core_halted(own - 1u);
+        if (halted || timeout_ms(start, g_smp_lock_dead_ms)) {
+            /* 書き出しのロック自体を止まったコアが持っていると、uart_printf の中で同じスレッドが再びここへ来る。そのときは直に書いて
+             * 止まる。ほかのコアが同時に見つけたときは、最初のコアが止め終えるのを待つ(DMA を止める前に abort しない)。 */
+            static __thread int t_in;
+            static volatile uint32_t s_rep;
+            if (t_in) {
+                static const char m[] = "\n[コントローラの障害] 書き出しのロックも止まったコアが持っている\n";
+                (void)!write(2, m, sizeof(m) - 1u);
+                abort();
+            }
+            if (__atomic_fetch_add(&s_rep, 1u, __ATOMIC_ACQ_REL) != 0u) for (;;) usleep(100000);
+            t_in = 1;
+            uart_printf("\n[コントローラの障害] core%u がロック %p を持ったまま%s(待った core%u)\n",
+                        own - 1u, (void *)lock, halted ? "止まった" : "空けない", me - 1u);
+            osal_panic("ロックを持ったまま止まったコアがある(相手のコントローラへ切り替える)");
+        }
+    }
 }

@@ -97,6 +97,16 @@ void udp_deliver_poll(void)
     netif_activate(prev);
 }
 
+unsigned udp_rebind_core(unsigned from, unsigned to)
+{
+    if (from >= SMP_MAX_CORES || to >= SMP_MAX_CORES) return 0;
+    unsigned n = 0;
+    for (unsigned i = 0; i < UDP_MAX_BINDINGS; i++)
+        if (s_bindings[i].used && s_bindings[i].core == from) { __atomic_store_n(&s_bindings[i].core, to, __ATOMIC_RELEASE); n++; }
+    s_udpq[from].r = __atomic_load_n(&s_udpq[from].w, __ATOMIC_ACQUIRE);
+    return n;
+}
+
 void udp_deliver_stats(uint32_t *queued, uint32_t *dropped)
 {
     if (queued) *queued = s_udpq_queued;

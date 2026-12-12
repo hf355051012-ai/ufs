@@ -2772,8 +2772,18 @@ static int do_read(smb_slot_t *sl)
     if (!(o->access & (A_READ | A_EXECUTE))) return smb_err(sl, ST_ACCESS_DENIED);   /* READ か EXECUTE で開いていない(compound.related6)*/
     const uint32_t len = kld_le32(b + 4);
     const uint64_t off = kld_le64(b + 8);
-    if (len > SMB_IO_MAX) return smb_err(sl, ST_INVALID_PARAMETER);
+    if (len > SMB_BIG_IO) return smb_err(sl, ST_INVALID_PARAMETER);
     if (lk_io_conflict(o, off, len, 0)) return smb_err(sl, ST_FILE_LOCK_CONFLICT);
+    /* 枠の応答に入らない READ(段階 10): 共有の置き場から借りる。後ろに複合の応答が続いてよいよう 8 KiB 余す。
+     * 空きが無ければ並んで待ち、空いたらこの関数からやり直す */
+    if (16u + len > smb_rcap(sl)) {
+        const uint32_t need = sl->r.out_off + SMB_HDR + 16u + len + 8192u;
+        if (smb_svc_big_rep(sl, need) != 0) {
+            sl->r.cont = do_read;
+            smb_svc_big_wait(sl, need);
+            return SMB2_ASYNC;
+        }
+    }
     sl->r.c = kld_le32(b + 32);   /* MinimumCount */
     op_reset(sl);
     sl->r.op.fh = o->fh;
@@ -2816,7 +2826,7 @@ static int do_write(smb_slot_t *sl)
     if (!(o->access & (A_WRITE | A_APPEND))) return smb_err(sl, ST_ACCESS_DENIED);   /* 書くために開いていない */
     const uint32_t doff = kld_le16(b + 2), len = kld_le32(b + 4);
     const uint64_t off = kld_le64(b + 8);
-    if (len > SMB_IO_MAX || (len && !smb_in_range(sl, doff, len))) return smb_err(sl, ST_INVALID_PARAMETER);
+    if (len > SMB_BIG_IO || (len && !smb_in_range(sl, doff, len))) return smb_err(sl, ST_INVALID_PARAMETER);
     if (lk_io_conflict(o, off, len, 1)) return smb_err(sl, ST_FILE_LOCK_CONFLICT);
     ol_write_break(o);
     op_reset(sl);
@@ -2824,6 +2834,12 @@ static int do_write(smb_slot_t *sl)
     sl->r.op.off = off;
     sl->r.op.len = len;
     sl->r.op.buf = (void *)(uintptr_t)(smb_qh(sl) + doff);
+    if (sl->rq2 != NULL && sl->msg == sl->rqp) {
+        /* 区切り O: 要求が受信のリングの端で折り返している。データの [0, split) は端の前、残りはリングの先頭 */
+        const uint32_t a = (uint32_t)(smb_qh(sl) - sl->rqp) + doff;
+        if (a >= sl->rsplit) sl->r.op.buf = (void *)(uintptr_t)(sl->rq2 + (a - sl->rsplit));
+        else if (a + len > sl->rsplit) { sl->r.op.buf2 = sl->rq2; sl->r.op.split = sl->rsplit - a; }
+    }
     if (o->mtime_fixed) sl->r.op.sattr.mask = VFS_SA_KEEP_MTIME;
     smb2_req_cred(sl, &sl->r.cred);
     if (len == 0) { sl->r.op.count = 0; sl->r.op.status = VFS_OK; return write_done(sl); }

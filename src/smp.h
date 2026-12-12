@@ -39,6 +39,9 @@ extern volatile int g_smp_halt_req;
 void smp_halt_point(void);
 /* ワーカのハートビート(R6 の監視)。戻り値 1 = 起きている。 */
 int smp_core_progress(unsigned core, uint64_t *hb);
+/* 段階 12: コアを止める(試験と引き継ぎ。シグナルで回り続けさせる)*/
+void smp_core_halt(unsigned core);
+int  smp_core_halted(unsigned core);
 
 #if defined(__x86_64__)
 /* **core0(シェル)+ RSS で受信を配る core1..core8 の 9 本。**
@@ -58,11 +61,21 @@ void sim_delay_tick(void);
 
 typedef volatile uint32_t smp_spinlock_t;
 
+/* ufs(段階 12、2026-12-12): ロックの語に**持ち主のコア + 1** を書く(0 = 空き)。網のコアが止まっても、ほかのコアが
+ * 引き継げるのはロックの外で止まったときだけ(ロックが守る表を作り直す仕組みは持たない。利用者の判断)。
+ * ロックの中で止まった(持ち主のコアが止められた、または `g_smp_lock_dead_ms` 待っても空かない)ときは、待った側が
+ * smp_lock_stuck() で**コントローラの障害**にする(記録を出して止まる。製品では相手のコントローラへの切り替えに任せる)。
+ * 前は 1 を書くだけで、待つ側は上限なしに回っていた(持ち主が固まると、ほかのコアも全部固まった)。 */
+extern volatile uint32_t g_smp_lock_dead_ms;
+void smp_lock_wait(smp_spinlock_t *lock, uint32_t me);   /* 空くまで待つ(遅い道。hal_smp.c) */
+unsigned smp_core_index(void);
+
 static inline void smp_spin_lock(smp_spinlock_t *lock)
 {
-    while (__atomic_exchange_n(lock, 1u, __ATOMIC_ACQUIRE)) {
-        __builtin_ia32_pause();
-    }
+    const uint32_t me = smp_core_index() + 1u;
+    uint32_t exp = 0u;
+    if (__builtin_expect(__atomic_compare_exchange_n(lock, &exp, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 1)) return;
+    smp_lock_wait(lock, me);
 }
 
 static inline void smp_spin_unlock(smp_spinlock_t *lock)

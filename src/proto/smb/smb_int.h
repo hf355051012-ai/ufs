@@ -22,6 +22,13 @@
 #define SMB_RX               (16u * 1024u)
 #define SMB_STEP_US          30u
 #define SMB_HDR              64u
+/* 大きい READ / WRITE(段階 10、READ / WRITE の上限を上げる。利用者の判断 2026-12-09「8 MiB・借りる形」): 枠の置き場は 64 KiB の
+ * まま、それを超える要求(WRITE)と応答(READ)だけ共有の置き場(SMB_BIG_POOL、kbig)から借りる。MaxRead / MaxWriteSize は
+ * smb_svc_iomax()(既定 SMB_BIG_IO、`smb iomax <バイト>` で下げられる)*/
+#define SMB_BIG_IO           (8u * 1024u * 1024u)
+#define SMB_BIG_REQ          (SMB_BIG_IO + 4096u + SMB_TF_LEN)   /* 大きい要求の上限(Direct TCP の頭の長さ)*/
+#define SMB_BIG_POOL         (64u * 1024u * 1024u)
+#define SMB_BIG_UNIT_SHIFT   16u                                 /* 64 KiB 単位 */
 
 /* ---- 枠: 要求 1 つ(複合なら全部)と応答 ----
  * rep の並び: [0..4) Direct TCP の頭、[4..56) 暗号の頭(暗号化するときだけ)、[56..) SMB2 の応答。
@@ -151,6 +158,20 @@ struct smb_slot {
     uint8_t  *rqp;
     struct tcpq_conn *hq;
     uint32_t  hidx;
+    /* 区切り O: WRITE がリングの端で折り返した(データの途中で)。[0, rsplit) が rqp、残りが rq2(リングの先頭)*/
+    const uint8_t *rq2;
+    uint32_t  rsplit;
+    /* 応答の場所(段階 10、大きい READ): ふつうは rep。大きい応答は共有の置き場から借りた big_rep(並びは rep と同じ)。
+     * rep_cap = 体(SMB_REP_BODY から後ろ)に書ける長さ。big_req = 大きい要求を受けた借りた置き場(rqp がそこを指す)*/
+    uint8_t  *rp;
+    uint32_t  rep_cap;
+    uint8_t  *big_req, *big_rep;
+    uint32_t  big_req_len, big_rep_len;
+    uint32_t  big_need;         /* 借りるのを待っている長さ(smb_svc_big_wait)*/
+    smb_slot_t *big_next;
+    /* 写さずに送った応答(段階 10、SL_ACK): aq = その tcpq の接続、aticket = tcpq_send_ref の番号 */
+    struct tcpq_conn *aq;
+    uint32_t    aticket;
     uint8_t   req[SMB_REQ_MAX];
     uint8_t   plain[SMB_MSG_MAX];
     uint8_t   rep[SMB_REP_BODY + SMB_REP_MAX];
@@ -171,6 +192,11 @@ int  smb_svc_conn_alive(uint32_t ci, uint32_t gen);
 void smb_svc_remote(uint32_t ci, uint32_t *ip);      /* 接続の相手の IPv4(表示用)*/
 void smb_svc_local(uint32_t ci, uint32_t *ip);       /* 接続のこちらの IPv4(FSCTL_QUERY_NETWORK_INTERFACE_INFO)*/
 void smb_svc_kick(uint32_t ci);                      /* この接続に仕事ができた(知らせ・待つ要求のやり直し。次の step で見る)*/
+/* 大きい応答(段階 10): 体の長さ body_need を書ける置き場にする(いまの応答を写す)。0 = できた、-1 = 共有の置き場に空きが無い
+ * (smb_svc_big_wait で待つ)。smb_svc_big_wait: sl->r.cont を置いてから呼ぶ。空いたら smb2_resume(sl) する */
+int  smb_svc_big_rep(smb_slot_t *sl, uint32_t body_need);
+void smb_svc_big_wait(smb_slot_t *sl, uint32_t body_need);
+uint32_t smb_svc_iomax(void);                        /* MaxReadSize / MaxWriteSize */
 
 /* smb_svc.c → smb2.c */
 /* 要求を処理する。戻り値 = SMB_PENDING / SMB_CLOSE / 0(答えない)/ 1(rep_off / rep_len に応答を作った)*/
@@ -254,8 +280,8 @@ void smb2_file_show(void);
 
 /* ---- 応答を書く小物 ---- */
 static inline uint8_t *smb_rh(smb_slot_t *sl) { return sl->rep + SMB_REP_BODY + sl->r.out_off; }
-static inline uint8_t *smb_rb(smb_slot_t *sl) { return sl->rep + SMB_REP_BODY + sl->r.out_off + SMB_HDR; }
-static inline uint32_t smb_rcap(smb_slot_t *sl) { return SMB_REP_MAX - sl->r.out_off - SMB_HDR; }
+static inline uint8_t *smb_rb(smb_slot_t *sl) { return sl->rp + SMB_REP_BODY + sl->r.out_off + SMB_HDR; }
+static inline uint32_t smb_rcap(smb_slot_t *sl) { return sl->rep_cap - sl->r.out_off - SMB_HDR; }
 static inline void smb_set_blen(smb_slot_t *sl, uint32_t n) { sl->r.out_len = sl->r.out_off + SMB_HDR + n; }
 static inline const uint8_t *smb_qh(smb_slot_t *sl) { return sl->msg + sl->r.in_off; }
 static inline const uint8_t *smb_qb(smb_slot_t *sl) { return sl->msg + sl->r.in_off + SMB_HDR; }

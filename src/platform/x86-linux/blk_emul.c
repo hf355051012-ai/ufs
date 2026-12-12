@@ -87,6 +87,7 @@ typedef struct {
     int64_t          wl_idx;   /* write log の記録の番号(-1 = 記録しない)*/
     uint64_t         wl_gen;
     uint8_t          wl_begun;
+    uint8_t          sub_core; /* 要求を出したコア(完了をそこで呼ぶ。段階 12)*/
 } ev_req_t;
 
 typedef struct { uint64_t lba; uint32_t count; blk_vol_t vol; } ev_fail_t;
@@ -134,20 +135,45 @@ static int        s_pistrict;
  * 失うのは「別の実装でも照合する」ことだけなので、模擬の自己検査と pistrict on のときは照合する。
  * 2026-12-08: 照合が書き込みの上限を作っていた(knfsd / Samba との比べ、段階 10 の区切り G・H)ので既定を off にした。 */
 static int        s_picheck;
+/* 書き込みをボリュームの置き場へ写すとき、キャッシュを通さずに書くか(`blkemul nt on|off`、既定 on。段階 10 の区切り R)。
+ * ボリュームの置き場はすぐには読まれないので、ふつうの写しでは書く前に行を読み込む(RFO)ぶんメモリの読みが 1 回余計で、
+ * L3 も追い出す。p5820 はメモリが 2 チャネルしかなく、大きい I/O の上限(約 3.6 GB/s)はメモリの帯域だった。
+ * movnti で書き、要求の完了を返す前に sfence で書き終わりを揃える(完了の cb は別のコアで、CGET はボリュームを直に読む)。 */
+static int        s_nt = 1;
 static ev_stat_t  s_st;
+
+/* 1 LBA(520 バイト、8 バイト境界)をキャッシュを通さずに写す。 */
+static inline void ev_copy_nt(uint8_t *dst, const uint8_t *src)
+{
+    long long *d = (long long *)(void *)dst;
+    const long long *s = (const long long *)(const void *)src;
+    for (unsigned i = 0; i < BLK_LBA_STRIDE / 8u; i++) __builtin_ia32_movnti64(d + i, s[i]);
+}
 static job_t     *s_job;
 /* 実行と完了のコア(SMP、段階 10)。同じなら実行のジョブがその場で cb を呼ぶ(前と同じ)。違えば完了を s_cq へ積み、
  * done_core のジョブ s_djob が cb を呼ぶ。s_cq は書き手 1 つ(実行のコア)・読み手 1 つ(done_core)。
  * 中身のある数(s_q + s_cq)は s_q_cap を超えない(ev_submit が両方を数える)ので、EV_QD_MAX 個で溢れない */
+/* 段階 12: 完了は要求を出したコアの待ち行列へ(そのコアに完了のジョブがあれば。無ければ done_core)。
+ * FS のノードはコアごとに状態を持つので、別のコアで cb を呼ぶと壊れる */
 typedef struct { blk_done_fn cb; void *arg; int status; } ev_cq_t;
-static ev_cq_t            s_cq[EV_QD_MAX];
-static volatile uint32_t  s_cq_w, s_cq_r;
+typedef struct {
+    volatile uint32_t w __attribute__((aligned(64)));
+    volatile uint32_t r __attribute__((aligned(64)));
+    ev_cq_t e[EV_QD_MAX];
+} ev_cqc_t;
+static ev_cqc_t           s_cqc[SMP_MAX_CORES];
 static unsigned           s_done_core, s_exec_core;
-static job_t             *s_djob;
+static job_t             *s_djob[SMP_MAX_CORES];
+static volatile uint32_t  s_fenced;          /* 締め出したコアのビット(段階 12)*/
+static uint64_t           s_fence_drops, s_fence_rejects;
 static inline uint32_t ev_cq_n(void)
 {
-    return __atomic_load_n(&s_cq_w, __ATOMIC_ACQUIRE) - __atomic_load_n(&s_cq_r, __ATOMIC_ACQUIRE);
+    uint32_t n = 0;
+    for (unsigned c = 0; c < SMP_MAX_CORES; c++)
+        n += __atomic_load_n(&s_cqc[c].w, __ATOMIC_ACQUIRE) - __atomic_load_n(&s_cqc[c].r, __ATOMIC_ACQUIRE);
+    return n;
 }
+static inline unsigned ev_done_target(unsigned sub) { return (sub < SMP_MAX_CORES && s_djob[sub]) ? sub : s_done_core; }
 static uint8_t    s_mirror[EV_MIRROR_BYTES] __attribute__((aligned(64)));   /* 自分の側(プロセスの中。落ちると消える)*/
 /* 相方の側の代わり(段階 6): /dev/shm のファイル。ic_mirror_write は溜めるだけで、ic_fence で初めてここへ写す
  * (ダミーリードより後のライトは落ちたときに消える = ダミーリードを忘れた箇所が分かる)。起動時は自分の側をここから作る */
@@ -449,6 +475,8 @@ static int ev_wl_replay(uint64_t k, blk_vol_t dst)
 /* ---- 要求を受ける(cb は呼ばない)---- */
 static int ev_submit(const ev_req_t *r)
 {
+    const unsigned me = smp_core_index();
+    if (me < 32u && (__atomic_load_n(&s_fenced, __ATOMIC_ACQUIRE) & (1u << me))) { s_fence_rejects++; return BLK_EIO; }
     smp_spin_lock(&s_lock);
     if (s_q_count + ev_cq_n() >= s_q_cap) {   /* 完了を待ち行列に積んで cb を待つ分も数える(SMP)*/
         s_st.busy_rejects++;
@@ -457,6 +485,7 @@ static int ev_submit(const ev_req_t *r)
     }
     ev_req_t *q = &s_q[(s_q_head + s_q_count) % EV_QD_MAX];
     *q = *r;
+    q->sub_core = (uint8_t)me;
     q->t0 = timer_now();
     q->delay_us = s_delay_us;
     if (s_reorder_us) {
@@ -617,6 +646,8 @@ static void op_ic_fence(void)
     if (s_peer) ev_pend_apply();
 }
 
+static int op_core_fence(unsigned core);
+static void op_core_unfence(unsigned core);
 static const blk_ops_t s_ops = {
     .vol_info = op_vol_info,
     .read = op_read,
@@ -634,6 +665,8 @@ static const blk_ops_t s_ops = {
     .ic_mirror_base = op_ic_mirror_base,
     .ic_mirror_write = op_ic_mirror_write,
     .ic_fence = op_ic_fence,
+    .core_fence = op_core_fence,
+    .core_unfence = op_core_unfence,
 };
 
 const blk_ops_t *blk_emul_ops(void) { return &s_ops; }
@@ -754,12 +787,14 @@ static int ev_run(ev_req_t *r, unsigned *budget)
         while (r->prog < n && ev_more(budget, EV_COST_WRITE, 1)) {
             const uint8_t *src = ev_sgl_blk(r->sgl, r->prog);
             if (s_picheck && !s_pistrict) (void)ev_pi_note(src, r->lba + r->prog);   /* strict なら照合は済んでいる */
-            memcpy(ev_blk(v, r->lba + r->prog), src, BLK_LBA_STRIDE);
+            if (s_nt) ev_copy_nt(ev_blk(v, r->lba + r->prog), src);
+            else memcpy(ev_blk(v, r->lba + r->prog), src, BLK_LBA_STRIDE);
             ev_wl_put(r->wl_idx, r->wl_gen, r->prog, src);
             r->prog++;
             *budget -= EV_COST_WRITE;
             s_step_units++;
         }
+        if (s_nt) __builtin_ia32_sfence();   /* 途中で返すときも揃える(同じ LBA の後の読みは別の要求で、別のコアのこともある)*/
         if (r->prog < n) return 0;
         r->status = r->torn ? BLK_EABORT : BLK_OK;
         ev_wl_end(r->wl_idx, r->wl_gen, r->status);
@@ -850,13 +885,18 @@ static job_result_t ev_step(job_t *self)
             idx = found;
         }
         ev_req_t *h = &s_q[idx];
-        if (!h->started && h->delay_us && get_us_from(h->t0) < h->delay_us) { smp_spin_unlock(&s_lock); break; }
+        const int dropped = !h->started && h->sub_core < 32u && (__atomic_load_n(&s_fenced, __ATOMIC_ACQUIRE) & (1u << h->sub_core));
+        if (!dropped && !h->started && h->delay_us && get_us_from(h->t0) < h->delay_us) { smp_spin_unlock(&s_lock); break; }
         smp_spin_unlock(&s_lock);
         if (h->op == OP_SNAP) untimed = 1;
         worked = 1;
-        if (!ev_run(h, &budget)) { s_st.split++; s_active = s_reorder_us ? (int)idx : -1; break; }   /* 続きは次の step */
+        if (!dropped && !ev_run(h, &budget)) { s_st.split++; s_active = s_reorder_us ? (int)idx : -1; break; }   /* 続きは次の step */
         s_active = -1;
         const ev_req_t r = *h;
+        /* 締め出したコアの要求: 始めていなければ捨て、始めていたものは終えて完了を捨てる(受け取るコアは止まっている)*/
+        const int fenced = r.sub_core < 32u && (__atomic_load_n(&s_fenced, __ATOMIC_ACQUIRE) & (1u << r.sub_core));
+        const unsigned tgt = ev_done_target(r.sub_core);
+        const int cross = !fenced && tgt != s_exec_core;
         smp_spin_lock(&s_lock);
         if (idx == s_q_head) {
             s_q_head = (s_q_head + 1u) % EV_QD_MAX;
@@ -866,19 +906,24 @@ static job_result_t ev_step(job_t *self)
             for (; li + 1u < s_q_count; li++)
                 s_q[(s_q_head + li) % EV_QD_MAX] = s_q[(s_q_head + li + 1u) % EV_QD_MAX];
         }
-        s_q_count--;
-        smp_spin_unlock(&s_lock);
-        s_st.completed[r.op & 7u]++;
-        if (s_exec_core == s_done_core) {
-            r.cb(r.arg, r.status);
-        } else {
-            const uint32_t w = s_cq_w;
-            ev_cq_t *e = &s_cq[w % EV_QD_MAX];
+        if (fenced) s_fence_drops++;
+        if (cross) {
+            /* 完了は s_q から外すのと同じロックの中で s_cq へ積む。前は外して(s_q_count--)ロックを放してから積んだので、
+             * その間に ev_submit が 1 つ多く受け、s_cq が EV_QD_MAX 個を 1 つ超えて done_core がまだ読んでいない
+             * 完了を上書きした(完了が 1 つ消え、別の 1 つが 2 回呼ばれる。段階 10 で 1 つの READ が区間を並べて
+             * 出すようにしたら NFS の 1 MiB の READ が止まった)*/
+            ev_cqc_t *q = &s_cqc[tgt];
+            const uint32_t w = q->w;
+            ev_cq_t *e = &q->e[w % EV_QD_MAX];
             e->cb = r.cb;
             e->arg = r.arg;
             e->status = r.status;
-            __atomic_store_n(&s_cq_w, w + 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&q->w, w + 1u, __ATOMIC_RELEASE);
         }
+        s_q_count--;
+        smp_spin_unlock(&s_lock);
+        s_st.completed[r.op & 7u]++;
+        if (!cross && !fenced) r.cb(r.arg, r.status);
         n++;
     }
     if (worked && !untimed) {
@@ -895,16 +940,55 @@ static job_result_t ev_step(job_t *self)
 /* 完了の cb を done_core で呼ぶ(実行のコアが別のとき)。空なら眠り、s_cq_w と s_cq_r が食い違えば起きる */
 static job_result_t ev_done_step(job_t *self)
 {
-    if (!self->idle) job_park(self, &s_cq_w, &s_cq_r);
+    ev_cqc_t *q = &s_cqc[(unsigned)(uintptr_t)self->ctx];
+    if (!self->idle) job_park(self, &q->w, &q->r);
     const uint64_t t0 = timer_now();
     while (get_us_from(t0) < EV_STEP_US) {
-        const uint32_t r = s_cq_r;
-        if (__atomic_load_n(&s_cq_w, __ATOMIC_ACQUIRE) == r) break;
-        const ev_cq_t e = s_cq[r % EV_QD_MAX];
-        __atomic_store_n(&s_cq_r, r + 1u, __ATOMIC_RELEASE);
+        const uint32_t r = q->r;
+        if (__atomic_load_n(&q->w, __ATOMIC_ACQUIRE) == r) break;
+        const ev_cq_t e = q->e[r % EV_QD_MAX];
+        __atomic_store_n(&q->r, r + 1u, __ATOMIC_RELEASE);
         e.cb(e.arg, e.status);
     }
     return JOB_WAITING;
+}
+
+/* コア core に完了のジョブを置く(FS のノードのコア。段階 12)*/
+int blk_emul_done_on(unsigned core)
+{
+    if (core >= SMP_MAX_CORES || s_job == NULL) return -1;
+    if (s_djob[core]) return 0;
+    job_t *j = job_spawn(ev_done_step, (void *)(uintptr_t)core, "blk-emul-done");
+    if (j == NULL) return -1;
+    job_pin_to_core(j, core);
+    __atomic_store_n(&s_djob[core], j, __ATOMIC_RELEASE);
+    return 0;
+}
+
+/* コアの締め出し(段階 12)。そのコアの要求が待ち行列から無くなるまで BLK_EBUSY */
+static int op_core_fence(unsigned core)
+{
+    if (core >= 32u) return BLK_EINVAL;
+    __atomic_or_fetch(&s_fenced, 1u << core, __ATOMIC_ACQ_REL);
+    if (core == s_exec_core) {
+        uart_printf("[!] blkemul: 締め出すコア %u がブロック側の実行のコア(待ち行列が進まない)\n", core);
+        return BLK_EIO;
+    }
+    smp_spin_lock(&s_lock);
+    int left = 0;
+    for (unsigned i = 0; i < s_q_count; i++) if (s_q[(s_q_head + i) % EV_QD_MAX].sub_core == core) left = 1;
+    smp_spin_unlock(&s_lock);
+    if (left) return BLK_EBUSY;
+    /* 止まったコアが読まない完了を捨てる(待ち行列の数えに入っているので)*/
+    if (core < SMP_MAX_CORES && s_djob[core]) __atomic_store_n(&s_cqc[core].r, __atomic_load_n(&s_cqc[core].w, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    return BLK_OK;
+}
+
+static void op_core_unfence(unsigned core) { if (core < 32u) __atomic_and_fetch(&s_fenced, ~(1u << core), __ATOMIC_ACQ_REL); }
+
+void blk_emul_set_done_core(unsigned core)
+{
+    if (core < SMP_MAX_CORES && blk_emul_done_on(core) == 0) __atomic_store_n(&s_done_core, core, __ATOMIC_RELEASE);
 }
 
 int blk_emul_set_exec_core(unsigned core)
@@ -939,9 +1023,7 @@ int blk_emul_init(uint64_t vol0_mib, unsigned done_core)
     if (s_job == NULL) return -1;
     job_pin_to_core(s_job, done_core);
     s_done_core = s_exec_core = done_core;
-    s_djob = job_spawn(ev_done_step, NULL, "blk-emul-done");
-    if (s_djob == NULL) return -1;
-    job_pin_to_core(s_djob, done_core);
+    if (blk_emul_done_on(done_core) != 0) return -1;
     uart_printf("[blkemul] ボリューム 0: %llu MiB(%llu LBA x 520 バイト)、完了はコア %u のジョブ\n",
                 (unsigned long long)vol0_mib, (unsigned long long)s_vol[0].nblk, done_core);
     return 0;
@@ -1091,6 +1173,7 @@ void blk_emul_cmd(const char *args)
         _exit(137);
     }
     if (ev_word(&p, "picheck")) { s_picheck = ev_word(&p, "on"); uart_printf("blkemul: picheck %s\n", s_picheck ? "on" : "off"); return; }
+    if (ev_word(&p, "nt")) { s_nt = ev_word(&p, "on"); uart_printf("blkemul: nt %s(書き込みをキャッシュを通さずに写す)\n", s_nt ? "on" : "off"); return; }
     if (ev_word(&p, "pistrict")) { s_pistrict = ev_word(&p, "on"); uart_printf("blkemul: pistrict %s\n", s_pistrict ? "on" : "off"); return; }
     if (ev_word(&p, "fail")) {
         if (ev_word(&p, "clear")) { smp_spin_lock(&s_lock); memset(s_fail, 0, sizeof(s_fail)); smp_spin_unlock(&s_lock); return; }

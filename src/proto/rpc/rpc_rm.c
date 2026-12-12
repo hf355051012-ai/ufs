@@ -9,7 +9,7 @@ void rpc_rm_init(rpc_rm_t *rm, uint8_t *msg, uint32_t cap, uint32_t max_record)
     kmemset(rm, 0, sizeof(*rm));
     rm->msg = msg;
     rm->cap = cap;
-    rm->max_record = max_record < cap ? max_record : cap;
+    rm->max_record = max_record;
 }
 
 void rpc_rm_next(rpc_rm_t *rm)
@@ -46,6 +46,11 @@ int rpc_rm_feed(rpc_rm_t *rm, const uint8_t *data, uint32_t n, uint32_t *used)
             if (rm->nfrags > rm->max_frags_seen) rm->max_frags_seen = rm->nfrags;
         }
         if (rm->frag_left) {
+            if (rm->frag_left > rm->cap - rm->msg_len) {   /* 置き場に入らない: 呼び出し側が大きい置き場へ替える */
+                rm->need = rm->msg_len + rm->frag_left;
+                *used = i;
+                return RPC_RM_NEED_BIG;
+            }
             uint32_t c = n - i;
             if (c > rm->frag_left) c = rm->frag_left;
             kmemcpy(rm->msg + rm->msg_len, data + i, c);

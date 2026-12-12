@@ -103,7 +103,7 @@ typedef struct {
     vfs_fh_t   fh;
     uint8_t    exp_id;
     uint32_t   access, deny;     /* open: 共有の予約(OPEN4_SHARE_ACCESS_* / DENY_*)*/
-    uint8_t    dtype;            /* delegation: 1 = 読み、2 = 書き */
+    uint8_t    dtype;            /* delegation: 1 = 読み、2 = 書き、3 = ディレクトリ(N4_DT_DIR、段階 10) */
     uint8_t    recalled, revoked;
     uint64_t   recall_t;         /* CB_RECALL を送った時刻(lease の間に返らなければ取り消す)*/
     uint64_t   d_change;         /* 渡したときの change(CB_GETATTR で変わったかを見る)*/
@@ -116,6 +116,9 @@ extern n4_session_t g_n4_session[N4_SESSIONS];
 extern uint32_t     g_n4_sess_cl[N4_SESSIONS];
 extern n4_owner_t   g_n4_owner[N4_OWNERS];
 extern n4_state_t   g_n4_state[N4_STATES];
+/* ディレクトリの delegation(段階 10): dtype、生きている数(state_drop が減らし、再起動で 0。0 なら FS の口はすぐ戻る)*/
+#define N4_DT_DIR 3u
+extern uint32_t     g_n4_ndirdeleg;
 extern uint32_t     g_n4_boot;           /* 起動(と再起動の模擬)ごとに変わる値。clientid / stateid / sessionid に入れる */
 extern uint8_t      g_n4_write_verf[NFS4_VERIFIER];
 
@@ -141,6 +144,7 @@ uint32_t n4s_client_sessions(const n4_client_t *c);
 void     n4s_renew(n4_client_t *c);
 int      n4s_reclaimable(const n4_client_t *c);   /* c の co_ownerid(要約 odig)が取り戻しの記録にあるか */
 void     n4s_record(n4_client_t *c);          /* 安定記憶に書く(RECLAIM_COMPLETE。段階 6)*/
+void     n4s_reboot(void);                     /* 段階 12: コア 0 の停止の後の立て直し */
 void     n4s_boot(int fresh);                 /* 起動したとき: 安定記憶から取り戻せる client を読み、あれば grace へ */
 
 n4_session_t *n4s_session_by_id(const uint8_t id[NFS4_SESSIONID]);

@@ -168,6 +168,8 @@ enum {
     VFS_OP_STREAMDIR,
     /* FS の内側で使う(呼び出し側は使わない) */
     VFS_OP_MOUNT_, VFS_OP_UNMOUNT_, VFS_OP_REAP_, VFS_OP_FREEZE_, VFS_OP_THAW_,
+    VFS_OP_FI_,              /* 複数コア: ほかのノードの解放の記録を当てる(段階 12)*/
+    VFS_OP_MKINO_,           /* 複数コア: ほかのノードに頼まれて inode を作る(段階 12 の区切り 3。ctx = fs_mkslot_t)*/
     VFS_OP_MAX_
 };
 
@@ -215,9 +217,18 @@ typedef struct {
     uint8_t  in_list;
     uint8_t  dirtied;        /* 何かを txn に入れた(確定を待つ)*/
     uint8_t  lazy;           /* 変えたのが時刻だけ: 確定を待たずに答える(区切り J、WRITE の上書き)*/
+    uint8_t  gate;           /* ディレクトリの delegation の門を通った(段階 10。通ったら変えているディレクトリの表に載る)*/
     uint64_t txn;
     uint64_t t_submit;
+    uint64_t tkt;            /* 段階 12: トークンを初めて待った順の番号(古いほど優先。0 = まだ待っていない)*/
+    uint32_t origin;         /* vfs_op_t の origin を受けたもの */
     struct vfs_op *next, *prev;
+    /* 複数コア(段階 12): 送り手(プロトコルのコア)だけが触る。ノードは触らない */
+    struct vfs_op *fnext, *fprev;
+    uint8_t  routed;         /* ノードへ送った(完了は送り手へ返す)*/
+    uint8_t  fnode;          /* 送ったノード */
+    void    *mk;             /* 段階 12 の区切り 3: inode の作成を頼んでいる枠(fs_mkslot_t)*/
+    uint32_t why;            /* 最後に知らせを待った所(fs_file.c / fs_ops.c の行。nodestat wait で出す)*/
 } vfs_op_priv_t;
 
 typedef struct vfs_op {
@@ -236,6 +247,13 @@ typedef struct vfs_op {
     uint64_t  off;           /* READ / WRITE / ALLOCATE / READDIR のクッキー */
     uint64_t  len;           /* READ / WRITE / ALLOCATE のバイト数、READDIR / READLINK の buf の大きさ */
     void     *buf;           /* READ / WRITE / READDIR / READLINK */
+    /* WRITE のデータが 2 片のとき(区切り O、受信のリングの端で折り返した): [0, split) が buf、[split, len) が buf2。
+     * buf2 = NULL なら 1 片(WRITE を出す側は必ず入れる)*/
+    const void *buf2;
+    uint64_t  split;
+    /* 変えた人(段階 10、ディレクトリの delegation): ディレクトリを変えたときに vfs_set_dir_hook の口へそのまま渡す値。
+     * 0 = 分からない(NFSv3 / SMB / FS の内側)。NFSv4 は client の番号 + 1。vfs_submit が受け取って 0 に戻す(1 回だけ効く)*/
+    uint32_t  origin;
     /* 結果 */
     int       status;        /* VFS_OK / VFS_E* */
     vfs_attr_t attr;         /* 対象(作ったもの)の属性 */
@@ -261,9 +279,27 @@ enum { VFS_XA_CREATE = 1u, VFS_XA_REPLACE = 2u };
 enum { VFS_SD_CREATE = 1u, VFS_SD_DROP = 2u };   /* STREAMDIR の flags。DROP = ストリームを全部捨てる(attr = 元の inode)*/   /* STREAMDIR の flags */
 #define VFS_XA_INTERNAL 0x01u   /* 名前の先頭がこれの拡張属性はサーバの内側で使う(NFS から名前を受けず、LISTXATTR に出さない。fs_ops.c)*/
 
-#define VFS_MAX_IO (1024u * 1024u)   /* 1 回の READ / WRITE の上限 */
+#define VFS_MAX_IO (8u * 1024u * 1024u)   /* 1 回の READ / WRITE の上限(段階 10 で 1 MiB → 8 MiB。SMB の MaxRead / MaxWriteSize)*/
 
 typedef uint32_t vfs_fs_t;
+
+/* ディレクトリの中身か属性が変わったときに呼ぶ口(段階 10、NFSv4 のディレクトリの delegation の呼び戻し)。
+ * FS のジョブの step の中で、変えた直後に呼ぶ(全部のプロトコルと FS の内側の変更。.snapshot の出入りも)。
+ * origin は変えた操作の vfs_op_t の origin。口は軽く(重い仕事は自分のジョブへ回す)。NULL で外す */
+/* origin が VFS_ORIGIN_GONE なら、そのディレクトリは消えた(持っている delegation は返せないので捨ててよい)*/
+#define VFS_ORIGIN_GONE 0xFFFFFFFFu
+typedef void (*vfs_dir_hook_t)(uint64_t fsid, uint64_t ino, uint32_t origin);
+vfs_dir_hook_t vfs_set_dir_hook(vfs_dir_hook_t h);   /* 前の口を返す */
+/* ディレクトリを変える前の門(段階 10)。ディレクトリを変える操作(CREATE / MKDIR / SYMLINK / MKNOD / LINK / REMOVE / RMDIR /
+ * RENAME / SETATTR / SETACL / SETXATTR / REMOVEXATTR)は、始める前に変えるディレクトリ(fh、LINK は fh2、RENAME は両方)ごとに
+ * 門に聞き、1 が返る間は待つ(FS のジョブが繰り返し聞く。門は呼び戻しを出して、返るか取り消すまで 1 を返す)。
+ * 変える前に待たせるのは、客が delegation を返す途中の GETATTR で新しい change を受けると、自分の変更と見て名前の引きを
+ * 確かめ直さなくなるから(後から呼び戻すだけでは古い中身が残る)。NULL で外す */
+typedef int (*vfs_dir_gate_t)(uint64_t fsid, uint64_t ino, uint32_t origin);
+vfs_dir_gate_t vfs_set_dir_gate(vfs_dir_gate_t g);   /* 前の門を返す */
+/* 門を通って変えている途中の操作があるディレクトリか(その間は delegation を渡さない。渡すと変更が後から入る)*/
+int vfs_dir_busy(uint64_t fsid, uint64_t ino);
+uint64_t vfs_dir_gate_waits(void);   /* 門で待たせた操作の数(表示)*/
 
 /* 受けたら 0(完了は done で)。受けられなければ負(done は呼ばない)。 */
 int vfs_submit(vfs_fs_t fs, vfs_op_t *op);
@@ -274,5 +310,6 @@ const char *vfs_op_name(int type);
  * vfs_submit はハンドルの fsid でスナップショットの FS へ振り分ける */
 int vfs_fsid_ok(vfs_fs_t fs, uint64_t fsid);
 #define VFS_SNAPDIR_NAME ".snapshot"
+#define VFS_SNAPDIR_INO 0xFFFFFFFFFFFFFF00ull   /* .snapshot の inode 番号(FS_SNAPDIR_INO と同じ)*/
 
 #endif /* VFS_H */

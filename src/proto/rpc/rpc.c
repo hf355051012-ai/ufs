@@ -79,9 +79,15 @@ static void put_accepted(xdr_enc_t *e, uint32_t xid, uint32_t stat)
 
 uint32_t rpc_process(const uint8_t *msg, uint32_t len, rpc_ctx_t *ctx, uint8_t *out, uint32_t cap)
 {
+    return rpc_process_split(msg, len, len, NULL, NULL, 0, ctx, out, cap);
+}
+
+uint32_t rpc_process_split(const uint8_t *msg, uint32_t split, uint32_t len, const uint8_t *msg2, uint8_t *scr, uint32_t scr_cap,
+                           rpc_ctx_t *ctx, uint8_t *out, uint32_t cap)
+{
     xdr_dec_t d;
     xdr_enc_t e;
-    xdr_dec_init(&d, msg, len);
+    xdr_dec_init_split(&d, msg, split, msg2, len, scr, scr_cap);
     xdr_enc_init(&e, out, cap);
 
     const uint32_t xid = xdr_get_u32(&d);
@@ -176,7 +182,7 @@ uint32_t rpc_process(const uint8_t *msg, uint32_t len, rpc_ctx_t *ctx, uint8_t *
     const uint32_t head = e.len;
     if (e.err) return 0;
     xdr_dec_t args;
-    xdr_dec_init(&args, d.p + d.off, d.len - d.off);
+    xdr_dec_rest(&args, &d);
     if (ctx->call) {
         rpc_call_t *c = ctx->call;
         c->enc = e;
@@ -203,6 +209,14 @@ uint32_t rpc_process(const uint8_t *msg, uint32_t len, rpc_ctx_t *ctx, uint8_t *
     xdr_enc_init(&e, out, cap);
     put_accepted(&e, xid, (uint32_t)why);
     return e.err ? 0 : e.len;
+}
+
+int rpc_call_grow(rpc_call_t *c, uint32_t need)
+{
+    if (c == NULL) return -1;
+    if (need <= c->enc.cap) return 0;
+    if (c->grow == NULL) return -1;
+    return c->grow(c, need);
 }
 
 void rpc_call_finish(rpc_call_t *c, int st)

@@ -43,6 +43,7 @@ uint32_t     g_n4_sess_cl[N4_SESSIONS];
 n4_owner_t   g_n4_owner[N4_OWNERS];
 n4_state_t   g_n4_state[N4_STATES];
 uint32_t     g_n4_boot;
+uint32_t     g_n4_ndirdeleg;
 uint8_t      g_n4_write_verf[NFS4_VERIFIER];
 
 static uint32_t s_clid_ctr;
@@ -242,6 +243,8 @@ static void disk_drop(n4_disk_rec_t *d, uint32_t i)
     disk_put(i, 4u);
 }
 
+static int s_n4_booted;   /* n4s_boot を済ませた(段階 12: n4s_reboot が下ろす)*/
+
 static void new_boot(void)
 {
     uint32_t r = 0;
@@ -250,6 +253,15 @@ static void new_boot(void)
     if (g_n4_boot == 0) g_n4_boot = 1;
     kst_be32(g_n4_write_verf, g_n4_boot);
     (void)osal_random(g_n4_write_verf + 4, 4);
+}
+
+/* 段階 12: コア 0 が止まり、プロトコルの層の状態を設定を終えた時点へ戻した後(platform の core0.c)。サーバが起動し直したのと
+ * 同じに見せる: 起動の印(clientid・stateid・書きの検証子)を新しくし、安定記憶の記録を読み直して grace へ入る */
+void n4s_reboot(void)
+{
+    new_boot();
+    s_n4_booted = 0;
+    n4s_boot(0);
 }
 
 void n4s_init(void)
@@ -375,12 +387,12 @@ void n4s_record(n4_client_t *c)
     c->recorded = 1;
 }
 
+
 void n4s_boot(int fresh)
 {
-    static int booted;
     n4_disk_rec_t *d = disk_index();
-    if (d == NULL || booted) return;
-    booted = 1;
+    if (d == NULL || s_n4_booted) return;
+    s_n4_booted = 1;
     rec_clear();
     s_nrec = 0;
     /* 起動のときに 1 回だけ(1,088 件を読む。要求の途中では呼ばれない)*/
@@ -448,6 +460,7 @@ static void state_drop(n4_state_t *s)
     if (s->owner < N4_OWNERS && s_own_nst[s->owner]) s_own_nst[s->owner]--;
     if (s->kind == N4S_OPEN) s_nst_open--;
     if (s->kind == N4S_LOCK) s_nst_lock--;
+    if (s->kind == N4S_DELEG && s->dtype == N4_DT_DIR && g_n4_ndirdeleg) g_n4_ndirdeleg--;   /* 段階 10 */
     bm_off(s_st_used, i);
     s->in_use = 0;
 }
@@ -560,6 +573,7 @@ void n4s_restart(void)
     kmemset(s_st_used, 0, sizeof(s_st_used));
     kmemset(s_cl_nst, 0, sizeof(s_cl_nst)); kmemset(s_own_nst, 0, sizeof(s_own_nst));
     s_nst_open = s_nst_lock = 0;
+    g_n4_ndirdeleg = 0;
     kmemset(s_nhead, 0, sizeof(s_nhead)); kmemset(s_nlink, 0, sizeof(s_nlink));
     kmemset(s_ochead, 0, sizeof(s_ochead)); kmemset(s_oclink, 0, sizeof(s_oclink));
     kmemset(s_own_used, 0, sizeof(s_own_used));

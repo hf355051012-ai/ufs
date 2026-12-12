@@ -309,10 +309,10 @@ static inline void bm_clr(uint64_t *m, uint32_t i) { m[i >> 6] &= ~(1ull << (i &
 static const uint8_t *qh(smb_slot_t *sl) { return sl->msg + sl->r.in_off; }
 static const uint8_t *qb(smb_slot_t *sl) { return sl->msg + sl->r.in_off + SMB_HDR; }
 static uint32_t qblen(smb_slot_t *sl) { return sl->r.in_len - SMB_HDR; }
-static uint8_t *body(smb_slot_t *sl) { return sl->rep + SMB_REP_BODY; }
+static uint8_t *body(smb_slot_t *sl) { return sl->rp + SMB_REP_BODY; }
 static uint8_t *rh(smb_slot_t *sl) { return body(sl) + sl->r.out_off; }
 static uint8_t *rb(smb_slot_t *sl) { return body(sl) + sl->r.out_off + SMB_HDR; }
-static uint32_t rcap(smb_slot_t *sl) { return SMB_REP_MAX - sl->r.out_off - SMB_HDR; }
+static uint32_t rcap(smb_slot_t *sl) { return sl->rep_cap - sl->r.out_off - SMB_HDR; }
 static void set_blen(smb_slot_t *sl, uint32_t n) { sl->r.out_len = sl->r.out_off + SMB_HDR + n; }
 
 /* 要求の中の (off, len) が要求の体に入っているか。off はヘッダの先頭から */
@@ -700,10 +700,10 @@ static int do_negotiate(smb_slot_t *sl)
     kst_le16(r + 2, (uint16_t)(SECMODE_SIGNING_ENABLED | (s_sign_required ? SECMODE_SIGNING_REQUIRED : 0u)));
     kst_le16(r + 4, DIALECT_311);
     kmemcpy(r + 8, s_server_guid, 16);
-    kst_le32(r + 24, 0x2u | 0x8u | 0x20u);      /* Capabilities: LEASING | MULTI_CHANNEL | DIRECTORY_LEASING(持続ハンドルはまだ言わない)*/
+    kst_le32(r + 24, 0x2u | 0x4u | 0x8u | 0x20u);   /* Capabilities: LEASING | LARGE_MTU | MULTI_CHANNEL | DIRECTORY_LEASING(持続ハンドルはまだ言わない)*/
     kst_le32(r + 28, SMB_IO_MAX);               /* MaxTransactSize */
-    kst_le32(r + 32, SMB_IO_MAX);               /* MaxReadSize */
-    kst_le32(r + 36, SMB_IO_MAX);               /* MaxWriteSize */
+    kst_le32(r + 32, smb_svc_iomax());          /* MaxReadSize(段階 10: 大きい READ は共有の置き場から借りる)*/
+    kst_le32(r + 36, smb_svc_iomax());          /* MaxWriteSize */
     kst_le64(r + 40, smb_now_filetime());
     kst_le64(r + 48, 0);                        /* ServerStartTime(3.1.1 は 0)*/
     const uint32_t secoff = SMB_HDR + 64u;
@@ -1281,7 +1281,7 @@ static uint32_t finish(smb_slot_t *sl)
     if (r->encrypted) {
         const uint32_t si = (uint32_t)r->enc_sess;
         sess_t *s = &s_sess[si];
-        uint8_t *tf = sl->rep + 4;
+        uint8_t *tf = sl->rp + 4;
         kmemset(tf, 0, SMB_TF_LEN);
         tf[0] = 0xFD; tf[1] = 'S'; tf[2] = 'M'; tf[3] = 'B';
         tf_nonce(s, tf);
@@ -1401,7 +1401,7 @@ int smb2_fin_step(smb_slot_t *sl, uint64_t t0, uint32_t budget_us)
     if (r->encrypted) {
         sess_t *s = &s_sess[w->si];
         if (s->st == SS_FREE || s->id != w->sid) { fin_destroy(sl); return -1; }
-        uint8_t *tf = sl->rep + 4;
+        uint8_t *tf = sl->rp + 4;
         if (!w->started) {
             x_begin(w, s, &s->enc, tf, r->out_len);
             w->started = 1;
@@ -2161,7 +2161,7 @@ static uint32_t run(smb_slot_t *sl)
         r->can_park = len - r->in_off <= SMB_ASYNC_REQ && async_free_slot() != ~0u;   /* この要求から終わりまでが写せる */
         r->park_quiet = 0;
         const uint32_t o = align8(r->out_len);
-        if (o + SMB_HDR + 512u > SMB_REP_MAX) return SMB_CLOSE;
+        if (o + SMB_HDR + 512u > sl->rep_cap) return SMB_CLOSE;
         kmemset(body(sl) + r->out_len, 0, o - r->out_len);
         if (r->prev_out != ~0u) kst_le32(body(sl) + r->prev_out + 20, o - r->prev_out);
         r->out_off = o;
@@ -2303,18 +2303,20 @@ int smb2_prep_step(smb_slot_t *sl, uint64_t t0, uint32_t budget_us)
         sess_t *s = &s_sess[w->si];
         if (s->st == SS_FREE || s->id != w->sid) { s_st.decrypt_fail++; return -1; }
         const uint32_t olen = sl->msg_len - SMB_TF_LEN;
+        /* 大きい要求(共有の置き場から借りた。段階 10)はその場で解く(plain は枠の大きさしか無い)*/
+        uint8_t *pl = sl->big_req ? sl->big_req + SMB_TF_LEN : sl->plain;
         while (olen - w->off > SMB_WORK_CHUNK) {
             if (get_us_from(t0) >= budget_us) return 1;
-            x_open(w, s, m + SMB_TF_LEN + w->off, sl->plain + w->off, SMB_WORK_CHUNK);
+            x_open(w, s, m + SMB_TF_LEN + w->off, pl + w->off, SMB_WORK_CHUNK);
             w->off += SMB_WORK_CHUNK;
         }
         if (get_us_from(t0) >= budget_us) return 1;
-        if (x_open_final(w, s, m + SMB_TF_LEN + w->off, sl->plain + w->off, olen - w->off, m + 4) != 0) {
-            crypto_wipe(sl->plain, olen);
+        if (x_open_final(w, s, m + SMB_TF_LEN + w->off, pl + w->off, olen - w->off, m + 4) != 0) {
+            crypto_wipe(pl, olen);
             s_st.decrypt_fail++;
             return -1;
         }
-        sl->msg = sl->plain;
+        sl->msg = pl;
         sl->plain_len = olen;
         w->enc = 1;
         w->kind = 0;
@@ -2359,6 +2361,16 @@ int smb2_init(void)
     kmemset(s_asi, 0xFF, sizeof(s_asi));
     if (smb2_share_add("IPC$", 0, NULL) >= 0) s_share[0].ipc = 1;
     return 0;
+}
+
+/* 段階 12: コア 0 が止まり、プロトコルの層を設定を終えた時点へ戻した後(platform の core0.c)。セッションの番号を前と重ならない
+ * 所から振り直す(戻した数えのままだと、止まる前に客が持っていた番号を別の客の新しいセッションに振りうる)*/
+void smb2_reboot(void)
+{
+    uint64_t r = 0;
+    (void)osal_random(&r, sizeof(r));
+    s_sess_ctr = (((osal_wallclock_ns() / 1000000000ull) & 0xFFFFFull) << 20) ^ (r & 0xFFFFFull);   /* 番号は (数え << 16) なので 40 ビットに収める */
+    s_tree_ctr += (uint32_t)(r >> 32) & 0xFFFFu;
 }
 
 void smb2_show(void)

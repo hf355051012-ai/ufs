@@ -66,6 +66,46 @@ static int s_slot[2] = { -1, -1 };
 static int s_nic;                   /* 1 = NIC を立てた */
 static volatile sig_atomic_t s_stop_sig;
 
+/* ---- nicstat [clear](段階 10 の区切り R。vfio_nvme の nicstat を縮めたもの)----
+ * clear で今の値を基準にし、引数なしで基準からの差を出す。PAUSE(線を止められた / 止めた)、ポートのバッファの捨て、
+ * 受信キューの WQE 切れ(out_of_buffer。キュー N = core N+1。受信を処理するコアが追いつかないと増え、相手には再送に見える)。 */
+static mlx5_port_stats_t s_nic_base[2];
+static uint64_t s_nic_base_t;
+static void nicstat_cmd(const char *arg)
+{
+    mlx5_dev_t *devs[2] = { &s_dev0, &s_dev1 };
+    if (!s_nic) { uart_printf("nicstat: NIC を立てていない\n"); return; }
+    if (!strncmp(arg, "clear", 5) || !s_nic_base_t) {
+        for (int pf = 0; pf < 2; pf++) (void)mlx5_port_stats_read(devs[pf], &s_nic_base[pf]);
+        s_nic_base_t = timer_now();
+        uart_printf("nicstat: 基準を取った\n");
+        return;
+    }
+    const uint64_t dt_us = get_us_from(s_nic_base_t) ? get_us_from(s_nic_base_t) : 1u;
+    for (int pf = 0; pf < 2; pf++) {
+        mlx5_port_stats_t now;
+        if (mlx5_port_stats_read(devs[pf], &now) != 0 && !now.ok) { uart_printf("nicstat: pf%d 読めない\n", pf); continue; }
+        const mlx5_port_stats_t *b = &s_nic_base[pf];
+        uart_printf("nicstat: pf%d(%llu ms): 受信 %llu フレーム %llu MB/s、送信 %llu フレーム %llu MB/s、PAUSE 受信 %llu 回 %llu us / 送信 %llu 回 %llu us、"
+                    "捨て 物理層 受信 %llu / 送信 %llu、受信バッファ ほぼ満杯 %llu / 満杯 %llu、WQE 切れ",
+                    pf, (unsigned long long)(dt_us / 1000u),
+                    (unsigned long long)(now.rx_frames - b->rx_frames), (unsigned long long)((now.rx_octets - b->rx_octets) / dt_us),
+                    (unsigned long long)(now.tx_frames - b->tx_frames), (unsigned long long)((now.tx_octets - b->tx_octets) / dt_us),
+                    (unsigned long long)(now.rx_pause - b->rx_pause), (unsigned long long)(now.rx_pause_us - b->rx_pause_us),
+                    (unsigned long long)(now.tx_pause - b->tx_pause), (unsigned long long)(now.tx_pause_us - b->tx_pause_us),
+                    (unsigned long long)(now.rx_discards_phy - b->rx_discards_phy), (unsigned long long)(now.tx_discards_phy - b->tx_discards_phy),
+                    (unsigned long long)(now.rx_buf_almost_full - b->rx_buf_almost_full), (unsigned long long)(now.rx_buf_full - b->rx_buf_full));
+        uint32_t sum = 0;
+        for (unsigned q = 0; q < MLX5_NUM_RXQ; q++) {
+            if (!now.oob_valid[q]) continue;
+            const uint32_t d = now.out_of_buffer[q] - b->out_of_buffer[q];
+            sum += d;
+            if (d) uart_printf(" q%u=%u", q, d);
+        }
+        uart_printf(" 合計 %u\n", sum);
+    }
+}
+
 /* ---- 自己検査 ---- */
 static int selftest_crc32c(void)
 {
@@ -332,6 +372,8 @@ static void nfs_cmd(const char *arg)
  *   smb sign on|off                 署名を必ず求める
  *   smb drop                        接続を全部閉じる
  *   smb clear                       統計を消す
+ *   smb iomax <バイト>              MaxReadSize / MaxWriteSize(段階 10。64 KiB〜8 MiB、既定 8 MiB)
+ *   smb bigpool <MiB>               試験用: 大きい I/O の共有の置き場を絞る(0 = 全部)
  *   smb [show]                      状態と統計 */
 static int s_smb_share = -1;
 static int s_smb_started;
@@ -343,6 +385,31 @@ static void smb_cmd(const char *arg)
     if (!strcmp(a1, "hold")) {   /* 段階 10 の区切り I: 受信のリングに留める WRITE の最小の長さ(0 = 留めない、写す)*/
         if (a2[0]) smb_svc_set_hold_min((uint32_t)strtoul(a2, NULL, 0));
         uart_printf("smb: 受信のリングに留める WRITE = %u バイト以上(0 = 留めない、写す)\n", smb_svc_hold_min());
+        return;
+    }
+    if (!strcmp(a1, "holdwrap")) {   /* 区切り O: 受信のリングの端で折り返す WRITE も留める(0 = 写す)*/
+        if (a2[0]) smb_svc_set_hold_wrap((uint32_t)strtoul(a2, NULL, 0));
+        uart_printf("smb: 端で折り返す WRITE も留める = %u\n", smb_svc_hold_wrap());
+        return;
+    }
+    if (!strcmp(a1, "holdenc")) {   /* 区切り M: 暗号の要求をリングに留めて直に解く(0 = 写してから解く)*/
+        if (a2[0]) smb_svc_set_hold_enc((uint32_t)strtoul(a2, NULL, 0));
+        uart_printf("smb: 暗号の要求をリングに留めて直に解く = %u\n", smb_svc_hold_enc());
+        return;
+    }
+    if (!strcmp(a1, "ref")) {   /* 段階 10: 写さずに参照で送る応答の最小の長さ(0 = いつも写す)*/
+        if (a2[0]) smb_svc_set_ref_min((uint32_t)strtoul(a2, NULL, 0));
+        uart_printf("smb: 写さずに参照で送る応答 = %u バイト以上(0 = いつも送信のリングへ写す)\n", smb_svc_ref_min());
+        return;
+    }
+    if (!strcmp(a1, "bigpool")) {   /* 試験用: 大きい I/O の共有の置き場を絞る(MiB、0 = 全部)*/
+        const int r = smb_svc_big_limit((uint32_t)strtoul(a2, NULL, 0));
+        uart_printf("smb: 共有の置き場を %s MiB に%s\n", a2, r == 0 ? "した" : "できない(使っている)");
+        return;
+    }
+    if (!strcmp(a1, "iomax")) {   /* 段階 10: MaxReadSize / MaxWriteSize(次の NEGOTIATE から。64 KiB〜8 MiB)*/
+        if (a2[0]) smb_svc_set_iomax((uint32_t)strtoul(a2, NULL, 0));
+        uart_printf("smb: MaxReadSize / MaxWriteSize = %u バイト(次の NEGOTIATE から)\n", smb_svc_iomax());
         return;
     }
     if (!strcmp(a1, "start")) {
@@ -541,8 +608,8 @@ static void cmd_help(void)
                 "  tcpq [clear]             網のコアとファイル側のコアの受け渡し(TCP のリング / UDP の待ち行列)の統計\n"
                 "  txdrop <N>               試験: データを持つ送信のセグメントを N 個に 1 個捨てる(0 = 止める)\n"
                 "  fs ...                   FS(fs help)。fsmodel <種> <回数> [間隔] / fscrash <種> <回数> [k の間隔] / fstorn <種> <回数>\n"
-                "  rpc [stat|clear|test|maxrec <n>|hold <n>|syncclose on|off|start]  ONC RPC(rpcbind 111 / NFS 2049)の統計・自己検査\n"
-                "  smb [start|hold <n>|user <名前> <パスワード> [uid gid]|encrypt all|share on|off|sign on|off|drop|clear]  SMB 3.1.1(445)\n"
+                "  rpc [stat|clear|test|maxrec <n>|hold <n>|bigpool <MiB>|syncclose on|off|start]  ONC RPC(rpcbind 111 / NFS 2049)の統計・自己検査\n"
+                "  smb [start|hold <n>|iomax <n>|bigpool <MiB>|user <名前> <パスワード> [uid gid]|encrypt all|share on|off|sign on|off|drop|clear]  SMB 3.1.1(445)\n"
                 "  quit                     終わる(NIC を返す)\n");
 }
 
@@ -584,6 +651,12 @@ static void dispatch(char *line)
         if (*arg) g_fs_seg_merge = (uint32_t)atoi(arg);
         uart_printf("segmerge: %u(1 = 続いた書いてある extent を 1 つの I/O に、0 = extent ごと)\n", g_fs_seg_merge);
     }
+    else if (!strcmp(line, "iodepth")) {
+        /* 段階 10: 1 つの READ / WRITE の中で同時に出す区間の I/O の数(1 = 区間ごとに待つ、前の形)*/
+        extern uint32_t g_fs_io_depth;
+        if (*arg && atoi(arg) > 0) g_fs_io_depth = (uint32_t)atoi(arg);
+        uart_printf("iodepth: %u(1 つの READ / WRITE の中で同時に出す 64 KiB の区間の I/O)\n", g_fs_io_depth);
+    }
     else if (!strcmp(line, "kpar")) {
         /* 段階 10 の区切り J: PI を付ける写しの手伝いのコア。`kpar <数>` でコア 6 から立てる(立て直しはしない)、
          * `kpar min <ブロック>` で配る区間の最小(0 = 配らない) */
@@ -607,6 +680,36 @@ static void dispatch(char *line)
         uart_printf("blkcore: %u(ブロック側の模擬の実行のコア。完了の cb はコア 0)\n", blk_emul_exec_core());
     }
     else if (!strcmp(line, "jobs")) job_list_dump();
+    else if (!strcmp(line, "cpustat")) {   /* 段階 12: コアの稼働率。start で計り始め、引数なしで表示、stop で止める */
+        if (!strcmp(arg, "start")) job_cpustat_start();
+        else if (!strcmp(arg, "stop")) job_cpustat_stop();
+        job_cpustat_dump();
+    }
+    else if (!strcmp(line, "netstop")) {   /* 段階 12: 網のコアを止める試験。netstop <コア> [lock](lock = ロックを持ったまま)*/
+        const unsigned c = (unsigned)strtoul(arg, NULL, 0);
+        if (c == 0u || c > g_net_mt_cores) uart_printf("netstop: 網のコアは 1..%u\n", (unsigned)g_net_mt_cores);
+        else if (strstr(arg, "lock")) g_net_stop_lock = c;
+        else { uart_printf("[試験] core%u を止める\n", c); smp_core_halt(c); }
+    }
+    else if (!strcmp(line, "core0")) {   /* 段階 12: コア 0 の停止の引き継ぎ。core0 arm [コア] / deadms <ms> / 引数なしで状態 */
+        extern int core0_arm(unsigned core);
+        extern void core0_show(void);
+        extern volatile uint32_t g_core0_dead_ms;
+        if (!strncmp(arg, "arm", 3)) (void)core0_arm((unsigned)strtoul(arg + 3, NULL, 0));
+        else if (!strncmp(arg, "deadms", 6)) g_core0_dead_ms = (uint32_t)strtoul(arg + 6, NULL, 0);
+        core0_show();
+    }
+    else if (!strcmp(line, "core0stop")) {   /* 段階 12: コア 0 を止める試験。core0stop [lock](lock = 網のコアと分け合うロックを持ったまま)*/
+        if (smp_core_index() != 0u) uart_printf("core0stop: core0 はもう止まっている(殻は core%u)\n", smp_core_index());
+        else if (strstr(arg, "lock")) tcp_test_stop_holding_lock();
+        else { uart_printf("[試験] core0 を止める\n"); uart_flush(); smp_core_halt(0u); }
+    }
+    else if (!strcmp(line, "netcore")) {   /* 段階 12: 見張りの状態。netcore deadms <ms> / lockms <ms> で変える */
+        if (!strncmp(arg, "deadms", 6)) g_net_dead_ms = (uint32_t)strtoul(arg + 6, NULL, 0);
+        else if (!strncmp(arg, "lockms", 6)) g_smp_lock_dead_ms = (uint32_t)strtoul(arg + 6, NULL, 0);
+        net_core_watch_dump();
+        uart_printf("ロックを待つ上限 %u ms(過ぎたらコントローラの障害)\n", (unsigned)g_smp_lock_dead_ms);
+    }
     else if (!strcmp(line, "uart")) uart_buffer_show();
     else if (!strcmp(line, "osal")) {
         const uint64_t w = osal_wallclock_ns();
@@ -620,6 +723,11 @@ static void dispatch(char *line)
         uart_printf("netmt: %u(1 = コア 0 だけ、N = 受信を core1..coreN へ)\n", g_net_mt_cores);
     } else if (!strcmp(line, "tcpq")) {
         if (!strcmp(arg, "clear")) tcpq_stat_clear();
+        else if (!strncmp(arg, "inflight", 8)) {   /* 段階 10: 1 本の接続で ACK を待つ量の上限(0 = 決めない)*/
+            extern uint32_t g_tcpq_inflight;
+            if (arg[8]) g_tcpq_inflight = (uint32_t)strtoul(arg + 8, NULL, 0);
+            uart_printf("tcpq: 1 本の接続で ACK を待つ量の上限 = %u バイト(0 = 決めない)\n", g_tcpq_inflight);
+        }
         else {
             tcpq_show();
             uint32_t uq = 0, ud = 0;
@@ -635,11 +743,19 @@ static void dispatch(char *line)
             }
             uart_printf("tcp: 間引いた ACK: 溜まって返した %u / 期限切れで返した %u、間引きをやめた %u 回 / 試し直した %u 回\n", bc, be, to, tr);
         }
-    } else if (!strcmp(line, "ackthresh") || !strcmp(line, "ackhold")) {
-        /* 試験: ACK の間引き(ackthresh N = N セグメントごとに 1 回、ackhold N = 返していない ACK を返すまでの受信の周回)*/
-        volatile uint32_t *v = !strcmp(line, "ackthresh") ? &g_tcp_ack_threshold : &g_tcp_ack_hold;
+    } else if (!strcmp(line, "ackthresh") || !strcmp(line, "ackhold") || !strcmp(line, "ackstream") || !strcmp(line, "ackstreamhold")) {
+        /* 試験: ACK の間引き(ackthresh N = N セグメントごとに 1 回、ackhold N = 返していない ACK を返すまでの受信の周回、
+         * ackstream N = メッセージの途中の満杯のセグメントは N 個ごと(0 = 使わない)、ackstreamhold N = その期限の周回)*/
+        volatile uint32_t *v = !strcmp(line, "ackthresh") ? &g_tcp_ack_threshold : !strcmp(line, "ackhold") ? &g_tcp_ack_hold
+                             : !strcmp(line, "ackstream") ? &g_tcp_ack_stream : &g_tcp_ack_stream_hold;
         if (*arg) *v = (uint32_t)strtoul(arg, NULL, 0);
         uart_printf("%s: %u\n", line, *v);
+    } else if (!strcmp(line, "tcprwin")) {
+        /* 試験(段階 10 の区切り R): 広告する受信窓の上限(バイト、0 = 既定 = 受信キューの枠 x MSS / 2)。次に送る ACK から */
+        if (*arg) g_tcp_rwin_cap = (uint32_t)strtoul(arg, NULL, 0);
+        uart_printf("tcprwin: %u(0 = 既定 = 受信キューの枠 x MSS / 2)\n", g_tcp_rwin_cap);
+    } else if (!strcmp(line, "nicstat")) {
+        nicstat_cmd(arg);
     } else if (!strcmp(line, "txdrop")) {
         /* 試験: データを持つ送信のセグメントを N 個に 1 個捨てる(0 = 止める)。再送の道を通す */
         g_tcp_tx_drop_every = (uint32_t)atoi(arg);
@@ -654,6 +770,8 @@ static void dispatch(char *line)
         smbcrypto_cmd(arg);   /* 段階 9: SMB の暗号部品の検算 */
     } else if (!strcmp(line, "tlssrv")) {
         tlssrv_cmd(arg);   /* 段階 8: 証明書の握手を Python の ssl と */
+    } else if (!strcmp(line, "fsgate")) {
+        (void)fs_gate_test(!strcmp(arg, "nogate"));   /* 段階 10: ディレクトリの門と口 */
     } else if (!strcmp(line, "fsbusy")) {
         /* fsbusy [nowake](段階 7: ブロック側に断られた読みが止まらない)*/
         (void)fs_busy_test(!strcmp(arg, "nowake"));
@@ -688,7 +806,7 @@ static void dispatch(char *line)
     } else if (!strcmp(line, "smb")) {
         smb_cmd(arg);   /* 段階 9: SMB 3.1.1 */
     } else if (!strcmp(line, "nfs4")) {
-        /* nfs4 [show] | restart | grace <秒> | stat clear */
+        /* nfs4 [show] | restart | grace <秒> | rcache <数> | dirdeleg 0|1 | stat clear */
         if (!strncmp(arg, "restart", 7)) { nfs4_restart(); uart_printf("nfs4: 2049 の接続を %u 本閉じた\n", rpc_svc_tcp_drop(NFS_PORT)); }
         else if (!strncmp(arg, "grace", 5)) {
             nfs4_set_grace((uint32_t)strtoul(arg + 5, NULL, 0));
@@ -696,6 +814,10 @@ static void dispatch(char *line)
         } else if (!strncmp(arg, "rcache", 6)) {
             /* 陰性対照(区切り E): 応答のキャッシュの置き場で使ってよい塊の数 */
             nfs4_set_rcache((uint32_t)strtoul(arg + 6, NULL, 0));
+            nfs4_show();
+        } else if (!strncmp(arg, "dirdeleg", 8)) {
+            /* ディレクトリの delegation を渡すか(段階 10。比べるため。持っているものは返るまで残る)*/
+            nfs4_set_dirdeleg((uint32_t)strtoul(arg + 8, NULL, 0));
             nfs4_show();
         } else if (!strncmp(arg, "stat clear", 10)) nfs4_stat_clear();
         else nfs4_show();
@@ -726,9 +848,18 @@ static void dispatch(char *line)
         else if (!strncmp(arg, "syncclose", 9)) {
             rpc_svc_set_sync_close(strstr(arg, "on") != NULL);
             uart_printf("rpc: 閉じ方 = %s\n", rpc_svc_sync_close() ? "tcp_close()(その場で待つ。陰性対照)" : "tcp_close_begin()(待たない)");
+        } else if (!strncmp(arg, "holdwrap", 8)) {   /* 区切り O: 受信のリングの端で折り返す記録も留める(0 = 写す)*/
+            if (arg[8]) rpc_svc_set_hold_wrap((uint32_t)strtoul(arg + 8, NULL, 0));
+            uart_printf("rpc: 端で折り返す記録も留める = %u\n", rpc_svc_hold_wrap());
         } else if (!strncmp(arg, "hold", 4)) {
             if (arg[4]) rpc_svc_set_hold_min((uint32_t)strtoul(arg + 4, NULL, 0));
             uart_printf("rpc: 受信のリングに留める記録 = %u バイト以上(0 = 留めない、写す)\n", rpc_svc_hold_min());
+        } else if (!strncmp(arg, "ref", 3)) {   /* 段階 10: 写さずに参照で送る応答の最小の長さ(0 = いつも写す)*/
+            if (arg[3]) rpc_svc_set_ref_min((uint32_t)strtoul(arg + 3, NULL, 0));
+            uart_printf("rpc: 写さずに参照で送る応答 = %u バイト以上(0 = いつも送信のリングへ写す)\n", rpc_svc_ref_min());
+        } else if (!strncmp(arg, "bigpool", 7)) {
+            const int r = rpc_svc_big_limit((uint32_t)strtoul(arg + 7, NULL, 0));
+            uart_printf("rpc: 共有の置き場を %lu MiB に%s\n", strtoul(arg + 7, NULL, 0), r == 0 ? "した" : "できない(使っている)");
         } else if (!strncmp(arg, "maxrec", 6)) {
             const unsigned long v = strtoul(arg + 6, NULL, 0);
             rpc_svc_set_max_record((uint32_t)v);
@@ -789,6 +920,44 @@ static void run_shell(void)
             }
         } else usleep(200);
     }
+}
+
+/* 段階 12: コア 0 が止まった後の殻(core0.c が立て直した後に、立て直したコアのジョブとして回す)。読むのは 1 ms に 1 回。
+ * コマンドの中でスケジューラを回して待つもの(mount など)のために、dispatch の間は入れ子の tick を許す */
+static job_result_t shell_job_step(job_t *self)
+{
+    (void)self;
+    static char line[SHELL_LINE_MAX];
+    static size_t len;
+    static uint64_t t_in;
+    if (t_in != 0u && get_us_from(t_in) < 1000u) return JOB_WAITING;
+    t_in = timer_now();
+    unsigned char ch;
+    ssize_t r;
+    while ((r = read(0, &ch, 1)) == 1) {
+        if (ch == '\n') {
+            line[len] = 0;
+            job_tick_reenter_begin();
+            dispatch(line);
+            job_tick_reenter_end();
+            len = 0;
+            uart_printf("> ");
+        } else if (len + 1u < sizeof(line)) {
+            line[len++] = (char)ch;
+        }
+        if (s_stop_sig) break;
+    }
+    if (s_stop_sig) app_shutdown(s_stop_sig == SIGINT ? "SIGINT" : s_stop_sig == SIGTERM ? "SIGTERM" : "SIGHUP", 0);
+    if (r == 0 && !isatty(0)) app_shutdown("標準入力が閉じた", 0);
+    return JOB_WAITING;
+}
+
+void shell_start_on(unsigned core)
+{
+    job_t *j = job_spawn(shell_job_step, NULL, "shell");
+    if (j == NULL) { uart_printf("[!] 殻のジョブを作れない\n"); return; }
+    job_pin_to_core(j, core);
+    uart_printf("\n==== 殻を core%u へ移した ====\n> ", core);
 }
 
 void smp_pin_main(void);   /* hal_smp.c */

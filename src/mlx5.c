@@ -1086,7 +1086,7 @@ static int mlx5_cmd_exec_shutdown(mlx5_dev_t *dev, const uint8_t *in, uint32_t i
     const uint64_t st = timer_now();
     int locked = 0;
     while (!timeout_ms(st, 1000u)) {
-        if (!__atomic_exchange_n(&s_mlx5_cmd_lock, 1u, __ATOMIC_ACQUIRE)) { locked = 1; break; }
+        { uint32_t e = 0u; if (__atomic_compare_exchange_n(&s_mlx5_cmd_lock, &e, smp_core_index() + 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) { locked = 1; break; } }
         __builtin_ia32_pause();
     }
     if (!locked) uart_printf("mlx5: 終了処理: コマンドの排他が 1 秒空かないので、排他なしで出す\n");

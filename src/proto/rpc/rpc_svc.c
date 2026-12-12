@@ -22,7 +22,7 @@
 /* TCP の接続は tcpq(網のコアとの間の受信 / 送信のリング、SMP)を通す。閉じるのは網のコアなので、
  * 閉じた接続の枠はすぐ使い回せる(閉じかけの TCP の状態は tcpq の側が持つ)。 */
 enum { SC_FREE = 0, SC_ACTIVE = 2 };
-enum { SL_FREE = 0, SL_RECV = 1, SL_PROC = 2, SL_READY = 3 };
+enum { SL_FREE = 0, SL_RECV = 1, SL_PROC = 2, SL_READY = 3, SL_ACK = 4 };   /* ACK = 写さずに送った応答の ACK を待つ(段階 10)*/
 
 struct svc_conn;
 
@@ -38,8 +38,22 @@ typedef struct svc_slot {
     uint8_t         *rq;
     tcpq_conn_t     *hq;
     uint32_t         hidx;
+    const uint8_t   *rq2;        /* 区切り O: 記録がリングの端で折り返した。[0, rsplit) が rq、残りが rq2(リングの先頭)*/
+    uint32_t         rsplit;
     uint64_t         t_ready;    /* 記録が揃った時刻(応答ができるまでの時間を数える。区切り J の調べ)*/
-    uint8_t          req[RPC_SVC_MAX_RECORD];
+    /* 大きい記録と応答(段階 10): 枠の置き場に入らないものだけ共有の置き場から借りる。rp = 応答(レコードマークの 4 バイトから。
+     * ふつうは rep)、big_req = 借りた要求の置き場(rq がそこを指す)、big_rep = 借りた応答の置き場(rp がそこを指す)*/
+    uint8_t         *rp;
+    uint8_t         *big_req, *big_rep;
+    uint32_t         big_req_len, big_rep_len;
+    /* 写さずに送った応答(段階 10、SL_ACK): aq = その tcpq の接続、aticket = tcpq_send_ref の番号 */
+    tcpq_conn_t     *aq;
+    uint32_t         aticket;
+    /* TLS の応答を参照で送る(区切り N): tx_buf = 暗号化したレコードを並べる置き場(要求の置き場 req か、入らなければ借りた
+     * big_tx)、tx_out = 書いた長さ、tx_sent = 参照で渡した長さ、anref = 渡した参照の数(ACK の後に tcpq_unhold する数)*/
+    uint8_t         *tx_buf, *big_tx;
+    uint32_t         tx_out, tx_sent, anref, big_tx_len;
+    uint8_t          req[RPC_SVC_SLOT_REQ];
     uint8_t          rep[4u + RPC_SVC_REPLY_MAX];
     uint8_t          scratch[RPC_SVC_SCRATCH];
 } __attribute__((aligned(64))) svc_slot_t;
@@ -121,7 +135,24 @@ static uint64_t   s_lat_sum_us, s_lat_n, s_lat_max_us;   /* 記録が揃って�
 static uint32_t   s_max_record = RPC_SVC_MAX_RECORD;
 /* 受信のリングに留める記録の最小の長さ(区切り I。0 = 留めない = 前の形で写す。`rpc hold <バイト>`)。小さい記録は写す方が安い */
 static uint32_t   s_hold_min = 8192u;
-static uint64_t   s_held, s_hold_wait;
+static uint64_t   s_held, s_hold_wait, s_held_wrap;
+/* 端で折り返す記録も留めるか(区切り O。0 = 前の形で置き場へ写す。`rpc holdwrap 0|1`)*/
+static uint32_t   s_hold_wrap = 1u;
+void rpc_svc_set_hold_wrap(uint32_t on) { s_hold_wrap = on; }
+uint32_t rpc_svc_hold_wrap(void) { return s_hold_wrap; }
+/* TLS の受信の暗号文を、受信のリングを指したまま tls13_input に渡すか(段階 10。0 = 前の形で x->ct へ写してから渡す。
+ * `rpc tlspeek 0|1`)。tls13_input は入力を指したまま残さない(切れたレコードは自分の rbuf へ写す)ので、渡した分は
+ * すぐリングへ返してよい。レコードが丸ごと続いていればその 1 レコードだけを渡し、近道でリングから平文へ直に復号する */
+static uint32_t   s_tls_peek = 1u;
+static uint64_t   s_tls_peek_whole, s_tls_peek_part, s_tls_peek_wait;
+void rpc_svc_set_tls_peek(uint32_t on) { s_tls_peek = on; }
+uint32_t rpc_svc_tls_peek(void) { return s_tls_peek; }
+/* 大きい記録と応答の共有の置き場(段階 10)*/
+static uint8_t  s_big_mem[RPC_SVC_BIG_POOL] __attribute__((aligned(4096)));
+static uint64_t s_big_map[(RPC_SVC_BIG_POOL >> RPC_SVC_BIG_SHIFT) / 64u + 1u];
+static kbig_t   s_big;
+static int      s_big_init;
+static uint64_t s_big_rx, s_big_rx_wait, s_big_rep_n, s_big_rep_fail;
 /* 1 = 閉じるときに網のコアで tcp_close()(その場で待つ、vfio_nvme の元の形)を使う。**恒久の陰性対照**(`rpc syncclose on`)。
  * 既定 0 = tcp_close_begin()(待たない)。 */
 static int        s_sync_close;
@@ -145,13 +176,24 @@ void rpc_svc_tls_set(const void *cert, void (*keylog)(void *arg, const char *lin
 void rpc_svc_tls_show(void)
 {
     osal_log(OSAL_LOG_INFO, "rpc: TLS %s: STARTTLS %u、握手が済んだ %u、失敗 %u、close_notify %u、"
-             "握手の計算(tls13_work)%llu 回 最大 %llu us、受信の復号(tls13_input)最大 %llu us\n",
+             "握手の計算(tls13_work)%llu 回 最大 %llu us、受信の復号(tls13_input)最大 %llu us、"
+             "リングを指したまま復号(%s): 丸ごとのレコード %llu・切れた分 %llu・残りを待った %llu\n",
              s_tls_cert ? "あり" : "なし", s_tls_starts, s_tls_open, s_tls_fail, s_tls_close_notify,
-             (unsigned long long)s_tls_work_calls, (unsigned long long)s_tls_work_max_us, (unsigned long long)s_tls_feed_max_us);
+             (unsigned long long)s_tls_work_calls, (unsigned long long)s_tls_work_max_us, (unsigned long long)s_tls_feed_max_us,
+             s_tls_peek ? "on" : "off", (unsigned long long)s_tls_peek_whole, (unsigned long long)s_tls_peek_part, (unsigned long long)s_tls_peek_wait);
 }
 
 void rpc_svc_set_sync_close(int on) { s_sync_close = on ? 1 : 0; }
+int rpc_svc_big_limit(uint32_t mib) { return s_big_init ? kbig_limit(&s_big, mib << (20u - RPC_SVC_BIG_SHIFT)) : -1; }
 void rpc_svc_set_hold_min(uint32_t bytes) { s_hold_min = bytes; }
+/* 写さずに(送信のリングを通さずに)参照で送る応答の最小の長さ(段階 10。0 = いつも写す = 前の形。`rpc ref <バイト>`)。
+ * 枠は相手が ACK するまで使い回さない。小さい応答は写して枠をすぐ返す方が安い */
+static uint32_t   s_ref_min = 16384u;
+static uint32_t   s_ack_n;   /* SL_ACK の枠の数 */
+static uint64_t   s_ref_sent, s_ref_bytes, s_ref_full;
+static uint64_t   s_tls_ref, s_tls_ref_bytes, s_tls_ref_nobuf;   /* TLS の応答を参照で送った数・長さ、置き場が借りられず写した数(区切り N)*/
+void rpc_svc_set_ref_min(uint32_t bytes) { s_ref_min = bytes; }
+uint32_t rpc_svc_ref_min(void) { return s_ref_min; }
 uint32_t rpc_svc_hold_min(void) { return s_hold_min; }
 int  rpc_svc_sync_close(void) { return s_sync_close; }
 
@@ -173,6 +215,12 @@ static svc_slot_t *slot_get(svc_conn_t *c)
         s->starttls = 0;
         s->rq = s->req;
         s->hq = NULL;
+        s->rq2 = NULL;
+        s->rp = s->rep;
+        s->big_req = s->big_rep = NULL;
+        s->tx_buf = s->big_tx = NULL;
+        s->tx_out = s->tx_sent = s->anref = 0;
+        s->call.grow = NULL;
         c->nslots++;
         if (++s_slots_used > s_slots_max) s_slots_max = s_slots_used;
         return s;
@@ -195,6 +243,7 @@ static void hold_done(svc_slot_t *sl)
     if (q == NULL) return;
     sl->hq = NULL;
     sl->rq = sl->req;
+    sl->rq2 = NULL;
     svc_conn_t *c = sl->conn;
     if (c != NULL && c->st == SC_ACTIVE && c->q == q) {
         c->hold[sl->hidx].done = 1;
@@ -207,9 +256,23 @@ static void hold_done(svc_slot_t *sl)
     tcpq_unhold(q);   /* この後 q に触らない */
 }
 
+static void big_req_done(svc_slot_t *s)
+{
+    if (s->big_req == NULL) return;
+    kbig_free(&s_big, s->big_req, s->big_req_len);
+    s->big_req = NULL;
+    s->rq = s->req;
+}
+
 static void slot_put(svc_slot_t *s)
 {
     hold_done(s);
+    big_req_done(s);
+    if (s->big_rep) { kbig_free(&s_big, s->big_rep, s->big_rep_len); s->big_rep = NULL; }
+    if (s->big_tx) { kbig_free(&s_big, s->big_tx, s->big_tx_len); s->big_tx = NULL; }
+    s->tx_buf = NULL;
+    s->rp = s->rep;
+    kbig_forget(&s_big, s);
     if (s->conn) s->conn->nslots--;
     s->conn = NULL;
     s->st = SL_FREE;
@@ -220,6 +283,7 @@ static void slot_put(svc_slot_t *s)
 static void slot_reply(svc_slot_t *s, uint32_t n)
 {
     hold_done(s);   /* 応答ができた = 要求(リングの中かもしれない)はもう読まない */
+    big_req_done(s);
     svc_conn_t *c = s->conn;
     if (c == NULL || n == 0 || c->st != SC_ACTIVE) { slot_put(s); return; }
     if (s->t_ready) {
@@ -229,7 +293,7 @@ static void slot_reply(svc_slot_t *s, uint32_t n)
         s->t_ready = 0;
     }
     vfs_stable_fence();   /* 安定記憶の写しを、客に応答が届く前に確定する(段階 6、D26 のダミーリード)*/
-    kst_be32(s->rep, RPC_RM_LAST | n);
+    kst_be32(s->rp, RPC_RM_LAST | n);
     s->reply_len = n + 4u;
     s->st = SL_READY;
     s->qnext = NULL;
@@ -244,6 +308,27 @@ static void slot_reply(svc_slot_t *s, uint32_t n)
 }
 
 static void slot_on_done(rpc_call_t *call, uint32_t n) { slot_reply((svc_slot_t *)call->owner, n); }
+
+/* 応答の置き場を広げる(rpc_call_grow。段階 10、大きい READ)。空きが無ければ -1(手続きは短く答える)*/
+static int slot_grow(rpc_call_t *call, uint32_t need)
+{
+    svc_slot_t *s = (svc_slot_t *)call->owner;
+    if (need > RPC_SVC_IO_MAX + 4096u) need = RPC_SVC_IO_MAX + 4096u;
+    if (need <= call->enc.cap) return 0;
+    uint8_t *p = kbig_alloc(&s_big, 4u + need, NULL);
+    if (p == NULL) { s_big_rep_fail++; return -1; }
+    kmemcpy(p + 4, call->enc.p, call->enc.len);
+    if (s->big_rep) kbig_free(&s_big, s->big_rep, s->big_rep_len);
+    s->big_rep = p;
+    s->big_rep_len = 4u + need;
+    s->rp = p;
+    call->enc.p = p + 4;
+    call->enc.cap = need;
+    call->out = p + 4;
+    call->cap = need;
+    s_big_rep_n++;
+    return 0;
+}
 
 /* ---- TCP ---- */
 /* 閉じる(網のコアに頼むだけで待たない。s_sync_close は網のコアで tcp_close() を使わせる陰性対照)。 */
@@ -262,8 +347,9 @@ static void conn_close(svc_tcp_t *s, svc_conn_t *c, uint32_t *why)
     for (unsigned i = 0; i < RPC_SVC_SLOTS; i++) {
         svc_slot_t *sl = &s_slots[i];
         if (sl->st == SL_FREE || sl->conn != c) continue;
-        if (sl->st == SL_PROC) { sl->conn = NULL; c->nslots--; s->orphaned++; }
-        else slot_put(sl);
+        if (sl->st != SL_PROC && sl->st != SL_ACK && sl->anref != 0u) { sl->st = SL_ACK; s_ack_n++; }   /* TLS の応答を途中まで参照で渡した */
+        if (sl->st == SL_PROC || sl->st == SL_ACK) { sl->conn = NULL; c->nslots--; if (sl->st == SL_PROC) s->orphaned++; }
+        else slot_put(sl);   /* SL_ACK は TCP が読み終えるまで残す(ack_poll で返す)*/
     }
     c->rx_slot = NULL;
     c->hold_h = c->hold_n = 0;   /* 留めている持ち主の無い枠は、完了で数(tcpq の holds)だけを減らす */
@@ -385,7 +471,7 @@ uint32_t rpc_svc_tcp_drop(uint16_t port)
     return n;
 }
 
-#define RPC_SVC_TX_CHUNK (64u * 1024u)
+#define RPC_SVC_TX_CHUNK (32u * 1024u)   /* 段階 10: 大きい応答を続けて送ると 64 KiB ずつでは step が 50 us を超えた */
 
 /* p[*off..len) を送信のリングへ写す(網のコアが MSS ずつ送る)。0 = 写し切った、1 = まだ(次の step)、-1 = 失敗 */
 static int send_bytes(svc_tcp_t *s, svc_conn_t *c, const uint8_t *p, uint32_t len, uint32_t *off, uint64_t t0)
@@ -404,6 +490,49 @@ static int send_bytes(svc_tcp_t *s, svc_conn_t *c, const uint8_t *p, uint32_t le
     return 0;
 }
 
+/* TLS の応答を参照で送る置き場を決める(区切り N)。レコード 1 つで 5 + 1 + 16 バイト増える。要求の置き場(応答ができたら
+ * もう読まない)に入ればそこ、入らなければ共有の置き場から借りる。借りられなければ tx_buf = NULL のまま(前の形で写す)*/
+static void tls_ref_begin(svc_slot_t *sl)
+{
+    const uint32_t nrec = (sl->reply_len + TLS13_PLAIN_MAX - 1u) / TLS13_PLAIN_MAX;
+    const uint32_t need = sl->reply_len + nrec * 22u;
+    if (need <= sizeof(sl->req)) sl->tx_buf = sl->req;
+    else {
+        uint8_t *p = kbig_alloc(&s_big, need, NULL);
+        if (p == NULL) { s_tls_ref_nobuf++; return; }
+        sl->big_tx = p;
+        sl->big_tx_len = need;
+        sl->tx_buf = p;
+    }
+    sl->tx_out = sl->tx_sent = 0;
+}
+
+/* 時間の許す限り 16 KiB ずつ暗号化して置き場に並べ、並べた分をまとめて 1 つの参照で渡す。
+ * 0 = 全部渡した、1 = まだ(次の step)、-1 = 失敗 */
+static int tls_ref_flush(svc_conn_t *c, svc_slot_t *sl, uint64_t t0)
+{
+    svc_tls_t *x = c->x;
+    while (c->tx_off < sl->reply_len) {
+        if (x->t.state != TLS13_ST_OPEN) return c->tls_end ? -1 : 1;
+        if (get_us_from(t0) >= RPC_SVC_STEP_US - 15u) break;   /* 16 KiB の暗号化は約 10 us */
+        uint32_t chunk = sl->reply_len - c->tx_off;
+        if (chunk > TLS13_PLAIN_MAX) chunk = TLS13_PLAIN_MAX;
+        const size_t rl = tls13_seal2(&x->t, sl->rp + c->tx_off, chunk, sl->rp, 0, sl->tx_buf + sl->tx_out);
+        if (rl == 0) return -1;
+        sl->tx_out += (uint32_t)rl;
+        c->tx_off += chunk;
+    }
+    if (sl->tx_out > sl->tx_sent) {
+        uint32_t t;
+        if (tcpq_send_ref(c->q, sl->tx_buf + sl->tx_sent, sl->tx_out - sl->tx_sent, &t) != 0) { s_ref_full++; return 1; }
+        sl->tx_sent = sl->tx_out;
+        sl->aq = c->q;
+        sl->aticket = t;
+        sl->anref++;
+    }
+    return c->tx_off >= sl->reply_len ? 0 : 1;
+}
+
 /* 並んだ応答を短経路で送る。TLS なら握手 / alert を先に、応答は 16 KiB までずつ暗号化して送る。
  * 0 = 送り切った、1 = まだ(次の step)、-1 = 失敗 */
 static int conn_flush(svc_tcp_t *s, svc_conn_t *c, uint64_t t0)
@@ -416,10 +545,40 @@ static int conn_flush(svc_tcp_t *s, svc_conn_t *c, uint64_t t0)
     }
     while (c->txq_head) {
         svc_slot_t *sl = c->txq_head;
+        if (!c->tls_tx && c->tx_off == 0u && s_ref_min != 0u && sl->reply_len >= s_ref_min && !sl->starttls) {
+            /* 写さずに参照で送る(段階 10): 枠は ACK まで残す(ack_poll で返す)*/
+            uint32_t t;
+            if (tcpq_send_ref(c->q, sl->rp, sl->reply_len, &t) != 0) { s_ref_full++; return 1; }
+            c->txq_head = sl->qnext;
+            if (c->txq_head == NULL) c->txq_tail = NULL;
+            sl->st = SL_ACK;
+            sl->aq = c->q;
+            sl->aticket = t;
+            s_ack_n++;
+            s_ref_sent++;
+            s_ref_bytes += sl->reply_len;
+            continue;
+        }
         if (!c->tls_tx) {
-            const int r = send_bytes(s, c, sl->rep, sl->reply_len, &c->tx_off, t0);
+            const int r = send_bytes(s, c, sl->rp, sl->reply_len, &c->tx_off, t0);
             if (r != 0) return r;
         } else {
+            if (sl->tx_buf == NULL && c->tx_off == 0u && x->rec_off >= x->rec_len && s_ref_min != 0u && sl->reply_len >= s_ref_min &&
+                !sl->starttls)
+                tls_ref_begin(sl);
+            if (sl->tx_buf != NULL) {
+                /* 暗号化したレコードを置き場に並べ、写さずに参照で送る(区切り N)。枠は ACK まで残す */
+                const int r = tls_ref_flush(c, sl, t0);
+                if (r != 0) return r;
+                c->txq_head = sl->qnext;
+                if (c->txq_head == NULL) c->txq_tail = NULL;
+                c->tx_off = 0;
+                sl->st = SL_ACK;
+                s_ack_n++;
+                s_tls_ref++;
+                s_tls_ref_bytes += sl->tx_out;
+                continue;
+            }
             for (;;) {
                 if (x->rec_off < x->rec_len) {
                     const int r = send_bytes(s, c, x->rec, x->rec_len, &x->rec_off, t0);
@@ -432,7 +591,8 @@ static int conn_flush(svc_tcp_t *s, svc_conn_t *c, uint64_t t0)
                 if (get_us_from(t0) >= RPC_SVC_STEP_US - 15u) return 1;
                 uint32_t chunk = sl->reply_len - c->tx_off;
                 if (chunk > TLS13_PLAIN_MAX) chunk = TLS13_PLAIN_MAX;
-                const size_t rl = tls13_seal(&x->t, sl->rep + c->tx_off, chunk, x->rec);
+                /* seal2: 平文を出力へ写してから解く tls13_seal と違い、平文から直に暗号化する(区切り N)*/
+                const size_t rl = tls13_seal2(&x->t, sl->rp + c->tx_off, chunk, sl->rp, 0, x->rec);
                 if (rl == 0) return -1;
                 x->rec_len = (uint32_t)rl;
                 x->rec_off = 0;
@@ -466,7 +626,10 @@ static int try_hold(svc_tcp_t *s, svc_conn_t *c, svc_slot_t *sl)
     if (avail < 4u || contig < 4u) return 0;
     const uint8_t *p = tcpq_rx_ptr(q);
     const uint32_t h = kld_be32(p), len = h & RPC_RM_LEN_MASK;
-    if (!(h & RPC_RM_LAST) || len < s_hold_min || len > c->rm.max_record || len + 4u > contig) return 0;
+    if (!(h & RPC_RM_LAST) || len < s_hold_min || len > c->rm.max_record) return 0;
+    /* 端で折り返す記録(区切り O): 頭(記録の印と RPC の頭)が端の前に続いて収まり、リングに入り切るなら 2 片のまま留める */
+    const int wrap = len + 4u > contig;
+    if (wrap && (!s_hold_wrap || contig < 512u || len + 4u > tcpq_rx_size(q))) return 0;
     if (avail < len + 4u) { s_hold_wait++; return -1; }
     const uint32_t idx = (c->hold_h + c->hold_n) % RPC_SVC_SLOTS_PER_CONN;
     c->hold[idx].start = tcpq_rd_pos(q);
@@ -477,6 +640,11 @@ static int try_hold(svc_tcp_t *s, svc_conn_t *c, svc_slot_t *sl)
     sl->rq = (uint8_t *)(uintptr_t)(p + 4);
     sl->hq = q;
     sl->hidx = idx;
+    if (wrap) {
+        sl->rq2 = tcpq_rx_base(q);
+        sl->rsplit = contig - 4u;
+        s_held_wrap++;
+    }
     c->rx_len = c->rx_off = 0;   /* 見ていた区間は読んだ位置より前になった: 次は見直す */
     s_held++;
     (void)s;
@@ -517,13 +685,49 @@ static int conn_step(svc_tcp_t *s, svc_conn_t *c, uint64_t t0)
             if (c->tls_rx && c->hold_n) break;   /* 平文の間に留めた記録が残っている(区切り I)*/
             const uint64_t tr = timer_now();
             /* TLS は 1 回に 8 KiB まで受けて復号する(16 KiB を一度に開けると 50 us に届いた。段階 8)。平文はリングを指すだけ */
-            const int n = c->tls_rx ? tcpq_recv(c->q, c->x->ct, RPC_SVC_RX / 2u) : tcpq_peek(c->q, &c->rx, RPC_SVC_RX);
+            int n;
+            const uint8_t *ctp = NULL;
+            const int peeked = c->tls_rx && s_tls_peek;
+            if (peeked) {
+                /* リングを指したまま渡す。組み立て中のレコードが無く、次のレコードが丸ごと続いていればその 1 個だけ
+                 * (近道で直に復号する)、そうでなければ 8 KiB まで(tls13_input が rbuf で組み立てる)*/
+                n = tcpq_peek(c->q, &ctp, TLS13_REC_MAX);
+                if (n > 0) {
+                    uint32_t take = (uint32_t)n < RPC_SVC_RX / 2u ? (uint32_t)n : RPC_SVC_RX / 2u;
+                    if (c->x->t.rlen == 0u && n >= 5) {
+                        const uint32_t rl = 5u + ((uint32_t)ctp[3] << 8 | ctp[4]);
+                        if (rl <= (uint32_t)n) { take = rl; s_tls_peek_whole++; }
+                        else if (tcpq_rx_avail(c->q) < rl && rl <= TLS13_REC_MAX && !tcpq_eof(c->q)) {
+                            /* 頭は見えたが残りがまだ届いていない: 渡さずに待つ(届けば網のコアが印を立てる)。
+                             * 渡すと途中までを rbuf へ写すことになる(網のコアはセグメントごとに届けるので、待たないと
+                             * 16 KiB のレコードの 9 割以上が切れて見えた)。大きすぎる長さは待たずに渡して tls13_input に断らせる */
+                            s_tls_peek_wait++;
+                            n = -1;
+                        } else s_tls_peek_part++;   /* リングの端をまたぐ: 切れた形で渡す */
+                    } else if (c->x->t.rlen == 0u && tcpq_rx_avail(c->q) < 5u && !tcpq_eof(c->q)) {
+                        s_tls_peek_wait++;          /* 頭の 5 バイトもまだ: 待つ */
+                        n = -1;
+                    } else {
+                        /* 組み立て中のレコードがある: その残りちょうどを渡す(多く渡すと次のレコードの途中まで rbuf に入り、
+                         * 境がずれたまま後のレコードが全部切れて見えた)*/
+                        const tls13_t *tt = &c->x->t;
+                        const uint32_t want = tt->rlen >= 5u ? 5u + ((uint32_t)tt->rbuf[3] << 8 | tt->rbuf[4]) : 5u;
+                        if (tt->rlen != 0u && want > tt->rlen && want - (uint32_t)tt->rlen < take) take = want - (uint32_t)tt->rlen;
+                        s_tls_peek_part++;
+                    }
+                    if (n > 0) n = (int)take;
+                }
+            } else {
+                n = c->tls_rx ? tcpq_recv(c->q, c->x->ct, RPC_SVC_RX / 2u) : tcpq_peek(c->q, &c->rx, RPC_SVC_RX);
+                ctp = c->tls_rx ? c->x->ct : NULL;
+            }
             if (n == 0) { conn_close(s, c, &s->closed_fin); return -1; }
             if (n < 0) break;
             if (c->tls_rx) {
                 /* 暗号文 → 平文(握手のメッセージなら平文は 0、送るものは hs に)*/
                 worked = 1;
-                const uint32_t got = tls_feed(c, c->x->ct, (uint32_t)n);
+                const uint32_t got = tls_feed(c, ctp, (uint32_t)n);
+                if (peeked) tcpq_consume(c->q, (uint32_t)n);   /* 平文は x->plain にある。暗号文はもう読まない */
                 const uint64_t ur = get_us_from(tr);
                 if (ur > s->max_recv_us) s->max_recv_us = ur;
                 if (c->tls_end || tls13_busy(&c->x->t) || (c->x->hs_len > c->x->hs_off)) break;   /* 送るものを先に */
@@ -542,6 +746,7 @@ static int conn_step(svc_tcp_t *s, svc_conn_t *c, uint64_t t0)
             c->rx_slot = slot_get(c);
             if (c->rx_slot == NULL) { s->slot_wait++; break; }
             c->rm.msg = c->rx_slot->req;
+            c->rm.cap = RPC_SVC_SLOT_REQ;
         }
         int held = 0;
         if (!c->tls_rx && s_hold_min != 0u && c->rm.hdr_got == 0u && !c->rm.in_frag && c->rm.msg_len == 0u &&
@@ -562,6 +767,21 @@ static int conn_step(svc_tcp_t *s, svc_conn_t *c, uint64_t t0)
                 return -1;
             }
             if (r == RPC_RM_TOO_MANY_FRAGS) { conn_close(s, c, &s->closed_frags); return -1; }
+            if (r == RPC_RM_NEED_BIG) {
+                /* 枠の置き場に入らない記録(大きい WRITE): 共有の置き場から借りて組み立て直す。無ければ受けるのを止めて待つ */
+                svc_slot_t *bs = c->rx_slot;
+                uint8_t *bp = kbig_alloc(&s_big, c->rm.need, bs);
+                if (bp == NULL) { s_big_rx_wait++; break; }
+                kmemcpy(bp, c->rm.msg, c->rm.msg_len);
+                if (bs->big_req) kbig_free(&s_big, bs->big_req, bs->big_req_len);
+                bs->big_req = bp;
+                bs->big_req_len = c->rm.need;
+                bs->rq = bp;
+                c->rm.msg = bp;
+                c->rm.cap = c->rm.need;
+                s_big_rx++;
+                continue;
+            }
             if (r != RPC_RM_READY) continue;   /* 受けた分を使い切った: 次を受ける */
         }
         c->records++;
@@ -588,12 +808,16 @@ static int conn_step(svc_tcp_t *s, svc_conn_t *c, uint64_t t0)
         call->scratch = sl->scratch;
         call->scratch_cap = RPC_SVC_SCRATCH;
         call->on_done = slot_on_done;
+        call->grow = slot_grow;
         call->owner = sl;
         call->ctx.tls_capable = s_tls_cert != NULL && !c->tls_rx;
         call->ctx.tls = c->tls_open;
         sl->st = SL_PROC;
         const uint64_t tp = timer_now();
-        const uint32_t n = rpc_process(sl->rq, mlen, &call->ctx, sl->rep + 4, RPC_SVC_REPLY_MAX);
+        /* 2 片の記録(区切り O)は、またぐ値を要求の枠の置き場(留めている間は使っていない)へ集める */
+        const uint32_t n = sl->rq2 != NULL
+            ? rpc_process_split(sl->rq, sl->rsplit, mlen, sl->rq2, sl->req, sizeof(sl->req), &call->ctx, sl->rp + 4, RPC_SVC_REPLY_MAX)
+            : rpc_process(sl->rq, mlen, &call->ctx, sl->rp + 4, RPC_SVC_REPLY_MAX);
         const uint64_t up = get_us_from(tp);
         if (up > s->max_proc_us) s->max_proc_us = up;
         if (call->ctx.starttls && n != 0 && n != RPC_REPLY_PENDING) {
@@ -616,11 +840,30 @@ static int conn_busy(const svc_conn_t *c)
     return tcpq_rx_pending(c->q);
 }
 
+/* 写さずに送った応答の ACK を見て、TCP が読み終えた枠を返す(段階 10。接続が閉じた後も)*/
+static void ack_poll(void)
+{
+    uint32_t left = s_ack_n;
+    for (unsigned i = 0; i < RPC_SVC_SLOTS && left != 0u; i++) {
+        svc_slot_t *sl = &s_slots[i];
+        if (sl->st != SL_ACK) continue;
+        left--;
+        if (!tcpq_ref_done(sl->aq, sl->aticket)) continue;
+        const uint32_t nref = sl->anref ? sl->anref : 1u;   /* 参照 1 つごとに holds が 1 つ */
+        for (uint32_t k = 0; k < nref; k++) tcpq_unhold(sl->aq);   /* この後 aq に触らない */
+        sl->aq = NULL;
+        sl->anref = 0;
+        s_ack_n--;
+        slot_put(sl);
+    }
+}
+
 static job_result_t svc_tcp_step(job_t *self)
 {
     svc_tcp_t *s = (svc_tcp_t *)self->ctx;
     const uint64_t t0 = timer_now();
     int worked = 0;
+    if (s_ack_n != 0u) ack_poll();
     svc_conn_t *fc = NULL;
     for (unsigned wi = 0; wi < RPC_W && fc == NULL; wi++)
         if (s->cfree[wi] != 0u) fc = &s->conns[wi * 64u + (unsigned)__builtin_ctzll(s->cfree[wi])];
@@ -644,7 +887,7 @@ static job_result_t svc_tcp_step(job_t *self)
         c->records = c->replies = 0;
         c->tls_rx = c->tls_tx = c->tls_end = c->tls_open = 0;
         c->x = NULL;
-        rpc_rm_init(&c->rm, s_slots[0].req, RPC_SVC_MAX_RECORD, s_max_record);   /* msg は記録ごとに枠へ向け直す */
+        rpc_rm_init(&c->rm, s_slots[0].req, RPC_SVC_SLOT_REQ, s_max_record);   /* msg は記録ごとに枠へ向け直す */
         s->cfree[nci >> 6] &= ~(1ull << (nci & 63u));
         s->act[nci >> 6] |= 1ull << (nci & 63u);
         s->accepted++;
@@ -715,6 +958,10 @@ int rpc_svc_tcp_start(uint16_t port)
     s->listener = l;
     s->job = job_spawn(svc_tcp_step, s, "rpc-tcp");
     if (s->job == NULL) { tcpq_unlisten(l); return -1; }
+    if (!s_big_init) {
+        kbig_init(&s_big, s_big_mem, RPC_SVC_BIG_POOL, RPC_SVC_BIG_SHIFT, s_big_map, sizeof(s_big_map) / 8u);
+        s_big_init = 1;
+    }
     s->in_use = 1;
     osal_log(OSAL_LOG_INFO, "rpc: TCP %u で待ち受け(記録の上限 %u バイト、枠 %u)\n", port, s_max_record, RPC_SVC_SLOTS);
     return 0;
@@ -786,8 +1033,19 @@ void rpc_svc_show(void)
     osal_log(OSAL_LOG_INFO, "rpc: 枠 %u 個(いま %u、最大 %u)\n", RPC_SVC_SLOTS, s_slots_used, s_slots_max);
     osal_log(OSAL_LOG_INFO, "rpc: 記録が揃ってから応答ができるまで 平均 %llu us、最大 %llu us(%llu 回)\n",
              (unsigned long long)(s_lat_n ? s_lat_sum_us / s_lat_n : 0), (unsigned long long)s_lat_max_us, (unsigned long long)s_lat_n);
-    osal_log(OSAL_LOG_INFO, "rpc: 受信のリングに留める記録: %u バイト以上(0 = 留めない)、留めた %llu、届き切るのを待った %llu\n",
-             s_hold_min, (unsigned long long)s_held, (unsigned long long)s_hold_wait);
+    osal_log(OSAL_LOG_INFO, "rpc: 受信のリングに留める記録: %u バイト以上(0 = 留めない)、留めた %llu(うち端で折り返す %llu、折り返しも留める %u)、"
+             "届き切るのを待った %llu\n", s_hold_min, (unsigned long long)s_held, (unsigned long long)s_held_wrap, s_hold_wrap,
+             (unsigned long long)s_hold_wait);
+    osal_log(OSAL_LOG_INFO, "rpc: 大きい記録と応答(I/O の上限 %u バイト): 共有の置き場 %u MiB(いま %u / 最大 %u 単位、最大 %u バイト、"
+             "借りた %llu・断った %llu・譲った %llu)、大きい記録 %llu(置き場を待った %llu)、大きい応答 %llu(借りられず短く答えた %llu)\n",
+             RPC_SVC_IO_MAX, RPC_SVC_BIG_POOL >> 20, s_big.used, s_big.max_used, s_big.max_bytes, (unsigned long long)s_big.allocs,
+             (unsigned long long)s_big.fails, (unsigned long long)s_big.yielded, (unsigned long long)s_big_rx,
+             (unsigned long long)s_big_rx_wait, (unsigned long long)s_big_rep_n, (unsigned long long)s_big_rep_fail);
+    osal_log(OSAL_LOG_INFO, "rpc: 写さずに参照で送る応答: %u バイト以上(0 = いつも写す)、送った %llu(%llu バイト)、表が一杯で待った %llu、"
+             "いま ACK を待つ枠 %u\n", s_ref_min, (unsigned long long)s_ref_sent, (unsigned long long)s_ref_bytes,
+             (unsigned long long)s_ref_full, s_ack_n);
+    osal_log(OSAL_LOG_INFO, "rpc: TLS の応答を参照で送った %llu(%llu バイト)、置き場が借りられず写した %llu\n",
+             (unsigned long long)s_tls_ref, (unsigned long long)s_tls_ref_bytes, (unsigned long long)s_tls_ref_nobuf);
     for (unsigned i = 0; i < RPC_SVC_MAX_TCP; i++) {
         const svc_tcp_t *s = &s_tcp[i];
         if (!s->in_use) continue;
@@ -816,6 +1074,10 @@ void rpc_svc_stat_clear(void)
 {
     kmemset(&g_rpc_stat, 0, sizeof(g_rpc_stat));
     s_lat_sum_us = s_lat_n = s_lat_max_us = 0;
+    s_ref_sent = s_ref_bytes = s_ref_full = 0;
+    s_tls_ref = s_tls_ref_bytes = s_tls_ref_nobuf = 0;
+    s_tls_feed_max_us = 0;
+    s_tls_peek_whole = s_tls_peek_part = s_tls_peek_wait = 0;
     for (unsigned i = 0; i < RPC_SVC_MAX_TCP; i++) {
         svc_tcp_t *s = &s_tcp[i];
         s->accepted = s->closed_fin = s->closed_rst = s->closed_too_big = s->closed_frags = s->closed_err = 0;

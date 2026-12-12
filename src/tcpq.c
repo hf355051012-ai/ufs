@@ -23,6 +23,7 @@
 #include "smp.h"
 #include "timer.h"
 #include "uart.h"
+#include "netif.h"   /* 段階 12: net_core_live()・g_net_core_lost_hook */
 
 #include <stddef.h>
 
@@ -36,6 +37,14 @@
 #define TCPQ_SWEEP   64u            /* 1 step で順に見て回る本数 */
 #define TCPQ_CLOSE_DRAIN_MS 1000u   /* 閉じるときに送信のリングを送り切るのを待つ上限 */
 #define TCPQ_W       ((TCPQ_CONNS + 63u) / 64u)
+/* 1 本の接続で ACK を待つ量の上限(段階 10、写さずに送る形。0 = 決めない。`tcpq inflight <バイト>`)。前は送信のリング
+ * (256 KiB)がこれを決めていた */
+uint32_t g_tcpq_inflight = 131072u;   /* 128 KiB: 0(決めない)では網のコアの step の 50 us 超えが数万回、256 KiB でも数千回。128 KiB で 0 回、速さは 256 KiB と 1〜3 % の差 */
+#define TCPQ_REFS    64u            /* 写さずに送る応答の表(接続ごと、2 の冪。段階 10)*/
+_Static_assert((TCPQ_REFS & (TCPQ_REFS - 1u)) == 0u, "TCPQ_REFS は 2 の冪");
+
+/* 写さずに送る応答(tcpq_send_ref)。spos = 送る並びの中の先頭の位置、rpos = その時点のリングに写した量 */
+typedef struct { const uint8_t *p; uint32_t len, spos, rpos; } tcpq_ref_t;
 
 _Static_assert((TCPQ_RING & (TCPQ_RING - 1u)) == 0u, "TCPQ_RING は 2 の冪");
 _Static_assert((TCPQ_RING_RX & (TCPQ_RING_RX - 1u)) == 0u, "TCPQ_RING_RX は 2 の冪");
@@ -52,6 +61,7 @@ struct tcpq_conn {
     netaddr_t local, remote;
     uint16_t  lport, rport;
     volatile uint32_t close_req, sync_close;
+    volatile uint32_t abort_req;         /* 段階 12: RST で打ち切る(コア 0 の停止。tcpq_abort_all)*/
     volatile uint64_t *nw;               /* 読めるようになったら立てる印(tcpq_accept_n)。NULL = 立てない */
     uint64_t  nb;
     /* 初めに決まる(変わらない)*/
@@ -61,14 +71,19 @@ struct tcpq_conn {
     volatile uint32_t eof __attribute__((aligned(64)));
     volatile uint32_t dead;
     uint64_t  close_t0;
-    /* 網のコアだけが使う(段階 10): TCP に輪を渡したか、送信の輪のどこまで TCP に渡したか(tx_s)、
-     * 輪の添字 0 に当たる送信の seq(tx_base。tx_r = SND.UNA - tx_base)、受信の数え(統計)の前回の位置 */
+    /* 網のコアだけが使う(段階 10): TCP に輪を渡したか、送る並びのどこまで TCP に渡したか(tx_s)、
+     * 並びの位置 0 に当たる送信の seq(tx_base。tx_r = SND.UNA - tx_base)、受信の数え(統計)の前回の位置。
+     * 送る並び = リングに写した応答と、写さずに参照で渡した応答(refs)を、渡された順に並べたもの。ring_s = リングから TCP に
+     * 渡した量、ref_s = 次に送る参照の番号、ref_a = ACK を待ついちばん古い参照の番号、ref_acked = ACK された参照の長さの合計 */
     uint32_t  bound;
     uint32_t  tx_s;
     uint32_t  tx_base;
     uint32_t  rx_seen;
+    uint32_t  ring_s, ref_s, ref_a, ref_acked;
     volatile uint32_t rx_w __attribute__((aligned(64)));   /* 網のコアが進める */
-    volatile uint32_t tx_r __attribute__((aligned(64)));   /* 網のコアが進める */
+    volatile uint32_t tx_r __attribute__((aligned(64)));   /* 網のコアが進める(並びの位置)*/
+    volatile uint32_t ring_r;    /* 網のコアが進める: ACK されたリングの量(リングの空き)*/
+    volatile uint32_t ref_rel;   /* 網のコアが進める: これより前の番号の参照はもう TCP が読まない(ACK か、閉じ終えた)*/
     volatile uint32_t rx_r __attribute__((aligned(64)));   /* ファイル側が進める(返した位置。網のコアはここまで上書きしない)*/
     /* ファイル側だけが使う(段階 10 の区切り I): 読んだ位置。rx_r <= rx_rd <= rx_w。rx_r と rx_rd の間は読み終えたが
      * 要求の置き場の代わりにまだ使っている(留めている)データ */
@@ -76,7 +91,10 @@ struct tcpq_conn {
     /* 留めている要求の数(ファイル側が増減、網のコアは CLOSING -> FREE の前に 0 を待つ)。閉じた後も、留めた要求が
      * リングを読み終えるまで枠を使い回させない */
     volatile uint32_t holds;
-    volatile uint32_t tx_w __attribute__((aligned(64)));   /* ファイル側が進める */
+    volatile uint32_t tx_w __attribute__((aligned(64)));   /* ファイル側が進める(並びの位置)*/
+    uint32_t  ring_w;            /* ファイル側だけ: リングに写した量 */
+    volatile uint32_t ref_w;     /* ファイル側が進める: 次の参照の番号 */
+    tcpq_ref_t refs[TCPQ_REFS];  /* ファイル側が書き(ref_w の前に)、網のコアが読む */
 } __attribute__((aligned(64)));
 
 typedef struct {
@@ -91,7 +109,7 @@ typedef struct {
 #define TCPQ_ACCEPT_US 50u
 
 typedef struct {
-    uint64_t steps, over50, max_us, rx_bytes, tx_bytes, tx_wait, accepted, closed;
+    uint64_t steps, over50, max_us, rx_bytes, tx_bytes, tx_wait, accepted, closed, tx_ref_bytes, inflight_wait;
 } __attribute__((aligned(64))) tcpq_core_stat_t;
 
 static tcpq_conn_t     s_q[TCPQ_CONNS];
@@ -151,24 +169,62 @@ static void q_init_all(void)
 /* 網のコアの側                                                      */
 /* ---------------------------------------------------------------- */
 
-/* 送信のリング -> TCP(段階 10): リングを指したまま送り(写さない)、相手が ACK した所まで tx_r を進めて空ける。
- * 再送も TCP がリングから読むので、ACK されるまで書き換えさせない。 */
+/* 送信の並び -> TCP(段階 10): リングも参照で渡された応答も指したまま送り(写さない)、相手が ACK した所まで tx_r を進め、
+ * リングを空け(ring_r)、参照を返す(ref_rel)。再送も TCP がそこから読むので、ACK されるまで書き換えさせない。 */
 static void q_tx(tcpq_conn_t *q, tcpq_core_stat_t *cs, uint64_t t0)
 {
     uint32_t acked = tcp_snd_una(&q->tcp) - q->tx_base;
     if ((int32_t)(acked - q->tx_s) > 0) acked = q->tx_s;   /* FIN の分(閉じた後)は数えない */
-    if (acked != q->tx_r) st_rel(&q->tx_r, acked);
+    if (acked != q->tx_r) {
+        /* ACK された参照を返す。リングの ACK された量 = ACK された位置 - その前の参照の長さ(途中まで ACK された参照があれば、
+         * その参照の前までのリングの量)*/
+        uint32_t ring_r = 0;
+        int inside = 0;
+        const uint32_t rw = ld_acq(&q->ref_w);
+        /* 送り終えていない参照(ref_s)も見る(途中まで ACK されうる)。まだ送っていない参照は spos >= tx_s >= acked なので止まる */
+        while (q->ref_a != rw) {
+            const tcpq_ref_t *e = &q->refs[q->ref_a & (TCPQ_REFS - 1u)];
+            if ((int32_t)(acked - (e->spos + e->len)) >= 0) { q->ref_acked += e->len; q->ref_a++; continue; }
+            if ((int32_t)(acked - e->spos) > 0) { ring_r = e->rpos; inside = 1; }
+            break;
+        }
+        if (!inside) ring_r = acked - q->ref_acked;
+        st_rel(&q->ring_r, ring_r);
+        st_rel(&q->ref_rel, q->ref_a);
+        st_rel(&q->tx_r, acked);
+    }
     for (;;) {
         const uint32_t w = ld_acq(&q->tx_w);
-        const uint32_t avail = w - q->tx_s;
-        if (avail == 0u) return;
+        if (w == q->tx_s) return;
         if (get_us_from(t0) >= TCPQ_STEP_US) return;
-        const uint32_t off = q->tx_s & (q->size - 1u);
-        const uint32_t run = avail < q->size - off ? avail : q->size - off;
-        const int n = tcp_send_ref_nowait(&q->tcp, &q->txb[off], run);
+        if (g_tcpq_inflight != 0u && q->tx_s - acked >= g_tcpq_inflight) { cs->inflight_wait++; return; }
+        const uint32_t rw = ld_acq(&q->ref_w);   /* tx_w より前に出ている(ファイル側は参照を置いてから tx_w を進める)*/
+        const uint8_t *src;
+        uint32_t run;
+        int is_ref = 0;
+        if (q->ref_s != rw && (int32_t)(q->tx_s - q->refs[q->ref_s & (TCPQ_REFS - 1u)].spos) >= 0) {
+            const tcpq_ref_t *e = &q->refs[q->ref_s & (TCPQ_REFS - 1u)];
+            const uint32_t o = q->tx_s - e->spos;
+            src = e->p + o;
+            run = e->len - o;
+            is_ref = 1;
+        } else {
+            /* リングの分: 次の参照の前まで */
+            run = (q->ref_s != rw ? q->refs[q->ref_s & (TCPQ_REFS - 1u)].spos : w) - q->tx_s;
+            const uint32_t off = q->ring_s & (q->size - 1u);
+            if (run > q->size - off) run = q->size - off;
+            src = &q->txb[off];
+        }
+        const int n = tcp_send_ref_nowait(&q->tcp, src, run);
         if (n < 0) { st_rel(&q->dead, 1u); q_notify(q); return; }
         if (n == 0) { cs->tx_wait++; return; }
         q->tx_s += (uint32_t)n;
+        if (is_ref) {
+            if ((uint32_t)n == run) q->ref_s++;
+            cs->tx_ref_bytes += (uint32_t)n;
+        } else {
+            q->ring_s += (uint32_t)n;
+        }
         cs->tx_bytes += (uint32_t)n;
     }
 }
@@ -187,6 +243,11 @@ static void q_rx(tcpq_conn_t *q, tcpq_core_stat_t *cs)
 static void q_service(tcpq_conn_t *q, unsigned core, tcpq_core_stat_t *cs, uint64_t t0)
 {
     if (!q->dead && (q->tcp.state == TCP_CLOSED || q->tcp.state == TCP_TIME_WAIT)) { st_rel(&q->dead, 1u); q_notify(q); }
+    if (ld_acq(&q->abort_req) && q->tcp.state != TCP_CLOSED) {
+        /* 段階 12: プロトコルの領域を戻す前に、TCP がそこ(写さずに渡した応答)を読まないようにする */
+        tcp_abort(&q->tcp);
+        st_rel(&q->dead, 1u);
+    }
     if (ld_acq(&q->close_req)) {
         if (q->close_t0 == 0u) q->close_t0 = timer_now() | 1u;
         if (q->dead || ld_acq(&q->tx_w) == q->tx_r || timeout_ms(q->close_t0, TCPQ_CLOSE_DRAIN_MS)) {
@@ -230,6 +291,8 @@ static int q_visit(tcpq_conn_t *q, unsigned core, tcpq_core_stat_t *cs, uint64_t
     if (q->core != core) return 0;
     if (st == TQ_CLOSING) {
         if (tcp_close_done(&q->tcp)) {
+            /* TCP はもう送らない: 参照で渡された応答を全部返す(ACK されないまま閉じた分も。ファイル側が見て holds を減らす)*/
+            if (ld_acq(&q->ref_rel) != ld_acq(&q->ref_w)) st_rel(&q->ref_rel, ld_acq(&q->ref_w));
             if (ld_acq(&q->holds) != 0u) return 1;   /* 留めた要求がまだリングを読む: 次の step でまた見る(区切り I)*/
             const unsigned i = q_idx(q);
             bit_clr(&s_own[core], i);
@@ -297,9 +360,74 @@ static job_result_t tcpq_step(job_t *self)
     return JOB_WAITING;
 }
 
+/*=================================================================
+ * 段階 12: 網のコア d が止まり、me が引き継いだ(netif.c の net_core_take() から、me のコアで呼ばれる)。d が持っていた
+ * LIVE / CLOSING の枠を me に付け替える。TCP の接続は捨ててある(CLOSED)ので、me の step で切れた扱いになり
+ * (ファイル側は dead を見て閉じる)、閉じた後は me が FREE に戻す。again = 1 は 10 ms ごとの掃き直し(止める前に受け付けを
+ * 始めていて、後から d を持ち主にして LIVE になった枠を拾う)。
+ * ===============================================================*/
+static void tcpq_core_lost(unsigned d, unsigned me, int again)
+{
+    if (d >= SMP_MAX_CORES || me >= SMP_MAX_CORES || d == me) return;
+    unsigned moved = 0;
+    for (unsigned i = 0; i < TCPQ_CONNS; i++) {
+        tcpq_conn_t *q = &s_q[i];
+        if (q->core != d) continue;
+        const uint32_t st = ld_acq(&q->st);
+        if (st != TQ_LIVE && st != TQ_CLOSING) continue;
+        q->core = me;
+        __atomic_add_fetch(&s_core_n[me], 1u, __ATOMIC_RELEASE);
+        bit_set(&s_own[me], i);
+        bit_set(&s_kick[me], i);
+        moved++;
+    }
+    if (!again) {
+        for (unsigned wi = 0; wi < TCPQ_W; wi++) s_own[d].w[wi] = s_kick[d].w[wi] = s_pend[d].w[wi] = 0;
+        st_rel(&s_core_n[d], 0u);
+    }
+    if (moved != 0u || !again)
+        uart_printf("[tcpq] core%u の枠 %u 個を core%u へ付け替えた(切れた扱い%s)\n", d, moved, me, again ? "、掃き直し" : "");
+}
+
+/*=================================================================
+ * 段階 12: コア 0(プロトコルのコア)が止まった。ほかのコアから呼ぶ。プロトコルの層の状態を捨てて立て直すので、
+ * 全部の接続を RST で打ち切らせる(客は繋ぎ直す)。読めたことの知らせ(nw)と留め(holds)はプロトコルの領域の話なので
+ * ここで外す。tcpq_abort_settled() が 1 になれば、網のコアはもう接続のためにプロトコルの領域を読み書きしない。
+ * 待ち受けと、その受け皿(ARMED)は残す(立て直したプロトコルがそのまま使う)。
+ * ===============================================================*/
+unsigned tcpq_abort_all(void)
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < TCPQ_CONNS; i++) {
+        tcpq_conn_t *q = &s_q[i];
+        const uint32_t st = ld_acq(&q->st);
+        if (st != TQ_LIVE && st != TQ_CLOSING) continue;
+        q->nw = NULL;
+        st_rel(&q->holds, 0u);
+        if (st == TQ_LIVE) {
+            st_rel(&q->abort_req, 1u);
+            st_rel(&q->close_req, 1u);
+            n++;
+        }
+        q_kick(q);
+    }
+    uart_printf("[tcpq] プロトコルを立て直すため、接続 %u 本を RST で打ち切る\n", n);
+    return n;
+}
+
+int tcpq_abort_settled(void)
+{
+    for (unsigned i = 0; i < TCPQ_CONNS; i++) {
+        const tcpq_conn_t *q = &s_q[i];
+        if (ld_acq(&q->st) == TQ_LIVE && ld_acq(&q->abort_req)) return 0;
+    }
+    return 1;
+}
+
 void tcpq_init(void)
 {
     q_init_all();
+    g_net_core_lost_hook = tcpq_core_lost;
     for (unsigned c = 0; c < SMP_MAX_CORES; c++) {
         if (s_job[c] != NULL) continue;
         static const char *const names[] = { "tcpq-0", "tcpq-1", "tcpq-2", "tcpq-3", "tcpq-4",
@@ -332,7 +460,9 @@ int tcpq_listen(uint16_t port)
 
 static void q_go_live(tcpq_conn_t *q)
 {
-    q->core = q->tcp.owner_core < SMP_MAX_CORES ? q->tcp.owner_core : 0u;
+    /* 段階 12: 受けた網のコアが止まって引き継がれていれば、引き継いだコアに持たせる(TCP の接続は捨てられて CLOSED なので、
+     * そのコアの最初の step で切れた扱いになる)*/
+    q->core = q->tcp.owner_core < SMP_MAX_CORES ? net_core_live(q->tcp.owner_core) : 0u;
     q->local = q->tcp.local_ip;
     q->remote = q->tcp.remote_ip;
     q->lport = q->tcp.local_port;
@@ -341,9 +471,12 @@ static void q_go_live(tcpq_conn_t *q)
     q->rx_rd = 0;
     q->eof = q->dead = 0;
     q->close_req = q->sync_close = 0;
+    q->abort_req = 0;
     q->close_t0 = 0;
     q->bound = 0;
     q->tx_s = q->tx_base = q->rx_seen = 0;
+    q->ring_s = q->ref_s = q->ref_a = q->ref_acked = 0;
+    q->ring_r = q->ref_rel = q->ring_w = q->ref_w = 0;
     __atomic_add_fetch(&s_core_n[q->core], 1u, __ATOMIC_RELEASE);
     s_cst[q->core].accepted++;
     st_rel(&q->st, TQ_LIVE);
@@ -470,6 +603,8 @@ uint32_t tcpq_rd_pos(const tcpq_conn_t *q) { return q->rx_rd; }
 uint32_t tcpq_rx_avail(const tcpq_conn_t *q) { return ld_acq(&q->rx_w) - q->rx_rd; }
 uint32_t tcpq_rx_contig(const tcpq_conn_t *q) { return q->rsize - (q->rx_rd & (q->rsize - 1u)); }
 const uint8_t *tcpq_rx_ptr(const tcpq_conn_t *q) { return &q->rxb[q->rx_rd & (q->rsize - 1u)]; }
+const uint8_t *tcpq_rx_base(const tcpq_conn_t *q) { return q->rxb; }
+uint32_t tcpq_rx_size(const tcpq_conn_t *q) { return q->rsize; }
 void tcpq_hold(tcpq_conn_t *q) { __atomic_add_fetch(&q->holds, 1u, __ATOMIC_RELAXED); }
 void tcpq_unhold(tcpq_conn_t *q) { __atomic_sub_fetch(&q->holds, 1u, __ATOMIC_RELEASE); }
 
@@ -483,22 +618,50 @@ int tcpq_dead(const tcpq_conn_t *q)
     return ld_acq(&q->dead) != 0u;
 }
 
+int tcpq_eof(const tcpq_conn_t *q)
+{
+    return ld_acq(&q->eof) != 0u;
+}
+
 uint32_t tcpq_send_room(const tcpq_conn_t *q)
 {
-    return q->size - (q->tx_w - ld_acq(&q->tx_r));
+    return q->size - (q->ring_w - ld_acq(&q->ring_r));
 }
 
 int tcpq_send(tcpq_conn_t *q, const void *p, uint32_t len)
 {
     if (len > tcpq_send_room(q)) return -1;
-    const uint32_t w = q->tx_w;
-    const uint32_t off = w & (q->size - 1u);
+    const uint32_t rw = q->ring_w;
+    const uint32_t off = rw & (q->size - 1u);
     const uint32_t l1 = len < q->size - off ? len : q->size - off;
     __builtin_memcpy(&q->txb[off], p, l1);
     if (len > l1) __builtin_memcpy(&q->txb[0], (const uint8_t *)p + l1, len - l1);
-    st_rel(&q->tx_w, w + len);
+    q->ring_w = rw + len;
+    st_rel(&q->tx_w, q->tx_w + len);
     q_kick(q);
     return 0;
+}
+
+int tcpq_send_ref(tcpq_conn_t *q, const void *p, uint32_t len, uint32_t *ticket)
+{
+    const uint32_t k = q->ref_w;
+    if (len == 0u || k - ld_acq(&q->ref_rel) >= TCPQ_REFS) return -1;
+    tcpq_ref_t *e = &q->refs[k & (TCPQ_REFS - 1u)];
+    e->p = (const uint8_t *)p;
+    e->len = len;
+    e->spos = q->tx_w;
+    e->rpos = q->ring_w;
+    __atomic_add_fetch(&q->holds, 1u, __ATOMIC_RELAXED);   /* 返されるまで q を使い回させない */
+    st_rel(&q->ref_w, k + 1u);
+    st_rel(&q->tx_w, q->tx_w + len);
+    *ticket = k;
+    q_kick(q);
+    return 0;
+}
+
+int tcpq_ref_done(const tcpq_conn_t *q, uint32_t ticket)
+{
+    return (int32_t)(ld_acq(&q->ref_rel) - ticket) > 0;
 }
 
 void tcpq_close(tcpq_conn_t *q, int sync)
@@ -550,11 +713,11 @@ void tcpq_show(void)
     for (unsigned c = 0; c < SMP_MAX_CORES; c++) {
         const tcpq_core_stat_t *cs = &s_cst[c];
         if (cs->steps == 0u && cs->accepted == 0u) continue;
-        uart_printf("  core%u: いま %u 本、受けた %llu 本 / 閉じた %llu 本、受信 %llu B / 送信 %llu B、送信の待ち %llu、"
+        uart_printf("  core%u: いま %u 本、受けた %llu 本 / 閉じた %llu 本、受信 %llu B / 送信 %llu B(うち写さずに参照で %llu B)、送信の待ち %llu(ACK を待つ量の上限で %llu)、"
                     "step %llu 回 最大 %llu us 50 us 超 %llu\n",
                     c, s_core_n[c], (unsigned long long)cs->accepted, (unsigned long long)cs->closed,
-                    (unsigned long long)cs->rx_bytes, (unsigned long long)cs->tx_bytes, (unsigned long long)cs->tx_wait,
-                    (unsigned long long)cs->steps, (unsigned long long)cs->max_us, (unsigned long long)cs->over50);
+                    (unsigned long long)cs->rx_bytes, (unsigned long long)cs->tx_bytes, (unsigned long long)cs->tx_ref_bytes,
+                    (unsigned long long)cs->tx_wait, (unsigned long long)cs->inflight_wait, (unsigned long long)cs->steps, (unsigned long long)cs->max_us, (unsigned long long)cs->over50);
     }
 }
 
@@ -562,7 +725,7 @@ void tcpq_stat_clear(void)
 {
     for (unsigned c = 0; c < SMP_MAX_CORES; c++) {
         s_cst[c].steps = s_cst[c].over50 = s_cst[c].max_us = 0;
-        s_cst[c].rx_bytes = s_cst[c].tx_bytes = s_cst[c].tx_wait = 0;
+        s_cst[c].rx_bytes = s_cst[c].tx_bytes = s_cst[c].tx_wait = s_cst[c].tx_ref_bytes = s_cst[c].inflight_wait = 0;
         s_cst[c].accepted = s_cst[c].closed = 0;
     }
     s_arm_wait = 0;

@@ -26,9 +26,27 @@ typedef struct {
      * 復活させる**(実機で「clear した直後に 4.8 億」と表示されて気付いた)。 */
     volatile uint64_t park_skips;
     volatile uint64_t steps;
-    uint8_t           pad[48];
+    volatile uint64_t busy_ns;      /* `cpustat`: 仕事をした step(JOB_BUSY_NS 以上かかった)の時間の和 */
+    volatile uint64_t busy_steps;
+    uint8_t           pad[32];
 } job_stat_t;
 static job_stat_t s_job_stat[SMP_MAX_CORES] __attribute__((aligned(64)));
+
+/* 段階 12: コアの稼働率(`cpustat`)。ジョブは眠らずに回るので OS から見ると常に 100 %。step の時間を計り、JOB_BUSY_NS 以上
+ * かかった step を「仕事をした」として足す(何もしない巡回の step は数十 ns)。計るのは `cpustat start` の後だけ
+ * (計ると step ごとに時計を 2 回読む)。 */
+#define JOB_BUSY_NS 300u
+volatile int g_job_cpustat;
+static uint64_t s_cpustat_t0;
+static inline job_result_t job_step_timed(job_t *j, unsigned core)
+{
+    if (!g_job_cpustat) return j->step(j);
+    const uint64_t t0 = timer_now();
+    const job_result_t r = j->step(j);
+    const uint64_t d = timer_now() - t0;
+    if (d >= JOB_BUSY_NS) { s_job_stat[core].busy_ns += d; s_job_stat[core].busy_steps++; }
+    return r;
+}
 
 /* **実際に使っている枠の上限(+1)。** `job_scheduler_tick()` は毎 tick
  * ここまでしか走査しない。**JOB_MAX まで舐めると、上限を上げただけで
@@ -211,6 +229,31 @@ static int job_affinity_busy_locked(unsigned skip_index, void *key)
  * コア 1 で行うシェルのジョブ)の中で、同じコアの別のジョブ(RDMA の接続管理など)を回すために使う。
  * 呼んだジョブ自身は claim 済みなので入れ子の巡回では走らない。必ず組で呼ぶこと。
  * ===============================================================*/
+unsigned job_repin_halted(unsigned from, unsigned to, const char *const *names, unsigned n)
+{
+    unsigned moved = 0;
+    smp_spin_lock(&s_job_lock);
+    for (unsigned i = 0; i < s_job_high; i++) {
+        job_t *j = &s_jobs[i];
+        if (!j->in_use || j->pinned_core != (int)from || j->name == NULL) continue;
+        int hit = 0;
+        for (unsigned k = 0; k < n && !hit; k++) {
+            const char *a = j->name, *b = names[k];
+            while (*a && *a == *b) { a++; b++; }
+            hit = *a == 0 && *b == 0;
+        }
+        if (!hit) continue;
+        j->pinned_core = (int)to;
+        j->idle = 0;
+        __atomic_store_n(&j->claimed, 0, __ATOMIC_RELEASE);
+        moved++;
+    }
+    smp_spin_unlock(&s_job_lock);
+    return moved;
+}
+
+uint32_t job_tick_count(unsigned core) { return core < SMP_MAX_CORES ? __atomic_load_n(&s_tick_count(core), __ATOMIC_RELAXED) : 0u; }
+
 void job_tick_reenter_begin(void) { s_ticking(smp_core_index()) = 0; }
 void job_tick_reenter_end(void)   { s_ticking(smp_core_index()) = 1; }
 
@@ -263,7 +306,7 @@ void job_scheduler_tick(void)
                 continue;
             }
             s_job_stat[core].steps++;
-            const job_result_t rf = j->step(j);
+            const job_result_t rf = job_step_timed(j, core);
             if (rf == JOB_DONE) {
                 smp_spin_lock(&s_job_lock);
                 j->claimed = 0;   /* in_use を落とす前に(落とした後に書くと、使い回した枠の claim を消しうる)*/
@@ -293,7 +336,7 @@ void job_scheduler_tick(void)
         smp_spin_unlock(&s_job_lock);
 
         s_job_stat[core].steps++;
-        job_result_t r = s_jobs[i].step(&s_jobs[i]);
+        job_result_t r = job_step_timed(&s_jobs[i], core);
 
         smp_spin_lock(&s_job_lock);
         if (r == JOB_DONE) {
@@ -416,6 +459,31 @@ void job_park_stats_dump(void)
  * コール元:
  *   shell_dispatch()
  * ===============================================================*/
+void job_cpustat_start(void)
+{
+    g_job_cpustat = 0;
+    for (unsigned c = 0; c < SMP_MAX_CORES; c++) { s_job_stat[c].busy_ns = 0; s_job_stat[c].busy_steps = 0; }
+    s_cpustat_t0 = timer_now();
+    g_job_cpustat = 1;
+}
+
+void job_cpustat_stop(void) { g_job_cpustat = 0; }
+
+void job_cpustat_dump(void)
+{
+    const uint64_t el = timer_now() - s_cpustat_t0;
+    uart_printf("cpustat: %s、%llu ms の間(%u ns 以上かかった step を仕事とした)\n", g_job_cpustat ? "計っている" : "止めた",
+                (unsigned long long)(el / 1000000u), JOB_BUSY_NS);
+    if (el == 0) return;
+    for (unsigned c = 0; c < SMP_MAX_CORES; c++) {
+        if (!s_job_stat[c].busy_steps) continue;
+        const uint64_t pm = s_job_stat[c].busy_ns * 1000u / el;
+        uart_printf("  core%u: 稼働 %llu.%llu %%(仕事をした step %llu 回、平均 %llu ns)\n", c, (unsigned long long)(pm / 10u),
+                    (unsigned long long)(pm % 10u), (unsigned long long)s_job_stat[c].busy_steps,
+                    (unsigned long long)(s_job_stat[c].busy_ns / s_job_stat[c].busy_steps));
+    }
+}
+
 void job_park_stats_clear(void)
 {
     for (unsigned c = 0; c < SMP_MAX_CORES; c++) {

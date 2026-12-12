@@ -68,6 +68,10 @@ job_t *job_spawn(job_step_fn step, void *ctx, const char *name);
 void job_set_affinity(job_t *job, void *affinity_key);
 
 void job_pin_to_core(job_t *job, unsigned core);
+/* 段階 12: 止まったコア from に pin されていて名前が names の 1 つのジョブを to へ移す(止まったときに step の途中だった
+ * ジョブの claimed も下ろす)。戻り値 = 移した数 */
+unsigned job_repin_halted(unsigned from, unsigned to, const char *const *names, unsigned n);
+uint32_t job_tick_count(unsigned core);
 void job_tick_reenter_begin(void);
 void job_tick_reenter_end(void);
 /* このコアに pin されたジョブが 1 本でもあれば 1(手の空いたワーカを眠らせる判定に使う)。 */
@@ -100,5 +104,8 @@ extern volatile int g_job_park_enable;
 
 void job_park_stats_dump(void);
 void job_park_stats_clear(void);
+void job_cpustat_start(void);
+void job_cpustat_stop(void);
+void job_cpustat_dump(void);
 
 #endif /* JOB_H */

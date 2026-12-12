@@ -78,4 +78,25 @@ unsigned kpar_workers(void);
 int      kpar_pi_copy_in(volatile uint32_t *left, void *blk, const void *data, uint32_t nblk, uint64_t lba);
 void     kpar_show(void);
 
+/* ---- 大きい I/O の置き場の貸し出し(kbig.c、段階 10)----
+ * 静的な領域を 2^unit_shift バイトの単位に分け、連続した領域を貸す。map は map_words 語(1 ビット = 1 単位)。
+ * kbig_alloc: 借りる(NULL = 空きが無い)。借りられなかった owner を 1 つ覚え、その owner が借りるか kbig_forget するまで
+ *             ほかの owner には貸さない(大きい要求が追い越され続けないように)。owner = 要求の枠など(NULL 可)。
+ * kbig_can: いま owner が bytes を借りられるか。kbig_free: 返す(bytes は借りたときと同じ)。1 つのコアから呼ぶこと。 */
+typedef struct {
+    uint8_t    *base;
+    uint32_t    shift, units, words, all;   /* all = 初めの単位の数(kbig_limit で units を絞ったとき)*/
+    uint64_t   *map;
+    const void *waiter;
+    uint32_t    used, max_used, max_bytes;
+    uint64_t    allocs, fails, yielded;
+} kbig_t;
+void  kbig_init(kbig_t *b, void *base, uint64_t bytes, uint32_t unit_shift, uint64_t *map, uint32_t map_words);
+void *kbig_alloc(kbig_t *b, uint32_t bytes, const void *owner);
+int   kbig_can(const kbig_t *b, uint32_t bytes, const void *owner);
+void  kbig_free(kbig_t *b, void *p, uint32_t bytes);
+void  kbig_forget(kbig_t *b, const void *owner);
+/* 試験用: 使える単位の数を絞る(0 = 全部に戻す)。借りているものがあれば -1 */
+int   kbig_limit(kbig_t *b, uint32_t units);
+
 #endif /* KLIB_H */

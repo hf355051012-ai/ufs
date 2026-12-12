@@ -145,6 +145,14 @@ typedef struct blk_ops {
     void *(*ic_mirror_base)(uint32_t *size);
     int  (*ic_mirror_write)(uint32_t off, const void *src, uint32_t len);
     void (*ic_fence)(void);
+
+    /* ---- 複数コア(段階 12)----
+     * コア core(smp_core_index の番号)を締め出す: それより後にそのコアから出た要求は BLK_EIO で断り、受けてまだ始めて
+     * いない要求は捨てる(cb は呼ばない)。始めている要求が終わるまで BLK_EBUSY を返す(呼ぶ側が繰り返す)。BLK_OK = 締め出した。
+     * 完了の cb は、要求を出したコアで呼ぶ(FS のノードはコアごとに状態を持つので、ほかのコアで呼ぶと壊れる)。
+     * NULL なら締め出せない(複数コアの FS は引き継がずに止まる)。core_unfence は試験の後に戻す */
+    int  (*core_fence)(unsigned core);
+    void (*core_unfence)(unsigned core);
 } blk_ops_t;
 
 /*=================================================================

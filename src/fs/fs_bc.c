@@ -53,12 +53,15 @@ int fs_bc_init(fs_t *fs, uint32_t ncb)
         uint8_t *cache_mem, *io_mem, *jbuf, *io_used;
         fs_cb_t *cbs;
         uint32_t *hash, ncb, nhash;
-    } s_m[FS_MAX_MOUNTS];
-    static uint8_t *s_snap_mem;
-    static size_t s_snap_each;
-    const uint32_t idx = (uint32_t)(fs - g_fs);
-    if (idx >= FS_MAX_MOUNTS) return -1;
-    if (idx > 0) ncb = FS_SNAP_NCB;
+    } s_m[FS_MAX_MOUNTS + FS_NODES_MAX];
+    static uint8_t *s_snap_mem, *s_node_mem;
+    static size_t s_snap_each, s_node_each;
+    static uint32_t s_node_n;
+    /* 複数コア(段階 12): node 1.. の本体の FS は g_fs_node[] にあり、置き場は OSAL_REGION_FS_NODE を 1 度に受け取って分ける */
+    const int is_node = fs >= &g_fs_node[0] && fs < &g_fs_node[FS_NODES_MAX];
+    const uint32_t idx = is_node ? FS_MAX_MOUNTS + (uint32_t)(fs - g_fs_node) : (uint32_t)(fs - g_fs);
+    if (idx >= FS_MAX_MOUNTS + FS_NODES_MAX || (is_node && fs == &g_fs_node[0])) return -1;
+    if (idx > 0 && idx < FS_MAX_MOUNTS) ncb = FS_SNAP_NCB;
     if (!s_m[idx].done) {
         uint32_t nhash = 1;
         while (nhash < ncb * 2u) nhash <<= 1;
@@ -68,6 +71,17 @@ int fs_bc_init(fs_t *fs, uint32_t ncb)
         uint8_t *m;
         if (idx == 0) {
             m = (uint8_t *)osal_region(OSAL_REGION_FS_CACHE, need);
+        } else if (is_node) {
+            const uint32_t k = idx - FS_MAX_MOUNTS;   /* 1.. */
+            if (s_node_mem == NULL) {
+                s_node_n = fs_node_cfg_count() > 1u ? fs_node_cfg_count() - 1u : 1u;   /* 設定の数(mount の前に取る)*/
+                s_node_each = (need + 4095u) & ~(size_t)4095u;
+                s_node_mem = (uint8_t *)osal_region(OSAL_REGION_FS_NODE, s_node_each * s_node_n);
+                if (s_node_mem == NULL)
+                    osal_log(OSAL_LOG_ERR, "fs: コア %u 個分のキャッシュの置き場(%llu MiB)を取れない\n", s_node_n,
+                             (unsigned long long)((s_node_each * s_node_n) >> 20));
+            }
+            m = (s_node_mem && k - 1u < s_node_n) ? s_node_mem + s_node_each * (k - 1u) : NULL;
         } else {
             if (s_snap_mem == NULL) {
                 s_snap_each = (need + 4095u) & ~(size_t)4095u;
@@ -97,17 +111,40 @@ int fs_bc_init(fs_t *fs, uint32_t ncb)
     fs->io_used = s_m[idx].io_used;
     fs->nhash = s_m[idx].nhash;
     for (uint32_t i = 0; i < fs->ncb; i++) fs->cbs[i].data = s_m[idx].cache_mem + (size_t)i * FS_BLOCK;
+    if (is_node) {
+        /* ノード 1.. はノード 0 の step の中で mount を始める(参加・引き継ぎ)。消すのは約 55 us かかるので、mount の
+         * 操作の初めに区切って消す(段階 12)*/
+        fs->bc_need_reset = 1;
+        fs->bc_reset_pos = 0;
+        return 0;
+    }
     fs_bc_reset(fs);
     return 0;
 }
 
-void fs_bc_reset(fs_t *fs)
+void fs_bc_reset(fs_t *fs) { (void)fs_bc_reset_part(fs, 0, ~0u); }
+
+/* キャッシュを [from, from + n) だけ消し、終わりまで来たらハッシュと受け渡しの枠も消す。次の番号を返す(ncb = 済んだ)。
+ * mount の再生の後に区切って使う(全部で約 55 us。その間はキャッシュを使わない。段階 12)*/
+/* 置き場の全部に 1 度触る(段階 12: Linux の匿名の mmap は触るまで実メモリが無く、ノードを参加させる step で初めて触ると
+ * page fault で 1 step が 165 us になった。mount の前に殻から呼ぶ。RTOS の静的な領域では要らない)*/
+void fs_bc_prefault(fs_t *fs)
 {
-    for (uint32_t i = 0; i < fs->ncb; i++) {
+    for (uint32_t i = 0; i < fs->ncb; i++) fs->cbs[i].data[0] = 0;
+    for (size_t o = 0; o < (size_t)FS_IO_SLOTS * IO_SLOT_BYTES; o += 4096u) fs->io_mem[o] = 0;
+    for (size_t o = 0; o < (size_t)(FS_TXN_MAX_BLOCKS + 2u) * IO_SLOT_BYTES; o += 4096u) fs->jbuf[o] = 0;
+    fs_bc_reset(fs);
+}
+
+uint32_t fs_bc_reset_part(fs_t *fs, uint32_t from, uint32_t n)
+{
+    uint32_t to = n > fs->ncb - from ? fs->ncb : from + n;
+    for (uint32_t i = from; i < to; i++) {
         uint8_t *d = fs->cbs[i].data;
         kmemset(&fs->cbs[i], 0, sizeof(fs_cb_t));
         fs->cbs[i].data = d;
     }
+    if (to < fs->ncb) return to;
     kmemset(fs->hash, 0, (size_t)fs->nhash * 4u);
     kmemset(fs->io_used, 0, FS_IO_SLOTS);
     for (uint32_t i = 0; i < FS_IOS; i++) {
@@ -121,6 +158,7 @@ void fs_bc_reset(fs_t *fs)
     fs->clock_hand = 0;
     fs->lru_tick = 1;
     fs->ndirty_ckpt = 0;
+    return fs->ncb;
 }
 
 /* ---- ハッシュ ---- */
@@ -162,7 +200,7 @@ static int cb_evictable(fs_t *fs, const fs_cb_t *c)
 {
     return c->state == CB_FREE ||
            ((c->state == CB_VALID || c->state == CB_ERROR) && !c->pinned && c->txn == 0 && !c->ckpt &&
-            !c->in_commit && c->lru != fs->lru_tick);
+            !c->in_commit && !c->yhome && c->lru != fs->lru_tick);
 }
 
 /* 空きを 1 つ作る(時計回り)。-1 = 作れない */
@@ -179,6 +217,7 @@ static int cb_take(fs_t *fs, uint64_t blkno)
         c->data = d;
         c->blkno = blkno;
         c->lru = fs->lru_tick;
+        if (fs->multi) c->tslot = fs_tok_slot_blk(blkno);
         hinsert(fs, i);
         return (int)i;
     }
@@ -257,7 +296,7 @@ static void io_done(void *arg, int status)
     fs_io_t *io = (fs_io_t *)arg;
     fs_t *fs = io->fs;
     fs->io_inflight--;
-    g_fs_io_done_gen++;
+    __atomic_fetch_add(&g_fs_io_done_gen, 1u, __ATOMIC_RELAXED);   /* どのコアの FS の完了でも増える(段階 12)*/
     switch (io->kind) {
     case IO_META_READ: {
         fs_cb_t *c = &fs->cbs[io->cb];
@@ -352,16 +391,41 @@ int fs_io_unmap(fs_t *fs, uint64_t blkno, uint32_t nblocks)
 }
 
 /* ---- 揃える ---- */
+/* 持ち続けるブロック(SB)をトークンを返した後に読み直す(段階 12)*/
+static int reread_pinned(fs_t *fs, uint32_t i)
+{
+    fs_io_t *io = fs_io_alloc(fs, 1);
+    if (io == NULL) return FS_MISS;
+    fs->cbs[i].state = CB_READING;
+    io->kind = IO_META_READ;
+    io->cb = i;
+    if (io_submit(fs, io, fs->cbs[i].blkno, 1, 0, NULL) != BLK_OK) { fs->cbs[i].state = CB_STALE; fs_io_free(fs, io); }
+    fs->st.misses++;
+    return FS_MISS;
+}
+
 int fs_bget(fs_t *fs, uint64_t blkno, vfs_op_t *op)
 {
-    (void)op;
-    if (blkno == 0 && fs->sb_cb != 0xFFFFFFFFu) return (int)fs->sb_cb;
+    if (fs->multi && fs_tok_blk_needed(fs, blkno)) {
+        /* 複数コア(段階 12): 揃える前にトークン(読み / 操作が変えるなら書き)。無ければ求めて待つ */
+        const int r = fs_tok_get(fs, fs_tok_slot_blk(blkno), fs->tok_intent, op);
+        if (r) return r;
+    }
+    if (blkno == 0 && fs->sb_cb != 0xFFFFFFFFu) {
+        fs_cb_t *c = &fs->cbs[fs->sb_cb];
+        if (c->state == CB_VALID) return (int)fs->sb_cb;
+        if (c->state == CB_STALE) return reread_pinned(fs, fs->sb_cb);
+        if (c->state == CB_ERROR) { FS_SET_RO(fs); return -VFS_EIO; }
+        fs->st.misses++;
+        return FS_MISS;
+    }
     if (blkno >= fs->nblocks) return -VFS_EIO;
     const int f = hfind(fs, blkno);
     if (f >= 0) {
         fs_cb_t *c = &fs->cbs[f];
         if (c->state == CB_VALID) { c->lru = fs->lru_tick; return f; }
-        if (c->state == CB_ERROR) { fs->ro = 1; return -VFS_EIO; }
+        if (c->state == CB_ERROR) { FS_SET_RO(fs); return -VFS_EIO; }
+        if (c->state == CB_STALE) return reread_pinned(fs, (uint32_t)f);
         fs->st.misses++;
         return FS_MISS;   /* 読んでいる途中 */
     }
@@ -405,8 +469,63 @@ void fs_bforget(fs_t *fs, uint64_t blkno)
     const int i = hfind(fs, blkno);
     if (i < 0) return;
     fs_cb_t *c = &fs->cbs[i];
-    if (c->state == CB_READING || c->in_commit || c->txn != 0 || c->ckpt) return;
+    if (c->state == CB_READING || c->in_commit || c->txn != 0 || c->ckpt || c->yhome) return;
     c->pinned = 0;
     hremove(fs, (uint32_t)i);
     c->state = CB_FREE;
+}
+
+/* トークンを返したブロックをキャッシュから捨てる(段階 12)。持ち続けるもの(SB)は CB_STALE にして次に使うときに読み直す。
+ * 汚れているもの・書いている途中のものは呼び出し側が先に済ませる */
+void fs_cb_drop(fs_t *fs, uint32_t i)
+{
+    fs_cb_t *c = &fs->cbs[i];
+    if (c->state == CB_FREE || c->state == CB_READING) return;
+    if (c->pinned) { c->state = CB_STALE; return; }
+    hremove(fs, i);
+    c->state = CB_FREE;
+}
+
+/* 管理の経路(引き継ぎ・mount の後): ブロックがキャッシュにあれば捨てる(汚れていなければ)*/
+void fs_cb_forget_clean(fs_t *fs, uint64_t blkno)
+{
+    const int i = hfind(fs, blkno);
+    if (i < 0) return;
+    fs_cb_t *c = &fs->cbs[i];
+    if (c->txn || c->in_commit || c->ckpt || c->yhome) return;
+    fs_cb_drop(fs, (uint32_t)i);
+}
+
+int fs_cb_find(fs_t *fs, uint64_t blkno) { return hfind(fs, blkno); }
+
+/* 中身の分かっている(本来の場所と同じ)ブロックを読まずにキャッシュへ入れる(段階 12: ほかのノードから AG を受けたとき)。
+ * -1 = 空きが無い(後でやり直す)*/
+int fs_bc_install(fs_t *fs, uint64_t blkno, const uint8_t *data)
+{
+    const int f = hfind(fs, blkno);
+    if (f >= 0) {
+        fs_cb_t *c = &fs->cbs[f];
+        if (c->txn || c->in_commit || c->ckpt || c->yhome || c->state == CB_READING) return -1;
+        fs_cb_drop(fs, (uint32_t)f);
+    }
+    const int i = cb_take(fs, blkno);
+    if (i < 0) { fs->ckpt_req = 1; return -1; }
+    kmemcpy(fs->cbs[i].data, data, FS_BLOCK);
+    fs->cbs[i].state = CB_VALID;
+    return i;
+}
+
+/* 複数コアのノード 0 の mount の後(段階 12): トークンを持たずに揃えたブロックを捨てる。持ち続けるもののうち SB は
+ * 読み直しの印に(AG とビットマップと解放の記録は自分のものなので残す)*/
+uint32_t fs_bc_drop_unpinned(fs_t *fs, uint32_t from, uint32_t n)
+{
+    const uint32_t to = n > fs->ncb - from ? fs->ncb : from + n;
+    for (uint32_t i = from; i < to; i++) {
+        fs_cb_t *c = &fs->cbs[i];
+        if (c->state != CB_VALID && c->state != CB_ERROR) continue;
+        if (c->txn || c->in_commit || c->ckpt || c->yhome) continue;
+        if (c->pinned && c->blkno != 0) continue;
+        fs_cb_drop(fs, i);
+    }
+    return to;
 }

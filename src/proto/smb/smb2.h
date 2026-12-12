@@ -23,12 +23,25 @@ void smb_svc_show(void);
 /* 受信のリングに留める WRITE の最小の長さ(段階 10 の区切り I。0 = 留めない)。 */
 void smb_svc_set_hold_min(uint32_t bytes);
 uint32_t smb_svc_hold_min(void);
+/* 暗号の要求も受信のリングに留めて直に解くか(区切り M。0 = 写してから解く)。 */
+void smb_svc_set_hold_enc(uint32_t on);
+/* 受信のリングの端で折り返す WRITE も留めるか(区切り O。0 = 写す)。 */
+void smb_svc_set_hold_wrap(uint32_t on);
+uint32_t smb_svc_hold_wrap(void);
+uint32_t smb_svc_hold_enc(void);
+/* 写さずに参照で送る応答の最小の長さ(段階 10。0 = いつも送信のリングへ写す)。 */
+void smb_svc_set_ref_min(uint32_t bytes);
+uint32_t smb_svc_ref_min(void);
+void smb_svc_set_iomax(uint32_t bytes);   /* MaxReadSize / MaxWriteSize(段階 10。64 KiB〜8 MiB)*/
+uint32_t smb_svc_iomax(void);
+int smb_svc_big_limit(uint32_t mib);   /* 試験用: 大きい I/O の共有の置き場を mib MiB に絞る(0 = 全部)。使っていれば -1 */
 void smb_svc_stat_clear(void);
 /* 接続を全部閉じる。戻り値 = 閉じた数 */
 uint32_t smb_svc_drop(void);
 
 int  smb2_init(void);
 void smb2_show(void);
+void smb2_reboot(void);   /* 段階 12: コア 0 の停止の後の立て直し */
 
 /* 共有(TREE_CONNECT の \\server\<name>)。IPC$ は初めからある。戻り値 = 番号(負 = 失敗)*/
 int  smb2_share_add(const char *name, vfs_fs_t fs, const vfs_fh_t *root);

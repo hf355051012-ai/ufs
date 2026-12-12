@@ -253,6 +253,7 @@ void tlssrv_cmd(const char *arg)
  *   nfs tls on              osal_conf の tls.chain / tls.key を読み、AUTH_TLS に STARTTLS で答えるようにする
  *   nfs tls off             切る(以後の新しい問い合わせだけ)
  *   nfs tls keylog <file>   握手の秘密を SSLKEYLOGFILE の形でファイルへ足す(tshark の tls.keylog_file)。off で止める
+ *   nfs tls peek 0|1        受信の暗号文をリングを指したまま復号する(段階 10、既定 1。0 = 写してから)
  *   nfs tls                 数を出す */
 static tls13_cert_t s_nfs_cert;
 static FILE        *s_keylog_fp;
@@ -286,6 +287,11 @@ void tls_nfs_cmd(const char *a2, const char *a3)
             if (s_keylog_fp == NULL) { uart_printf("nfs: tls keylog: %s を開けない\n", a3); return; }
         }
         uart_printf("nfs: tls keylog %s\n", s_keylog_fp ? a3 : "off");
+        return;
+    }
+    if (!strcmp(a2, "peek")) {   /* 段階 10: 受信の暗号文をリングを指したまま復号する(0 = 前の形で写してから)*/
+        if (a3[0]) rpc_svc_set_tls_peek((uint32_t)strtoul(a3, NULL, 0));
+        uart_printf("nfs: tls peek %u\n", rpc_svc_tls_peek());
         return;
     }
     rpc_svc_tls_show();
@@ -389,8 +395,19 @@ void smbcrypto_cmd(const char *arg)
         }
         const int okopen = crypto_aesgcm_open_final(&st, &g, ct2 + off, back + off, len - off, t2) == 0 && !memcmp(back, big, len);
         crypto_hash(CRYPTO_SHA256, ct2, len, h);
+        /* その場で開く(段階 10: SMB の大きい要求は借りた置き場の上で解く)*/
+        memcpy(back, ct2, len);
+        crypto_aesgcm_open_begin(&st, &g, iv, "aad", 3);
+        off = 0;
+        while (len - off > chunk) {
+            const size_t n = chunk & ~(size_t)127u;
+            if (n == 0) break;
+            crypto_aesgcm_open_update(&st, &g, back + off, back + off, n);
+            off += n;
+        }
+        const int okinplace = crypto_aesgcm_open_final(&st, &g, back + off, back + off, len - off, t2) == 0 && !memcmp(back, big, len);
         uart_printf("smbcrypto:"); phex("out", h, 32); phex("tag", t2, 16);
-        uart_printf(" same %d open %d\n", !memcmp(ct1, ct2, len) && !memcmp(t1, t2, 16), okopen);
+        uart_printf(" same %d open %d inplace %d\n", !memcmp(ct1, ct2, len) && !memcmp(t1, t2, 16), okopen, okinplace);
     } else if (na == 5 && !strcmp(a[0], "ccmstep") && !unhex_var(a[1], k, sizeof(k), &kl)) {
         /* ccmstep <key> <長さ> <種> <区切り>: m[i] は cmacgen と同じ。nonce = 0..10(11 バイト)、AAD = 0x20..0x3f(32 バイト)で
          * 区切って seal / open し、暗号文の SHA-256 とタグ、区切って開けたかを出す */

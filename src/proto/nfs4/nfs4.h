@@ -86,7 +86,7 @@ enum { NF4REG = 1, NF4DIR = 2, NF4BLK = 3, NF4CHR = 4, NF4LNK = 5, NF4SOCK = 6, 
 #define NFS4_SESSIONID    16u
 #define NFS4_OTHER        12u    /* stateid の other */
 #define NFS4_LEASE_S      90u
-#define NFS4_IO_MAX       (64u * 1024u)
+#define NFS4_IO_MAX       (1024u * 1024u)   /* READ / WRITE の上限(段階 10 で 64 KiB → 1 MiB。枠に入らない分は RPC が共有の置き場から借りる)*/
 #define NFS4_MAX_OPS      32u    /* セッションの maxoperations の上限 */
 #define NFS4_SLOTS        128u   /* セッションの maxrequests の上限(区切り J: 32 → 128)*/
 #define NFS4_CACHE_MAX    3072u  /* 1 スロットの応答のキャッシュ(maxresponsesize_cached)*/
@@ -110,9 +110,12 @@ int  nfs4_dispatch(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r);
 void nfs4_restart(void);
 /* 起動したとき(段階 6): 安定記憶から取り戻せる client を読み、あれば grace に入る。fresh なら記録を捨てる */
 void nfs4_boot(int fresh);
+void nfs4_reboot(void);   /* 段階 12: コア 0 の停止の後(起動の印を新しくし、記録を読み直して grace へ)*/
 void nfs4_set_grace(uint32_t sec);
 /* 応答のキャッシュの置き場で使ってよい塊の数(陰性対照。NFS4_RCACHE を超える値は NFS4_RCACHE)*/
 void nfs4_set_rcache(uint32_t n);
+/* ディレクトリの delegation を渡すか(段階 10。既定 1。0 は比べるため)*/
+void nfs4_set_dirdeleg(uint32_t on);
 void nfs4_show(void);
 void nfs4_stat_clear(void);
 

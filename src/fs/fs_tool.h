@@ -26,6 +26,7 @@ typedef struct {
     uint64_t pi_errors;
     uint32_t sb_clean;       /* SB が clean(unmount / freeze で書いた)*/
     uint32_t jnl_pending;    /* ジャーナルに再生する(確定した)txn が残っている数(0 = 再生が要らない像。段階 7)*/
+    uint32_t fi_pending;     /* 解放の記録に残った(持ち主の AG にまだ当てていない)項目の数(段階 12。空きの数の検査から外す)*/
     uint32_t verbose;        /* 1 = 誤りを全部出す(既定は最初の 16 個)*/
 } fs_fsck_t;
 

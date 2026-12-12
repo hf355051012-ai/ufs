@@ -54,16 +54,26 @@ uint32_t tcpq_rd_pos(const tcpq_conn_t *q);
 uint32_t tcpq_rx_avail(const tcpq_conn_t *q);
 uint32_t tcpq_rx_contig(const tcpq_conn_t *q);
 const uint8_t *tcpq_rx_ptr(const tcpq_conn_t *q);
+/* 受信のリングの先頭のアドレスと大きさ(区切り O: 端で折り返す要求を 2 片のまま使う)。 */
+const uint8_t *tcpq_rx_base(const tcpq_conn_t *q);
+uint32_t tcpq_rx_size(const tcpq_conn_t *q);
 void tcpq_hold(tcpq_conn_t *q);
 void tcpq_unhold(tcpq_conn_t *q);
 /* 読めるものがある(データ・FIN・切断)。1 = ある。読み手が「読める」印を取った後に読み残したかを見る。 */
 int tcpq_rx_pending(const tcpq_conn_t *q);
 /* 接続が切れた(RST・再送の上限など)。1 = 切れた。 */
 int tcpq_dead(const tcpq_conn_t *q);
+/* 相手が FIN を送った(この後は届かない)か。受信のリングにまだ読んでいない分が残っていてもよい */
+int tcpq_eof(const tcpq_conn_t *q);
 
 /* 送信のリングの空き。tcpq_send は len 全部を写すか、入らなければ何もせず -1。 */
 uint32_t tcpq_send_room(const tcpq_conn_t *q);
 int      tcpq_send(tcpq_conn_t *q, const void *p, uint32_t len);
+/* p[0..len) を写さずに送る(段階 10。網のコアと NIC が p を指したまま送る)。tcpq_send と混ぜてよい(渡した順に送る)。
+ * 渡したら q の holds を 1 つ増やす。tcpq_ref_done(q, *ticket) が 1 になる(相手が ACK した、または閉じ終えた)まで
+ * p を書き換えない。1 になったら tcpq_unhold(q) を呼ぶ(tcpq_close の後も)。表が一杯なら何もせず -1。 */
+int      tcpq_send_ref(tcpq_conn_t *q, const void *p, uint32_t len, uint32_t *ticket);
+int      tcpq_ref_done(const tcpq_conn_t *q, uint32_t ticket);
 
 /* 閉じる。送信のリングに残った分を送ってから(相手が受け取らなければ 1 秒で諦めて)FIN を出す。
  * **呼んだ後は q に触らない**(網のコアが閉じ終えてから受け皿に戻す)。sync = 1 は網のコアで
@@ -75,6 +85,9 @@ void tcpq_addr(const tcpq_conn_t *q, netaddr_t *local, uint16_t *lport, netaddr_
 
 /* 生きている接続の数(`netmt` を変えてよいかの判定に使う)。 */
 unsigned tcpq_live(void);
+/* 段階 12: コア 0 の停止(platform の core0.c)。全部の接続を RST で打ち切らせる / 打ち切り終えたか */
+unsigned tcpq_abort_all(void);
+int      tcpq_abort_settled(void);
 void tcpq_show(void);
 void tcpq_stat_clear(void);
 

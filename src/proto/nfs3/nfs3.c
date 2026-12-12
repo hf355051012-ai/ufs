@@ -370,6 +370,8 @@ static int start(nfs_call_t *nc, xdr_dec_t *d)
         /* 応答: status, post_op_attr(TRUE + 84), count, eof, データの長さ, データ。データの位置は先に決まる */
         xdr_enc_t *e = enc(nc);
         nc->data_pos = nc->start + 4u + 4u + NFS3_FATTR_SIZE + 12u;
+        /* 枠の応答に入らない(段階 10): 共有の置き場から借りる。借りられなければ入る分だけ読む(短い READ。客が続きを読む)*/
+        if (nc->data_pos + cnt + 4u > e->cap) (void)rpc_call_grow(nc->call, nc->data_pos + cnt + 4u);
         if (nc->data_pos + cnt + 4u > e->cap) cnt = e->cap > nc->data_pos + 4u ? (e->cap - nc->data_pos - 4u) & ~4095u : 0;
         nc->count = cnt;
         op->len = cnt;
@@ -381,8 +383,9 @@ static int start(nfs_call_t *nc, xdr_dec_t *d)
         op->off = xdr_get_u64(d);
         const uint32_t cnt = xdr_get_u32(d);
         (void)xdr_get_u32(d);   /* stable: どれでも FILE_SYNC で答える(D3)*/
-        const uint8_t *p;
-        const uint32_t n = xdr_get_opaque(d, &p, NFS3_IO_MAX);
+        const uint8_t *p, *p2;
+        uint32_t n1;
+        const uint32_t n = xdr_get_opaque_split(d, &p, &n1, &p2, NFS3_IO_MAX);   /* 2 片のまま(区切り O)*/
         if (d->err) return RPC_GARBAGE_ARGS;
         if (cnt > n) return RPC_GARBAGE_ARGS;   /* knfsd の nfs3svc_decode_writeargs と同じ */
         if (nc->exp->ro) { reply_fail(nc, NFS3ERR_ROFS); return RPC_SUCCESS; }
@@ -390,6 +393,8 @@ static int start(nfs_call_t *nc, xdr_dec_t *d)
         nc->count = cnt;
         op->len = cnt;
         op->buf = (void *)(uintptr_t)p;   /* 要求の枠は応答を送り終えるまで残る */
+        op->buf2 = p2;
+        op->split = n1;
         if (cnt == 0) return submit(nc, VFS_OP_GETATTR);
         return submit(nc, VFS_OP_WRITE);
     }
@@ -774,6 +779,9 @@ static int nfs3_dispatch(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r)
 rpc_program_t g_nfs3_program = { NFS_PROG, 3u, 3u, "nfs", nfs3_dispatch, 0 };
 
 
+
+/* 段階 12: コア 0 の停止の後の立て直し(書きの検証子を変え、確定していない書きを客に出し直させる)*/
+void nfs3_reboot(void) { s_verf = osal_wallclock_ns(); }
 
 int nfs3_init(void)
 {

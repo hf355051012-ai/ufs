@@ -102,8 +102,10 @@ static netif_t        s_ctx_pf1;
  * コール元:
  *   mlx5_net_poll_recv()
  * ===============================================================*/
+extern __thread int t_net_rxq;   /* netif.c: 止まったコアの受信キューを見ている間だけ、その番号(-1 = 自分のキュー)*/
 static inline unsigned mlx5_net_rxq_index(void)
 {
+    if (__builtin_expect(t_net_rxq >= 0, 0)) return (unsigned)t_net_rxq;
     if (g_net_mt_cores <= 1u) return 0u;
     unsigned c = smp_core_index();
     if (c == 0u) return 0u;

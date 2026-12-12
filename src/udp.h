@@ -36,6 +36,8 @@ void udp_init(void);
 /* ufs(SMP): 別のコアに届いた、このコアでバインドしたポートのデータグラムを、ハンドラへ渡す。
  * net_poll_all_and_dispatch() の先頭で呼ぶ(受信を持たないコアでも)。 */
 void udp_deliver_poll(void);
+/* 段階 12: コア from で結んだ受け口を to へ移す(コア 0 の停止。待ち行列に残った分は捨てる)。戻り値 = 移した数 */
+unsigned udp_rebind_core(unsigned from, unsigned to);
 void udp_deliver_stats(uint32_t *queued, uint32_t *dropped);
 
 int udp_bind(uint16_t port, udp_handler_t handler);

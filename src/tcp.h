@@ -23,6 +23,7 @@ extern volatile uint32_t g_tcp_rx_nospace[SMP_MAX_CORES];
 extern volatile uint32_t g_tcp_rx_csum_drop[SMP_MAX_CORES];
 extern volatile uint32_t g_tcp_rx_paws_drop[SMP_MAX_CORES];
 extern volatile uint32_t g_tcp_ack_threshold;
+extern volatile uint32_t g_tcp_ack_stream, g_tcp_ack_stream_hold;
 extern volatile uint32_t g_tcp_rwin_cap;
 extern volatile uint8_t  g_tcp_rcv_wscale;
 /* 接続ごとの受信の予算(順序外の置き場の上限、窓はその半分)。`tcprcvbuf`。 */
@@ -330,6 +331,8 @@ void tcp_close(tcp_conn_t *conn);
  * tcp_close_done(): 1 = 閉じ終わった(表から外れた。tcp_conn_t を使い回してよい)、0 = まだ閉じている途中。
  * 状態(conn->state)は「閉じ始めた」= FIN_WAIT_1 / FIN_WAIT_2 / CLOSING / LAST_ACK、「閉じ終わった」= CLOSED。 */
 void tcp_close_begin(tcp_conn_t *conn);
+/* RST を送ってその場で外す(持ち主のコアで呼ぶ。段階 12: コア 0 の停止でプロトコルを立て直すとき)*/
+void tcp_abort(tcp_conn_t *conn);
 int  tcp_close_done(const tcp_conn_t *conn);
 /* conn を指す表の枠をどのコアの表からでも探す(ufs、区切り F の確かめ)。1 = 見つけた */
 int  tcp_conn_registered_any(const tcp_conn_t *conn, unsigned *core, unsigned *slot);
@@ -386,6 +389,9 @@ unsigned tcp_backlog_capacity(void);
 int  tcp_accept_ready_poll(int listener);
 /* 自コアが持ち主の、確立済みの待ち行列エントリを受け皿へ渡す(ポーリングの先頭で呼ぶ)。 */
 void tcp_backlog_service(void);
+/* 段階 12: 止まった網のコアの表を捨てる(netif.c の引き継ぎ)と、ロックを持ったまま止まる試験 */
+unsigned tcp_core_abandon(unsigned d);
+void tcp_test_stop_holding_lock(void);
 
 /* 用意した受け皿を取り下げる。1=取り下げた時点で既に使われていた(確立済み、
  * または SYN を直接受理して握手の途中。呼び出し側が tcp_close() すること)。 */

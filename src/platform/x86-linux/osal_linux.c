@@ -203,3 +203,7 @@ uint16_t osal_crc16_t10dif(const void *data, size_t len)
 {
     return crc16_t10dif(data, len);
 }
+
+/* 段階 12: コアを止める(引き継ぎの前と試験)。止めたコアは二度と動かない */
+#include "smp.h"
+void osal_core_halt(unsigned core) { smp_core_halt(core); }

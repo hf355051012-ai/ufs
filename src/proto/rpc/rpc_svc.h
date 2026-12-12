@@ -19,9 +19,15 @@
 #define RPC_SVC_MAX_TCP     4u        /* 待ち受けるポートの数 */
 #define RPC_SVC_CONNS       512u      /* 1 ポートの同時の接続(段階 10、PLAN.md 7.1。接続の ID の 12 ビットに入る数)*/
 #define RPC_SVC_TLS_N       16u       /* TLS の状態の置き場(STARTTLS した接続だけが借りる)*/
-#define RPC_SVC_IO_MAX      (64u * 1024u)   /* NFS の READ / WRITE の 1 回の上限(FSINFO の rtmax / wtmax)*/
+/* NFS の READ / WRITE の 1 回の上限(FSINFO の rtmax / wtmax。段階 10 で 64 KiB → 1 MiB。Linux の客の上限と同じ)。
+ * 枠の置き場は 64 KiB(RPC_SVC_SLOT_IO)のまま、それを超える記録と応答だけ共有の置き場(RPC_SVC_BIG_POOL、kbig)から借りる */
+#define RPC_SVC_IO_MAX      (1024u * 1024u)
+#define RPC_SVC_SLOT_IO     (64u * 1024u)
 #define RPC_SVC_MAX_RECORD  (RPC_SVC_IO_MAX + 4096u)   /* 記録(要求)の上限 = WRITE のデータ + 頭 */
-#define RPC_SVC_REPLY_MAX   (RPC_SVC_IO_MAX + 4096u)   /* 応答の上限 = READ のデータ + 頭 */
+#define RPC_SVC_REPLY_MAX   (RPC_SVC_SLOT_IO + 4096u)  /* 枠の応答の置き場 = READ のデータ + 頭(大きい READ は借りる)*/
+#define RPC_SVC_SLOT_REQ    (RPC_SVC_SLOT_IO + 4096u)  /* 枠の要求の置き場 */
+#define RPC_SVC_BIG_POOL    (64u * 1024u * 1024u)   /* 1 MiB の READ 約 60 個(32 MiB では fio の 1 MiB read で短い READ が 3 割出た)*/
+#define RPC_SVC_BIG_SHIFT   16u                        /* 64 KiB 単位 */
 #define RPC_SVC_SCRATCH     (32u * 1024u)   /* 手続きの作業の場所(READDIR の FS の結果)*/
 #define RPC_SVC_SLOTS       128u      /* 同時に進む呼び出しの枠(全部の接続で。区切り J: 32 では 64 KiB x 32 = 2 MiB しか同時に進まず、書き込みが 2 GiB/s で頭打ち)*/
 #define RPC_SVC_SLOTS_PER_CONN 64u
@@ -61,5 +67,16 @@ int  rpc_svc_sync_close(void);
 /* 受信のリングに留める記録の最小の長さ(段階 10 の区切り I。0 = 留めない)。 */
 void rpc_svc_set_hold_min(uint32_t bytes);
 uint32_t rpc_svc_hold_min(void);
+/* 写さずに参照で送る応答の最小の長さ(段階 10。0 = いつも送信のリングへ写す)。 */
+void rpc_svc_set_ref_min(uint32_t bytes);
+/* 受信のリングの端で折り返す記録も留めるか(区切り O。0 = 写す)。 */
+void rpc_svc_set_hold_wrap(uint32_t on);
+uint32_t rpc_svc_hold_wrap(void);
+/* TLS の受信の暗号文をリングを指したまま復号するか(段階 10。0 = 前の形で写してから)。 */
+void rpc_svc_set_tls_peek(uint32_t on);
+uint32_t rpc_svc_tls_peek(void);
+uint32_t rpc_svc_ref_min(void);
+/* 試験用: 大きい記録と応答の共有の置き場を mib MiB に絞る(0 = 全部)。使っていれば -1 */
+int rpc_svc_big_limit(uint32_t mib);
 
 #endif /* RPC_SVC_H */

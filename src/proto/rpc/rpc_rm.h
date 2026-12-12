@@ -26,12 +26,15 @@ enum {
     RPC_RM_READY   = 1,   /* 記録が 1 つ揃った(msg[0..msg_len)) */
     RPC_RM_TOO_BIG = -1,  /* 記録が上限を超える */
     RPC_RM_TOO_MANY_FRAGS = -2,
+    RPC_RM_NEED_BIG = 2,  /* 記録は上限の中だが msg(cap)に入らない(段階 10)。need に要る長さ。msg / cap を大きい置き場に
+                           * 向け直して(組み立て中の msg_len バイトを写して)からもう一度食わせる */
 };
 
 typedef struct {
     uint8_t  *msg;
     uint32_t  cap;          /* msg の大きさ */
-    uint32_t  max_record;   /* 記録の長さの上限(cap 以下) */
+    uint32_t  max_record;   /* 記録の長さの上限(cap を超えてよい。超えた記録は RPC_RM_NEED_BIG で置き場を替えさせる) */
+    uint32_t  need;         /* RPC_RM_NEED_BIG のときの要る長さ */
     uint32_t  msg_len;      /* 組み立て中の長さ */
     uint32_t  frag_left;    /* いまの断片の残り */
     uint32_t  nfrags;

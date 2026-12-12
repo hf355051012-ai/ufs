@@ -27,6 +27,7 @@ typedef struct {
     uint64_t xattr_blk;
     uint64_t acl_blk;
     uint64_t sdir;
+    uint32_t pdrop;          /* まだ当てていない「外した」の記録の数(区切り 3)*/
 } fi_t;
 
 static fi_t s_in[FSCK_MAX_INODES];
@@ -139,7 +140,10 @@ static void walk(uint64_t blk, int depth, int want_level, uint16_t tree, uint16_
         fs_key_t k;
         kmemcpy(&k, e + i * sz, 16);
         /* 葉: 下限以上・昇順。内側: 子 0 の key は下限の目安(古くてよい)なので並びだけ */
-        if (i > 0 && fs_key_cmp(k, prev) <= 0) err("fsck: 節 %llu の key が昇順でない(%u 番目)\n", (unsigned long long)blk, i);
+        if (i > 0 && fs_key_cmp(k, prev) <= 0)
+            err("fsck: 節 %llu の key が昇順でない(%u 番目、木 %u 段 %d 数 %u、前 %llx:%llx / これ %llx:%llx)\n", (unsigned long long)blk, i,
+                tree, level, n->nkeys, (unsigned long long)prev.a, (unsigned long long)prev.b, (unsigned long long)k.a,
+                (unsigned long long)k.b);
         if (level == 0 && fs_key_cmp(k, lo) < 0) err("fsck: 葉 %llu の key が親の範囲より小さい\n", (unsigned long long)blk);
         if (!hi_open && fs_key_cmp(k, hi) >= 0) err("fsck: 節 %llu の key が親の範囲より大きい\n", (unsigned long long)blk);
         prev = k;
@@ -172,7 +176,7 @@ static void inode_cb(fs_key_t k, const uint8_t *val, void *arg)
 {
     (void)arg;
     const fs_inode_t *ip = (const fs_inode_t *)(const void *)val;
-    if (ip->ino != k.a || k.b != 0) err("fsck: inode の番号 %llu と key %llu が違う\n", (unsigned long long)ip->ino, (unsigned long long)k.a);
+    if (ip->ino != k.b || k.a != fs_ino_hash(k.b)) err("fsck: inode の番号 %llu と key %llu が違う\n", (unsigned long long)ip->ino, (unsigned long long)k.b);
     if (ip->type < FS_IT_REG || ip->type > FS_IT_MAX) err("fsck: inode %llu の種類 %u\n", (unsigned long long)ip->ino, ip->type);
     if (ip->gen == 0) err("fsck: inode %llu の世代が 0\n", (unsigned long long)ip->ino);
     if (s_nin >= FSCK_MAX_INODES) { err("fsck: inode が多すぎる(この fsck の上限)\n"); return; }
@@ -332,6 +336,31 @@ int fs_fsck(const blk_ops_t *ops, blk_vol_t vol, fs_fsck_t *r)
     }
     if (root == NULL || root->type != FS_IT_DIR) err("fsck: ルートのディレクトリ %llu が無い\n", (unsigned long long)s_sb.root_ino);
     else if (root->parent != root->ino) err("fsck: ルートの親が自分でない\n");
+    /* AG の記述子とビットマップ */
+    static fs_agd_t s_agd[4096];
+    for (uint32_t k = 0; k < s_sb.agd_n; k++) {
+        if (rd(s_sb.agd_start + k, b, FS_MAGIC_AGD, "AG の記述子") != 0) continue;
+        for (uint32_t i = 0; i < FS_AGD_PER_BLOCK; i++) {
+            const uint32_t ag = k * (uint32_t)FS_AGD_PER_BLOCK + i;
+            if (ag < s_sb.ag_count) s_agd[ag] = ((const fs_agd_t *)(const void *)(b + sizeof(fs_hdr_t)))[i];
+        }
+    }
+    /* まだ当てていない inode の記録(区切り 3。スナップショットや落ちた後の像に残りうる。次の mount が当てる): 「外した」は
+     * nlink が項目の数より多い分として数える。「つないだ」は FS_IF_PEND が残っているだけなので見なくてよい */
+    for (uint32_t k = 0; k < FS_NODES_MAX * FS_FI_BLOCKS; k++) {
+        if (rd(s_sb.fi_start + k, b, FS_MAGIC_FI, "解放の記録") != 0) continue;
+        const fs_fiblk_t *fb = (const fs_fiblk_t *)(const void *)b;
+        const uint32_t node = k / FS_FI_BLOCKS;
+        for (uint32_t i = 0; i < FS_FI_PER_BLOCK; i++) {
+            const fs_fient_t *e = &fb->e[i];
+            const uint32_t kind = FS_FI_KIND(e->meta), owner = (e->meta >> 8) & 0xFFu;
+            if (e->len == 0 || kind == FS_FI_K_BLK || owner >= s_sb.ag_count || owner >= FS_NODES_MAX) continue;
+            if (e->seq <= s_agd[owner].fi_hw[node]) continue;
+            s_r->fi_pending++;
+            fi_t *t = find_ino(e->pblk);
+            if (t != NULL && (kind == FS_FI_K_DROP || kind == FS_FI_K_DROPDIR)) t->pdrop++;
+        }
+    }
     for (uint32_t i = 0; i < s_nin; i++) {
         fi_t *f = &s_in[i];
         r->inodes++;
@@ -344,12 +373,14 @@ int fs_fsck(const blk_ops_t *ops, blk_vol_t vol, fs_fsck_t *r)
             if (f->nlink != 0 || f->links != 0) err("fsck: orphan %llu の nlink %u / 項目 %u\n", (unsigned long long)f->ino, f->nlink, f->links);
             continue;
         }
+        if ((f->flags & FS_IF_PEND) && f->links == 0) continue;   /* 頼まれて作り、名前の項目が書かれる前(次の mount が捨てる)*/
         if (f->type == FS_IT_DIR) {
             if (f->entries != f->dir_seq) err("fsck: ディレクトリ %llu の項目の数 %u が dir_seq %llu と違う\n", (unsigned long long)f->ino,
                                               f->entries, (unsigned long long)f->dir_seq);
             if (f->nlink != 2u + f->subdirs) err("fsck: ディレクトリ %llu の nlink %u が 2 + 子 %u と違う\n", (unsigned long long)f->ino,
                                                  f->nlink, f->subdirs);
             const uint32_t want = f->ino == s_sb.root_ino ? 0u : 1u;
+            if (f->pdrop && f->links + f->pdrop == want) continue;   /* 外した記録をまだ当てていない */
             if (f->links != want) err("fsck: ディレクトリ %llu の項目が %u 個(%u のはず)\n", (unsigned long long)f->ino, f->links, want);
             if (f->flags & FS_IF_STREAMDIR) {   /* ストリームのディレクトリ(段階 9): 持ち主から数えた。子のディレクトリは持たない */
                 if (f->subdirs) err("fsck: ストリームのディレクトリ %llu がディレクトリを持つ\n", (unsigned long long)f->ino);
@@ -366,16 +397,33 @@ int fs_fsck(const blk_ops_t *ops, blk_vol_t vol, fs_fsck_t *r)
             if (x != s_sb.root_ino) err("fsck: ディレクトリ %llu が根からたどれない\n", (unsigned long long)f->ino);
         } else {
             if (f->nlink == 0) err("fsck: inode %llu の nlink が 0 なのに orphan でない\n", (unsigned long long)f->ino);
-            if (f->nlink != f->links) err("fsck: inode %llu の nlink %u が項目の数 %u と違う\n", (unsigned long long)f->ino, f->nlink, f->links);
+            if (f->nlink != f->links + f->pdrop)
+                err("fsck: inode %llu の nlink %u が項目の数 %u(+ 当てていない記録 %u)と違う\n", (unsigned long long)f->ino, f->nlink,
+                    f->links, f->pdrop);
         }
     }
-    /* AG の記述子とビットマップ */
-    static fs_agd_t s_agd[4096];
-    for (uint32_t k = 0; k < s_sb.agd_n; k++) {
-        if (rd(s_sb.agd_start + k, b, FS_MAGIC_AGD, "AG の記述子") != 0) continue;
-        for (uint32_t i = 0; i < FS_AGD_PER_BLOCK; i++) {
-            const uint32_t ag = k * (uint32_t)FS_AGD_PER_BLOCK + i;
-            if (ag < s_sb.ag_count) s_agd[ag] = ((const fs_agd_t *)(const void *)(b + sizeof(fs_hdr_t)))[i];
+    /* 解放の記録(コアごと、段階 12): 持ち主の AG にまだ当てていない項目(番号が AG の fi_hw より後)は、ビットマップでは
+     * 使用中のまま誰も指していない。落ちた後の像では残りうる(次の mount が当てる)ので、使っている扱いにして数える */
+    for (uint32_t k = 0; k < FS_NODES_MAX * FS_FI_BLOCKS; k++) {
+        if (rd(s_sb.fi_start + k, b, FS_MAGIC_FI, "解放の記録") != 0) continue;
+        const fs_fiblk_t *fb = (const fs_fiblk_t *)(const void *)b;
+        const uint32_t node = k / FS_FI_BLOCKS;
+        for (uint32_t i = 0; i < FS_FI_PER_BLOCK; i++) {
+            const fs_fient_t *e = &fb->e[i];
+            if (e->len == 0 || FS_FI_KIND(e->meta) != FS_FI_K_BLK) continue;   /* inode の記録(区切り 3)はブロックを指さない */
+            const uint32_t ag = (uint32_t)(e->pblk / s_sb.ag_blocks);
+            const uint32_t owner = (e->meta >> 8) & 0xFFu;
+            if (ag >= s_sb.ag_count || owner >= s_sb.ag_count || owner >= FS_NODES_MAX || e->pblk + e->len > s_nblocks) {
+                err("fsck: 解放の記録の項目が範囲の外(%llu)\n", (unsigned long long)e->pblk);
+                continue;
+            }
+            if (e->seq <= s_agd[owner].fi_hw[node]) continue;   /* 当て済み(枠を使い回すまで中身が残る)*/
+            s_r->fi_pending++;
+            for (uint32_t j = 0; j < e->len; j++) {
+                const uint64_t blk = e->pblk + j;
+                if (!(s_used[blk >> 6] & (1ull << (blk & 63u)))) s_used[blk >> 6] |= 1ull << (blk & 63u);
+                else err("fsck: 解放の記録のブロック %llu をまだ使っている\n", (unsigned long long)blk);
+            }
         }
     }
     for (uint32_t ag = 0; ag < s_sb.ag_count; ag++) {
@@ -403,7 +451,7 @@ int fs_fsck(const blk_ops_t *ops, blk_vol_t vol, fs_fsck_t *r)
     }
     /* ジャーナルのスーパーブロック(どちらかの枠が読めること)*/
     r->sb_clean = s_sb.state == FS_SB_CLEAN;
-    for (int j = 0; j < 2; j++) {
+    for (int j = 0; j < (int)FS_NODES_MAX; j++) {
         int ok = 0;
         uint64_t best = 0, tail = 0;
         for (int s = 0; s < 2; s++) {

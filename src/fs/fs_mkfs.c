@@ -55,10 +55,11 @@ int fs_mkfs(const blk_ops_t *ops, blk_vol_t vol, const fs_mkfs_opts_t *o)
     if (jlen < 2u * (FS_TXN_MAX_BLOCKS + 2u) + 2u) return -VFS_EINVAL;
     const uint32_t ag_count = (uint32_t)((nblocks + agb - 1u) / agb);
     const uint32_t agd_n = (uint32_t)((ag_count + FS_AGD_PER_BLOCK - 1u) / FS_AGD_PER_BLOCK);
-    if (ag_count > 4096u || agd_n > 64u) return -VFS_EINVAL;
+    if (ag_count > 4096u || agd_n > 4096u) return -VFS_EINVAL;
     const uint64_t agd_start = 1, bmap_start = 1u + agd_n;
-    const uint64_t j0 = bmap_start + ag_count, j1 = j0 + jlen;
-    const uint64_t iroot = j1 + jlen;
+    const uint64_t j0 = bmap_start + ag_count;   /* ジャーナル k は j0 + k * jlen(版 2: FS_NODES_MAX 本)*/
+    const uint64_t fi0 = j0 + (uint64_t)FS_NODES_MAX * jlen;
+    const uint64_t iroot = fi0 + (uint64_t)FS_NODES_MAX * FS_FI_BLOCKS;
     const uint64_t data_start = iroot + 1u;
     if (data_start + 16u >= nblocks) return -VFS_ENOSPC;
 
@@ -76,8 +77,12 @@ int fs_mkfs(const blk_ops_t *ops, blk_vol_t vol, const fs_mkfs_opts_t *o)
     sb.agd_n = agd_n;
     sb.state = FS_SB_CLEAN;
     sb.bmap_start = bmap_start;
-    sb.jnl[0].start = j0; sb.jnl[0].len = jlen; sb.jnl[0].ctrl = 0;
-    sb.jnl[1].start = j1; sb.jnl[1].len = jlen; sb.jnl[1].ctrl = 1;
+    for (uint32_t j = 0; j < FS_NODES_MAX; j++) {
+        sb.jnl[j].start = j0 + (uint64_t)j * jlen;
+        sb.jnl[j].len = jlen;
+        sb.jnl[j].ctrl = j;
+    }
+    sb.fi_start = fi0;
     sb.ino_root = iroot;
     sb.root_ino = 1;
     sb.created_ns = vfs_time_from_unix_ns(osal_wallclock_ns());
@@ -112,16 +117,25 @@ int fs_mkfs(const blk_ops_t *ops, blk_vol_t vol, const fs_mkfs_opts_t *o)
             const uint32_t ag = k * (uint32_t)FS_AGD_PER_BLOCK + i;
             if (ag >= ag_count) break;
             d[i].free = s_free[ag];
-            d[i].owner = ag % 2u;   /* 群をコントローラ 0 / 1 に交互に(1 台でも持ち主 1 の群は持ち主を移して使う)*/
+            d[i].owner = 0;   /* 版 2: 持ち主のコアは動いている間の表で決める(段階 12)*/
             d[i].bmap_blk = bmap_start + ag;
             d[i].next_ino = ag == 0 ? 2u : 1u;
         }
         fs_hdr_seal(s_b, FS_MAGIC_AGD, agd_start + k, 0, 0);
         if (fs_sync_write(ops, vol, agd_start + k, s_b) != 0) return -VFS_EIO;
     }
-    /* ジャーナル 2 本のスーパーブロック(2 枠)。ログの頭は 0 にしておく(読み違いを減らす。fsid でも弾く)*/
-    for (int j = 0; j < 2; j++) {
-        const uint64_t js = j == 0 ? j0 : j1;
+    /* 解放の記録(コアごと、段階 12): 空 */
+    for (uint32_t k = 0; k < FS_NODES_MAX * FS_FI_BLOCKS; k++) {
+        kmemset(s_b, 0, sizeof(s_b));
+        fs_fiblk_t *fb = (fs_fiblk_t *)(void *)s_b;
+        fb->node = k / FS_FI_BLOCKS;
+        for (uint32_t o = 0; o < FS_NODES_MAX; o++) fb->next_seq[o] = 1;
+        fs_hdr_seal(s_b, FS_MAGIC_FI, fi0 + k, 0, 0);
+        if (fs_sync_write(ops, vol, fi0 + k, s_b) != 0) return -VFS_EIO;
+    }
+    /* ジャーナル(コアごと)のスーパーブロック(2 枠)。ログの頭は 0 にしておく(読み違いを減らす。fsid でも弾く)*/
+    for (uint32_t j = 0; j < FS_NODES_MAX; j++) {
+        const uint64_t js = sb.jnl[j].start;
         for (int s = 0; s < 2; s++) {
             kmemset(s_b, 0, sizeof(s_b));
             fs_jsb_t *jb = (fs_jsb_t *)(void *)s_b;
@@ -142,7 +156,7 @@ int fs_mkfs(const blk_ops_t *ops, blk_vol_t vol, const fs_mkfs_opts_t *o)
     n->nkeys = 1;
     n->vsize = (uint16_t)sizeof(fs_inode_t);
     n->tree = FS_TREE_INODE;
-    const fs_key_t k = { 1, 0 };
+    const fs_key_t k = fs_ikey(1);
     kmemcpy(s_b + FS_BT_HDR, &k, 16);
     fs_inode_t *ri = (fs_inode_t *)(void *)(s_b + FS_BT_HDR + 16u);
     ri->ino = 1;
@@ -155,8 +169,8 @@ int fs_mkfs(const blk_ops_t *ops, blk_vol_t vol, const fs_mkfs_opts_t *o)
     ri->parent = 1;
     fs_hdr_seal(s_b, FS_MAGIC_BT_LEAF, iroot, 0, 0);
     if (fs_sync_write(ops, vol, iroot, s_b) != 0) return -VFS_EIO;
-    osal_log(OSAL_LOG_INFO, "mkfs: %llu ブロック(4 KiB)、AG %u 個 x %u、ジャーナル %u x 2、データは %llu から、fsid %llx\n",
-             (unsigned long long)nblocks, ag_count, agb, jlen, (unsigned long long)data_start,
+    osal_log(OSAL_LOG_INFO, "mkfs: %llu ブロック(4 KiB)、AG %u 個 x %u、ジャーナル %u x %u、データは %llu から、fsid %llx\n",
+             (unsigned long long)nblocks, ag_count, agb, jlen, FS_NODES_MAX, (unsigned long long)data_start,
              (unsigned long long)sb.fsid);
     return 0;
 }

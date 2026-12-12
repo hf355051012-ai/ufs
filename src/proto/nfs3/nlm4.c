@@ -1037,6 +1037,13 @@ static uint32_t s_boot_hosts;
 static int s_booted;
 uint32_t nlm_boot_hosts(void) { return s_boot_hosts; }
 
+/* 段階 12: コア 0 の停止の後の立て直し(状態番号を進めて、見張っていた客へ知らせ直す)*/
+void nlm_reboot(void)
+{
+    s_booted = 0;
+    nlm_boot(0);
+}
+
 void nlm_boot(int fresh)
 {
     uint32_t sz = 0;

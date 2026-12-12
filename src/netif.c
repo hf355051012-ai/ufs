@@ -629,6 +629,103 @@ void netif_unregister(netif_t *ctx)
  * コール元:
  *   shell_dispatch(), shell_ensure_tcp_session()
  * ===============================================================*/
+/* ---- 段階 12: 網のコアの停止の引き継ぎ(netif.h の説明)---- */
+#include "smp.h"
+volatile uint32_t g_net_dead_ms = 500u;
+volatile uint32_t g_net_dead_mask;
+volatile uint32_t g_net_adopt[SMP_MAX_CORES];
+volatile uint8_t  g_net_alias[SMP_MAX_CORES];
+volatile uint32_t g_net_stop_lock;
+void (*g_net_core_lost_hook)(unsigned dead, unsigned adopter, int again);
+__thread int t_net_rxq = -1;
+static volatile uint32_t s_net_claim[SMP_MAX_CORES];     /* 0 = 誰も引き継いでいない、c = core c が引き継ぐ */
+static volatile uint64_t s_net_lost_at[SMP_MAX_CORES];   /* 引き継いだ時刻(表示用)*/
+static volatile uint32_t s_net_lost_conns[SMP_MAX_CORES];
+typedef struct {
+    uint64_t hb[SMP_MAX_CORES], t[SMP_MAX_CORES], last;
+    uint32_t pending;   /* 止めた、止まるのを待っている */
+} __attribute__((aligned(64))) net_watch_t;
+static net_watch_t s_watch[SMP_MAX_CORES];
+
+unsigned net_core_live(unsigned core)
+{
+    for (unsigned i = 0; i < SMP_MAX_CORES && core < SMP_MAX_CORES; i++) {
+        if ((__atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE) & (1u << core)) == 0u) return core;
+        core = g_net_alias[core];
+    }
+    return core;
+}
+
+/* 止まったのを確かめた後の引き継ぎ(me のコアで)。 */
+static void net_core_take(unsigned d, unsigned me)
+{
+    g_net_alias[d] = (uint8_t)me;
+    for (unsigned c = 0; c < SMP_MAX_CORES; c++)   /* d が前に引き継いでいたものも me へ */
+        if (c != d && (__atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE) & (1u << c)) && g_net_alias[c] == d) g_net_alias[c] = (uint8_t)me;
+    __atomic_or_fetch(&g_net_dead_mask, 1u << d, __ATOMIC_ACQ_REL);
+    const unsigned nconn = tcp_core_abandon(d);
+    if (g_net_core_lost_hook) g_net_core_lost_hook(d, me, 0);
+    const uint32_t moved = __atomic_exchange_n(&g_net_adopt[d], 0u, __ATOMIC_ACQ_REL);
+    __atomic_or_fetch(&g_net_adopt[me], (1u << d) | moved, __ATOMIC_ACQ_REL);
+    s_net_lost_at[d] = timer_now();
+    s_net_lost_conns[d] = nconn;
+    uart_printf("[網のコア] core%u を引き継いだ(core%u。受信キュー 0x%x を見る、捨てた TCP の接続 %u)\n",
+                d, me, (unsigned)g_net_adopt[me], nconn);
+}
+
+/*=================================================================
+ * 網のコアの見張り(各網のコアが 10 ms ごと)。ほかの網のコアの心拍が g_net_dead_ms 進まなければ、CAS で取った 1 つの
+ * コアがそれを止め、止まったのを確かめた次の回に引き継ぐ。引き継いだものは 10 ms ごとに上の層に掃き直させる。
+ * コール元:
+ *   net_poll_all_and_dispatch()
+ * ===============================================================*/
+static void net_core_watch(unsigned me)
+{
+    net_watch_t *w = &s_watch[me];
+    if (w->last != 0u && !timeout_ms(w->last, 10u)) return;
+    const uint64_t now = timer_now();
+    w->last = now;
+    const uint32_t lim = g_net_dead_ms;
+    const unsigned n = g_net_mt_cores;
+    const uint32_t dead = __atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE);
+    for (unsigned k = 1u; k <= n && k < SMP_MAX_CORES; k++) {
+        if (k == me || (dead & (1u << k)) || s_net_claim[k] != 0u) continue;
+        uint64_t hb = 0;
+        (void)smp_core_progress(k, &hb);
+        if (w->t[k] == 0u || hb != w->hb[k]) { w->hb[k] = hb; w->t[k] = now; continue; }
+        if (lim == 0u || !timeout_ms(w->t[k], lim)) continue;
+        uint32_t exp = 0u;
+        if (!__atomic_compare_exchange_n(&s_net_claim[k], &exp, me, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
+        uart_printf("[網のコア] core%u の心拍が %u ms 進まない。core%u が止めて引き継ぐ\n", k, (unsigned)lim, me);
+        smp_core_halt(k);
+        w->pending |= 1u << k;
+    }
+    for (uint32_t p = w->pending; p != 0u; p &= p - 1u) {
+        const unsigned d = (unsigned)__builtin_ctz(p);
+        if (!smp_core_halted(d)) continue;
+        w->pending &= ~(1u << d);
+        net_core_take(d, me);
+    }
+    if (dead != 0u && g_net_core_lost_hook) {
+        for (uint32_t m = dead; m != 0u; m &= m - 1u) {
+            const unsigned d = (unsigned)__builtin_ctz(m);
+            if (net_core_live(d) == me) g_net_core_lost_hook(d, me, 1);
+        }
+    }
+}
+
+void net_core_watch_dump(void)
+{
+    const uint32_t dead = __atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE);
+    uart_printf("網のコア: 見張り %u ms、止まって引き継いだ 0x%x\n", (unsigned)g_net_dead_ms, (unsigned)dead);
+    for (unsigned d = 1u; d < SMP_MAX_CORES; d++) {
+        if (dead & (1u << d))
+            uart_printf("  core%u -> core%u(捨てた TCP の接続 %u)\n", d, net_core_live(d), (unsigned)s_net_lost_conns[d]);
+    }
+    for (unsigned c = 1u; c < SMP_MAX_CORES; c++)
+        if (g_net_adopt[c]) uart_printf("  core%u が見る止まったコアの受信キュー: 0x%x\n", c, (unsigned)g_net_adopt[c]);
+}
+
 int net_core_has_rx(unsigned core)
 {
     unsigned n = g_net_mt_cores;
@@ -1162,6 +1259,14 @@ int net_poll_all_and_dispatch(void)
      * ジョブが別のコアに居ても、ここで受け皿へ渡して accept_ready を立てる)。 */
     tcp_backlog_service();
 
+    /* 段階 12: 網のコアの見張り(1,024 回に 1 回だけ時計を読む)と、ロックを持ったまま止まる試験 */
+    if (n > 1u) {
+        static uint32_t s_watch_div[SMP_MAX_CORES];
+        if (((++s_watch_div[core]) & 0x3FFu) == 0u) net_core_watch(core);
+        if (__builtin_expect(g_net_stop_lock == core, 0)) { g_net_stop_lock = 0; tcp_test_stop_holding_lock(); }
+    }
+    uint32_t adopt = (n > 1u) ? __atomic_load_n(&g_net_adopt[core], __ATOMIC_ACQUIRE) : 0u;
+    for (;;) {   /* 自分のキュー、続けて引き継いだキュー(段階 12)*/
     for (unsigned i = 0; i < s_registered_count; i++) {
         netif_t *ctx = s_registered[i];
         if (!ctx->is_poll_owner) {
@@ -1199,6 +1304,12 @@ int net_poll_all_and_dispatch(void)
             s_rxstat[core].hist[rxstat_bucket(k)]++;
         }
     }
+    if (adopt == 0u) break;
+    const unsigned d = (unsigned)__builtin_ctz(adopt);
+    adopt &= adopt - 1u;
+    t_net_rxq = (int)d - 1;
+    }
+    t_net_rxq = -1;
     if (rs_on) {
         uint64_t t1 = rxstat_tsc();
         rxstat_t *s = &s_rxstat[core];

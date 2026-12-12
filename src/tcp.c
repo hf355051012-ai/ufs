@@ -256,6 +256,13 @@ volatile uint32_t g_tcp_rx_paws_drop[SMP_MAX_CORES];
  * `g_tcp_ack_hold` 回のうちに必ず返す(相手がデータを送り終えて黙ったときに、相手の再送タイマまで
  * 待たせないため)。`ackthresh 1` が 1 セグメントごとに ACK する陰性対照。 */
 volatile uint32_t g_tcp_ack_threshold = 4u;
+/* ufs(段階 12、2026-12-12): メッセージの途中(PSH の無い満杯のセグメント)では `ackstream N` 個ごとに ACK する(既定 64、0 = 使わない。16 と交互に 3〜4 回ずつ比べて、大きい write が SMB 1 MiB +16 %・NFS 1 MiB +10 %、4k は揺れの中で同じ)。
+ * 送り手がまだ続けて送るので、ACK を待たせても止まらない。メッセージの終わり(PSH)は今までどおり g_tcp_ack_threshold で見る。
+ * 4 個ごとでは、1 MiB の書き込みで客(OptiPlex、4 コア)が ACK を 63 万/秒受け、その受信の処理に 1.07 コア分を使っていた
+ * (Samba は 4 万/秒・0.47 コア分で、同じ客から 4,787 MiB/s。ufs は 3,467)。溜めた ACK の期限は受信の周回 g_tcp_ack_stream_hold 回で、
+ * 間引きをやめる判定(ackadapt)には数えない(大きい流れでは N 個たまる前に期限が来ることがある)*/
+volatile uint32_t g_tcp_ack_stream = 64u;
+volatile uint32_t g_tcp_ack_stream_hold = 255u;
 /* 間引いて返していない ACK を返すまでの受信の周回数(`ackhold N`、0 = 上限なし = 次に送るセグメントまで待つ)。
  * 1 周は 0.3〜0.4 マイクロ秒なので、64 で約 25 マイクロ秒。 */
 volatile uint32_t g_tcp_ack_hold = 64u;
@@ -865,6 +872,11 @@ typedef struct {
 
 static tcp_timewait_t s_timewait[TCP_TIMEWAIT_TOTAL];
 static smp_spinlock_t s_timewait_lock;
+/* ufs(段階 12): 使っている項目の数(ロックの中で変え、外から読む)と、最後に掃除した時刻。表が空ならロックを取らない。
+ * 前は全部の網のコアがポーリング 256 回ごとにロックを取って 256 個を舐めており、網のコアを止める試験で、止まった瞬間に
+ * このロックを持っていてコントローラの障害になる回があった(ロックを持つ時間の割合を減らす)。 */
+static volatile uint32_t s_timewait_n;
+static volatile uint64_t s_timewait_reaped;
 
 /*=================================================================
  * TIME_WAIT テーブルから 4-tuple が一致するエントリを探す。閉じた直後の
@@ -882,6 +894,7 @@ static smp_spinlock_t s_timewait_lock;
 static int tcp_timewait_find(const netaddr_t *remote_ip, uint16_t remote_port, uint16_t local_port,
                              tcp_timewait_t *out)
 {
+    if (__atomic_load_n(&s_timewait_n, __ATOMIC_ACQUIRE) == 0u) return 0;
     smp_spin_lock(&s_timewait_lock);
     for (unsigned i = 0; i < TCP_TIMEWAIT_TOTAL; i++) {
         if (s_timewait[i].in_use &&
@@ -903,6 +916,7 @@ static int tcp_timewait_find(const netaddr_t *remote_ip, uint16_t remote_port, u
  * ===============================================================*/
 static void tcp_timewait_restart(const netaddr_t *remote_ip, uint16_t remote_port, uint16_t local_port)
 {
+    if (__atomic_load_n(&s_timewait_n, __ATOMIC_ACQUIRE) == 0u) return;
     smp_spin_lock(&s_timewait_lock);
     for (unsigned i = 0; i < TCP_TIMEWAIT_TOTAL; i++) {
         if (s_timewait[i].in_use &&
@@ -952,6 +966,7 @@ static void tcp_timewait_register(const netaddr_t *local_ip, uint16_t local_port
             if (s_timewait[i].started_ticks < s_timewait[slot].started_ticks) slot = (int)i;
         }
     }
+    if (!s_timewait[slot].in_use) __atomic_add_fetch(&s_timewait_n, 1u, __ATOMIC_RELEASE);
     s_timewait[slot].in_use       = 1;
     s_timewait[slot].local_ip     = *local_ip;
     s_timewait[slot].local_port   = local_port;
@@ -973,10 +988,17 @@ static void tcp_timewait_register(const netaddr_t *local_ip, uint16_t local_port
 static void tcp_timewait_reap(uint64_t now)
 {
     const uint64_t life = (uint64_t)TCP_TIMEWAIT_MS * 1000000u;
+    if (__atomic_load_n(&s_timewait_n, __ATOMIC_ACQUIRE) == 0u) return;
+    /* 全部のコアで 100 ms に 1 回(期限は 60 秒なので十分)。時刻を先に進めたコアだけが掃除する */
+    const uint64_t last = __atomic_load_n(&s_timewait_reaped, __ATOMIC_RELAXED);
+    if (now - last < 100000000ull) return;
+    uint64_t exp = last;
+    if (!__atomic_compare_exchange_n(&s_timewait_reaped, &exp, now, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
     smp_spin_lock(&s_timewait_lock);
     for (unsigned i = 0; i < TCP_TIMEWAIT_TOTAL; i++) {
         if (s_timewait[i].in_use && now - s_timewait[i].started_ticks >= life) {
             s_timewait[i].in_use = 0;
+            __atomic_sub_fetch(&s_timewait_n, 1u, __ATOMIC_RELEASE);
         }
     }
     smp_spin_unlock(&s_timewait_lock);
@@ -6880,6 +6902,13 @@ static void tcp_close_finish(tcp_conn_t *conn, tcp_priv_t *priv, int to_timewait
     g_tcp_close_async_done++;
 }
 
+void tcp_abort(tcp_conn_t *conn)
+{
+    tcp_priv_t *priv = tcp_priv_for(conn);
+    if (!priv) { conn->state = TCP_CLOSED; return; }
+    tcp_abort_conn(conn, priv, "プロトコルを立て直す");
+}
+
 void tcp_close_begin(tcp_conn_t *conn)
 {
     tcp_priv_t *priv = tcp_priv_for(conn);
@@ -8357,6 +8386,10 @@ void tcp_input_addr(const uint8_t *pkt, uint16_t len,
         priv->unacked_full_segments = 0;
     } else if (accepted_inorder && payload_len >= ack_min) {
         priv->unacked_full_segments++;
+        /* メッセージの途中の満杯のセグメント: ackstream 個ごと */
+        const int stream = !priv->ack_thin_off && g_tcp_ack_stream > ack_th && !(flags & TCP_FLAG_PSH) &&
+                           (uint32_t)payload_len + 64u >= (uint32_t)conn->snd_mss;
+        if (stream) ack_th = g_tcp_ack_stream;
         if (priv->unacked_full_segments >= ack_th) {
             if (priv->ack_hold_thin) tcp_ack_thin_note(priv, core, 0);
             tcp_send_segment(conn, priv, TCP_FLAG_ACK, NULL, 0);
@@ -8366,8 +8399,9 @@ void tcp_input_addr(const uint8_t *pkt, uint16_t len,
              * 受信の周回 g_tcp_ack_hold 回で tcp_ack_flush_deferred() が返す(延長はしない)。
              * こちらから何か送れば相乗りして消える。ackhold 0(周回の上限なし)でも、
              * 冷たい経路が TCP_DELACK_MAX_MS で必ず返す(tcp_cold_check()、MUST-40)。 */
-            priv->ack_deferred = (uint8_t)((g_tcp_ack_hold > 255u) ? 255u : g_tcp_ack_hold);
-            priv->ack_hold_thin = 1;
+            const uint32_t hold = stream ? g_tcp_ack_stream_hold : g_tcp_ack_hold;
+            priv->ack_deferred = (uint8_t)((hold > 255u) ? 255u : (hold ? hold : 1u));
+            priv->ack_hold_thin = stream ? 0u : 1u;
             s_ack_deferred_any[core] = 1; tcp_ackdef_mark(conn, core);
         }
     } else if (g_tcp_ack_piggyback && priv->ack_piggy_ok) {
@@ -8406,4 +8440,53 @@ void tcp_input(const uint8_t *pkt, uint16_t len, uint32_t src_ip)
     /* 宛先は「アクティブなインターフェースの IPv4」なので、実際に必要になる
      * 場面(受動 open / SW チェックサム)まで組み立てを遅らせる。 */
     tcp_input_addr(pkt, len, &src, NULL);
+}
+
+/*=================================================================
+ * 段階 12: 止まった網のコア d の TCP の表を全部捨てる(d は止めてあり、二度と動かない)。引き継いだコアが呼ぶ。
+ * 相手へ RST は送らない(相手の次のセグメントは、引き継いだコアが自分の表に無い接続として RST を返す → 客が張り直す)。
+ * 接続の私的な状態と受信の塊は置き場へ返す。受け付けの待ち行列の d の分は回収し、d が受け皿へ直接受けていた握手の途中や
+ * 引き取り前の接続は、受け皿を未使用に戻す(そのままだと、そのリスナの受け付けが全部止まる)。
+ * 戻り値:
+ *   捨てた接続の数
+ * コール元:
+ *   net_core_take()(netif.c)
+ * ===============================================================*/
+unsigned tcp_core_abandon(unsigned d)
+{
+    if (d == 0u || d >= SMP_MAX_CORES) return 0;
+    smp_spin_lock(&s_listener_lock);
+    for (unsigned li = 0; li < TCP_LISTENER_TOTAL; li++) {
+        tcp_listener_slot_t *l = &s_listeners[li];
+        if (!l->in_use) continue;
+        for (unsigned p = 0; p < TCP_BACKLOG; p++)
+            if (l->pending_used[p] && l->pending[p].owner_core == d) tcp_backlog_release(l, p);
+        tcp_conn_t *a = l->accept_conn;
+        if (a != NULL && a->owner_core == d && (a->state != TCP_CLOSED || l->accept_ready)) {
+            a->state = TCP_CLOSED;
+            l->accept_ready = 0;
+        }
+    }
+    smp_spin_unlock(&s_listener_lock);
+    unsigned n = 0;
+    for (unsigned i = 0; i < TCP_MAX_CONNS; i++) {
+        tcp_conn_t *c = s_conns[d][i];
+        if (c == NULL && s_privp[d][i] == NULL) continue;
+        if (c != NULL) { c->state = TCP_CLOSED; n++; }
+        tcp_slot_clear(d, i);
+    }
+    s_high[d] = 0;
+    s_ack_deferred_any[d] = 0;
+    s_backlog_estab_cnt[d] = 0;
+    return n;
+}
+
+/* 試験(`netstop <コア> lock`): 受け付けの表のロックを取ったまま、このコアを止める(ほかのコアはそのロックを待って、
+ * 持ち主が止まったのを見てコントローラの障害にする。smp_lock_wait())。 */
+void tcp_test_stop_holding_lock(void)
+{
+    smp_spin_lock(&s_listener_lock);
+    uart_printf("[試験] core%u が受け付けの表のロックを取ったまま止まる\n", smp_core_index());
+    smp_core_halt(smp_core_index());
+    for (;;) __builtin_ia32_pause();
 }

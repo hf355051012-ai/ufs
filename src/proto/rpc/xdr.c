@@ -14,10 +14,45 @@ static inline int dec_need(xdr_dec_t *d, uint32_t n)
     return 1;
 }
 
+/* off から n バイトが続いて見えるアドレス(区切り O)。2 片をまたぐなら tmp(NULL なら scr)へ集める */
+static const uint8_t *dec_at(xdr_dec_t *d, uint32_t n, uint8_t *tmp)
+{
+    const uint32_t off = d->off;
+    if (d->p2 == NULL || off + n <= d->split) return d->p + off;
+    if (off >= d->split) return d->p2 + (off - d->split);
+    uint8_t *dst = tmp;
+    if (dst == NULL) {
+        if (d->scr == NULL || n > d->scr_cap - d->scr_len) { d->err = 1; return NULL; }
+        dst = d->scr + d->scr_len;
+        d->scr_len += (n + 7u) & ~7u;
+        if (d->scr_len > d->scr_cap) d->scr_len = d->scr_cap;
+    }
+    const uint32_t a = d->split - off;
+    kmemcpy(dst, d->p + off, a);
+    kmemcpy(dst + a, d->p2, n - a);
+    return dst;
+}
+
+void xdr_dec_rest(xdr_dec_t *dst, const xdr_dec_t *src)
+{
+    *dst = *src;
+    dst->off = 0;
+    dst->len = src->len - src->off;
+    if (src->p2 != NULL && src->off >= src->split) {
+        dst->p = src->p2 + (src->off - src->split);
+        dst->p2 = NULL;
+        dst->split = dst->len;
+    } else {
+        dst->p = src->p + src->off;
+        dst->split = src->p2 != NULL ? src->split - src->off : dst->len;
+    }
+}
+
 uint32_t xdr_get_u32(xdr_dec_t *d)
 {
     if (!dec_need(d, 4)) return 0;
-    const uint32_t v = kld_be32(d->p + d->off);
+    uint8_t t[4];
+    const uint32_t v = kld_be32(dec_at(d, 4, t));
     d->off += 4;
     return v;
 }
@@ -25,7 +60,8 @@ uint32_t xdr_get_u32(xdr_dec_t *d)
 uint64_t xdr_get_u64(xdr_dec_t *d)
 {
     if (!dec_need(d, 8)) return 0;
-    const uint64_t v = kld_be64(d->p + d->off);
+    uint8_t t[8];
+    const uint64_t v = kld_be64(dec_at(d, 8, t));
     d->off += 8;
     return v;
 }
@@ -42,9 +78,26 @@ const uint8_t *xdr_get_fixed(xdr_dec_t *d, uint32_t n)
     if (n > 0xFFFFFFF0u) { d->err = 1; return NULL; }
     const uint32_t pn = XDR_PAD4(n);
     if (!dec_need(d, pn)) return NULL;
-    const uint8_t *p = d->p + d->off;
+    const uint8_t *p = n ? dec_at(d, n, NULL) : d->p;
+    if (d->err) return NULL;
     d->off += pn;
     return p;
+}
+
+uint32_t xdr_get_opaque_split(xdr_dec_t *d, const uint8_t **p1, uint32_t *n1, const uint8_t **p2, uint32_t max)
+{
+    *p1 = *p2 = NULL;
+    *n1 = 0;
+    const uint32_t n = xdr_get_u32(d);
+    if (d->err) return 0;
+    if (n > max) { d->err = 1; return 0; }
+    if (!dec_need(d, XDR_PAD4(n))) return 0;
+    const uint32_t off = d->off;
+    if (d->p2 == NULL || off + n <= d->split) { *p1 = d->p + off; *n1 = n; }
+    else if (off >= d->split) { *p1 = d->p2 + (off - d->split); *n1 = n; }
+    else { *p1 = d->p + off; *n1 = d->split - off; *p2 = d->p2; }
+    d->off += XDR_PAD4(n);
+    return n;
 }
 
 uint32_t xdr_get_opaque(xdr_dec_t *d, const uint8_t **out, uint32_t max)

@@ -52,6 +52,7 @@ typedef struct n4c {
     vfs_wcc_t     pre, pre2;
     uint64_t      u64a, u64b;
     uint32_t      u32a, u32b, u32c, u32d, u32e;
+    const uint8_t *vp;            /* VERIFY / NVERIFY の attrlist(区切り O: 2 片をまたぐと要求の枠の置き場へ集めるので、位置でなく指す)*/
     nfs4_stateid_t sid;
     uint32_t      data_pos;
     char          name[256];
@@ -155,6 +156,8 @@ static int submit(n4c_t *c, int type, int (*cont)(n4c_t *c))
     op->done = op_done;
     op->ctx = c;
     c->cont = cont;
+    /* 変えた人(段階 10): 持ち主の客自身の変更では、そのディレクトリの delegation を呼び戻さない */
+    op->origin = (c->sess >= 0 && g_n4_session[c->sess].in_use) ? g_n4_session[c->sess].client + 1u : 0u;
     if (vfs_submit(x->fs, op) != 0) { s_st.submit_fail++; return done_err(c, NFS4ERR_DELAY); }
     return N4_ASYNC;
 }
@@ -969,7 +972,7 @@ static int verify_done(n4c_t *c)
     const uint8_t *mine = e->p + at;
     const uint32_t blen = 4u + 4u * kld_be32(mine);
     const uint32_t mlen = kld_be32(mine + blen);
-    const int same = !e->err && mlen == c->u32b && kmemcmp(mine + blen + 4u, c->d.p + c->u32a, mlen) == 0;
+    const int same = !e->err && mlen == c->u32b && kmemcmp(mine + blen + 4u, c->vp, mlen) == 0;
     e->len = at;
     if (c->opnum == OP_VERIFY) return done(c, same ? NFS4_OK : NFS4ERR_NOT_SAME);
     return done(c, same ? NFS4ERR_SAME : NFS4_OK);
@@ -981,7 +984,7 @@ static int op_verify(n4c_t *c)
     const uint8_t *p;
     c->u32b = xdr_get_opaque(&c->d, &p, 65536u);
     if (c->d.err) return done_err(c, NFS4ERR_BADXDR);
-    c->u32a = (uint32_t)(p - c->d.p);
+    c->vp = p;
     if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
     uint32_t sup[FATTR4_WORDS];
     n4a_supported(sup);
@@ -1078,6 +1081,8 @@ static int op_read(n4c_t *c)
     const uint32_t st = check_stateid(c, &c->sid, OPEN4_SHARE_ACCESS_READ);
     if (st) return done_err(c, st);
     if (cnt > NFS4_IO_MAX) cnt = NFS4_IO_MAX;
+    /* 枠の応答に入らない(段階 10): 共有の置き場から借りる(後ろの GETATTR などの分を 1 KiB 余す)。借りられなければ入る分だけ読む */
+    if (E(c)->len + 8u + cnt + 4u + 1024u > E(c)->cap) (void)rpc_call_grow(c->call, E(c)->len + 8u + cnt + 4u + 1024u);
     const uint32_t r = room(c) & ~3u;
     if (cnt > r) cnt = r;
     xdr_enc_t *e = E(c);
@@ -1108,8 +1113,9 @@ static int op_write(n4c_t *c)
     get_stateid(&c->d, &c->sid);
     const uint64_t off = xdr_get_u64(&c->d);
     (void)xdr_get_u32(&c->d);   /* stable: どれでも FILE_SYNC で答える */
-    const uint8_t *p;
-    const uint32_t n = xdr_get_opaque(&c->d, &p, NFS4_IO_MAX);
+    const uint8_t *p, *p2;
+    uint32_t n1;
+    const uint32_t n = xdr_get_opaque_split(&c->d, &p, &n1, &p2, NFS4_IO_MAX);   /* 2 片のまま(区切り O)*/
     if (c->d.err) return done_err(c, NFS4ERR_BADXDR);
     if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
     if (c->cur.pseudo) return done_err(c, NFS4ERR_ISDIR);
@@ -1123,6 +1129,8 @@ static int op_write(n4c_t *c)
     c->op.off = off;
     c->op.len = n;
     c->op.buf = (void *)(uintptr_t)p;
+    c->op.buf2 = p2;
+    c->op.split = n1;
     return submit(c, VFS_OP_WRITE, write_done);
 }
 
@@ -2309,6 +2317,198 @@ static int op_backchannel_ctl(n4c_t *c)
     return done(c, NFS4_OK);
 }
 
+/* ---- ディレクトリの delegation(段階 10、RFC 8881 10.9 / 18.39)----
+ * 客(Linux 7.0)は LOOKUP の後に GET_DIR_DELEGATION を求め、持っている間はそのディレクトリの属性と名前の引きを
+ * 確かめ直さない(actimeo=0 でも stat 1 回が GETATTR 1 回で済む。前は道筋のディレクトリごとに確かめて 7 回)。
+ * 知らせ(CB_NOTIFY)は出さない(gddr_notification は空)。ほかの人がディレクトリの中身か属性を変えるときは呼び戻す:
+ *  - **変える前に待たせる**(FS の門 vfs_set_dir_gate。knfsd が相手に DELAY を返して返却を待つのと同じ考え)。FS は変える
+ *    操作を始める前に門に聞き、ほかの客の delegation があれば呼び戻しを出して、返るか取り消すまで操作を待たせる。
+ *    NFSv3・SMB・ほかの NFSv4 の客の全部が通る。持ち主の客自身の変更(vfs_op_t の origin)は待たせない
+ *    (knfsd の nfsd_breaker_owns_lease と同じ)。
+ *    変えてから呼び戻すのでは足りない: 客(Linux 7.0)は DELEGRETURN の COMPOUND の GETATTR で新しい change を受けても、
+ *    まだ delegation を持っているので自分の変更と見て、名前の引き(無いという覚えも)を確かめ直さなくなる(実機で、NFSv3 で
+ *    作ったファイルが 5 秒たっても見えなかった)。
+ *  - 門を通って変えている途中のディレクトリ(vfs_dir_busy)と .snapshot には渡さない(変更が後から入るので)。
+ *  - 門を通らない変更(子のディレクトリが移って .. が変わる、FS の内側)は、変えた後の口(vfs_set_dir_hook)で呼び戻す。
+ *  - 口と門の中では印を付けて並べるだけ(1 つのディレクトリを多くの客が持つと CB_RECALL を作るのが 50 us を超えるので)、
+ *    送るのは nfs4 のジョブ(1 step に DD_SEND_STEP 個まで)。
+ *  - lease の間に DELEGRETURN が来なければ取り消す(ファイルの delegation と同じ。取り消すと門が開く)。
+ * 渡さない(GDD4_UNAVAIL): 擬似の根、.snapshot、変えている途中、back channel が無い、数が DD_MAX に達した、
+ * 同じ客の前のものが呼び戻し中。 */
+#define DD_MAX       4096u   /* 生きているディレクトリの delegation の上限(state の表 16,384 の 1/4)*/
+#define DD_QUEUE     1024u   /* 呼び戻しの待ち(送る前)と、返るのを待つもの */
+#define DD_SEND_STEP 8u
+static uint32_t s_dd_on = 1u;
+static struct { uint32_t idx, gen; } s_dd_send[DD_QUEUE], s_dd_wait[DD_QUEUE];
+static uint32_t s_dd_nsend, s_dd_nwait;
+static struct { uint64_t asked, granted, unavail, recalls, revoked, inline_sent, hooks, gone; } s_dd;
+
+static void dd_recall_now(n4_state_t *d)
+{
+    d->recall_t = timer_now();
+    s_dd.recalls++;
+    if (n4cb_recall(d) != 0) d->recall_t = 0;   /* back channel が無い: 次の見回りで取り消す */
+    if (s_dd_nwait < DD_QUEUE) { s_dd_wait[s_dd_nwait].idx = n4s_state_index(d); s_dd_wait[s_dd_nwait].gen = d->idx_gen; s_dd_nwait++; }
+}
+
+/* fsid / ino のディレクトリの、origin でない客の生きている delegation に呼び戻しの印を付けて並べる。その数を返す
+ * (呼び戻し中のものも数える。取り消したものは数えない)*/
+static uint32_t dd_scan(uint64_t fsid, uint64_t ino, uint32_t origin)
+{
+    uint32_t n = 0;
+    const vfs_lkey_t k = { fsid, ino };
+    for (n4_state_t *d = n4s_file_next(&k, NULL); d; d = n4s_file_next(&k, d)) {
+        if (!d->in_use || d->kind != N4S_DELEG || d->dtype != N4_DT_DIR || d->revoked) continue;
+        if (origin != 0 && d->client + 1u == origin) continue;
+        n++;
+        if (d->recalled) continue;
+        d->recalled = 1;
+        if (s_dd_nsend < DD_QUEUE) {
+            s_dd_send[s_dd_nsend].idx = n4s_state_index(d);
+            s_dd_send[s_dd_nsend].gen = d->idx_gen;
+            s_dd_nsend++;
+        } else {
+            s_dd.inline_sent++;
+            dd_recall_now(d);   /* 待ちが一杯: ここで送る */
+        }
+    }
+    return n;
+}
+
+/* FS の門: 変える前(FS のジョブの step の中、待っている間は繰り返し)。1 = 待て */
+static int dd_dir_gate(uint64_t fsid, uint64_t ino, uint32_t origin)
+{
+    if (g_n4_ndirdeleg == 0) return 0;
+    return dd_scan(fsid, ino, origin) != 0;
+}
+
+/* FS の口: 変わった後(門を通らない変更の分)*/
+static void dd_dir_changed(uint64_t fsid, uint64_t ino, uint32_t origin)
+{
+    if (g_n4_ndirdeleg == 0) return;
+    if (origin == VFS_ORIGIN_GONE) {
+        /* ディレクトリが消えた: 客は PUTFH が STALE になって返せないので、持ち主のも含めて捨てる(残すと client が
+         * DESTROY_CLIENTID で CLIENTID_BUSY になる)*/
+        const vfs_lkey_t k = { fsid, ino };
+        n4_state_t *d = n4s_file_next(&k, NULL);
+        while (d) {
+            n4_state_t *nx = n4s_file_next(&k, d);
+            if (d->in_use && d->kind == N4S_DELEG && d->dtype == N4_DT_DIR) {
+                if (d->revoked && g_n4_client[d->client].revoked) g_n4_client[d->client].revoked--;
+                n4s_state_free(d);
+                s_dd.gone++;
+            }
+            d = nx;
+        }
+        return;
+    }
+    if (dd_scan(fsid, ino, origin)) s_dd.hooks++;   /* 門の後に変わった(呼び戻しが後になった)数 */
+}
+
+/* nfs4 のジョブから: 呼び戻しを送り、返らないものを取り消す */
+static void dd_step(void)
+{
+    uint32_t n = 0;
+    while (s_dd_nsend > 0 && n < DD_SEND_STEP) {
+        s_dd_nsend--;   /* 後ろから(順は問わない)*/
+        const uint32_t i = s_dd_send[s_dd_nsend].idx, g = s_dd_send[s_dd_nsend].gen;
+        n4_state_t *d = &g_n4_state[i];
+        if (!d->in_use || d->idx_gen != g || d->revoked) continue;
+        dd_recall_now(d);
+        n++;
+    }
+}
+
+static void dd_tick(void)
+{
+    for (uint32_t w = 0; w < s_dd_nwait;) {
+        n4_state_t *d = &g_n4_state[s_dd_wait[w].idx];
+        int drop = !d->in_use || d->idx_gen != s_dd_wait[w].gen || d->revoked;
+        if (!drop && (d->recall_t == 0 || get_us_from(d->recall_t) >= (uint64_t)NFS4_LEASE_S * 1000000ull)) {
+            d->revoked = 1;
+            g_n4_client[d->client].revoked++;
+            s_dd.revoked++;
+            osal_log(OSAL_LOG_INFO, "nfs4: 返らないディレクトリの delegation を取り消した(client %llx)\n",
+                     (unsigned long long)g_n4_client[d->client].clientid);
+            drop = 1;
+        }
+        if (drop) s_dd_wait[w] = s_dd_wait[--s_dd_nwait];
+        else w++;
+    }
+}
+
+static int gdd_done(n4c_t *c)
+{
+    if (c->op.status != VFS_OK) return done_err(c, err4(c->op.status));
+    if (c->op.attr.type != VFS_DIR) return done_err(c, NFS4ERR_NOTDIR);
+    n4_client_t *cl = sess_client(c);
+    if (cl == NULL) return done_err(c, NFS4ERR_BADSESSION);
+    const uint32_t ci = n4s_client_index(cl);
+    const vfs_lkey_t k = { c->cur.fh.fsid, c->cur.fh.ino };
+    n4_state_t *dl = NULL;
+    int busy = 0;
+    for (n4_state_t *t = n4s_file_next(&k, NULL); t; t = n4s_file_next(&k, t)) {
+        if (!t->in_use || t->kind != N4S_DELEG || t->dtype != N4_DT_DIR || t->client != ci) continue;
+        if (t->recalled || t->revoked) busy = 1;
+        else dl = t;   /* もう持っている: 同じものを返す */
+    }
+    if (dl == NULL && !busy && s_dd_on && g_n4_ndirdeleg < DD_MAX && c->cur.fh.ino != VFS_SNAPDIR_INO &&
+        !vfs_dir_busy(c->cur.fh.fsid, c->cur.fh.ino) && n4cb_session_of(ci) != N4_SESSIONS) {
+        dl = n4s_state_new(N4S_DELEG, ci, N4_OWNERS, &k, N4_STATES);
+        if (dl) {
+            dl->fh = c->cur.fh;
+            dl->exp_id = c->cur.exp_id;
+            dl->dtype = N4_DT_DIR;
+            dl->d_change = c->op.attr.change;
+            g_n4_ndirdeleg++;
+        }
+    }
+    xdr_enc_t *e = E(c);
+    if (dl == NULL) {
+        s_dd.unavail++;
+        xdr_put_u32(e, 1u);        /* GDD4_UNAVAIL */
+        xdr_put_bool(e, 0);        /* gddrnf_will_signal_deleg_avail */
+        return done(c, NFS4_OK);
+    }
+    s_dd.granted++;
+    nfs4_stateid_t sid;
+    n4s_stateid_of(dl, &sid);
+    xdr_put_u32(e, 0);             /* GDD4_OK */
+    xdr_put_u64(e, 0);             /* gddr_cookieverf(READDIR と同じ 0)*/
+    put_stateid(e, &sid);
+    xdr_put_u32(e, 0);             /* gddr_notification: 知らせは出さない */
+    xdr_put_u32(e, 0);             /* gddr_child_attributes */
+    xdr_put_u32(e, 0);             /* gddr_dir_attributes */
+    return done(c, NFS4_OK);
+}
+
+static int op_get_dir_delegation(n4c_t *c)
+{
+    xdr_dec_t *d = &c->d;
+    uint32_t bm[FATTR4_WORDS];
+    (void)xdr_get_u32(d);          /* gdda_signal_deleg_avail */
+    n4a_get_bitmap(d, bm);         /* gdda_notification_types */
+    (void)xdr_get_u64(d); (void)xdr_get_u32(d);   /* gdda_child_attr_delay */
+    (void)xdr_get_u64(d); (void)xdr_get_u32(d);   /* gdda_dir_attr_delay */
+    n4a_get_bitmap(d, bm);         /* gdda_child_attributes */
+    n4a_get_bitmap(d, bm);         /* gdda_dir_attributes */
+    if (d->err) return done_err(c, NFS4ERR_BADXDR);
+    if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
+    s_dd.asked++;
+    if (c->cur.pseudo) {
+        s_dd.unavail++;
+        xdr_put_u32(E(c), 1u);
+        xdr_put_bool(E(c), 0);
+        return done(c, NFS4_OK);
+    }
+    make_cred(c, exp_of(&c->cur));
+    op_reset(c);
+    c->op.fh = c->cur.fh;
+    return submit(c, VFS_OP_GETATTR, gdd_done);
+}
+
+void nfs4_set_dirdeleg(uint32_t on) { s_dd_on = on ? 1u : 0u; }
+
 static int op_delegreturn(n4c_t *c)
 {
     nfs4_stateid_t sid;
@@ -2346,6 +2546,7 @@ static int do_op(n4c_t *c, uint32_t op)
     case OP_CREATE: return op_create(c);
     case OP_DELEGPURGE: return done_err(c, NFS4ERR_NOTSUPP);
     case OP_DELEGRETURN: return op_delegreturn(c);
+    case OP_GET_DIR_DELEGATION: return op_get_dir_delegation(c);
     case OP_GETATTR: return op_getattr(c);
     case OP_GETFH: return op_getfh(c);
     case OP_LINK: return op_link(c);
@@ -2512,10 +2713,12 @@ static job_result_t nfs4_step(job_t *self)
 {
     static uint64_t last;
     (void)self;
+    dd_step();   /* ディレクトリの delegation の呼び戻しを送る(段階 10)*/
     if (last == 0 || get_us_from(last) >= 20000ull) {   /* n4s_tick は 1 回に client 128 個ずつ(1,088 個で約 170 ms で一回り)*/
         last = timer_now();
         n4s_tick();
         n4cb_tick();
+        dd_tick();
     }
     return JOB_WAITING;
 }
@@ -2526,6 +2729,8 @@ int nfs4_init(void)
 {
     n4s_init();
     n4cb_init();
+    (void)vfs_set_dir_hook(dd_dir_changed);
+    (void)vfs_set_dir_gate(dd_dir_gate);
     g_nfs3_program.vers_hi = 4u;   /* 100003 の版 3 と 4 を同じ口で */
     int rc = rpcb_add(NFS_PROG, 4u, RPC_XPRT_TCP, NFS_PORT, "superuser");
     if (s_job == NULL) s_job = job_spawn(nfs4_step, NULL, "nfs4");
@@ -2534,6 +2739,7 @@ int nfs4_init(void)
 
 void nfs4_restart(void) { n4s_restart(); }
 void nfs4_boot(int fresh) { n4s_boot(fresh); }
+void nfs4_reboot(void) { n4s_reboot(); }
 void nfs4_set_grace(uint32_t sec) { n4s_set_grace(sec); }
 void nfs4_set_rcache(uint32_t n) { n4s_rc_set_limit(n); }
 
@@ -2541,7 +2747,7 @@ static const char *op_name(uint32_t op)
 {
     static const char *const n[OP_MAX_] = {
         [OP_ACCESS] = "ACCESS", [OP_CLOSE] = "CLOSE", [OP_COMMIT] = "COMMIT", [OP_CREATE] = "CREATE",
-        [OP_DELEGRETURN] = "DELEGRETURN", [OP_GETATTR] = "GETATTR", [OP_GETFH] = "GETFH", [OP_LINK] = "LINK",
+        [OP_DELEGRETURN] = "DELEGRETURN", [OP_GET_DIR_DELEGATION] = "GET_DIR_DELEGATION", [OP_GETATTR] = "GETATTR", [OP_GETFH] = "GETFH", [OP_LINK] = "LINK",
         [OP_LOCK] = "LOCK", [OP_LOCKT] = "LOCKT", [OP_LOCKU] = "LOCKU", [OP_LOOKUP] = "LOOKUP", [OP_LOOKUPP] = "LOOKUPP",
         [OP_NVERIFY] = "NVERIFY", [OP_OPEN] = "OPEN", [OP_OPEN_DOWNGRADE] = "OPEN_DOWNGRADE", [OP_PUTFH] = "PUTFH",
         [OP_PUTPUBFH] = "PUTPUBFH", [OP_PUTROOTFH] = "PUTROOTFH", [OP_READ] = "READ", [OP_READDIR] = "READDIR",
@@ -2561,6 +2767,11 @@ void nfs4_show(void)
 {
     n4s_show();
     n4cb_show();
+    osal_log(OSAL_LOG_INFO, "nfs4: ディレクトリの delegation(%s): 生きている %u、求め %llu・渡した %llu・渡さない %llu、"
+             "門で待たせた %llu、変えた後に呼び戻した %llu、呼び戻し %llu(その場で %llu)、取り消し %llu、消えて捨てた %llu、待ち %u・返り待ち %u\n", s_dd_on ? "on" : "off",
+             g_n4_ndirdeleg, (unsigned long long)s_dd.asked, (unsigned long long)s_dd.granted, (unsigned long long)s_dd.unavail,
+             (unsigned long long)vfs_dir_gate_waits(), (unsigned long long)s_dd.hooks, (unsigned long long)s_dd.recalls, (unsigned long long)s_dd.inline_sent,
+             (unsigned long long)s_dd.revoked, (unsigned long long)s_dd.gone, s_dd_nsend, s_dd_nwait);
     osal_log(OSAL_LOG_INFO, "nfs4: COMPOUND %llu、再送に前の応答 %llu(キャッシュ無し %llu)、版違い %llu、FS に出せない %llu、"
              "キャッシュに入らない %llu\n", (unsigned long long)s_st.compounds, (unsigned long long)s_st.replays,
              (unsigned long long)s_st.uncached_replays, (unsigned long long)s_st.minor_mismatch,
@@ -2576,4 +2787,4 @@ void nfs4_show(void)
     osal_log(OSAL_LOG_INFO, "nfs4: 操作%s\n", line);
 }
 
-void nfs4_stat_clear(void) { kmemset(&s_st, 0, sizeof(s_st)); }
+void nfs4_stat_clear(void) { kmemset(&s_st, 0, sizeof(s_st)); kmemset(&s_dd, 0, sizeof(s_dd)); }

@@ -143,7 +143,7 @@ volatile uint32_t g_ipv6_redirect_count;
 /* 送る頻度の制限(RFC 4443 2.4(f) の MUST)。**ノード全体で 1 つのトークンバケツ**
  * (コアごとにすると、受信を 8 コアへ散らしたときに 8 倍まで送ってしまう)。
  * エラーを送るのは冷たい経路なので、小さなスピンロックで守る。 */
-static volatile char     s_err_lock;
+static smp_spinlock_t    s_err_lock;   /* 段階 12: 持ち主を書く形に */
 static uint64_t          s_err_last;     /* 最後に補充した時刻(0=未初期化) */
 static uint32_t          s_err_tokens;
 
@@ -153,7 +153,7 @@ static uint32_t          s_err_tokens;
 #define IPV6_TIMER_IFS 4u
 static netif_t * volatile s_timer_if[IPV6_TIMER_IFS];
 static volatile int  s_timer_pending;
-static volatile char s_timer_lock;
+static smp_spinlock_t s_timer_lock;
 
 /* 再送の間隔のばらしに使う乱数(暗号の強さは要らない。xorshift)。 */
 static uint32_t s_ipv6_rng = 0x9E3779B9u;
@@ -1076,7 +1076,7 @@ static long ipv6_walk_light(const uint8_t *p, size_t total, uint8_t *nh_out)
  * ===============================================================*/
 static int icmpv6_err_ratelimit_ok(void)
 {
-    while (__atomic_test_and_set(&s_err_lock, __ATOMIC_ACQUIRE)) { }
+    smp_spin_lock(&s_err_lock);
     const uint64_t step = 1000000000ull / ICMPV6_ERR_RATE_PER_SEC;   /* 1 個ぶんの ns */
     uint64_t now = timer_now();
     if (s_err_last == 0u) {
@@ -1096,7 +1096,7 @@ static int icmpv6_err_ratelimit_ok(void)
     }
     int ok = 0;
     if (s_err_tokens > 0u) { s_err_tokens--; ok = 1; }
-    __atomic_clear(&s_err_lock, __ATOMIC_RELEASE);
+    smp_spin_unlock(&s_err_lock);
     return ok;
 }
 
@@ -2996,14 +2996,14 @@ static void icmpv6_error_to_upper(uint8_t type, uint8_t code, const volatile uin
 static void ipv6_timer_arm(netif_t *ni)
 {
     if (!ni) return;
-    while (__atomic_test_and_set(&s_timer_lock, __ATOMIC_ACQUIRE)) { }
+    smp_spin_lock(&s_timer_lock);
     int found = 0;
     for (unsigned i = 0; i < IPV6_TIMER_IFS && !found; i++) found = (s_timer_if[i] == ni);
     for (unsigned i = 0; i < IPV6_TIMER_IFS && !found; i++) {
         if (!s_timer_if[i]) { s_timer_if[i] = ni; found = 1; }
     }
     if (found) s_timer_pending = 1;
-    __atomic_clear(&s_timer_lock, __ATOMIC_RELEASE);
+    smp_spin_unlock(&s_timer_lock);
 }
 
 /*=================================================================
@@ -3022,7 +3022,7 @@ static void ipv6_timer_arm(netif_t *ni)
 void ipv6_timer_tick(void)
 {
     if (!s_timer_pending) return;
-    if (__atomic_test_and_set(&s_timer_lock, __ATOMIC_ACQUIRE)) return;
+    { uint32_t e = 0u; if (!__atomic_compare_exchange_n(&s_timer_lock, &e, smp_core_index() + 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return; }
 
     netif_t *prev = g_active_ctx;
     uint64_t now = timer_now();
@@ -3064,7 +3064,7 @@ void ipv6_timer_tick(void)
     }
     netif_activate(prev);
     s_timer_pending = more;
-    __atomic_clear(&s_timer_lock, __ATOMIC_RELEASE);
+    smp_spin_unlock(&s_timer_lock);
 }
 
 /*=================================================================

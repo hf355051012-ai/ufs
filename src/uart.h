@@ -16,6 +16,7 @@ void uart_putc(char c);
 /* 出力は溜めて、コア 0 のジョブが少しずつ書き出す(uart_buffer_start より前はその場で書き出す)。
  * 終わる前(_exit・abort の前)は uart_flush で残りを書き出す。致命的なシグナルの中からは uart_flush_unlocked。 */
 void uart_buffer_start(void);
+void uart_core_lost(unsigned core);   /* 段階 12: 止まったコアが持っていた出力のロックを外す */
 void uart_buffer_show(void);
 void uart_flush(void);
 void uart_flush_unlocked(void);

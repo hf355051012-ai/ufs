@@ -60,6 +60,10 @@ void osal_log_set_level(int level);
  * 続けられない不整合。戻らない。x86-linux では NIC の DMA を止めてから abort する。 */
 void osal_panic(const char *msg) __attribute__((noreturn));
 
+/* 応答しないコアを止める(段階 12): 以後そのコアは何も実行しない(x86-linux はスレッドに信号を送り、信号の中で回り続ける)。
+ * 呼んだ後にブロック側の core_fence で I/O を締め出す */
+void osal_core_halt(unsigned core);
+
 /* ---- メモリ ------------------------------------------------------------
  * **起動時に 1 回だけ**、用途ごとの静的な領域を受け取る(ヒープは使わない)。以後はファイル側が
  * 自分のプールで切り出す。id はファイル側が決める番号(OSAL_REGION_*)で、同じ id を 2 度求めると NULL。
@@ -71,6 +75,7 @@ enum {
     OSAL_REGION_PROTO    = 2,   /* プロトコル層(接続ごとのバッファ、DRC など) */
     OSAL_REGION_VFS      = 3,   /* VFS の状態(open / lock / lease) */
     OSAL_REGION_FS_SNAP  = 4,   /* スナップショットを読み出し専用で mount する FS のキャッシュ(段階 7) */
+    OSAL_REGION_FS_NODE  = 5,   /* 複数コアの node 1.. の FS のキャッシュ(段階 12) */
     OSAL_REGION_TEST     = 15,  /* 試験用 */
     OSAL_REGION_MAX      = 16,
 };

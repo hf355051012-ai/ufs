@@ -30,7 +30,7 @@ endif
 TARGET := $(BUILD_DIR)/ufs
 
 # x86-linux のプラットフォーム(HAL・osal・ブロック側の模擬・入口)
-PLATFORM_OBJS := console hal_timer hal_smp hal_dma vfio osal_linux blk_emul klib_test rpc_test fs_test lock_test tls_test main
+PLATFORM_OBJS := console hal_timer hal_smp hal_dma vfio osal_linux blk_emul klib_test rpc_test fs_test lock_test tls_test core0 main
 
 # vfio_nvme から写した部品(NOTICE_vfio_nvme.md)
 CORE_OBJS := crc32c crc16t10 dif crypto crypto_dh crypto_aes crypto_aes_x86 crypto_x25519 crypto_mlkem crypto_p256 crypto_smb tls13 \
@@ -38,11 +38,11 @@ CORE_OBJS := crc32c crc16t10 dif crypto crypto_dh crypto_aes crypto_aes_x86 cryp
              tcp ip ipv6 ipfrag udp arp icmp pmtu tcpq
 
 # ファイル側(freestanding)。段階が進むと src/fs / src/vfs / src/proto が増える
-KLIB_OBJS := kmem kfmt kpi ksort kpar
+KLIB_OBJS := kmem kfmt kpi ksort kpar kbig
 PROTO_OBJS := xdr rpc_rm rpc rpcbind rpc_svc rpc_clnt nfs_export nfs3 mount3 nlm4 nfs4 nfs4_state nfs4_attr nfs4_cb \
               smb_svc smb2 smb2_ntlm smb2_file smb2_sec
 VFS_OBJS   := vfs_lock vfs_stable vfs_acl
-FS_OBJS    := fs_bc fs_bt fs_alloc fs_jnl fs_ops fs_file fs_mkfs fs_fsck
+FS_OBJS    := fs_bc fs_bt fs_alloc fs_jnl fs_ops fs_file fs_mkfs fs_fsck fs_node
 
 OBJS := $(addprefix $(BUILD_DIR)/,$(addsuffix .o,$(PLATFORM_OBJS) $(CORE_OBJS) $(KLIB_OBJS) $(PROTO_OBJS) $(VFS_OBJS) $(FS_OBJS)))
 
@@ -56,23 +56,33 @@ $(BUILD_DIR):
 $(BUILD_DIR)/%.o: src/platform/x86-linux/%.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
+# 段階 12(コア 0 の停止): プロトコルの層(src/proto・src/vfs)の変数は専用の領域(ufs_pbss / ufs_pdata …)に置く。コア 0 が止まったとき、
+# ほかのコアがこの領域を「設定を終えた時点の像」へ戻してプロトコルを立て直す(core0.c)。-fdata-sections を外して 1 つの .bss / .data に
+# まとめ、objcopy で名前を付け替える(リンカが __start_ufs_pbss / __stop_ufs_pbss を作る)。
+PROTO_CFLAGS := $(filter-out -fdata-sections,$(CFLAGS))
+define proto_cc
+	$(CC) $(PROTO_CFLAGS) -c $< -o $@
+	objcopy --rename-section .bss=ufs_pbss --rename-section .data=ufs_pdata --rename-section .data.rel.local=ufs_pdrl \
+	        --rename-section .data.rel=ufs_pdr $@
+endef
+
 $(BUILD_DIR)/%.o: src/proto/rpc/%.c | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(proto_cc)
 
 $(BUILD_DIR)/%.o: src/proto/nfs3/%.c | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(proto_cc)
 
 $(BUILD_DIR)/%.o: src/proto/nfs4/%.c | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(proto_cc)
 
 $(BUILD_DIR)/%.o: src/proto/smb/%.c | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(proto_cc)
 
 $(BUILD_DIR)/%.o: src/fs/%.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/%.o: src/vfs/%.c | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(proto_cc)
 
 $(BUILD_DIR)/%.o: src/klib/%.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@

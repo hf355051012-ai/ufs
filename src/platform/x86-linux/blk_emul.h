@@ -29,6 +29,7 @@ const blk_ops_t *blk_emul_ops(void);
  * (実行のコアと違えば、完了の待ち行列を done_core のジョブが回す)。待ち行列が空のときだけ変えられる。0 = 成功。
  * コアを起こすのは呼び手(smp_boot_cores_upto)。 */
 int  blk_emul_set_exec_core(unsigned core);
+void blk_emul_set_done_core(unsigned core);   /* 段階 12: 完了のジョブの無いコアの完了を返す先(コア 0 の停止)*/
 unsigned blk_emul_exec_core(void);
 
 /* シェルの `blkemul ...`(引数の文字列) */
@@ -57,4 +58,7 @@ void     blk_emul_inject_clear(void);
 int      blk_emul_copy_vol(blk_vol_t src, blk_vol_t dst);
 void     blk_emul_set_reorder(uint32_t max_us, uint32_t seed);   /* 0 = 入れ替えない */
 uint64_t blk_emul_reorder_overtakes(void);
+/* 段階 12: コア core に完了のジョブを置く(FS のノードのコア。完了は要求を出したコアで呼ぶ)*/
+int blk_emul_done_on(unsigned core);
+
 #endif /* BLK_EMUL_H */

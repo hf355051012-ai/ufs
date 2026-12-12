@@ -358,10 +358,25 @@ static void t_rm(void)
     rpc_rm_init(&rm, s_rm_msg, sizeof(s_rm_msg), sizeof(s_rm_msg));
     r = rpc_rm_feed(&rm, s5, sizeof(s5), &used);
     const int e1 = r == RPC_RM_TOO_MANY_FRAGS && used == 4u * (RPC_RM_MAX_FRAGS + 1u);
-    snprintf(d, sizeof(d), "1 バイトずつ %d、3 断片 + 続きの記録 %d / %d、上限 100 で 101 / 100 %d / %d、合計の超過 %d、0 の断片 %d",
-             a, b1, b2, c1, c2, d1, e1);
+    /* (f) 上限の中だが置き場(cap 100)に入らない記録(60 + 80): 2 つ目の断片の頭で NEED_BIG(段階 10)→ 大きい置き場へ写して続ける */
+    static uint8_t s6[200], big6[256];
+    kst_be32(s6, 60); for (int i = 0; i < 60; i++) s6[4 + i] = (uint8_t)i;
+    kst_be32(s6 + 64, RPC_RM_LAST | 80); for (int i = 0; i < 80; i++) s6[68 + i] = (uint8_t)(60 + i);
+    rpc_rm_init(&rm, s_rm_msg, 100, 200);
+    r = rpc_rm_feed(&rm, s6, 148, &used);
+    int f1 = r == RPC_RM_NEED_BIG && used == 68 && rm.need == 140 && rm.msg_len == 60;
+    if (f1) {
+        memcpy(big6, rm.msg, rm.msg_len);
+        rm.msg = big6;
+        rm.cap = sizeof(big6);
+        r = rpc_rm_feed(&rm, s6 + used, 148 - used, &used2);
+        f1 = r == RPC_RM_READY && used2 == 80 && rm.msg_len == 140;
+        for (int i = 0; f1 && i < 140; i++) f1 = big6[i] == (uint8_t)i;
+    }
+    snprintf(d, sizeof(d), "1 バイトずつ %d、3 断片 + 続きの記録 %d / %d、上限 100 で 101 / 100 %d / %d、合計の超過 %d、0 の断片 %d、置き場の替え %d",
+             a, b1, b2, c1, c2, d1, e1, f1);
     rt_report("レコードマーク(陰性: 割れた頭・複数断片・続けて 2 記録・上限ちょうど / 陽性: 上限超え・合計の超過・断片の多すぎ)",
-              a && b1 && b2 && c1 && c2 && d1 && e1, d);
+              a && b1 && b2 && c1 && c2 && d1 && e1 && f1, d);
 }
 
 static void t_xdr(void)
@@ -401,6 +416,59 @@ static void t_xdr(void)
     snprintf(dd, sizeof(dd), "書く %d、読む %d、上限 %d、はみ出し %d、bool %d、満杯 %d", enc, dec, lim, over, bl, full);
     rt_report("XDR(陰性: 書いて読める・詰め物は 0 / 陽性: 上限超え・はみ出し・bool の 2・満杯で誤り)",
               enc && dec && lim && over && bl && full, dd);
+
+    /* 区切り O: 2 片の記録。全部の位置で 2 片に割り(片 1 の後ろと片 2 の前は別の置き場)、1 片で読んだのと同じ値が出るか。
+     * 片 1 の後ろは 0xEE で汚す(読み越すと値が変わる)。またぐ opaque は scr へ集まり、opaque_split は 2 片のまま返す */
+    static uint8_t rec[400], a1[400 + 64], a2[400], scr[400];
+    uint8_t big[150];
+    for (unsigned i = 0; i < sizeof(big); i++) big[i] = (uint8_t)(i * 7u + 3u);
+    xdr_enc_init(&e, rec, sizeof(rec));
+    xdr_put_u32(&e, 0x11223344u);
+    xdr_put_u64(&e, 0x5566778899AABBCCull);
+    xdr_put_string(&e, "split-name");
+    xdr_put_fixed(&e, big, 13);
+    xdr_put_opaque(&e, big, sizeof(big));   /* WRITE のデータ役(opaque_split で受ける)*/
+    xdr_put_u32(&e, 0xCAFEF00Du);
+    xdr_put_opaque(&e, big + 5, 40);        /* 後ろの op の値役(xdr_get_opaque で受ける)*/
+    const uint32_t rl = e.len;
+    unsigned bad_at = ~0u, nsplit = 0, nscr = 0;
+    for (uint32_t sp = 0; sp <= rl && !e.err; sp++) {
+        memcpy(a1, rec, sp);
+        memset(a1 + sp, 0xEE, sizeof(a1) - sp);
+        memcpy(a2, rec + sp, rl - sp);
+        xdr_dec_init_split(&d, a1, sp, a2, rl, scr, sizeof(scr));
+        const uint8_t *fx, *q1, *q2, *op2;
+        uint32_t n1;
+        char nm[16];
+        int ok = xdr_get_u32(&d) == 0x11223344u && xdr_get_u64(&d) == 0x5566778899AABBCCull &&
+                 xdr_get_string(&d, nm, sizeof(nm), 15) == 10 && strcmp(nm, "split-name") == 0;
+        fx = xdr_get_fixed(&d, 13);
+        ok = ok && fx != NULL && memcmp(fx, big, 13) == 0;
+        const uint32_t n = xdr_get_opaque_split(&d, &q1, &n1, &q2, 1000);
+        uint8_t got[sizeof(big)];
+        if (n == sizeof(big) && n1 <= n) { memcpy(got, q1, n1); if (n1 < n && q2) memcpy(got + n1, q2, n - n1); }
+        ok = ok && n == sizeof(big) && (n1 == n ? q2 == NULL : q2 == a2) && memcmp(got, big, sizeof(big)) == 0;
+        nsplit += q2 != NULL;
+        ok = ok && xdr_get_u32(&d) == 0xCAFEF00Du;
+        xdr_dec_t r2;
+        xdr_dec_rest(&r2, &d);   /* 残りを別の読み手で(rpc.c の args と同じ)*/
+        ok = ok && xdr_get_opaque(&r2, &op2, 100) == 40 && memcmp(op2, big + 5, 40) == 0 && !r2.err && xdr_dec_left(&r2) == 0;
+        nscr += r2.scr_len != 0 || d.scr_len != 0;
+        if (!ok || d.err) { bad_at = sp; break; }
+    }
+    /* 陽性: scr が無いとまたぐ opaque は誤り */
+    xdr_enc_init(&e, rec, sizeof(rec));
+    xdr_put_opaque(&e, big, 40);
+    memcpy(a1, rec, 20);
+    memcpy(a2, rec + 20, e.len - 20);
+    xdr_dec_init_split(&d, a1, 20, a2, e.len, NULL, 0);
+    (void)xdr_get_opaque(&d, &p, 100);
+    const int noscr = d.err;
+    char d2[256];
+    snprintf(d2, sizeof(d2), "%u 通りの割り方で一致(最初に違った位置 %d)、データが 2 片 %u 通り、集めた %u 通り、scr 無しで誤り %d",
+             rl + 1u, bad_at == ~0u ? -1 : (int)bad_at, nsplit, nscr, noscr);
+    rt_report("XDR の 2 片の記録(区切り O。陰性: 全部の位置で 1 片と同じ値 / 陽性: 集める置き場が無ければ誤り)",
+              bad_at == ~0u && nsplit > 100u && nscr > 0u && noscr, d2);
 }
 
 int rpc_selftest(void)

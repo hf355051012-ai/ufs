@@ -91,6 +91,9 @@ typedef struct rpc_call {
     uint8_t   *scratch;      /* 手続きが使ってよい作業の場所(READDIR など)*/
     uint32_t   scratch_cap;
     void     (*on_done)(struct rpc_call *c, uint32_t reply_len);   /* 0 = 答えない */
+    /* 応答の置き場を need バイト(enc の頭から)に広げる(段階 10、大きい READ)。トランスポートが用意する(NULL = 広げられない)。
+     * 書いた分(enc.len)を写し、enc / out / cap を向け直す。0 = できた、-1 = できない */
+    int      (*grow)(struct rpc_call *c, uint32_t need);
     void      *owner;
     uint64_t   proc_align;
     uint8_t    proc[RPC_CALL_PROC_BYTES];   /* 手続き(NFS など)の状態 */
@@ -98,6 +101,8 @@ typedef struct rpc_call {
 
 /* RPC_ASYNC で受けた呼び出しを答える。st = RPC_SUCCESS(c->enc に結果)/ RPC_SYSTEM_ERR など */
 void rpc_call_finish(rpc_call_t *c, int st);
+/* 応答の置き場を need バイトまで広げる(既に足りれば 0)。-1 = 広げられない(呼び出し側は短く答える)*/
+int  rpc_call_grow(rpc_call_t *c, uint32_t need);
 typedef int (*rpc_dispatch_fn)(rpc_ctx_t *ctx, xdr_dec_t *args, xdr_enc_t *res);
 
 typedef struct {
@@ -118,6 +123,9 @@ void rpc_unregister_all(void);   /* 試験用 */
 /* msg[0..len) を処理し、応答を out[0..cap) に書く。戻り値 = 応答の長さ、0 = 応答しない、RPC_REPLY_PENDING = 後で
  * (ctx->call の on_done で長さを知らせる)。 */
 uint32_t rpc_process(const uint8_t *msg, uint32_t len, rpc_ctx_t *ctx, uint8_t *out, uint32_t cap);
+/* 2 片の記録(区切り O): [0, split) が msg、[split, len) が msg2(受信のリングの先頭)。scr = またぐ値を集める置き場 */
+uint32_t rpc_process_split(const uint8_t *msg, uint32_t split, uint32_t len, const uint8_t *msg2, uint8_t *scr, uint32_t scr_cap,
+                           rpc_ctx_t *ctx, uint8_t *out, uint32_t cap);
 
 /* 統計(`rpc stat`)。どれも「その形で答えた / 捨てた」回数。 */
 typedef struct {
