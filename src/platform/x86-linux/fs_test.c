@@ -1709,8 +1709,8 @@ int fs_multi_test(uint32_t seed, int nfiles, int rounds, int stop_node, int stop
 
 static int sp_parse(const char *s)
 {
-    static const char *const nm[] = { "", "step", "dirty", "copy", "home", "yield", "any" };
-    for (int i = 1; i <= FS_SP_ANY; i++) if (!strcmp(s, nm[i])) return i;
+    static const char *const nm[] = { "", "step", "dirty", "copy", "home", "yield", "any", "give" };
+    for (int i = 1; i <= FS_SP_GIVE; i++) if (!strcmp(s, nm[i])) return i;
     return atoi(s);
 }
 

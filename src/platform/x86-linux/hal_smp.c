@@ -448,6 +448,13 @@ void smp_core_halt(unsigned core)
         s_inst = 1;
     }
     if (core < 32u && (__atomic_load_n(&s_halted, __ATOMIC_ACQUIRE) & (1u << core))) return;
+    /* 起動していないコアは止めない(スレッドが無く、pthread_kill がプロセスごと落とした: netmt 1 のまま `netstop 1`、2026-12-13)*/
+    if (core != 0u) {
+        volatile uint64_t *h;
+        volatile int *alive;
+        core_slots(core, &h, &alive);
+        if (!*alive) { uart_printf("[!] core%u は起動していない(止めない)\n", core); return; }
+    }
     pthread_kill(s_core_thr[core], SIGUSR2);
 }
 int smp_core_halted(unsigned core) { return core < 32u && (__atomic_load_n(&s_halted, __ATOMIC_ACQUIRE) & (1u << core)) != 0; }

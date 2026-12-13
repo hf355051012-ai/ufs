@@ -206,7 +206,7 @@ typedef struct {
 } fs_mkslot_t;
 #define FS_SUBQ 512u
 /* 試験で止める点(fsnode stop)*/
-enum { FS_SP_STEP = 1, FS_SP_DIRTY, FS_SP_COPY, FS_SP_HOME, FS_SP_YIELD, FS_SP_ANY };
+enum { FS_SP_STEP = 1, FS_SP_DIRTY, FS_SP_COPY, FS_SP_HOME, FS_SP_YIELD, FS_SP_ANY, FS_SP_GIVE };   /* GIVE: AG を譲る途中(求めを取った後)*/
 #define FS_OP_ST_FINAL 1000   /* fs_ops.c の ST_FINAL(確定を待っている)*/
 
 /* ---- 試験用の陰性対照(PLAN.md 7 章の段階 2 の (d))---- */
@@ -604,8 +604,12 @@ void     fs_node_release_all(fs_t *fs);
 void     fs_node_set_off(uint32_t k);
 void     fs_node_agown_sync(fs_t *fs);
 void     fs_node_ag_want(fs_t *fs, int v);
+void     fs_node_ag_dump(fs_t *fs, const char *why, uint64_t need);   /* 空き無しを返すときの記録(段階 12)*/
 uint32_t fs_node_home_ags(void);
 int      fs_space(fs_t *fs, uint64_t need);
+int      fs_space_short(fs_t *fs, uint64_t need);   /* 割り当てが空き無しだったとき(複数コア)。1 = 待つ */
+int      fs_node_ag_claimed(fs_t *fs);              /* 生きている譲り手が自分へ譲る途中 */
+void     fs_node_ag_drop_claims(uint32_t dead);      /* 止まったノードが取っていた求めを下ろす */
 int      fs_alloc_release_ag(fs_t *fs, uint32_t ag, uint8_t *agd_out, uint8_t *bmap_out);
 int      fs_alloc_adopt_ag(fs_t *fs, uint32_t ag, const uint8_t *agd, const uint8_t *bmap);
 int      fs_alloc_pick_gift(fs_t *fs);

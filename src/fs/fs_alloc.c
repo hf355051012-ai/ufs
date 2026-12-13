@@ -107,10 +107,11 @@ uint64_t fs_free_blocks(fs_t *fs)
 {
     uint64_t n = 0;
     uint32_t cb;
-    if (fs->multi) {   /* 自分が割り当てられる分(自分の AG)*/
+    if (fs->multi) {   /* 自分が割り当てられる分(自分の AG)。メタデータの予備は空きに数えられているがデータには使えないので引く
+                        * (引かないと、予備しか残っていないときに AG を求めず、割り当てが空き無しになった。2026-12-13)*/
         for (uint32_t ag = 0; ag < fs->sbc.ag_count; ag++)
             if (ag_alloc_ok(fs, ag)) n += __atomic_load_n(&g_ag_free[ag], __ATOMIC_RELAXED);
-        return n;
+        return n > fs->npool ? n - fs->npool : 0u;
     }
     for (uint32_t ag = 0; ag < fs->sbc.ag_count; ag++) n += agd_of(fs, ag, &cb)->free;
     return n;
@@ -537,15 +538,39 @@ void fs_alloc_rebuild_busy(fs_t *fs)
  * 1 つのファイルは 1 つのノードが持つので、自分の AG だけでは全体の 1/ノードの数 しか書けない。自分の AG が足りず全体には
  * 空きがあるときは、ほかのノードに AG を 1 つ求めて待つ(求めた操作は次の step でまた見る)。3 秒たっても受けられなければ ENOSPC。
  * 0 = 足りる、1 = 待つ、-1 = 無い */
+/* 自分の AG が足りないときの待ち(複数コア)。busy = 解放待ちが空くのを待つ(AG は求めない)。1 = 待つ、-1 = 空き無し。
+ * 3 秒で諦めるが、生きている譲り手が譲る途中の間は延ばす(譲り手は AG を確定させてから渡すので、書きが続くと時間がかかる)*/
+static int space_wait(fs_t *fs, uint64_t need, int busy)
+{
+    if (fs_free_blocks_total(fs) < need) { fs_node_ag_dump(fs, "全体でも空きが足りない", need); return -1; }
+    const uint64_t now = timer_now();
+    if (fs->space_t0 == 0) { fs->space_t0 = now; if (!busy) fs->ns.ag_wants++; }
+    else if (fs_node_ag_claimed(fs)) fs->space_t0 = now;
+    else if (ticks_to_us(now - fs->space_t0) > 3000000u) {
+        fs->space_t0 = 0; fs->ns.ag_enospc++; fs_node_ag_want(fs, 0);
+        fs_node_ag_dump(fs, busy ? "3 秒待っても解放待ちが空かない。空き無しで返す" : "3 秒待っても AG を譲り受けられない。空き無しで返す", need);
+        return -1;
+    }
+    if (!busy) fs_node_ag_want(fs, 1);
+    return 1;
+}
+
 int fs_space(fs_t *fs, uint64_t need)
 {
     if (fs_free_blocks(fs) >= need) { fs->space_t0 = 0; return 0; }
-    if (!fs->multi || fs_free_blocks_total(fs) < need) return -1;
-    const uint64_t now = timer_now();
-    if (fs->space_t0 == 0) { fs->space_t0 = now; fs->ns.ag_wants++; }
-    else if (ticks_to_us(now - fs->space_t0) > 3000000u) { fs->space_t0 = 0; fs->ns.ag_enospc++; fs_node_ag_want(fs, 0); return -1; }
-    fs_node_ag_want(fs, 1);
-    return 1;
+    if (!fs->multi) return -1;
+    return space_wait(fs, need, 0);
+}
+
+/* 数えでは足りるのに割り当てが空き無しだった(複数コア): 解放待ちがあれば空くのを、無ければ AG を待つ */
+int fs_space_short(fs_t *fs, uint64_t need)
+{
+    if (fs->nbusy > 0) {
+        fs_busy_release(fs, fs->committed_seq, 0);
+        fs_node_round_want(fs_node_round() + 2u);
+        fs->st.enospc_waits++;
+    }
+    return space_wait(fs, need, fs->nbusy > 0);
 }
 
 /* 譲る AG を選ぶ: 自分の家の AG(番号 < ノードの数。解放の記録の当てた番号を持つ)でなく、空きの一番多いもの。

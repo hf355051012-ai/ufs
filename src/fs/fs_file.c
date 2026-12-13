@@ -420,6 +420,13 @@ static int do_write(fs_t *fs, vfs_op_t *op)
                 if (r == -VFS_ENOSPC) {
                     if (wio) fs_io_free(fs, wio);
                     fs_txn_end(fs, op);
+                    if (fs->multi) {
+                        /* 複数コア: 解放待ちが空いても起こされない(周回で空ける)ので、次の step でまた見る(2026-12-13。
+                         * 前は起こされるのを待ち、空いた後に止まったままになった)*/
+                        const int sw = fs_space_short(fs, need);
+                        if (sw > 0) { op->p.wait = W_NONE; return 0; }
+                        FAIL(op, VFS_ENOSPC);
+                    }
                     /* 解放して確定 / UNMAP を待っているブロックがあれば、使えるようになるのを待つ(大きなファイルを消した
                      * 直後に、空きの数には入っているのに取れない間がある。ext4 は待たずに使える。xfstests generic/112・113)*/
                     if (fs->nbusy > 0 && p->restarts++ < 100000u) {

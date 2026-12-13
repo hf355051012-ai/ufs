@@ -870,7 +870,7 @@ void fs_node_stop_point(fs_t *fs, int point)
 int fs_node_stop(uint32_t node, int point)
 {
     if (node == 0 || node >= s_nn || s_state[node] != NS_UP) return -VFS_EINVAL;
-    if (point < FS_SP_STEP || point > FS_SP_ANY) return -VFS_EINVAL;
+    if (point < FS_SP_STEP || point > FS_SP_GIVE) return -VFS_EINVAL;
     __atomic_store_n(&s_stop[node], (uint32_t)point + 1u, __ATOMIC_RELEASE);
     return 0;
 }
@@ -1156,6 +1156,7 @@ static job_result_t sub_step(job_t *self)
  *   fs_node_core0_resume() で流し切りを終える(プロトコルを立て直した後)。*/
 uint64_t fs_node_heartbeat(uint32_t k) { return k < FS_NODES_MAX ? __atomic_load_n(&s_hb[k].v, __ATOMIC_ACQUIRE) : 0u; }
 
+static int s_c0_node0_alive;   /* コア 0 が止まったとき、ノード 0 はほかのコアで動いていた */
 int fs_node_core0_lost(unsigned core)
 {
     if (s_nn <= 1u || s_sub_job == NULL) return -VFS_EINVAL;
@@ -1165,7 +1166,10 @@ int fs_node_core0_lost(unsigned core)
     fs_ops_gate_reset();
     s_sub_core = core;
     job_pin_to_core(s_sub_job, core);
-    if (s_state[0] == NS_UP) {
+    /* ノード 0 がコア 0 に載っていなければ(戻せずにほかのコアに残っている)、ノード 0 は止まっていない。引き継がず、
+     * 流し切りを待つ側に入れる(引き継ぐと、生きているノード 0 のコアを止めて締め出した。2026-12-13)*/
+    s_c0_node0_alive = s_host[0] != 0u;
+    if (s_state[0] == NS_UP && !s_c0_node0_alive) {
         s_detect_t = timer_now();
         __atomic_store_n(&s_state[0], NS_DOWN, __ATOMIC_RELEASE);
     }
@@ -1176,7 +1180,7 @@ int fs_node_core0_lost(unsigned core)
 int fs_node_core0_drained(void)
 {
     if (s_state[0] != NS_UP) return 0;
-    for (uint32_t k = 1; k < s_nn; k++) {
+    for (uint32_t k = s_c0_node0_alive ? 0u : 1u; k < s_nn; k++) {
         if (s_state[k] != NS_UP) return 0;
         const fs_ring_t *r = &s_ring[EP_SUB][k];
         if (__atomic_load_n(&r->w, __ATOMIC_ACQUIRE) != __atomic_load_n(&r->r, __ATOMIC_ACQUIRE)) return 0;
@@ -1213,7 +1217,7 @@ int fs_node_move_step(fs_t *fs)
 {
     const unsigned c = fs->move_core1 - 1u;
     __atomic_store_n(&s_hb[fs->node].v, s_hb[fs->node].v + 1u, __ATOMIC_RELEASE);   /* 待っている間も心拍は進める */
-    const fs_ring_t *r = &s_ring[EP_SUB][fs->node];
+    const fs_ring_t *r = &s_ring[fs->node][EP_SUB];   /* 送り手へ返す向き(逆向きは書きが続く限り空かない)*/
     const int quiet = fs->io_inflight == 0u &&
                       (c != s_sub_core || (fs->nsubq == 0u && __atomic_load_n(&r->w, __ATOMIC_ACQUIRE) == __atomic_load_n(&r->r, __ATOMIC_ACQUIRE)));
     if (!quiet) {
@@ -1304,6 +1308,7 @@ static void leader_step(fs_t *fs)
          * copy で、コア 0 の step が戻らなくなった)。解放の記録とその返事、トークンの求めは、届かなければ送り直される */
         ring_discard(EP_SUB, n);
         for (uint32_t k = 0; k < FS_NODES_MAX; k++) if (k != n) ring_discard(k, n);
+        fs_node_ag_drop_claims(n);   /* 止まったノードが譲る途中だった求めを下ろす(求めた側が 3 秒待って空き無しにしない)*/
         s_rec_st = 2;
         return;
     }
@@ -1378,6 +1383,36 @@ void fs_node_agown_sync(fs_t *fs)
     fs->giving = -1;
 }
 
+void fs_node_ag_dump(fs_t *fs, const char *why, uint64_t need)
+{
+    static uint64_t t_last;
+    const uint64_t now = timer_now();
+    if (t_last != 0u && ticks_to_us(now - t_last) < 1000000u) return;   /* 1 秒に 1 回 */
+    t_last = now;
+    osal_log(OSAL_LOG_WARN, "fs%d: %s(要る %llu、自分の空き %llu、全体の空き %llu、譲っている AG %d)\n", fs->node, why,
+             (unsigned long long)need, (unsigned long long)fs_free_blocks(fs), (unsigned long long)fs_free_blocks_total(fs), fs->giving);
+    for (uint32_t k = 0; k < s_nn; k++)
+        osal_log(OSAL_LOG_WARN, "  ノード %u: 状態 %u 求め %u 求めを取った %u(%llu ms 前)受ける AG %u\n", k, (unsigned)s_state[k],
+                 (unsigned)s_ag_want[k], (unsigned)s_ag_claim[k],
+                 (unsigned long long)(s_ag_claim[k] ? ticks_to_us(now - s_ag_claim_t[k]) / 1000u : 0u), (unsigned)s_ag_gift[k]);
+}
+
+int fs_node_ag_claimed(fs_t *fs)
+{
+    const uint32_t c = __atomic_load_n(&s_ag_claim[fs->node], __ATOMIC_ACQUIRE);
+    return c != 0u && tok_live(c - 1u);
+}
+
+void fs_node_ag_drop_claims(uint32_t dead)
+{
+    for (uint32_t k = 0; k < FS_NODES_MAX; k++) {
+        uint32_t exp = dead + 1u;
+        if (__atomic_load_n(&s_ag_gift[k], __ATOMIC_ACQUIRE) != 0u) continue;   /* もう渡した: 受ける側が入れて下ろす */
+        if (__atomic_compare_exchange_n(&s_ag_claim[k], &exp, 0u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            osal_log(OSAL_LOG_INFO, "fs: ノード %u が取っていた、ノード %u へ AG を譲る求めを下ろした\n", dead, k);
+    }
+}
+
 void fs_node_ag_want(fs_t *fs, int v) { __atomic_store_n(&s_ag_want[fs->node], v ? 1u : 0u, __ATOMIC_RELEASE); }
 
 static void ag_step(fs_t *fs)
@@ -1419,6 +1454,7 @@ static void ag_step(fs_t *fs)
     if (fs->giving >= 0) {
         const uint32_t to = fs->give_to, ag = (uint32_t)fs->giving;
         if (!tok_live(to) || __atomic_load_n(&s_ag_claim[to], __ATOMIC_ACQUIRE) != me + 1u) { fs->giving = -1; return; }
+        fs_node_stop_point(fs, FS_SP_GIVE);   /* 試験: 求めを取ったまま止める */
         if (fs_alloc_release_ag(fs, ag, s_ag_buf[to][0], s_ag_buf[to][1]) != 0) return;
         fs->agown[ag] = (uint8_t)to;
         __atomic_store_n(&s_ag_own[ag], (uint8_t)to, __ATOMIC_RELEASE);
