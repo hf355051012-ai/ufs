@@ -376,6 +376,7 @@ typedef struct fs {
         uint64_t tok_gets, tok_waits, tok_upgrades, tok_violations, tok_wait_handle;
         uint64_t yields, yield_homes, yield_drops, yield_max_us, yield_defer;
         uint64_t lock_backoffs;      /* 古い操作のために錠を外してやり直させた */
+        uint64_t wr_backoffs;        /* そのうち書きかけの WRITE(段階 12)*/
         uint64_t ag_given, ag_got, ag_wants, ag_enospc;
         uint64_t nstep_max_us, nstep_over50;   /* fs_node_step の時間 */
         uint64_t msgs_in, msgs_out, msg_full;
@@ -607,6 +608,7 @@ void     fs_node_ag_want(fs_t *fs, int v);
 void     fs_node_ag_dump(fs_t *fs, const char *why, uint64_t need);   /* 空き無しを返すときの記録(段階 12)*/
 uint32_t fs_node_home_ags(void);
 int      fs_space(fs_t *fs, uint64_t need);
+int      fs_write_backoff(fs_t *fs, vfs_op_t *op);   /* 書きかけの WRITE の錠を外して始めへ戻す(fs_file.c)*/
 int      fs_space_short(fs_t *fs, uint64_t need);   /* 割り当てが空き無しだったとき(複数コア)。1 = 待つ */
 int      fs_node_ag_claimed(fs_t *fs);              /* 生きている譲り手が自分へ譲る途中 */
 void     fs_node_ag_drop_claims(uint32_t dead);      /* 止まったノードが取っていた求めを下ろす */

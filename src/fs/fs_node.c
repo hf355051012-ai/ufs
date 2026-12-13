@@ -409,6 +409,7 @@ static void lock_backoff(fs_t *fs, uint32_t slot)
         vfs_op_t *o = fs->locks[i].owner;
         if (o == NULL || fs_tok_slot_ino(fs->locks[i].ino) != slot) continue;
         if (o->p.tkt != 0 && o->p.tkt <= oldest) continue;   /* 錠を持つ操作の方が古い */
+        if (fs_write_backoff(fs, o)) { fs->ns.lock_backoffs++; fs->ns.wr_backoffs++; continue; }   /* 書きかけの WRITE(区間の頭)*/
         if (o->p.handle != 0 || o->off != 0 || o->p.state != 0) continue;   /* 途中の操作は外さない */
         fs_unlock(fs, o);
         fs->ns.lock_backoffs++;
@@ -870,8 +871,8 @@ void fs_node_stop_point(fs_t *fs, int point)
 int fs_node_stop(uint32_t node, int point)
 {
     if (node == 0 || node >= s_nn || s_state[node] != NS_UP) return -VFS_EINVAL;
-    if (point < FS_SP_STEP || point > FS_SP_GIVE) return -VFS_EINVAL;
-    __atomic_store_n(&s_stop[node], (uint32_t)point + 1u, __ATOMIC_RELEASE);
+    if (point < 0 || point > FS_SP_GIVE) return -VFS_EINVAL;
+    __atomic_store_n(&s_stop[node], point == 0 ? 0u : (uint32_t)point + 1u, __ATOMIC_RELEASE);   /* 0 = 仕掛けを外す */
     return 0;
 }
 
@@ -1662,7 +1663,8 @@ void fs_node_dump_wait(void (*pr)(const char *fmt, ...))
            " 凍結 %d 空きを待つ %d 譲る AG %d\n", f->fi_busy, f->mounted, f->ckpt_req, f->ckpt_state, f->committing, f->npool, f->nbusy,
            fs_busy_room((fs_t *)f), fs_fi_room((fs_t *)f, 160u) == 0, f->frozen, f->space_t0 != 0, f->giving);
         unsigned n = 0;
-        for (const vfs_op_t *op = f->ops_head; op != NULL && n < 4u; op = op->p.next, n++)
+        for (const vfs_op_t *op = f->ops_head; op != NULL && n < 4096u; op = op->p.next, n++)
+            if (n < 4u || (op->p.nlocks && n < 64u))   /* 錠を持つ操作は先頭の 4 件の外でも出す(段階 12)*/
             pr("    操作 %s tkt %llu 状態 %d/%d 待ち %d(%s %u 行)錠 %u(%llu)handle %u 出し直し %u\n", vfs_op_name(op->type),
                (unsigned long long)op->p.tkt, (int)op->off, op->p.state, op->p.wait, op->p.why >= 100000u ? "fs_file.c" : "fs_ops.c",
                op->p.why % 100000u, op->p.nlocks, (unsigned long long)op->p.locks[0], op->p.handle, op->p.restarts);

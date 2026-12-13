@@ -1764,6 +1764,11 @@ void fs_cmd(const char *args)
         uart_printf("fs nodes: %u(%d)\n", fs_node_cfg_count(), r);
     }
     else if (!strcmp(tok[0], "nodestop") && n > 2) uart_printf("fs nodestop: %d\n", fs_node_stop((uint32_t)atoi(tok[1]), sp_parse(tok[2])));
+    else if (!strcmp(tok[0], "wrbackoff")) {   /* 段階 12: 書きかけの WRITE の錠を外させるか */
+        extern uint32_t g_fs_wr_backoff;
+        if (n > 1) g_fs_wr_backoff = (uint32_t)atoi(tok[1]);
+        uart_printf("fs: wrbackoff %u\n", g_fs_wr_backoff);
+    }
     else if (!strcmp(tok[0], "rplog")) { extern uint32_t g_fs_replay_verbose; g_fs_replay_verbose = n > 1 ? (uint32_t)atoi(tok[1]) : 1u; }
     else if (!strcmp(tok[0], "deadms")) { if (n > 1) g_fs_dead_ms = (uint32_t)atoi(tok[1]); uart_printf("fs: deadms %u\n", g_fs_dead_ms); }
     else if (!strcmp(tok[0], "nodestat")) { fs_node_dump(uart_printf); if (n > 1 && !strcmp(tok[1], "wait")) fs_node_dump_wait(uart_printf); }

@@ -318,7 +318,25 @@ static const uint8_t *wr_src(const vfs_op_t *op, uint64_t doff, uint32_t n, uint
     kmemcpy(tmp + a, op->buf2, n - a);
     return tmp;
 }
-enum { WR_START = 0, WR_SEG, WR_RMW_WAIT, WR_FILL, WR_FILL_WAIT, WR_DATA_WAIT, WR_META, WR_DONE };
+enum { WR_START = 0, WR_SEG, WR_RMW_WAIT, WR_FILL, WR_FILL_WAIT, WR_DATA_WAIT, WR_META, WR_DONE, WR_RELOCK };
+
+/* 段階 12: 書きかけの WRITE の錠を外させてよいか(fs_node.c の lock_backoff)。txn を開いておらず、出した書き込みも残っていない
+ * ときだけ外す: 区間の頭(WR_SEG)か、データを書き終えて大きさ・時刻を変える前(WR_META の入口で inode のトークンを待つ)。
+ * WR_RELOCK で錠を取り直してから同じ段へ戻る(書いた位置 p->pos と、割り当てたかの p->g はそのまま)。1 = 外した。
+ * 前は書きかけの操作の錠を外さず、錠を持つ WRITE がより古い操作のノードの持つ枠を待ち、その古い操作(RENAME)が WRITE の錠の
+ * 枠を待って止まった(2026-12-13、止めて戻す試験の片付けで書いている最中のファイルを消した)*/
+uint32_t g_fs_wr_backoff = 1u;   /* 0 = 外さない(前の形、`fs wrbackoff 0`。陰性対照)*/
+int fs_write_backoff(fs_t *fs, vfs_op_t *op)
+{
+    if (!g_fs_wr_backoff) return 0;
+    if (op->type != VFS_OP_WRITE && op->type != VFS_OP_ALLOCATE) return 0;
+    if (op->p.handle != 0 || op->p.io_pending != 0 || op->p.iop != NULL || op->p.io_err != 0) return 0;
+    if (op->p.state != WR_SEG && op->p.state != WR_META) return 0;
+    op->p.f = op->p.state;   /* 戻る段(WR_SEG は始めに p->f を置き直すので、ここで使ってよい)*/
+    op->p.state = WR_RELOCK;
+    fs_unlock(fs, op);
+    return 1;
+}
 
 /* 段階 10 の区切り J: この数以上のブロックを書く区間は、PI を付ける写しを手伝いのコアへ配る(kpar。0 = 配らない)。
  * 1 つの仕事は続いたブロック FS_PAR_CHUNK 個まで。 */
@@ -596,6 +614,13 @@ static int do_write(fs_t *fs, vfs_op_t *op)
         p->state = WR_SEG;
         return 0;
     }
+    case WR_RELOCK:   /* 段階 12: 錠を外させられた(fs_write_backoff)。取り直して元の段(p->f)へ */
+        TRY(fs, op, iget_fh(fs, &op->fh, &ip, &icb, op));
+        if (alloc_only) { const uint64_t me[1] = { ip->ino }; TRY(fs, op, fs_lock(fs, op, me, 1)); }
+        else TRY(fs, op, fs_lock_range(fs, op, ip->ino, op->off / FS_BLOCK, (op->off + op->len + FS_BLOCK - 1u) / FS_BLOCK, 1));
+        if (p->f == WR_SEG) { p->state = WR_SEG; return 0; }
+        p->state = WR_META;
+        /* fallthrough */
     case WR_META: {
         if (p->io_pending) WAIT_IO(op);   /* 待たずに来た上書きの区間の書き込み */
         if (p->io_err) FAIL(op, p->io_err);
