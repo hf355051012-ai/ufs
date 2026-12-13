@@ -157,6 +157,7 @@ typedef struct {
 typedef struct {
     uint64_t bar0_base;     // このPFのBAR0 CPUアドレス
     uint8_t  pf_index;      // 0=PF0 / 1=PF1(旧 dma_base の PF 判別用途を置換)
+    uint8_t  is_vf;         // 1 = SR-IOV の VF(15b3:1014。段階 13)。ポートの命令(ACCESS_REG)を使わない
     uint32_t fw_pages_used; // MANAGE_PAGES(GIVE)で既に譲渡したページ数(PFごとに独立)
     uint8_t  hca_enabled;   // ENABLE_HCA が通り、まだ TEARDOWN_HCA していない(終了時に止めるかの判定)
     uint32_t uarn;
@@ -279,6 +280,7 @@ void mlx5_monitor_summary3(mlx5_dev_t *d0, mlx5_dev_t *d1,
                            uint32_t (*rd)(void *ctx, uint32_t off), void *cx0, void *cx1);
 
 int mlx5_net_register_dual(mlx5_dev_t *dev0, mlx5_dev_t *dev1);
+int mlx5_net_register_single(mlx5_dev_t *dev, uint32_t ip);   /* 段階 13: 装置 1 つ(VF)を "mlx5-pf1" として */
 
 /* catch-all の FTE の転送先を直接 TIR / RSS TIR で張り替える(受信の分散)。 */
 int mlx5_set_rss_enable(mlx5_dev_t *dev, unsigned ncores);
@@ -292,6 +294,8 @@ extern volatile int g_queue_recover;
 int mlx5_net_inject_err(int pf, int is_sq, unsigned q);
 /* vport の promisc_mc(全マルチキャストの受信)を立てる / 下ろす。 */
 int mlx5_nic_vport_set_allmulti(mlx5_dev_t *dev, int on);
+int mlx5_nic_vport_set_mtu(mlx5_dev_t *dev, uint16_t mtu);
+int mlx5_nic_vport_set_uc_mac(mlx5_dev_t *dev, const uint8_t mac[6]);
 int mlx5_net_set_allmulti(int on);
 
 /* **ポートと受信キューの統計(`nicstat`)。** 性能の分析で「線が止められていた(PAUSE)」
@@ -401,6 +405,7 @@ int mlx5_qp_query_counters(mlx5_dev_t *dev, mlx5_qp_t *qp, uint32_t *out_hw_rq, 
 // (DESTROY_QP -> DESTROY_MKEY -> DESTROY_CQ -> DEALLOC_PD -> DEALLOC_UAR)。
 // 呼んだ後 qp のハンドルはゼロクリアされる(二重解放しても無害)。
 int mlx5_qp_destroy(mlx5_dev_t *dev, mlx5_qp_t *qp);
+int mlx5_qp_reset(mlx5_dev_t *dev, mlx5_qp_t *qp);   /* 段階 13.2: 2RST_QP(番号はそのまま)*/
 
 int mlx5_qp_create_gsi(mlx5_dev_t *dev, mlx5_qp_t *qp);
 

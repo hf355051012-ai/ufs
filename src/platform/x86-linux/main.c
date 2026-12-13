@@ -3,6 +3,7 @@
  *
  *   ./ufs                      NIC を使わずに常駐シェルへ(blk_emul・klib・osal の試験)
  *   sudo ./ufs <BDF0> <BDF1>   ConnectX の 2 つの PF を vfio-pci で掴み、自製 TCP/IP を立ててから常駐シェルへ
+ *   sudo UFS_IP=a.b.c.d ./ufs <BDF>   装置 1 つ(SR-IOV の VF。段階 13)で立てる。IP の既定は 192.168.101.11
  *                              (例: 0000:b3:00.0 0000:b3:00.1。PF0 = 192.168.101.10、PF1 = .11)
  *
  * vfio_nvme の main.c(9,700 行)は写さず、ufs 用に小さく書き直した。bring-up の手順・終了の手順・
@@ -34,6 +35,7 @@
 #include "klib_test.h"
 #include "rpc_test.h"
 #include "fs_test.h"
+#include "dc_ntb.h"
 #include "tls_test.h"
 #include "fs_tool.h"
 #include "rpc.h"
@@ -45,6 +47,7 @@
 #include "rpc_clnt.h"
 #include "lock_test.h"
 #include "vfs_stable.h"
+#include "vfs_fwd.h"
 #include "tcp.h"
 #include "smb2.h"
 #include "tcpq.h"
@@ -77,7 +80,7 @@ static void nicstat_cmd(const char *arg)
     mlx5_dev_t *devs[2] = { &s_dev0, &s_dev1 };
     if (!s_nic) { uart_printf("nicstat: NIC を立てていない\n"); return; }
     if (!strncmp(arg, "clear", 5) || !s_nic_base_t) {
-        for (int pf = 0; pf < 2; pf++) (void)mlx5_port_stats_read(devs[pf], &s_nic_base[pf]);
+        for (int pf = 0; pf < 2; pf++) if (devs[pf]->bar0_base) (void)mlx5_port_stats_read(devs[pf], &s_nic_base[pf]);
         s_nic_base_t = timer_now();
         uart_printf("nicstat: 基準を取った\n");
         return;
@@ -85,6 +88,7 @@ static void nicstat_cmd(const char *arg)
     const uint64_t dt_us = get_us_from(s_nic_base_t) ? get_us_from(s_nic_base_t) : 1u;
     for (int pf = 0; pf < 2; pf++) {
         mlx5_port_stats_t now;
+        if (!devs[pf]->bar0_base) continue;   /* 立てていない装置(段階 13 の装置 1 つの形)*/
         if (mlx5_port_stats_read(devs[pf], &now) != 0 && !now.ok) { uart_printf("nicstat: pf%d 読めない\n", pf); continue; }
         const mlx5_port_stats_t *b = &s_nic_base[pf];
         uart_printf("nicstat: pf%d(%llu ms): 受信 %llu フレーム %llu MB/s、送信 %llu フレーム %llu MB/s、PAUSE 受信 %llu 回 %llu us / 送信 %llu 回 %llu us、"
@@ -292,6 +296,12 @@ static void snap_drop_all(void)
 {
     for (unsigned i = 0; i < SNAPS; i++) if (s_snaps[i].in_use) snap_cmd("del", s_snaps[i].name, NULL);
 }
+/* 段階 13.3: 所有者でない側として相方の FS を使う(nfs remote)。FS の番号は 0(自分が mount)か VFS_FWD_FS0(相方の FS)*/
+static vfs_fs_t s_nfs_fs;
+static volatile int s_fwd_done;
+static int s_fwd_st;
+static void fwd_open_cb(void *a, int st) { (void)a; s_fwd_st = st; s_fwd_done = 1; }
+
 static void nfs_cmd(const char *arg)
 {
     char a1[64] = "", a2[64] = "", a3[64] = "";
@@ -316,12 +326,37 @@ static void nfs_cmd(const char *arg)
         s_boot_fresh |= fresh || created;
         vfs_fh_t root;
         if (vfs_root(0, &root) != 0) { uart_printf("nfs: 根のハンドルが無い\n"); return; }
+        s_nfs_fs = 0;
         if (s_nfs_export < 0) s_nfs_export = nfs_export_add("/ufs", 0, &root);
-        else nfs_export_mut((uint32_t)s_nfs_export)->root = root;
+        else { nfs_export_mut((uint32_t)s_nfs_export)->root = root; nfs_export_mut((uint32_t)s_nfs_export)->fs = 0; }
         uart_printf("nfs: /ufs をエクスポート(番号 %d、fsid %llx)\n", s_nfs_export, (unsigned long long)root.fsid);
         /* noboot: 起動の処理(安定記憶を読んで grace、SM_NOTIFY)は後の `nfs boot` で。落ちて戻るでは、エクスポートの設定と
          * RPC の口を開けた後にする(先に SM_NOTIFY を送ると、客の取り戻しが設定の前に届いて断ってしまう)*/
         if (strstr(arg, "noboot") != NULL) { uart_printf("nfs: noboot(起動の処理は nfs boot で)\n"); return; }
+        nfs4_boot(s_boot_fresh);
+        nlm_boot(s_boot_fresh);
+    } else if (!strcmp(a1, "remote")) {
+        /* nfs remote [loop] [fresh] [noboot]: 相方の FS 0 を所有者でない側として使う(mount しない)。loop = 自分へ折り返す試験の形
+         * (先に nfs start で FS 0 を mount しておく)*/
+        const int loop = strstr(arg, "loop") != NULL;
+        if (!vfs_fwd_on()) {
+            if (!loop) { uart_printf("nfs: 相方との転送が無い(DC の形で起動する。試験なら nfs remote loop)\n"); return; }
+            if (vfs_fwd_attach(blk_emul_ops(), 1, 0) != 0) { uart_printf("nfs: 転送を始められない\n"); return; }
+        }
+        s_fwd_done = 0;
+        if (vfs_fwd_open(VFS_FWD_FS0, 0, fwd_open_cb, NULL) != 0) { uart_printf("nfs: 相方の FS を開けない\n"); return; }
+        const uint64_t t0 = timer_now();
+        while (!s_fwd_done && (timer_now() - t0) < 10ull * timer_freq()) job_scheduler_tick();
+        if (!s_fwd_done || s_fwd_st != 0) { uart_printf("nfs: 相方が根を返さない(%s)\n", s_fwd_done ? "断られた" : "時間切れ"); return; }
+        vfs_fh_t root;
+        (void)vfs_root(VFS_FWD_FS0, &root);
+        s_nfs_fs = VFS_FWD_FS0;
+        if (s_nfs_export < 0) s_nfs_export = nfs_export_add("/ufs", VFS_FWD_FS0, &root);
+        else { nfs_export_mut((uint32_t)s_nfs_export)->root = root; nfs_export_mut((uint32_t)s_nfs_export)->fs = VFS_FWD_FS0; }
+        uart_printf("nfs: 相方の FS を /ufs としてエクスポート(番号 %d、FS %u、fsid %llx)\n", s_nfs_export, VFS_FWD_FS0,
+                    (unsigned long long)root.fsid);
+        s_boot_fresh |= strstr(arg, "fresh") != NULL;
+        if (strstr(arg, "noboot") != NULL) return;
         nfs4_boot(s_boot_fresh);
         nlm_boot(s_boot_fresh);
     } else if (!strcmp(a1, "boot")) {
@@ -415,12 +450,12 @@ static void smb_cmd(const char *arg)
     }
     if (!strcmp(a1, "start")) {
         vfs_fh_t root;
-        if (vfs_root(0, &root) != 0) { uart_printf("smb: 先に nfs start(FS を mount する)\n"); return; }
+        if (vfs_root(s_nfs_fs, &root) != 0) { uart_printf("smb: 先に nfs start(FS を mount する)か nfs remote\n"); return; }
         if (!s_smb_started) {
             (void)smb2_init();
             s_smb_started = 1;
         }
-        if (s_smb_share < 0) s_smb_share = smb2_share_add("ufs", 0, &root);
+        if (s_smb_share < 0) s_smb_share = smb2_share_add("ufs", s_nfs_fs, &root);
         else smb2_share_set_root(s_smb_share, &root);
         uart_printf("smb: 共有 ufs(番号 %d)、TCP %u で待ち受け -> %d\n", s_smb_share, SMB_PORT,
                     s_nic ? smb_svc_start(SMB_PORT) : -1);
@@ -467,6 +502,7 @@ static int bringup_pf(int slot, mlx5_dev_t *dev, uint8_t pf_index, const char *l
     memset(dev, 0, sizeof(*dev));
     dev->bar0_base = (uint64_t)(uintptr_t)bar0;
     dev->pf_index = pf_index;
+    dev->is_vf = ((id >> 16) & 0xffffu) == 0x1014u;   /* 段階 13: ConnectX-4 の VF */
     const int rc = mlx5_hca_bringup(dev, label, 0);
     uart_printf("[main] %s mlx5_hca_bringup -> %d (%s)\n", label, rc, rc == 0 ? "OK" : "FAILED");
     return rc;
@@ -500,6 +536,8 @@ static int set_blkcore(unsigned n)
     return blk_emul_set_exec_core(n);
 }
 
+static int nic_start_rest(void);
+
 static int nic_start(const char *bdf0, const char *bdf1)
 {
     uart_printf("\n==== bring-up: %s + %s ====\n", bdf0, bdf1);
@@ -519,6 +557,38 @@ static int nic_start(const char *bdf0, const char *bdf1)
     ipv6_slaac_solicit(netif_find("mlx5-pf1"), SLAAC_RS_NUM, SLAAC_RS_INTERVAL_MS);
     ipv6_mld_report_all(netif_find("mlx5-pf0"));
     ipv6_mld_report_all(netif_find("mlx5-pf1"));
+    return nic_start_rest();
+}
+
+/* 段階 13: 装置 1 つ(VM に渡した VF)だけで立てる。IP は UFS_IP(既定 192.168.101.11)。"mlx5-pf1" として登録する */
+static int nic_start_single(const char *bdf)
+{
+    const char *ips = getenv("UFS_IP");
+    unsigned o[4] = { 192u, 168u, 101u, 11u };
+    if (ips != NULL && *ips && sscanf(ips, "%u.%u.%u.%u", &o[0], &o[1], &o[2], &o[3]) != 4) { uart_printf("UFS_IP が読めない: %s\n", ips); return -1; }
+    uart_printf("\n==== bring-up(装置 1 つ): %s、%u.%u.%u.%u ====\n", bdf, o[0], o[1], o[2], o[3]);
+    s_slot[1] = vfio_init(bdf);
+    if (bringup_pf(s_slot[1], &s_dev1, 1u, "VF") != 0) return -1;
+    arp_init();
+    ip_init();
+    ipv6_init();
+    udp_init();
+    const uint32_t ip = ip_from_octets((uint8_t)o[0], (uint8_t)o[1], (uint8_t)o[2], (uint8_t)o[3]);
+    mlx5_net_register_single(&s_dev1, ip);
+    if (blk_emul_dc_on()) {   /* 段階 13.2: 相方との RC QP(NTB の模擬)*/
+        const netif_t *ni = netif_find("mlx5-pf1");
+        if (ni == NULL || dc_ntb_start(&s_dev1, ip, ni->mac) != 0) uart_printf("[main] NTB の模擬を立てられない\n");
+        else if (vfs_fwd_attach(blk_emul_ops(), 0, 0) != 0) uart_printf("[main] 所有者への転送を立てられない\n");   /* 段階 13.3 */
+    }
+    net_dup_addr_detect(netif_find("mlx5-pf1"));
+    ipv6_slaac_solicit(netif_find("mlx5-pf1"), SLAAC_RS_NUM, SLAAC_RS_INTERVAL_MS);
+    ipv6_mld_report_all(netif_find("mlx5-pf1"));
+    return nic_start_rest();
+}
+
+/* NIC を立てた後の共通の部分(網のコア・RPC の口)*/
+static int nic_start_rest(void)
+{
     s_nic = 1;
     tcpq_init();   /* 網のコアのジョブ(コアごと)。TCP の接続はファイル側のコアとこれの間のリングで受け渡す */
     {
@@ -771,6 +841,11 @@ static void dispatch(char *line)
         /* 試験(段階 10 の区切り R): 広告する受信窓の上限(バイト、0 = 既定 = 受信キューの枠 x MSS / 2)。次に送る ACK から */
         if (*arg) g_tcp_rwin_cap = (uint32_t)strtoul(arg, NULL, 0);
         uart_printf("tcprwin: %u(0 = 既定 = 受信キューの枠 x MSS / 2)\n", g_tcp_rwin_cap);
+    } else if (!strcmp(line, "dc")) {
+        dc_ntb_cmd(arg);
+    } else if (!strcmp(line, "fwd")) {   /* 段階 13.3: 所有者への転送の状態(fwd [clear])*/
+        if (!strncmp(arg, "clear", 5)) vfs_fwd_clear();
+        vfs_fwd_show();
     } else if (!strcmp(line, "nicstat")) {
         nicstat_cmd(arg);
     } else if (!strcmp(line, "txdrop")) {
@@ -1013,9 +1088,8 @@ int main(int argc, char **argv)
     (void)vfs_stable_attach(blk_emul_ops());   /* 安定記憶(段階 6): 写しの領域から前の起動の記録を読む */
     if (argc >= 3) {
         if (nic_start(argv[1], argv[2]) != 0) app_shutdown("bring-up に失敗", 1);
-    } else if (argc == 2) {
-        uart_printf("使い方: ./ufs(NIC なし)| sudo ./ufs <BDF0> <BDF1>\n");
-        return 2;
+    } else if (argc == 2) {   /* 段階 13: 装置 1 つ(VF。IP は UFS_IP)*/
+        if (nic_start_single(argv[1]) != 0) app_shutdown("bring-up に失敗", 1);
     }
     /* 段階 12: コア 0 を止めて戻すと、ここから立ち上げ直す。殻はほかのコアのジョブ(core0.c が移した)のままなので、ここでは
      * ワーカと同じくジョブと TCP の時間の仕事だけを回す(殻のジョブはプロトコルと一緒にコア 0 へ戻る)*/

@@ -28,6 +28,10 @@ enum { VFS_LK_READ = 1, VFS_LK_WRITE = 2 };
 
 typedef struct { uint64_t fsid, ino; } vfs_lkey_t;
 
+/* 段階 13.3: 所有者の表では、相方のコントローラの客の持ち主にこの印を付けて区別する(両方の表の番号は別々に振るので)。
+ * 衝突の相手として返すときは、所有者でない側で印を裏返す(自分の客のものは印なし、所有者の客のものは印あり)*/
+#define VFS_LOWN_PEER (1ull << 63)
+
 typedef struct {
     uint64_t owner;
     uint32_t type;        /* VFS_LK_* */
@@ -60,5 +64,20 @@ int  vfs_lock_in_grace(uint64_t now_us);
 void vfs_lock_grace_end(void);   /* 取り戻す客が全部済んだ(段階 6)*/
 /* 全部を順に見る(表示用)。fn が 0 以外を返したらやめる */
 void vfs_lock_foreach(int (*fn)(const vfs_lkey_t *k, const vfs_lconf_t *l, void *arg), void *arg);
+
+/* ---- 段階 13.3: 所有者でない FS のロック ----
+ * vfs_lock_remote: このファイルのロックの判定が相方(所有者)にあるか。真なら LOCK / LOCKT は vfs_op_t(VFS_OP_LOCK / LOCKT)にして
+ *   vfs_submit で送り、完了を待つ。この表は自分の客が置けたものの写し(vfs_lock_owner_has などの問い合わせはこの表で答える)。
+ * vfs_lock_unlock_any: 外す。所有者でない FS なら、写しから外して所有者へも外しを送る(答えは待たない。後の要求より先に届く)。
+ * vfs_lock_exec: op の LOCK / LOCKT / LOCKU をこの表で行う(所有者が相方から受けたものを行う)。
+ * vfs_lock_set_release_hook: vfs_lock_release_if が外す 1 つずつに呼ぶ(所有者へ外しを送るため。中で表を触らない)。
+ * vfs_lock_notify_local: 相方の表でロックが外れた知らせを、自分の notify の口へ渡す */
+struct vfs_op;
+int  vfs_lock_remote(const vfs_lkey_t *k);
+int  vfs_lock_unlock_any(const vfs_lkey_t *k, uint64_t owner, uint64_t start, uint64_t end);
+void vfs_lock_exec(struct vfs_op *op);
+int  vfs_lock_submit(struct vfs_op *op);   /* op->fh.fsid の所有者へ送る(vfs_submit と同じ戻り値)*/
+void vfs_lock_set_release_hook(void (*fn)(const vfs_lkey_t *k, uint64_t owner, uint64_t start, uint64_t end));
+void vfs_lock_notify_local(const vfs_lkey_t *k);
 
 #endif /* VFS_LOCK_H */

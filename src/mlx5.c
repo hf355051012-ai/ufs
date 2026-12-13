@@ -571,6 +571,12 @@ int mlx5_hca_bringup(mlx5_dev_t *dev, const char *label, int monitor_only) {
         uart_printf("mlx5: TXキュー%u ok: cqn=%u sqn=%u\n", q, sq_cqn, sqn);
     }
 
+    if (dev->is_vf) {
+        /* 段階 13: VF はポートの命令(ACCESS_REG の PMTU・PAOS)が許されない。MTU は vport の設定で入れ(上限はホストが PF に
+         * 決めたポートの MTU)、リンクは PF が立てる(eSwitch の vport は link-state auto)*/
+        dev->port_mtu = mlx5_nic_vport_set_mtu(dev, (uint16_t)MLX5_JUMBO_MAX_LEN) == 0 ? (uint16_t)MLX5_JUMBO_MAX_LEN : 1518u;
+        uart_printf("mlx5: VF: MTU %u(vport)、ポートの命令は飛ばす\n", (unsigned)dev->port_mtu);
+    } else {
     {
         uint16_t applied_mtu = 1518u;
         if (mlx5_set_port_mtu(dev, (uint16_t)MLX5_JUMBO_MAX_LEN, &applied_mtu) != 0) {
@@ -598,6 +604,7 @@ int mlx5_hca_bringup(mlx5_dev_t *dev, const char *label, int monitor_only) {
             }
         }
         uart_printf("mlx5: PAOS oper_status=%u (1=UP)\n", oper_status);
+    }
     }
 
     dev->uarn = uarn;
@@ -3320,6 +3327,52 @@ int mlx5_dump_nic_vport_context(mlx5_dev_t *dev, const char *tag) {
  * コール元:
  *   mlx5_hca_bringup()
  * ===============================================================*/
+/* 段階 13: vport の MTU(hw の MTU。L2 の頭と FCS を含む。上限はポートの MTU)を MODIFY_NIC_VPORT_CONTEXT で入れる(VF 用)。
+ * field_select.mtu = bit 0x19 -> byte15 の 0x40。nic_vport_context.mtu = bit 0x130 から 16 bit -> context(in[256])の 38〜39 バイト */
+int mlx5_nic_vport_set_mtu(mlx5_dev_t *dev, uint16_t mtu) {
+    uint8_t in[516];
+    for (unsigned i = 0; i < sizeof(in); i++) in[i] = 0;
+    in[0] = (uint8_t)(MLX5_CMD_OP_MODIFY_NIC_VPORT_CONTEXT >> 8);
+    in[1] = (uint8_t)(MLX5_CMD_OP_MODIFY_NIC_VPORT_CONTEXT & 0xffu);
+    in[15] |= 0x40u;
+    in[256 + 38] = (uint8_t)(mtu >> 8);
+    in[256 + 39] = (uint8_t)(mtu & 0xffu);
+    uint8_t out[16];
+    int rc = mlx5_cmd_exec(dev, in, sizeof(in), out, sizeof(out));
+    if (rc != 0 || out[0] != 0) {
+        uint32_t syndrome = ((uint32_t)out[4] << 24) | ((uint32_t)out[5] << 16) |
+                             ((uint32_t)out[6] << 8) | out[7];
+        uart_printf("mlx5: MODIFY_NIC_VPORT_CONTEXT(mtu=%u): rc=%d status=0x%02x syndrome=0x%08x\n",
+                    (unsigned)mtu, rc, out[0], syndrome);
+        return -1;
+    }
+    return 0;
+}
+
+/* 段階 13: vport の UC のアドレス表に自分の MAC を 1 つ登録する(VF 用)。SR-IOV の eSwitch(legacy)は VF の vport のこの表を見て
+ * 転送の規則を作るので、登録しないと VF には何も届かない(Linux の VF ドライバも同じことをする)。
+ * field_select.addresses_list = bit 0x1d -> byte15 の 0x04。context(in[256])の 0x785 から 3 bit = allowed_list_type(0 = UC)、
+ * 0x794 から 12 bit = allowed_list_size、0x800 から current_uc_mac_address[](各 64 bit、後ろの 48 bit が MAC)*/
+int mlx5_nic_vport_set_uc_mac(mlx5_dev_t *dev, const uint8_t mac[6]) {
+    uint8_t in[256 + 264];
+    for (unsigned i = 0; i < sizeof(in); i++) in[i] = 0;
+    in[0] = (uint8_t)(MLX5_CMD_OP_MODIFY_NIC_VPORT_CONTEXT >> 8);
+    in[1] = (uint8_t)(MLX5_CMD_OP_MODIFY_NIC_VPORT_CONTEXT & 0xffu);
+    in[15] |= 0x04u;
+    in[256 + 243] = 1u;                       /* allowed_list_size = 1、allowed_list_type = 0(UC)*/
+    for (unsigned i = 0; i < 6u; i++) in[256 + 256 + 2 + i] = mac[i];
+    uint8_t out[16];
+    int rc = mlx5_cmd_exec(dev, in, sizeof(in), out, sizeof(out));
+    if (rc != 0 || out[0] != 0) {
+        uint32_t syndrome = ((uint32_t)out[4] << 24) | ((uint32_t)out[5] << 16) |
+                             ((uint32_t)out[6] << 8) | out[7];
+        uart_printf("mlx5: MODIFY_NIC_VPORT_CONTEXT(uc の表): rc=%d status=0x%02x syndrome=0x%08x\n", rc, out[0], syndrome);
+        return -1;
+    }
+    uart_printf("mlx5: vport の UC の表に %02x:%02x:%02x:%02x:%02x:%02x を登録\n", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    return 0;
+}
+
 int mlx5_nic_vport_set_allmulti(mlx5_dev_t *dev, int on) {
     uint8_t in[516];
     for (unsigned i = 0; i < sizeof(in); i++) in[i] = 0;
@@ -5327,6 +5380,29 @@ int mlx5_wq_force_err(mlx5_dev_t *dev, int is_sq, unsigned q) {
  * コール元:
  *   shell_dispatch() の qerr qp
  * ===============================================================*/
+/* 段階 13.2: RC QP を RESET へ戻す(2RST_QP)。QP の番号は変わらない。SQ / RQ の積んだ数と WQE・ドアベルの記録を 0 に戻す
+ * (CQ はそのまま。呼ぶ前に読み切っておく)。相方が立ち直したときに、自分の番号を変えずに張り直すのに使う。 */
+#define MLX5_CMD_OP_2RST_QP 0x50au
+int mlx5_qp_reset(mlx5_dev_t *dev, mlx5_qp_t *qp) {
+    uint8_t in[16] = {0}, out[16] = {0};
+    in[0] = (uint8_t)(MLX5_CMD_OP_2RST_QP >> 8);
+    in[1] = (uint8_t)(MLX5_CMD_OP_2RST_QP & 0xffu);
+    in[9] = (uint8_t)(qp->qpn >> 16);
+    in[10] = (uint8_t)(qp->qpn >> 8);
+    in[11] = (uint8_t)qp->qpn;
+    if (mlx5_cmd_exec(dev, in, sizeof(in), out, sizeof(out)) != 0 || out[0] != 0) {
+        uart_printf("mlx5: 2RST_QP(qpn=%u): status=0x%02x\n", qp->qpn, out[0]);
+        return -1;
+    }
+    volatile uint8_t *wqe = (volatile uint8_t *)(uintptr_t)mlx5_qp_wqe_addr(dev, qp);
+    for (unsigned i = 0; i < MLX5_QP_WQE_BUF_SIZE; i++) wqe[i] = 0;
+    volatile uint8_t *dbr = (volatile uint8_t *)(uintptr_t)mlx5_qp_dbr_addr(dev, qp);
+    for (unsigned i = 0; i < MLX5_QP_DBR_SIZE; i++) dbr[i] = 0;
+    qp->sq_pc = 0;
+    qp->rq_pc = 0;
+    return 0;
+}
+
 int mlx5_qp_force_err(mlx5_dev_t *dev, uint32_t qpn) {
     uint8_t in[16] = {0}, out[16] = {0};
     in[0] = (uint8_t)(MLX5_CMD_OP_2ERR_QP >> 8);

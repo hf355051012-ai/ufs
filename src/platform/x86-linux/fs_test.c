@@ -1709,8 +1709,8 @@ int fs_multi_test(uint32_t seed, int nfiles, int rounds, int stop_node, int stop
 
 static int sp_parse(const char *s)
 {
-    static const char *const nm[] = { "", "step", "dirty", "copy", "home", "yield", "any", "give" };
-    for (int i = 1; i <= FS_SP_GIVE; i++) if (!strcmp(s, nm[i])) return i;
+    static const char *const nm[] = { "", "step", "dirty", "copy", "home", "yield", "any", "give", "gift" };
+    for (int i = 1; i <= FS_SP_GIFT; i++) if (!strcmp(s, nm[i])) return i;
     return atoi(s);
 }
 
@@ -1720,7 +1720,15 @@ int fs_test_mkfs(uint32_t vol, int casefold)
     const fs_mkfs_opts_t o = { 0u, 0u, casefold ? 1u : 0u };   /* AG 64 MiB、ジャーナル 1,024 ブロック */
     return fs_mkfs(blk_emul_ops(), (blk_vol_t)vol, &o);
 }
-int fs_test_mount(uint32_t vol) { return do_mount((blk_vol_t)vol); }
+/* プロトコルの見張りが長く返らない要求を見つけたとき(vfs_stall_hook)に、FS のノードの待ちを書き出す(調べ用)*/
+static void stall_dump(void)
+{
+    uart_printf("==== 止まりを見つけた: FS の待ち ====\n");
+    fs_node_dump(uart_printf);
+    fs_node_dump_wait(uart_printf);
+}
+
+int fs_test_mount(uint32_t vol) { vfs_stall_hook = stall_dump; return do_mount((blk_vol_t)vol); }
 int fs_test_umount(void) { return do_unmount(); }
 
 void fs_cmd(const char *args)
@@ -1764,6 +1772,11 @@ void fs_cmd(const char *args)
         uart_printf("fs nodes: %u(%d)\n", fs_node_cfg_count(), r);
     }
     else if (!strcmp(tok[0], "nodestop") && n > 2) uart_printf("fs nodestop: %d\n", fs_node_stop((uint32_t)atoi(tok[1]), sp_parse(tok[2])));
+    else if (!strcmp(tok[0], "agsettle")) {   /* 段階 12: 知らせる前に止まった譲り渡しを代わりに知らせるか */
+        extern uint32_t g_fs_ag_settle;
+        if (n > 1) g_fs_ag_settle = (uint32_t)atoi(tok[1]);
+        uart_printf("fs: agsettle %u\n", g_fs_ag_settle);
+    }
     else if (!strcmp(tok[0], "wrbackoff")) {   /* 段階 12: 書きかけの WRITE の錠を外させるか */
         extern uint32_t g_fs_wr_backoff;
         if (n > 1) g_fs_wr_backoff = (uint32_t)atoi(tok[1]);

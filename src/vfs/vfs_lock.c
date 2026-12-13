@@ -12,7 +12,11 @@
  *   - vfs_lock_release_if(客を捨てる・再起動の模擬)は、使っている印のビット表と持ち主の影(8 バイト / 個)だけを順に見て、
  *     当たったものだけ本体に触る(16,384 個でビット表 2 KiB + 使っている数 x 8 バイト)。
  * ===============================================================*/
+#include "vfs.h"
+#include "vfs_fwd.h"
 #include "vfs_lock.h"
+
+void (*vfs_stall_hook)(void);   /* vfs.h */
 #include "klib.h"
 
 #define NIL 0xFFFFFFFFu
@@ -38,6 +42,13 @@ static uint64_t s_lown[VFS_LOCKS];         /* 持ち主の影(release_if が本�
 static uint32_t s_free_head = NIL, s_nfree;
 static int      s_inited;
 static void   (*s_notify)(const vfs_lkey_t *k);
+static void   (*s_release_hook)(const vfs_lkey_t *k, uint64_t owner, uint64_t start, uint64_t end);
+/* 外れた・弱まった: 自分の口へ。自分が所有者のファイルなら相方へも(相方の客の待つロックの見直し。段階 13.3)*/
+static void notify(const vfs_lkey_t *k)
+{
+    if (s_notify) s_notify(k);
+    vfs_fwd_lock_changed(k->fsid, k->ino);
+}
 
 static void init(void)
 {
@@ -191,7 +202,7 @@ int vfs_lock_set(const vfs_lkey_t *k, uint64_t owner, uint32_t type, uint64_t st
     int changed = 0, weakened = 0;
     carve(k, owner, start, end, type, &changed, &weakened);
     insert(k, owner, type, ns, ne);
-    if (weakened && s_notify) s_notify(k);
+    if (weakened) notify(k);
     return 0;
 }
 
@@ -208,7 +219,7 @@ int vfs_lock_unlock(const vfs_lkey_t *k, uint64_t owner, uint64_t start, uint64_
     if (need && s_nfree < 1u) return -1;
     int changed = 0, weakened = 0;
     carve(k, owner, start, end, 0, &changed, &weakened);
-    if (changed && s_notify) s_notify(k);
+    if (changed) notify(k);
     return 0;
 }
 
@@ -225,9 +236,10 @@ uint32_t vfs_lock_release_if(int (*pred)(uint64_t owner, void *arg), void *arg)
             m &= m - 1u;
             if (!pred(s_lown[i], arg)) continue;
             const vfs_lkey_t k = s_lk[i].key;
+            if (s_release_hook) s_release_hook(&k, s_lk[i].owner, s_lk[i].start, s_lk[i].end);
             unlink_i(i);
             n++;
-            if (s_notify) s_notify(&k);
+            notify(&k);
         }
     }
     return n;
@@ -276,6 +288,43 @@ int vfs_lock_group_any(uint64_t owner)
 }
 
 void vfs_lock_set_notify(void (*fn)(const vfs_lkey_t *k)) { s_notify = fn; }
+
+/* ---- 段階 13.3 ---- */
+void vfs_lock_set_release_hook(void (*fn)(const vfs_lkey_t *k, uint64_t owner, uint64_t start, uint64_t end)) { s_release_hook = fn; }
+void vfs_lock_notify_local(const vfs_lkey_t *k) { if (s_notify) s_notify(k); }
+int  vfs_lock_remote(const vfs_lkey_t *k) { return vfs_fwd_fsid_fs(k->fsid) >= 0; }
+
+int vfs_lock_unlock_any(const vfs_lkey_t *k, uint64_t owner, uint64_t start, uint64_t end)
+{
+    const int r = vfs_lock_unlock(k, owner, start, end);
+    if (vfs_lock_remote(k)) vfs_fwd_lock_unlock_send(k->fsid, k->ino, owner, start, end);
+    return r;
+}
+
+int vfs_lock_submit(vfs_op_t *op)
+{
+    const int fs = vfs_fwd_fsid_fs(op->fh.fsid);
+    return fs < 0 ? -VFS_EINVAL : vfs_submit((vfs_fs_t)fs, op);
+}
+
+void vfs_lock_exec(vfs_op_t *op)
+{
+    const vfs_lkey_t k = { op->fh.fsid, op->fh.ino };
+    vfs_lconf_t c;
+    kmemset(&c, 0, sizeof(c));
+    int r;
+    switch (op->type) {
+    case VFS_OP_LOCK: r = vfs_lock_set(&k, op->lk_owner, op->lk_type, op->off, op->len, &c); break;
+    case VFS_OP_LOCKT: r = vfs_lock_test(&k, op->lk_owner, op->lk_type, op->off, op->len, &c); break;
+    case VFS_OP_LOCKU: r = vfs_lock_unlock(&k, op->lk_owner, op->off, op->len); break;
+    default: op->status = VFS_EINVAL; return;
+    }
+    op->status = r == 0 ? VFS_OK : r > 0 ? VFS_EAGAIN : VFS_ENOLCK;
+    op->lkc_owner = c.owner;
+    op->lkc_type = c.type;
+    op->lkc_start = c.start;
+    op->lkc_end = c.end;
+}
 
 static uint64_t s_grace_end_us;
 void vfs_lock_grace_begin(uint64_t now_us, uint32_t sec)

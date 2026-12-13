@@ -13,6 +13,7 @@
  *     2 本のジャーナルの再生の順も先に決める(PLAN.md 5.3 の「6c の前に解くこと」)。6a の転送(FS 単位の所有者)ならトークンは要らない。
  * ===============================================================*/
 #include "vfs_acl.h"
+#include "vfs_fwd.h"
 #include "fs_int.h"
 
 fs_t g_fs[FS_MAX_MOUNTS];
@@ -28,7 +29,7 @@ int  fs_jsb_write_now(fs_t *fs, int clean);
 static const char *const s_opname[VFS_OP_MAX_] = {
     "?", "LOOKUP", "GETATTR", "SETATTR", "CREATE", "MKDIR", "SYMLINK", "LINK", "REMOVE", "RMDIR", "RENAME",
     "READ", "WRITE", "READDIR", "FSSTAT", "READLINK", "ALLOCATE", "MKNOD", "ACCESS", "GETXATTR", "SETXATTR",
-    "LISTXATTR", "REMOVEXATTR", "PUNCH", "SEEK", "GETACL", "SETACL", "STREAMDIR", "MOUNT", "UNMOUNT", "REAP", "FREEZE", "THAW",
+    "LISTXATTR", "REMOVEXATTR", "PUNCH", "SEEK", "GETACL", "SETACL", "STREAMDIR", "LOCK", "LOCKT", "LOCKU", "MOUNT", "UNMOUNT", "REAP", "FREEZE", "THAW",
     "FI", "MKINO",
 };
 #define POLL(op) do { (op)->p.wait = W_NONE; return 0; } while (0)   /* ほかのノードを待つ(次の step でまた見る。段階 12)*/
@@ -344,7 +345,11 @@ static int gate_blocked(const vfs_op_t *op)
     const vfs_fh_t *k[2];
     const uint32_t n = gate_keys(op, k);
     int b = 0;
-    for (uint32_t i = 0; i < n; i++) b |= s_dir_gate(k[i]->fsid, k[i]->ino, op->p.origin);   /* 両方に呼び戻しを出す */
+    /* 相方の客の操作(段階 13.3)は、こちらの門には「分からない」として聞く。折り返しの形では頼む側で聞いた */
+    int skip = 0;
+    const uint32_t org = vfs_fwd_origin_local(op->p.origin, &skip);
+    if (skip) return 0;
+    for (uint32_t i = 0; i < n; i++) b |= s_dir_gate(k[i]->fsid, k[i]->ino, org);   /* 両方に呼び戻しを出す */
     return b;
 }
 
@@ -387,7 +392,15 @@ void fs_ops_gate_release(vfs_op_t *op)
 {
     if (op->p.gate) { busy_mark(op, 0); op->p.gate = 0; }
 }
-void fs_ops_dir_hook(uint64_t fsid, uint64_t ino, uint32_t origin) { if (s_dir_hook) s_dir_hook(fsid, ino, origin); }
+/* 送り手のコアで呼ぶ。自分のプロトコルの口と、相方(段階 13.3、相方の客の delegation)へ */
+void fs_ops_dir_hook(uint64_t fsid, uint64_t ino, uint32_t origin)
+{
+    int skip = 0;
+    const uint32_t org = vfs_fwd_origin_local(origin, &skip);
+    if (s_dir_hook && !skip) s_dir_hook(fsid, ino, org);
+    vfs_fwd_dir_changed(fsid, ino, origin);
+}
+void fs_ops_proto_hook(uint64_t fsid, uint64_t ino, uint32_t origin) { if (s_dir_hook) s_dir_hook(fsid, ino, origin); }
 
 int vfs_dir_busy(uint64_t fsid, uint64_t ino)
 {
@@ -399,10 +412,10 @@ int vfs_dir_busy(uint64_t fsid, uint64_t ino)
 void fs_touch(fs_t *fs, fs_inode_t *ip, int m, int c)
 {
     /* 消えたディレクトリ(fs_drop_link が nlink を 0 にした)は VFS_ORIGIN_GONE で知らせる(段階 10)*/
-    if (ip->type == FS_IT_DIR && s_dir_hook) {
+    if (ip->type == FS_IT_DIR && (s_dir_hook || vfs_fwd_hooking())) {
         const uint32_t org = ip->nlink == 0 ? VFS_ORIGIN_GONE : s_cur_origin;
         if (fs->multi) fs_node_hook(fs, fs->sbc.fsid, ip->ino, org);   /* 送り手のコアで呼ぶ(段階 12)*/
-        else s_dir_hook(fs->sbc.fsid, ip->ino, org);
+        else fs_ops_dir_hook(fs->sbc.fsid, ip->ino, org);
     }
     const uint64_t now = vfs_time_from_unix_ns(osal_wallclock_ns());
     if (m) ip->mtime_ns = now;
@@ -2307,7 +2320,7 @@ static int op_mount(fs_t *fs, vfs_op_t *op)
             fs_t *pf = &g_fs[fs->parent];
             pf->snapdir_change++;
             pf->snapdir_mtime = vfs_time_from_unix_ns(osal_wallclock_ns());
-            if (s_dir_hook) s_dir_hook(pf->sbc.fsid, FS_SNAPDIR_INO, 0);
+            fs_ops_dir_hook(pf->sbc.fsid, FS_SNAPDIR_INO, 0);
         }
         FAIL(op, VFS_OK);
     }
@@ -2324,7 +2337,7 @@ static int op_unmount(fs_t *fs, vfs_op_t *op)
         if (fs->parent < FS_MAX_MOUNTS) {
             g_fs[fs->parent].snapdir_change++;
             g_fs[fs->parent].snapdir_mtime = vfs_time_from_unix_ns(osal_wallclock_ns());
-            if (s_dir_hook) s_dir_hook(g_fs[fs->parent].sbc.fsid, FS_SNAPDIR_INO, 0);
+            fs_ops_dir_hook(g_fs[fs->parent].sbc.fsid, FS_SNAPDIR_INO, 0);
         }
         FAIL(op, VFS_OK);
     }
@@ -2772,6 +2785,7 @@ static job_result_t fs_job_step(job_t *self)
 /* ---- 公開の入口 ---- */
 int vfs_fsid_ok(vfs_fs_t id, uint64_t fsid)
 {
+    if (vfs_fwd_remote(id)) return vfs_fwd_fsid_ok(id, fsid);   /* 所有者でない FS(段階 13.3)*/
     if (id >= FS_MAX_MOUNTS || !g_fs[id].mounted) return 0;
     if (g_fs[id].sbc.fsid == fsid) return 1;
     for (uint32_t k = 1; k < FS_MAX_MOUNTS; k++)
@@ -2781,7 +2795,9 @@ int vfs_fsid_ok(vfs_fs_t id, uint64_t fsid)
 
 int vfs_submit(vfs_fs_t id, vfs_op_t *op)
 {
+    if (vfs_fwd_remote(id)) return vfs_fwd_submit(id, op);   /* 所有者でない FS: 所有者へ転送(段階 13.3)*/
     if (id >= FS_MAX_MOUNTS || op == NULL || op->type <= 0 || op->type >= VFS_OP_MOUNT_) return -VFS_EINVAL;
+    if (op->type >= VFS_OP_LOCK && op->type <= VFS_OP_LOCKU) return -VFS_EINVAL;   /* 自分の FS のロックは vfs_lock_* を直に */
     fs_t *fs = &g_fs[id];
     if (!fs->in_use || !fs->mounted) return -VFS_EINVAL;
     if (op->p.in_list) return -VFS_EBUSY;
@@ -2805,6 +2821,7 @@ int vfs_submit(vfs_fs_t id, vfs_op_t *op)
 
 int vfs_root(vfs_fs_t id, vfs_fh_t *fh)
 {
+    if (vfs_fwd_remote(id)) return vfs_fwd_root(id, fh);
     if (id >= FS_MAX_MOUNTS || !g_fs[id].mounted) return -VFS_EINVAL;
     fh->fsid = g_fs[id].sbc.fsid;
     fh->ino = g_fs[id].sbc.root_ino;
@@ -3093,8 +3110,16 @@ int ufs_thaw_ex(ufs_fs_t id, blk_done_fn cb, void *arg)
 int ufs_thaw(ufs_fs_t id) { return ufs_thaw_ex(id, NULL, NULL); }
 
 int ufs_frozen(ufs_fs_t id) { return id < FS_MAX_MOUNTS && g_fs[id].frozen; }
-void ufs_event(const ufs_event_t *ev) { (void)ev; }
-void ufs_ic_recv(const void *msg, uint32_t len) { (void)msg; (void)len; }
+/* ブロック側からの知らせ(段階 13: 相方の死 / 復帰)。引き継ぎは 13.4 で。今は記録するだけ */
+void ufs_event(const ufs_event_t *ev)
+{
+    if (ev == NULL) return;
+    osal_log(OSAL_LOG_WARN, "ufs: ブロック側の知らせ %u(%s、引数 %llu)\n", (unsigned)ev->type,
+             ev->type == UFS_EV_PEER_DOWN ? "相方の死" : ev->type == UFS_EV_PEER_UP ? "相方の復帰" : "その他",
+             (unsigned long long)ev->arg);
+    vfs_fwd_event(ev->type, ev->arg);
+}
+void ufs_ic_recv(const void *msg, uint32_t len) { vfs_fwd_recv(msg, len); }   /* 段階 13.3: 所有者への転送 */
 
 const fs_stat_t *ufs_fs_stat(ufs_fs_t id) { return &g_fs[id].st; }
 void ufs_fs_stat_clear(ufs_fs_t id) { kmemset(&g_fs[id].st, 0, sizeof(g_fs[id].st)); }

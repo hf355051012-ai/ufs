@@ -1,0 +1,833 @@
+/*
+ * 所有者への転送(段階 13.3)。説明は vfs_fwd.h。
+ *
+ * 頼む側(所有者でない側)の枠 rq[i] と、受ける側(所有者)の枠 sv[i] は同じ番号で対になる(頼む側が空いた番号を選ぶので、
+ * 受ける側で枠が足りないことが起きない)。メッセージの頭の gen で、前の使い方の残りを見分ける。
+ * 送るのはジョブ(pump)だけで、送れなければ(BLK_EBUSY / 相方が居ない)次の step で続ける。1 step に送るのは数個まで
+ * (64 KiB を 2 回写すので、50 us の内に収める)。
+ */
+#include "vfs_fwd.h"
+#include "vfs_lock.h"
+#include "klib.h"
+#include "osal.h"
+#include "timer.h"
+#include "job.h"
+
+#define FWD_SLOTS    256u
+#define FWD_ARENA    (64u << 20)
+#define FWD_UNIT_SH  16u
+#define FWD_NAME2    4097u
+#define FWD_HOOKQ    1024u
+#define FWD_LOOP     (8u << 20)
+#define FWD_PER_STEP 3u
+#define FWD_IOPS     2048u   /* 外しを送るための内側の操作(答えを待たない)*/
+
+/* FS の内側(fs_ops.c)*/
+int  fs_ops_gate_take(vfs_op_t *op);
+void fs_ops_gate_release(vfs_op_t *op);
+void fs_ops_proto_hook(uint64_t fsid, uint64_t ino, uint32_t origin);   /* プロトコルの口へだけ渡す */
+
+enum { M_OP = 0x46570001u, M_DATA, M_REPLY, M_RDATA, M_ROOTQ, M_ROOTA, M_HOOK, M_LKNOTE };
+
+typedef struct { uint32_t type, len, slot, gen; } mhdr_t;
+typedef struct {
+    mhdr_t h;
+    uint32_t fs, vtype, flags, has_cred, mknod_type, rdev_major, rdev_minor, origin, name_len, name2_len;
+    vfs_fh_t fh, fh2;
+    vfs_sattr_t sattr;
+    vfs_cred_t cred;
+    uint64_t verf, off, len;
+    uint64_t in_bytes, in_off, out_cap, out_off;
+    uint64_t lk_owner;
+    uint32_t lk_type, pad2;
+} m_op_t;   /* 続けて name、name2(0 で終える。無ければ長さ 0xFFFFFFFF)、データの頭 */
+typedef struct { mhdr_t h; uint64_t off; } m_data_t;
+typedef struct {
+    mhdr_t h;
+    int32_t status, existed, eof, pad;
+    vfs_attr_t attr, dir_attr, dir2_attr;
+    vfs_wcc_t pre, pre2;
+    vfs_fh_t out_fh;
+    uint64_t count, out_bytes;
+    uint64_t off;            /* SEEK は結果を op->off に返す(入力の欄を書き換える唯一の操作)*/
+    uint64_t lkc_owner, lkc_start, lkc_end;
+    uint32_t lkc_type, pad2;
+    vfs_fsstat_t st;
+} m_rep_t;  /* 続けて結果のデータの頭 */
+typedef struct { mhdr_t h; uint32_t fs, status; vfs_fh_t root; } m_root_t;
+typedef struct { mhdr_t h; uint32_t origin, pad; uint64_t fsid, ino; } m_hook_t;
+
+#define NAME_NONE 0xFFFFFFFFu
+
+/* 頼む側 */
+typedef struct {
+    vfs_op_t *op;
+    uint32_t  gen, state;       /* 0 = 空き、1 = 送っている、2 = 答えを待つ、3 = 結果のデータを受けている */
+    uint32_t  owner_fs;
+    uint8_t  *area;             /* 相方の領域の割り当て(kbig の上の位置)*/
+    uint32_t  area_bytes;
+    uint64_t  in_bytes, out_cap, sent, out_bytes, got;
+    uint8_t   hdr_sent;
+    uint64_t  t0;
+} rq_t;
+/* 受ける側 */
+typedef struct {
+    vfs_op_t   op;
+    vfs_cred_t cred;
+    char       name[256], name2[FWD_NAME2];
+    uint32_t   gen, state;      /* 0 = 空き、1 = データを受けている、2 = 実行中、3 = 答えを送っている */
+    uint32_t   fs;
+    uint64_t   in_bytes, got, in_off, out_off, out_cap, out_bytes, sent;
+    uint8_t    hdr_sent;
+} sv_t;
+typedef struct {
+    uint32_t    used, open, owner_fs, opening;
+    vfs_fh_t    root;
+    blk_done_fn cb;
+    void       *arg;
+} rfs_t;
+
+static const blk_ops_t *s_ops;
+static int      s_on, s_loop;
+static job_t   *s_job;
+static rq_t     s_rq[FWD_SLOTS];
+static sv_t     s_sv[FWD_SLOTS];
+static rfs_t    s_rfs[VFS_FWD_NFS];
+static uint8_t  s_arena[FWD_ARENA] __attribute__((aligned(4096)));   /* 相方から頼まれた操作のデータ */
+static kbig_t   s_peer_area;                                          /* 相方の s_arena の割り当て(頼む側で数える)*/
+static uint64_t s_peer_map[(FWD_ARENA >> FWD_UNIT_SH) / 64u];
+#define PEER_BASE ((uint8_t *)(uintptr_t)(1u << FWD_UNIT_SH))   /* kbig の上の位置の始まり(引けば s_arena の中の位置)*/
+static uint8_t  s_msg[VFS_FWD_MSG] __attribute__((aligned(64)));
+static uint32_t s_next_slot, s_gen;
+/* 送る順(枠の番号。上位ビット = 受ける側)*/
+static uint32_t s_sq[2u * FWD_SLOTS + 1u];
+static uint32_t s_sq_h, s_sq_t;
+#define SQ_N (2u * FWD_SLOTS + 1u)
+/* 枠を待つ操作(op->p.fnext で繋ぐ)*/
+static vfs_op_t *s_wait_h, *s_wait_t;
+static struct { uint64_t fsid, ino; uint32_t origin, kind; } s_hq[FWD_HOOKQ];   /* kind: M_HOOK / M_LKNOTE */
+static vfs_op_t s_iop[FWD_IOPS];
+static uint32_t s_iop_free[FWD_IOPS], s_iop_nfree;
+static uint32_t s_hq_h, s_hq_t;
+static uint32_t s_rootq, s_roota_fs[VFS_FWD_NFS], s_roota_n;   /* s_rootq = 聞く FS のビット */
+/* 折り返しの形: [長さ 4 バイト][メッセージ] の環 */
+static uint8_t  s_loopbuf[FWD_LOOP] __attribute__((aligned(64)));
+static uint64_t s_loop_h, s_loop_t;
+
+static struct {
+    uint64_t ops, done, by_type[VFS_OP_MAX_], msgs_tx, msgs_rx, bytes_tx, bytes_rx, busy, waits_slot, waits_area, waits_gate,
+             served, hooks_tx, hooks_rx, hook_drop, stale, bad, lk_fwd, lk_served, lk_unlock_sent, lk_unlock_drop, lk_notes;
+    uint64_t lat_sum_ns, lat_max_ns;
+    uint32_t inflight, inflight_max;
+} s_st;
+
+/* ---- 送る ---- */
+static int tx(const void *m, uint32_t len)
+{
+    if (s_loop) {
+        const uint64_t need = 4u + ((len + 7u) & ~7u);
+        uint64_t pos = s_loop_t;
+        if (FWD_LOOP - (pos % FWD_LOOP) < need) pos += FWD_LOOP - (pos % FWD_LOOP);   /* 端を跨がない(残りは飛ばす印)*/
+        if (pos + need - s_loop_h > FWD_LOOP) { s_st.busy++; return -1; }
+        if (pos != s_loop_t) *(uint32_t *)(s_loopbuf + (s_loop_t % FWD_LOOP)) = 0xFFFFFFFFu;
+        uint8_t *p = s_loopbuf + (pos % FWD_LOOP);
+        *(uint32_t *)p = len;
+        kmemcpy(p + 4, m, len);
+        s_loop_t = pos + need;
+    } else {
+        const int r = s_ops->ic_send(m, len, NULL, NULL);
+        if (r != BLK_OK) { s_st.busy++; return -1; }
+    }
+    s_st.msgs_tx++;
+    s_st.bytes_tx += len;
+    return 0;
+}
+
+static void sq_push(uint32_t v)
+{
+    s_sq[s_sq_t] = v;
+    s_sq_t = (s_sq_t + 1u) % SQ_N;
+}
+
+/* 頼む操作の入るデータ / 返るデータの大きさ */
+static uint64_t op_in_bytes(const vfs_op_t *op)
+{
+    switch (op->type) {
+    case VFS_OP_WRITE: case VFS_OP_SETXATTR: return op->len;
+    case VFS_OP_SETACL: return op->len * sizeof(vfs_ace_t);
+    default: return 0;
+    }
+}
+static uint64_t op_out_cap(const vfs_op_t *op)
+{
+    switch (op->type) {
+    case VFS_OP_READ: case VFS_OP_READDIR: case VFS_OP_READLINK: case VFS_OP_GETXATTR: case VFS_OP_LISTXATTR: return op->len;
+    case VFS_OP_GETACL: return op->len * sizeof(vfs_ace_t);
+    default: return 0;
+    }
+}
+/* 受ける側: 結果のデータの長さ */
+static uint64_t op_out_bytes(const vfs_op_t *op, uint64_t cap)
+{
+    if (op->status != VFS_OK || op->buf == NULL) return 0;
+    uint64_t n = 0;
+    const uint8_t *b = (const uint8_t *)op->buf;
+    switch (op->type) {
+    case VFS_OP_READ: case VFS_OP_READLINK: case VFS_OP_GETXATTR: n = op->count; break;
+    case VFS_OP_GETACL: n = op->count * sizeof(vfs_ace_t); break;
+    case VFS_OP_READDIR:
+        for (uint64_t i = 0; i < op->count && n < cap; i++)
+            n += (op->flags & VFS_RDF_PLUS) ? VFS_DIRENTP_SIZE(((const vfs_direntp_t *)(b + n))->namelen)
+                                             : VFS_DIRENT_SIZE(((const vfs_dirent_t *)(b + n))->namelen);
+        break;
+    case VFS_OP_LISTXATTR:
+        for (uint64_t i = 0; i < op->count && n < cap; i++) n += 1u + b[n];
+        break;
+    default: break;
+    }
+    return n > cap ? cap : n;
+}
+/* 頼む側: WRITE は 2 片(buf / buf2)のことがある */
+static void in_copy(const vfs_op_t *op, uint64_t off, uint8_t *dst, uint64_t n)
+{
+    if (op->type == VFS_OP_WRITE && op->buf2 != NULL && off + n > op->split) {
+        if (off < op->split) {
+            const uint64_t a = op->split - off;
+            kmemcpy(dst, (const uint8_t *)op->buf + off, a);
+            kmemcpy(dst + a, op->buf2, n - a);
+        } else {
+            kmemcpy(dst, (const uint8_t *)op->buf2 + (off - op->split), n);
+        }
+        return;
+    }
+    kmemcpy(dst, (const uint8_t *)op->buf + off, n);
+}
+
+/* 頼む側の枠 i の次のメッセージを送る。1 = この枠は送り終えた */
+static int rq_send(uint32_t i)
+{
+    rq_t *r = &s_rq[i];
+    vfs_op_t *op = r->op;
+    if (!r->hdr_sent) {
+        m_op_t *m = (m_op_t *)s_msg;
+        kmemset(m, 0, sizeof(*m));
+        m->h.type = M_OP;
+        m->h.slot = i;
+        m->h.gen = r->gen;
+        m->fs = r->owner_fs;
+        m->vtype = (uint32_t)op->type;
+        m->flags = op->flags;
+        m->has_cred = op->cred != NULL;
+        if (op->cred) m->cred = *op->cred;
+        m->mknod_type = op->mknod_type;
+        m->rdev_major = op->rdev_major;
+        m->rdev_minor = op->rdev_minor;
+        /* 相方の客が変えた印。0(分からない)は 0 のまま */
+        m->origin = op->p.origin ? (op->p.origin | VFS_ORIGIN_REMOTE) : 0u;
+        m->fh = op->fh;
+        m->fh2 = op->fh2;
+        m->sattr = op->sattr;
+        m->verf = op->verf;
+        m->off = op->off;
+        m->len = op->len;
+        m->in_bytes = r->in_bytes;
+        m->out_cap = r->out_cap;
+        m->in_off = r->area ? (uint64_t)(r->area - PEER_BASE) : 0;
+        m->lk_owner = op->lk_owner | VFS_LOWN_PEER;   /* 所有者の表では相方の客の持ち主 */
+        m->lk_type = op->lk_type;
+        m->out_off = m->in_off + r->in_bytes;
+        uint32_t pos = sizeof(*m);
+        const uint32_t n1 = op->name ? (uint32_t)kstrnlen(op->name, 255u) : NAME_NONE;
+        const uint32_t n2 = op->name2 ? (uint32_t)kstrnlen(op->name2, FWD_NAME2 - 1u) : NAME_NONE;
+        m->name_len = n1;
+        m->name2_len = n2;
+        if (n1 != NAME_NONE) { kmemcpy(s_msg + pos, op->name, n1); s_msg[pos + n1] = 0; pos += n1 + 1u; }
+        if (n2 != NAME_NONE) { kmemcpy(s_msg + pos, op->name2, n2); s_msg[pos + n2] = 0; pos += n2 + 1u; }
+        pos = (pos + 7u) & ~7u;
+        uint64_t d = r->in_bytes;
+        if (d > VFS_FWD_MSG - pos) d = VFS_FWD_MSG - pos;
+        if (d) in_copy(op, 0, s_msg + pos, d);
+        m->h.len = pos + (uint32_t)d;
+        if (tx(m, m->h.len) != 0) return -1;
+        r->hdr_sent = 1;
+        r->sent = d;
+    } else {
+        m_data_t *m = (m_data_t *)s_msg;
+        m->h.type = M_DATA;
+        m->h.slot = i;
+        m->h.gen = r->gen;
+        m->off = r->sent;
+        uint64_t d = r->in_bytes - r->sent;
+        if (d > VFS_FWD_MSG - sizeof(*m)) d = VFS_FWD_MSG - sizeof(*m);
+        in_copy(op, r->sent, s_msg + sizeof(*m), d);
+        m->h.len = (uint32_t)(sizeof(*m) + d);
+        if (tx(m, m->h.len) != 0) return -1;
+        r->sent += d;
+    }
+    if (r->sent < r->in_bytes) return 0;
+    r->state = 2;
+    return 1;
+}
+
+static int sv_send(uint32_t i)
+{
+    sv_t *s = &s_sv[i];
+    const vfs_op_t *op = &s->op;
+    const uint8_t *data = s_arena + s->out_off;
+    if (!s->hdr_sent) {
+        m_rep_t *m = (m_rep_t *)s_msg;
+        kmemset(m, 0, sizeof(*m));
+        m->h.type = M_REPLY;
+        m->h.slot = i;
+        m->h.gen = s->gen;
+        m->status = op->status;
+        m->existed = op->existed;
+        m->eof = op->eof;
+        m->attr = op->attr;
+        m->dir_attr = op->dir_attr;
+        m->dir2_attr = op->dir2_attr;
+        m->pre = op->pre;
+        m->pre2 = op->pre2;
+        m->out_fh = op->out_fh;
+        m->count = op->count;
+        m->off = op->off;
+        m->lkc_owner = op->lkc_owner;
+        m->lkc_start = op->lkc_start;
+        m->lkc_end = op->lkc_end;
+        m->lkc_type = op->lkc_type;
+        m->st = op->st;
+        m->out_bytes = s->out_bytes;
+        uint64_t d = s->out_bytes;
+        if (d > VFS_FWD_MSG - sizeof(*m)) d = VFS_FWD_MSG - sizeof(*m);
+        if (d) kmemcpy(s_msg + sizeof(*m), data, d);
+        m->h.len = (uint32_t)(sizeof(*m) + d);
+        if (tx(m, m->h.len) != 0) return -1;
+        s->hdr_sent = 1;
+        s->sent = d;
+    } else {
+        m_data_t *m = (m_data_t *)s_msg;
+        m->h.type = M_RDATA;
+        m->h.slot = i;
+        m->h.gen = s->gen;
+        m->off = s->sent;
+        uint64_t d = s->out_bytes - s->sent;
+        if (d > VFS_FWD_MSG - sizeof(*m)) d = VFS_FWD_MSG - sizeof(*m);
+        kmemcpy(s_msg + sizeof(*m), data + s->sent, d);
+        m->h.len = (uint32_t)(sizeof(*m) + d);
+        if (tx(m, m->h.len) != 0) return -1;
+        s->sent += d;
+    }
+    if (s->sent < s->out_bytes) return 0;
+    s->state = 0;
+    return 1;
+}
+
+/* ---- 受ける側: 実行 ---- */
+static void sv_done(vfs_op_t *op)
+{
+    sv_t *s = (sv_t *)op->ctx;
+    s->out_bytes = op_out_bytes(op, s->out_cap);
+    s->state = 3;
+    s->hdr_sent = 0;
+    s->sent = 0;
+    sq_push(0x80000000u | (uint32_t)(s - s_sv));
+}
+
+static void sv_exec(sv_t *s)
+{
+    vfs_op_t *op = &s->op;
+    s->state = 2;
+    s_st.served++;
+    if (op->type >= VFS_OP_LOCK && op->type <= VFS_OP_LOCKU) {   /* 範囲ロック: 自分の表で判定する */
+        s_st.lk_served++;
+        vfs_lock_exec(op);
+        sv_done(op);
+        return;
+    }
+    const int rc = vfs_submit(s->fs, op);
+    if (rc < 0) { op->status = -rc; sv_done(op); }
+}
+
+static void on_op(const m_op_t *m, uint32_t len)
+{
+    if (m->h.slot >= FWD_SLOTS || len < sizeof(*m)) { s_st.bad++; return; }
+    sv_t *s = &s_sv[m->h.slot];
+    if (s->state != 0) { s_st.bad++; return; }
+    if (m->in_off + m->in_bytes + m->out_cap > FWD_ARENA || (m->name_len > 255u && m->name_len != NAME_NONE) ||
+        (m->name2_len >= FWD_NAME2 && m->name2_len != NAME_NONE)) { s_st.bad++; return; }
+    kmemset(&s->op, 0, sizeof(s->op));
+    s->gen = m->h.gen;
+    s->fs = m->fs;
+    s->in_bytes = m->in_bytes;
+    s->in_off = m->in_off;
+    s->out_off = m->out_off;
+    s->out_cap = m->out_cap;
+    s->got = 0;
+    vfs_op_t *op = &s->op;
+    op->type = (int)m->vtype;
+    op->fh = m->fh;
+    op->fh2 = m->fh2;
+    op->sattr = m->sattr;
+    op->flags = m->flags;
+    if (m->has_cred) { s->cred = m->cred; op->cred = &s->cred; }
+    op->verf = m->verf;
+    op->mknod_type = m->mknod_type;
+    op->rdev_major = m->rdev_major;
+    op->rdev_minor = m->rdev_minor;
+    op->off = m->off;
+    op->len = m->len;
+    op->origin = m->origin;
+    op->lk_owner = m->lk_owner;
+    op->lk_type = m->lk_type;
+    uint32_t pos = sizeof(*m);
+    const uint8_t *b = (const uint8_t *)m;
+    if (m->name_len != NAME_NONE) { kmemcpy(s->name, b + pos, m->name_len); s->name[m->name_len] = 0; op->name = s->name; pos += m->name_len + 1u; }
+    if (m->name2_len != NAME_NONE) { kmemcpy(s->name2, b + pos, m->name2_len); s->name2[m->name2_len] = 0; op->name2 = s->name2; pos += m->name2_len + 1u; }
+    pos = (pos + 7u) & ~7u;
+    if (s->in_bytes) { op->buf = s_arena + s->in_off; op->split = op->len; op->buf2 = NULL; }
+    else if (s->out_cap) op->buf = s_arena + s->out_off;
+    op->done = sv_done;
+    op->ctx = s;
+    if (len > pos) {
+        uint64_t d = len - pos;
+        if (d > s->in_bytes) d = s->in_bytes;
+        kmemcpy(s_arena + s->in_off, b + pos, d);
+        s->got = d;
+    }
+    s->state = 1;
+    if (s->got >= s->in_bytes) sv_exec(s);
+}
+
+static void on_data(const m_data_t *m, uint32_t len)
+{
+    if (m->h.slot >= FWD_SLOTS || len < sizeof(*m)) { s_st.bad++; return; }
+    sv_t *s = &s_sv[m->h.slot];
+    const uint64_t d = len - sizeof(*m);
+    if (s->state != 1 || s->gen != m->h.gen || m->off != s->got || m->off + d > s->in_bytes) { s_st.bad++; return; }
+    kmemcpy(s_arena + s->in_off + m->off, (const uint8_t *)m + sizeof(*m), d);
+    s->got += d;
+    if (s->got >= s->in_bytes) sv_exec(s);
+}
+
+/* ---- 頼む側: 答え ---- */
+static void rq_finish(uint32_t i)
+{
+    rq_t *r = &s_rq[i];
+    vfs_op_t *op = r->op;
+    if (r->area) kbig_free(&s_peer_area, r->area, r->area_bytes);
+    r->area = NULL;
+    r->state = 0;
+    r->op = NULL;
+    s_st.inflight--;
+    s_st.done++;
+    const uint64_t ns = (timer_now() - r->t0) * 1000000000ull / timer_freq();
+    s_st.lat_sum_ns += ns;
+    if (ns > s_st.lat_max_ns) s_st.lat_max_ns = ns;
+    fs_ops_gate_release(op);
+    if (op->type == VFS_OP_LOCK && op->status == VFS_OK) {   /* 置けた: 自分の表に写す(持ち主ごとの問い合わせと片付けのため)*/
+        const vfs_lkey_t k = { op->fh.fsid, op->fh.ino };
+        (void)vfs_lock_set(&k, op->lk_owner, op->lk_type, op->off, op->len, NULL);
+    }
+    if (op->done) op->done(op);
+}
+
+static void on_reply(const m_rep_t *m, uint32_t len)
+{
+    if (m->h.slot >= FWD_SLOTS || len < sizeof(*m)) { s_st.bad++; return; }
+    rq_t *r = &s_rq[m->h.slot];
+    if (r->state != 2 || r->gen != m->h.gen) { s_st.stale++; return; }
+    vfs_op_t *op = r->op;
+    op->status = m->status;
+    op->existed = m->existed;
+    op->eof = m->eof;
+    op->attr = m->attr;
+    op->dir_attr = m->dir_attr;
+    op->dir2_attr = m->dir2_attr;
+    op->pre = m->pre;
+    op->pre2 = m->pre2;
+    op->out_fh = m->out_fh;
+    op->count = m->count;
+    if (op->type == VFS_OP_SEEK) op->off = m->off;
+    if (op->type == VFS_OP_LOCK || op->type == VFS_OP_LOCKT) {
+        /* 衝突の相手の持ち主: 所有者の表の印を裏返す(自分の客 = 印なし、所有者の客 = 印あり)*/
+        op->lkc_owner = m->lkc_owner ^ VFS_LOWN_PEER;
+        op->lkc_start = m->lkc_start;
+        op->lkc_end = m->lkc_end;
+        op->lkc_type = m->lkc_type;
+    }
+    op->st = m->st;
+    r->out_bytes = m->out_bytes > r->out_cap ? r->out_cap : m->out_bytes;
+    uint64_t d = len - sizeof(*m);
+    if (d > r->out_bytes) d = r->out_bytes;
+    if (d) kmemcpy(op->buf, (const uint8_t *)m + sizeof(*m), d);
+    r->got = d;
+    r->state = 3;
+    if (r->got >= r->out_bytes) rq_finish(m->h.slot);
+}
+
+static void on_rdata(const m_data_t *m, uint32_t len)
+{
+    if (m->h.slot >= FWD_SLOTS || len < sizeof(*m)) { s_st.bad++; return; }
+    rq_t *r = &s_rq[m->h.slot];
+    const uint64_t d = len - sizeof(*m);
+    if (r->state != 3 || r->gen != m->h.gen || m->off != r->got || m->off + d > r->out_bytes) { s_st.stale++; return; }
+    kmemcpy((uint8_t *)r->op->buf + m->off, (const uint8_t *)m + sizeof(*m), d);
+    r->got += d;
+    if (r->got >= r->out_bytes) rq_finish(m->h.slot);
+}
+
+
+void vfs_fwd_recv(const void *msg, uint32_t len)
+{
+    if (!s_on || len < sizeof(mhdr_t)) return;
+    const mhdr_t *h = (const mhdr_t *)msg;
+    if (h->len != len) { s_st.bad++; return; }
+    s_st.msgs_rx++;
+    s_st.bytes_rx += len;
+    switch (h->type) {
+    case M_OP: on_op((const m_op_t *)msg, len); break;
+    case M_DATA: on_data((const m_data_t *)msg, len); break;
+    case M_REPLY: on_reply((const m_rep_t *)msg, len); break;
+    case M_RDATA: on_rdata((const m_data_t *)msg, len); break;
+    case M_ROOTQ: {
+        const m_root_t *m = (const m_root_t *)msg;
+        if (s_roota_n < VFS_FWD_NFS) s_roota_fs[s_roota_n++] = m->fs;
+        break;
+    }
+    case M_ROOTA: {
+        const m_root_t *m = (const m_root_t *)msg;
+        for (uint32_t k = 0; k < VFS_FWD_NFS; k++) {
+            rfs_t *f = &s_rfs[k];
+            if (!f->used || !f->opening || f->owner_fs != m->fs) continue;
+            f->opening = 0;
+            if (m->status == 0) { f->root = m->root; f->open = 1; }
+            if (f->cb) f->cb(f->arg, m->status == 0 ? 0 : -1);
+        }
+        break;
+    }
+    case M_HOOK: {
+        const m_hook_t *m = (const m_hook_t *)msg;
+        s_st.hooks_rx++;
+        fs_ops_proto_hook(m->fsid, m->ino, m->origin);
+        break;
+    }
+    case M_LKNOTE: {   /* 所有者の表でロックが外れた: 自分の客の待つロックを見直す */
+        const m_hook_t *m = (const m_hook_t *)msg;
+        const vfs_lkey_t k = { m->fsid, m->ino };
+        s_st.lk_notes++;
+        vfs_lock_notify_local(&k);
+        break;
+    }
+    default: s_st.bad++; break;
+    }
+}
+
+/* ---- ディレクトリの知らせ ---- */
+static int is_remote_origin(uint32_t o) { return o != VFS_ORIGIN_GONE && (o & 0xC0000000u) == VFS_ORIGIN_REMOTE; }
+
+uint32_t vfs_fwd_origin_local(uint32_t origin, int *skip)
+{
+    if (skip) *skip = 0;
+    if (!is_remote_origin(origin)) return origin;
+    if (skip && s_loop) *skip = 1;   /* 折り返しでは、相方へ送った知らせが同じ口へ届く */
+    return 0u;
+}
+
+int vfs_fwd_hooking(void) { return s_on; }
+
+void vfs_fwd_dir_changed(uint64_t fsid, uint64_t ino, uint32_t origin)
+{
+    if (!s_on) return;
+    /* 相方の客の番号へ戻す。こちらの客のものは相方には「分からない」*/
+    const uint32_t o = origin == VFS_ORIGIN_GONE ? origin : is_remote_origin(origin) ? (origin & ~VFS_ORIGIN_REMOTE) : 0u;
+    const uint32_t nt = (s_hq_t + 1u) % FWD_HOOKQ;
+    if (nt == s_hq_h) { s_st.hook_drop++; return; }
+    s_hq[s_hq_t].fsid = fsid;
+    s_hq[s_hq_t].ino = ino;
+    s_hq[s_hq_t].origin = o;
+    s_hq[s_hq_t].kind = M_HOOK;
+    s_hq_t = nt;
+}
+
+/* ---- 範囲ロック(段階 13.3)---- */
+int vfs_fwd_fsid_fs(uint64_t fsid)
+{
+    if (!s_on || s_loop) return -1;   /* 折り返しの形では表が 1 つなので、ロックは自分の表で直に */
+    for (uint32_t k = 0; k < VFS_FWD_NFS; k++)
+        if (s_rfs[k].used && s_rfs[k].open && s_rfs[k].root.fsid == fsid) return (int)(VFS_FWD_FS0 + k);
+    return -1;
+}
+
+void vfs_fwd_lock_changed(uint64_t fsid, uint64_t ino)
+{
+    if (!s_on || s_loop || vfs_fwd_fsid_fs(fsid) >= 0) return;   /* 写しの表の変化は知らせない(所有者が知らせる)*/
+    const uint32_t nt = (s_hq_t + 1u) % FWD_HOOKQ;
+    if (nt == s_hq_h) { s_st.hook_drop++; return; }
+    s_hq[s_hq_t].fsid = fsid;
+    s_hq[s_hq_t].ino = ino;
+    s_hq[s_hq_t].origin = 0;
+    s_hq[s_hq_t].kind = M_LKNOTE;
+    s_hq_t = nt;
+}
+
+static void iop_done(vfs_op_t *op)
+{
+    if (op->status != VFS_OK) s_st.lk_unlock_drop++;
+    s_iop_free[s_iop_nfree++] = (uint32_t)(op - s_iop);
+}
+
+/* 外しを所有者へ送る(答えは待たない)。ほかの操作と同じ待ちの列に入れるので、後の LOCK より先に届く */
+void vfs_fwd_lock_unlock_send(uint64_t fsid, uint64_t ino, uint64_t owner, uint64_t start, uint64_t end)
+{
+    const int fs = vfs_fwd_fsid_fs(fsid);
+    if (fs < 0) return;
+    if (s_iop_nfree == 0) { s_st.lk_unlock_drop++; return; }
+    vfs_op_t *op = &s_iop[s_iop_free[--s_iop_nfree]];
+    kmemset(op, 0, sizeof(*op));
+    op->type = VFS_OP_LOCKU;
+    op->fh.fsid = fsid;
+    op->fh.ino = ino;
+    op->lk_owner = owner;
+    op->off = start;
+    op->len = end;
+    op->done = iop_done;
+    s_st.lk_unlock_sent++;
+    if (vfs_fwd_submit((vfs_fs_t)fs, op) != 0) iop_done(op);
+}
+
+static void release_hook(const vfs_lkey_t *k, uint64_t owner, uint64_t start, uint64_t end)
+{
+    vfs_fwd_lock_unlock_send(k->fsid, k->ino, owner, start, end);
+}
+
+/* ---- 頼む側: 入口 ---- */
+int vfs_fwd_remote(vfs_fs_t fs)
+{
+    return fs >= VFS_FWD_FS0 && fs < VFS_FWD_FS0 + VFS_FWD_NFS && s_rfs[fs - VFS_FWD_FS0].used;
+}
+
+int vfs_fwd_root(vfs_fs_t fs, vfs_fh_t *fh)
+{
+    if (!vfs_fwd_remote(fs) || !s_rfs[fs - VFS_FWD_FS0].open) return -VFS_EINVAL;
+    *fh = s_rfs[fs - VFS_FWD_FS0].root;
+    return 0;
+}
+
+int vfs_fwd_fsid_ok(vfs_fs_t fs, uint64_t fsid)
+{
+    if (!vfs_fwd_remote(fs)) return 0;
+    const uint64_t r = s_rfs[fs - VFS_FWD_FS0].root.fsid;
+    return fsid == r || ((fsid ^ r) >> 56) == 0x53u;   /* スナップショット(所有者が見分けて、無ければ ESTALE)*/
+}
+
+int vfs_fwd_submit(vfs_fs_t fs, vfs_op_t *op)
+{
+    if (!vfs_fwd_remote(fs) || op == NULL || op->type <= 0 || op->type >= VFS_OP_MOUNT_) return -VFS_EINVAL;
+    if (op->p.in_list) return -VFS_EBUSY;
+    const uint32_t origin = op->origin;
+    op->origin = 0;
+    kmemset(&op->p, 0, sizeof(op->p));
+    op->p.origin = origin;
+    op->p.fnode = (uint8_t)(fs - VFS_FWD_FS0);
+    op->p.in_list = 1;
+    op->p.t_submit = timer_now();
+    op->status = 0;
+    op->count = 0;
+    op->eof = 0;
+    op->p.fnext = NULL;
+    if (s_wait_t) s_wait_t->p.fnext = op; else s_wait_h = op;
+    s_wait_t = op;
+    s_st.ops++;
+    s_st.by_type[op->type]++;
+    if (op->type >= VFS_OP_LOCK && op->type <= VFS_OP_LOCKU) s_st.lk_fwd++;
+    return 0;
+}
+
+/* 待っている操作に枠と領域を与える。0 = 進めない */
+static int start_one(void)
+{
+    vfs_op_t *op = s_wait_h;
+    if (op == NULL) return 0;
+    const rfs_t *f = &s_rfs[op->p.fnode];
+    if (!f->open) return 0;
+    uint32_t i = FWD_SLOTS;
+    for (uint32_t k = 0; k < FWD_SLOTS; k++) {
+        const uint32_t j = (s_next_slot + k) % FWD_SLOTS;
+        if (s_rq[j].state == 0) { i = j; break; }
+    }
+    if (i == FWD_SLOTS) { s_st.waits_slot++; return 0; }
+    const uint64_t in = op_in_bytes(op), out = op_out_cap(op);
+    if (in + out > VFS_MAX_IO + 65536u || in + out > FWD_ARENA) {   /* 頼めない大きさ */
+        s_wait_h = op->p.fnext;
+        if (s_wait_h == NULL) s_wait_t = NULL;
+        op->p.in_list = 0;
+        op->status = VFS_EINVAL;
+        if (op->done) op->done(op);
+        return 1;
+    }
+    uint8_t *area = NULL;
+    if (in + out) {
+        area = (uint8_t *)kbig_alloc(&s_peer_area, (uint32_t)(in + out), op);
+        if (area == NULL) { s_st.waits_area++; return 0; }
+    }
+    /* ディレクトリの delegation の門(こちらの客の delegation)。止まっている間は待つ */
+    if (fs_ops_gate_take(op) != 0) {
+        if (area) kbig_free(&s_peer_area, area, (uint32_t)(in + out));
+        s_st.waits_gate++;
+        return 0;
+    }
+    s_wait_h = op->p.fnext;
+    if (s_wait_h == NULL) s_wait_t = NULL;
+    s_next_slot = (i + 1u) % FWD_SLOTS;
+    rq_t *r = &s_rq[i];
+    kmemset(r, 0, sizeof(*r));
+    r->op = op;
+    r->gen = ++s_gen;
+    r->state = 1;
+    r->owner_fs = f->owner_fs;
+    r->area = area;
+    r->area_bytes = (uint32_t)(in + out);
+    r->in_bytes = in;
+    r->out_cap = out;
+    r->t0 = timer_now();
+    op->p.in_list = 0;
+    s_st.inflight++;
+    if (s_st.inflight > s_st.inflight_max) s_st.inflight_max = s_st.inflight;
+    sq_push(i);
+    return 1;
+}
+
+/* ---- ジョブ ---- */
+static void loop_deliver(unsigned max)
+{
+    for (unsigned n = 0; n < max && s_loop_h != s_loop_t; n++) {
+        uint8_t *p = s_loopbuf + (s_loop_h % FWD_LOOP);
+        const uint32_t len = *(uint32_t *)p;
+        if (len == 0xFFFFFFFFu) { s_loop_h += FWD_LOOP - (s_loop_h % FWD_LOOP); n--; continue; }
+        vfs_fwd_recv(p + 4, len);
+        s_loop_h += 4u + ((len + 7u) & ~7u);
+    }
+}
+
+static job_result_t fwd_step(job_t *self)
+{
+    (void)self;
+    unsigned budget = FWD_PER_STEP;
+    /* 知らせ(軽い)を先に */
+    while (s_hq_h != s_hq_t) {
+        m_hook_t m;
+        kmemset(&m, 0, sizeof(m));
+        m.h.type = s_hq[s_hq_h].kind;
+        m.h.len = sizeof(m);
+        m.fsid = s_hq[s_hq_h].fsid;
+        m.ino = s_hq[s_hq_h].ino;
+        m.origin = s_hq[s_hq_h].origin;
+        if (tx(&m, sizeof(m)) != 0) break;
+        if (m.h.type == M_HOOK) s_st.hooks_tx++;
+        s_hq_h = (s_hq_h + 1u) % FWD_HOOKQ;
+    }
+    for (uint32_t k = 0; k < VFS_FWD_NFS; k++) {
+        if (!(s_rootq & (1u << k))) continue;
+        m_root_t m;
+        kmemset(&m, 0, sizeof(m));
+        m.h.type = M_ROOTQ;
+        m.h.len = sizeof(m);
+        m.fs = s_rfs[k].owner_fs;
+        if (tx(&m, sizeof(m)) == 0) s_rootq &= ~(1u << k);
+    }
+    while (s_roota_n) {
+        m_root_t m;
+        kmemset(&m, 0, sizeof(m));
+        m.h.type = M_ROOTA;
+        m.h.len = sizeof(m);
+        m.fs = s_roota_fs[s_roota_n - 1u];
+        m.status = vfs_root(m.fs, &m.root) == 0 ? 0u : 1u;
+        if (tx(&m, sizeof(m)) != 0) break;
+        s_roota_n--;
+    }
+    while (start_one()) { }
+    while (budget && s_sq_h != s_sq_t) {
+        const uint32_t v = s_sq[s_sq_h];
+        const int r = (v & 0x80000000u) ? sv_send(v & 0x7FFFFFFFu) : rq_send(v);
+        if (r < 0) break;
+        budget--;
+        if (r == 1) s_sq_h = (s_sq_h + 1u) % SQ_N;
+    }
+    if (s_loop) loop_deliver(4u);
+    return JOB_WAITING;
+}
+
+int vfs_fwd_attach(const blk_ops_t *ops, int loop, unsigned core)
+{
+    if (s_on) return 0;
+    s_ops = ops;
+    s_loop = loop;
+    if (!loop && (ops == NULL || ops->ic_send == NULL)) return -1;
+    kbig_init(&s_peer_area, PEER_BASE, FWD_ARENA, FWD_UNIT_SH, s_peer_map, (uint32_t)(sizeof(s_peer_map) / 8u));
+    for (uint32_t i = 0; i < FWD_IOPS; i++) s_iop_free[i] = FWD_IOPS - 1u - i;
+    s_iop_nfree = FWD_IOPS;
+    if (!loop) vfs_lock_set_release_hook(release_hook);
+    s_job = job_spawn(fwd_step, NULL, "vfs-fwd");
+    if (s_job == NULL) return -1;
+    job_pin_to_core(s_job, core);
+    s_on = 1;
+    osal_log(OSAL_LOG_INFO, "vfs-fwd: 転送を始めた(%s、領域 %u MiB、枠 %u)\n", loop ? "自分へ折り返す" : "相方へ", FWD_ARENA >> 20,
+             FWD_SLOTS);
+    return 0;
+}
+
+int vfs_fwd_on(void) { return s_on; }
+
+int vfs_fwd_open(vfs_fs_t fs, uint32_t owner_fs, blk_done_fn cb, void *arg)
+{
+    if (!s_on || fs < VFS_FWD_FS0 || fs >= VFS_FWD_FS0 + VFS_FWD_NFS) return -1;
+    rfs_t *f = &s_rfs[fs - VFS_FWD_FS0];
+    f->used = 1;
+    f->open = 0;
+    f->opening = 1;
+    f->owner_fs = owner_fs;
+    f->cb = cb;
+    f->arg = arg;
+    s_rootq |= 1u << (fs - VFS_FWD_FS0);
+    return 0;
+}
+
+void vfs_fwd_event(uint32_t type, uint64_t arg)
+{
+    (void)arg;
+    if (!s_on) return;
+    /* 引き継ぎ(転送中の表を自分で出し直す)は 13.4。今は数えるだけ */
+    osal_log(OSAL_LOG_WARN, "vfs-fwd: 相方の%s(転送中 %u、待ち %s)\n", type == UFS_EV_PEER_DOWN ? "死" : "復帰", s_st.inflight,
+             s_wait_h ? "あり" : "なし");
+}
+
+void vfs_fwd_clear(void)
+{
+    const uint32_t inf = s_st.inflight, mx = s_st.inflight_max;
+    kmemset(&s_st, 0, sizeof(s_st));
+    s_st.inflight = inf;
+    s_st.inflight_max = mx;
+}
+
+void vfs_fwd_show(void)
+{
+    if (!s_on) { osal_log(OSAL_LOG_INFO, "vfs-fwd: 使っていない\n"); return; }
+    for (uint32_t k = 0; k < VFS_FWD_NFS; k++)
+        if (s_rfs[k].used)
+            osal_log(OSAL_LOG_INFO, "vfs-fwd: FS %u = 相方の FS %u(%s、fsid %llx)\n", VFS_FWD_FS0 + k, s_rfs[k].owner_fs,
+                     s_rfs[k].open ? "使える" : s_rfs[k].opening ? "根を待つ" : "無い", (unsigned long long)s_rfs[k].root.fsid);
+    osal_log(OSAL_LOG_INFO, "vfs-fwd: 頼んだ %llu・終わった %llu(転送中 %u、最大 %u、平均 %llu us・最大 %llu us)、受けて実行した %llu\n",
+             (unsigned long long)s_st.ops, (unsigned long long)s_st.done, s_st.inflight, s_st.inflight_max,
+             s_st.done ? (unsigned long long)(s_st.lat_sum_ns / s_st.done / 1000u) : 0ull, (unsigned long long)(s_st.lat_max_ns / 1000u),
+             (unsigned long long)s_st.served);
+    osal_log(OSAL_LOG_INFO, "vfs-fwd: メッセージ 送り %llu(%llu バイト)・受け %llu(%llu バイト)、送れず待った %llu\n",
+             (unsigned long long)s_st.msgs_tx, (unsigned long long)s_st.bytes_tx, (unsigned long long)s_st.msgs_rx,
+             (unsigned long long)s_st.bytes_rx, (unsigned long long)s_st.busy);
+    osal_log(OSAL_LOG_INFO, "vfs-fwd: 範囲ロック 頼んだ %llu・受けて判定した %llu・外しを送った %llu(落とした %llu)・外れた知らせ %llu\n",
+             (unsigned long long)s_st.lk_fwd, (unsigned long long)s_st.lk_served, (unsigned long long)s_st.lk_unlock_sent,
+             (unsigned long long)s_st.lk_unlock_drop, (unsigned long long)s_st.lk_notes);
+    osal_log(OSAL_LOG_INFO, "vfs-fwd: 待ち 枠 %llu・領域 %llu・門 %llu。知らせ 送り %llu・受け %llu・捨てた %llu。古い答え %llu、壊れた %llu\n",
+             (unsigned long long)s_st.waits_slot, (unsigned long long)s_st.waits_area, (unsigned long long)s_st.waits_gate,
+             (unsigned long long)s_st.hooks_tx, (unsigned long long)s_st.hooks_rx, (unsigned long long)s_st.hook_drop,
+             (unsigned long long)s_st.stale, (unsigned long long)s_st.bad);
+}

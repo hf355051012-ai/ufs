@@ -871,7 +871,7 @@ void fs_node_stop_point(fs_t *fs, int point)
 int fs_node_stop(uint32_t node, int point)
 {
     if (node == 0 || node >= s_nn || s_state[node] != NS_UP) return -VFS_EINVAL;
-    if (point < 0 || point > FS_SP_GIVE) return -VFS_EINVAL;
+    if (point < 0 || point > FS_SP_GIFT) return -VFS_EINVAL;
     __atomic_store_n(&s_stop[node], point == 0 ? 0u : (uint32_t)point + 1u, __ATOMIC_RELEASE);   /* 0 = 仕掛けを外す */
     return 0;
 }
@@ -1372,6 +1372,7 @@ static volatile uint32_t s_ag_want[FS_NODES_MAX];
 static volatile uint32_t s_ag_claim[FS_NODES_MAX];   /* 譲り手 + 1 */
 static volatile uint64_t s_ag_claim_t[FS_NODES_MAX];
 static volatile uint32_t s_ag_gift[FS_NODES_MAX];    /* 受ける AG + 1 */
+static volatile uint32_t s_ag_claim_ag[FS_NODES_MAX];   /* 譲る途中の AG(求めを取った譲り手が置く。AG_TBL = まだ / 無い)*/
 static uint8_t s_ag_buf[FS_NODES_MAX][2][FS_BLOCK] __attribute__((aligned(64)));
 
 uint32_t fs_node_home_ags(void) { return s_nn; }
@@ -1404,13 +1405,27 @@ int fs_node_ag_claimed(fs_t *fs)
     return c != 0u && tok_live(c - 1u);
 }
 
+/* 止まったノード dead が譲る途中だった求めを片付ける(引き継ぐノードが、止まったノードのコアを締め出した後に呼ぶ)。
+ * 譲り手は 置き場へ写す → 表を受け手に書き換える → 知らせる の順なので、表が受け手になっていれば置き場は書き終わっている:
+ * 代わりに知らせる(前はここで止まると、表では受け手の持ち物なのに受け手は入れず、引き継ぐノードも読み込まず、その AG は
+ * 次の mount まで誰も使えなかった)。表が変わっていなければ求めを下ろす(ほかのノードが譲れるように)*/
+uint32_t g_fs_ag_settle = 1u;   /* 0 = 代わりに知らせない(前の形、`fs agsettle 0`。陰性対照)*/
 void fs_node_ag_drop_claims(uint32_t dead)
 {
     for (uint32_t k = 0; k < FS_NODES_MAX; k++) {
-        uint32_t exp = dead + 1u;
+        if (__atomic_load_n(&s_ag_claim[k], __ATOMIC_ACQUIRE) != dead + 1u) continue;
         if (__atomic_load_n(&s_ag_gift[k], __ATOMIC_ACQUIRE) != 0u) continue;   /* もう渡した: 受ける側が入れて下ろす */
-        if (__atomic_compare_exchange_n(&s_ag_claim[k], &exp, 0u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        const uint32_t ag = __atomic_load_n(&s_ag_claim_ag[k], __ATOMIC_ACQUIRE);
+        if (g_fs_ag_settle && ag < AG_TBL && __atomic_load_n(&s_ag_own[ag], __ATOMIC_ACQUIRE) == (uint8_t)k) {
+            __atomic_store_n(&s_ag_gift[k], ag + 1u, __ATOMIC_RELEASE);
+            osal_log(OSAL_LOG_INFO, "fs: ノード %u が表を書き換えて知らせる前に止まった。AG %u をノード %u へ代わりに知らせた\n", dead, ag, k);
+            continue;
+        }
+        uint32_t exp = dead + 1u;
+        if (__atomic_compare_exchange_n(&s_ag_claim[k], &exp, 0u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&s_ag_claim_ag[k], AG_TBL, __ATOMIC_RELEASE);
             osal_log(OSAL_LOG_INFO, "fs: ノード %u が取っていた、ノード %u へ AG を譲る求めを下ろした\n", dead, k);
+        }
     }
 }
 
@@ -1429,6 +1444,7 @@ static void ag_step(fs_t *fs)
         if (have || fs_alloc_adopt_ag(fs, ag, s_ag_buf[me][0], s_ag_buf[me][1]) == 0) {
             fs->agown[ag] = (uint8_t)me;
             fs->ns.ag_got++;
+            __atomic_store_n(&s_ag_claim_ag[me], AG_TBL, __ATOMIC_RELEASE);
             __atomic_store_n(&s_ag_gift[me], 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&s_ag_want[me], 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&s_ag_claim[me], 0u, __ATOMIC_RELEASE);
@@ -1439,7 +1455,10 @@ static void ag_step(fs_t *fs)
     } else {
         /* 譲り手が止まった・譲れなくなった: 3 秒で下ろす(ほかのノードが譲れるように)*/
         const uint32_t c = __atomic_load_n(&s_ag_claim[me], __ATOMIC_ACQUIRE);
-        if (c && ticks_to_us(now - s_ag_claim_t[me]) > 3000000u) __atomic_store_n(&s_ag_claim[me], 0u, __ATOMIC_RELEASE);
+        if (c && ticks_to_us(now - s_ag_claim_t[me]) > 3000000u) {
+            __atomic_store_n(&s_ag_claim_ag[me], AG_TBL, __ATOMIC_RELEASE);
+            __atomic_store_n(&s_ag_claim[me], 0u, __ATOMIC_RELEASE);
+        }
     }
     /* 手元の表を写す(自分が持つものと、受ける途中のものは自分で書く)*/
     const uint32_t g = __atomic_load_n(&s_ag_gen, __ATOMIC_ACQUIRE);
@@ -1460,6 +1479,7 @@ static void ag_step(fs_t *fs)
         fs->agown[ag] = (uint8_t)to;
         __atomic_store_n(&s_ag_own[ag], (uint8_t)to, __ATOMIC_RELEASE);
         __atomic_fetch_add(&s_ag_gen, 1u, __ATOMIC_ACQ_REL);
+        fs_node_stop_point(fs, FS_SP_GIFT);   /* 試験: 表を書き換えた後、知らせる前に止める */
         __atomic_store_n(&s_ag_gift[to], ag + 1u, __ATOMIC_RELEASE);
         fs->giving = -1;
         fs->ns.ag_given++;
@@ -1476,6 +1496,7 @@ static void ag_step(fs_t *fs)
         uint32_t z = 0;
         if (!__atomic_compare_exchange_n(&s_ag_claim[k], &z, me + 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
         s_ag_claim_t[k] = now;
+        __atomic_store_n(&s_ag_claim_ag[k], (uint32_t)ag, __ATOMIC_RELEASE);
         fs->giving = ag;
         fs->give_to = k;
         fs->give_t0 = now;
@@ -1489,7 +1510,7 @@ void fs_node_reset_shared(void)
     kmemset(g_tok, 0, sizeof(g_tok));
     for (uint32_t ag = 0; ag < AG_TBL; ag++) s_ag_own[ag] = (uint8_t)(s_cfg_n ? ag % s_cfg_n : 0u);
     s_ag_gen = 1;
-    for (uint32_t k = 0; k < FS_NODES_MAX; k++) { s_ag_want[k] = 0; s_ag_claim[k] = 0; s_ag_gift[k] = 0; }
+    for (uint32_t k = 0; k < FS_NODES_MAX; k++) { s_ag_want[k] = 0; s_ag_claim[k] = 0; s_ag_gift[k] = 0; s_ag_claim_ag[k] = AG_TBL; }
     kmemset(s_ring, 0, sizeof(s_ring));
     for (uint32_t k = 0; k < FS_NODES_MAX; k++) {
         s_state[k] = NS_OFF;
@@ -1628,6 +1649,21 @@ void fs_node_dump(void (*pr)(const char *fmt, ...))
         for (int t = 1; t < VFS_OP_MAX_; t++)
             if (f->st.op_max_us[t] > 50u) { pr("%s%s %llu us", any ? "、" : "    50 us を超えた操作: ", vfs_op_name(t), (unsigned long long)f->st.op_max_us[t]); any = 1; }
         if (any) pr("\n");
+    }
+    /* 表の持ち主が読み込んでいない AG(受ける途中のものを除く。段階 12: 譲る途中で止まったときの調べ)*/
+    if (s_nn > 1u) {
+        const fs_t *f0 = fs_node_fs(0);
+        uint32_t lost = 0, first = AG_TBL;
+        for (uint32_t ag = 0; ag < f0->sbc.ag_count && ag < AG_TBL; ag++) {
+            const uint32_t o = s_ag_own[ag];
+            if (o >= s_nn || s_ag_gift[o] == ag + 1u) continue;
+            if (fs_node_fs(o)->agd_cb[ag] == 0xFFFFFFFFu) { if (first == AG_TBL) first = ag; lost++; }
+        }
+        pr("  AG: 表の持ち主が読み込んでいない %u 個", lost);
+        if (lost) pr("(最初 AG %u、持ち主 %u)", first, (unsigned)s_ag_own[first]);
+        pr("、求め / 取った / 受ける:");
+        for (uint32_t k = 0; k < s_nn; k++) pr(" %u/%u/%u", (unsigned)s_ag_want[k], (unsigned)s_ag_claim[k], (unsigned)s_ag_gift[k]);
+        pr("\n");
     }
 }
 

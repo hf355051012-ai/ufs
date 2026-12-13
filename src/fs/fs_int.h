@@ -206,7 +206,7 @@ typedef struct {
 } fs_mkslot_t;
 #define FS_SUBQ 512u
 /* 試験で止める点(fsnode stop)*/
-enum { FS_SP_STEP = 1, FS_SP_DIRTY, FS_SP_COPY, FS_SP_HOME, FS_SP_YIELD, FS_SP_ANY, FS_SP_GIVE };   /* GIVE: AG を譲る途中(求めを取った後)*/
+enum { FS_SP_STEP = 1, FS_SP_DIRTY, FS_SP_COPY, FS_SP_HOME, FS_SP_YIELD, FS_SP_ANY, FS_SP_GIVE, FS_SP_GIFT };   /* GIVE: AG を譲る途中(求めを取った後)。GIFT: 表を書き換えた後、知らせる前 */
 #define FS_OP_ST_FINAL 1000   /* fs_ops.c の ST_FINAL(確定を待っている)*/
 
 /* ---- 試験用の陰性対照(PLAN.md 7 章の段階 2 の (d))---- */
@@ -520,6 +520,7 @@ void     fs_op_enqueue(fs_t *fs, vfs_op_t *op);      /* 操作の一覧へ入れ
 int      fs_ops_gate_take(vfs_op_t *op);             /* 送り手: 門を通す(0 = 通った、印を付けた)*/
 void     fs_ops_gate_release(vfs_op_t *op);
 void     fs_ops_dir_hook(uint64_t fsid, uint64_t ino, uint32_t origin);
+void     fs_ops_proto_hook(uint64_t fsid, uint64_t ino, uint32_t origin);   /* プロトコルの口へだけ(相方からの知らせ。段階 13.3)*/
 void     fs_ops_priv_reset(vfs_op_t *op);            /* 出し直す前に内側の状態を消す */
 void     fs_ops_gate_reset(void);                    /* コア 0 の停止: 門の印を全部外す */
 int      fs_mount_node(fs_t *fs, uint32_t node, unsigned core, int recover, blk_done_fn cb, void *arg);

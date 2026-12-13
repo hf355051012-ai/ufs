@@ -27,6 +27,8 @@ enum {
     VFS_E2BIG = 7,           /* 拡張属性の値が大きすぎる */
     VFS_ERANGE = 34,         /* 拡張属性の値が buf に入らない */
     VFS_ENOTSYNC = 10002,    /* SETATTR の guard(ctime)が合わない */
+    VFS_EAGAIN = 11,         /* 範囲ロックが衝突した(段階 13.3、VFS_OP_LOCK / LOCKT)*/
+    VFS_ENOLCK = 37,         /* 範囲ロックの表が満ちた */
     VFS_EBADTYPE = 10007,    /* MKNOD で作れない種類 */
 };
 
@@ -166,6 +168,11 @@ enum {
      *              flags に VFS_SD_CREATE なら作る(mode 0777、持ち主は元の inode と同じ)。権限は見ない(呼ぶ側が持ち主で判定する)。
      *              ストリームのディレクトリの中では LOOKUP / CREATE / REMOVE / RENAME / READDIR / READ / WRITE などが普通に使える */
     VFS_OP_STREAMDIR,
+    /* 段階 13.3: 範囲ロックを所有者で判定する。所有者でない FS のロック(vfs_lock_remote が真)だけを vfs_submit で所有者へ送る
+     * (所有者の FS のロックは今までどおり vfs_lock_* を直に呼ぶ。FS はこの操作を受けない)。範囲は off 〜 len(len は終わりの位置で、
+     * 含む)、持ち主は lk_owner、種類は lk_type(VFS_LK_*)。LOCK / LOCKT が衝突すれば status = VFS_EAGAIN で lkc_* に相手の 1 つ、
+     * 表が満ちれば VFS_ENOLCK。LOCK が置けたら、所有者でない側の表にも同じものを写す(持ち主ごとの問い合わせと片付けは写しで答える)*/
+    VFS_OP_LOCK, VFS_OP_LOCKT, VFS_OP_LOCKU,
     /* FS の内側で使う(呼び出し側は使わない) */
     VFS_OP_MOUNT_, VFS_OP_UNMOUNT_, VFS_OP_REAP_, VFS_OP_FREEZE_, VFS_OP_THAW_,
     VFS_OP_FI_,              /* 複数コア: ほかのノードの解放の記録を当てる(段階 12)*/
@@ -254,6 +261,11 @@ typedef struct vfs_op {
     /* 変えた人(段階 10、ディレクトリの delegation): ディレクトリを変えたときに vfs_set_dir_hook の口へそのまま渡す値。
      * 0 = 分からない(NFSv3 / SMB / FS の内側)。NFSv4 は client の番号 + 1。vfs_submit が受け取って 0 に戻す(1 回だけ効く)*/
     uint32_t  origin;
+    /* 範囲ロック(段階 13.3、VFS_OP_LOCK / LOCKT / LOCKU)*/
+    uint64_t  lk_owner;
+    uint32_t  lk_type;
+    uint32_t  lkc_type;      /* 結果: 衝突した相手(VFS_EAGAIN のとき)*/
+    uint64_t  lkc_owner, lkc_start, lkc_end;
     /* 結果 */
     int       status;        /* VFS_OK / VFS_E* */
     vfs_attr_t attr;         /* 対象(作ったもの)の属性 */
@@ -311,5 +323,9 @@ const char *vfs_op_name(int type);
 int vfs_fsid_ok(vfs_fs_t fs, uint64_t fsid);
 #define VFS_SNAPDIR_NAME ".snapshot"
 #define VFS_SNAPDIR_INO 0xFFFFFFFFFFFFFF00ull   /* .snapshot の inode 番号(FS_SNAPDIR_INO と同じ)*/
+
+/* 止まりを見つけたときの呼び口(調べ用。プロトコルの見張りが、長く返らない要求を見つけたときに 1 回呼ぶ)。
+ * 試験の殻が FS の待ちを書き出す関数を差す。NULL なら何もしない */
+extern void (*vfs_stall_hook)(void);
 
 #endif /* VFS_H */

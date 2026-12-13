@@ -2152,6 +2152,64 @@ static void put_denied(n4c_t *c, const vfs_lconf_t *k)
     }
 }
 
+/* LOCK の終わり: r = 0 置けた / 1 衝突(*k)/ 負 = 表が満ちた */
+static int lock_tail(n4c_t *c, n4_state_t *ls, int r, const vfs_lconf_t *k)
+{
+    if (r > 0) {
+        if (ls->seqid == 0) n4s_state_free(ls);   /* 作ったばかりの stateid は捨てる */
+        E(c)->len = c->op_pos + 4u;
+        put_denied(c, k);
+        return done(c, NFS4ERR_DENIED);
+    }
+    if (r < 0) { if (ls->seqid == 0) n4s_state_free(ls); return done_err(c, NFS4ERR_RESOURCE); }
+    if (++ls->seqid == 0) ls->seqid = 1;
+    n4_client_t *cl = sess_client(c);
+    if (cl) cl->had_state = 1;
+    nfs4_stateid_t sid;
+    n4s_stateid_of(ls, &sid);
+    set_current(c, &sid);
+    put_stateid(E(c), &sid);
+    return done(c, NFS4_OK);
+}
+
+/* 段階 13.3: 所有者でない FS のロックは所有者へ聞く(c->u32a = lock の state の番号、u32b = 書き、u32c = 置き直した回数、
+ * u64a / u64b = 範囲)*/
+static int lock_remote_cont(n4c_t *c);
+static int lock_remote_submit(n4c_t *c)
+{
+    n4_state_t *ls = &g_n4_state[c->u32a];
+    op_reset(c);
+    c->op.fh = c->cur.fh;
+    c->op.lk_owner = n4s_lock_owner_id(ls->owner);
+    c->op.lk_type = c->u32b ? VFS_LK_WRITE : VFS_LK_READ;
+    c->op.off = c->u64a;
+    c->op.len = c->u64b;
+    return submit(c, VFS_OP_LOCK, lock_remote_cont);
+}
+static int lock_remote_cont(n4c_t *c)
+{
+    n4_state_t *ls = &g_n4_state[c->u32a];
+    const int r = c->op.status == VFS_OK ? 0 : c->op.status == VFS_EAGAIN ? 1 : -1;
+    vfs_lconf_t k = { c->op.lkc_owner, c->op.lkc_type, c->op.lkc_start, c->op.lkc_end };
+    /* courteous: 相手が自分の客で lease が切れていれば捨てて置き直す(捨てたロックの外しは、置き直しより先に所有者へ届く)*/
+    if (r > 0 && c->u32c < N4_CLIENTS && (k.owner >> 56) == (VFS_LOWN_NFS4 >> 56) && (uint32_t)k.owner < N4_OWNERS) {
+        const uint32_t who = g_n4_owner[(uint32_t)k.owner].client;
+        if (who != ls->client && n4s_courtesy_expire(who)) { c->u32c++; return lock_remote_submit(c); }
+    }
+    return lock_tail(c, ls, r, &k);
+}
+
+static int lockt_remote_cont(n4c_t *c)
+{
+    if (c->op.status == VFS_EAGAIN) {
+        const vfs_lconf_t k = { c->op.lkc_owner, c->op.lkc_type, c->op.lkc_start, c->op.lkc_end };
+        put_denied(c, &k);
+        return done(c, NFS4ERR_DENIED);
+    }
+    if (c->op.status != VFS_OK) return done_err(c, NFS4ERR_RESOURCE);
+    return done(c, NFS4_OK);
+}
+
 static int op_lock(n4c_t *c)
 {
     xdr_dec_t *d = &c->d;
@@ -2218,6 +2276,14 @@ static int op_lock(n4c_t *c)
     const int wr = lt == WRITE_LT || lt == WRITEW_LT;
     if (wr && !(open->access & OPEN4_SHARE_ACCESS_WRITE)) return done_err(c, NFS4ERR_OPENMODE);
     if (!wr && !(open->access & OPEN4_SHARE_ACCESS_BOTH)) return done_err(c, NFS4ERR_OPENMODE);
+    if (vfs_lock_remote(&ls->key)) {   /* 段階 13.3: 所有者へ聞く */
+        c->u32a = n4s_state_index(ls);
+        c->u32b = (uint32_t)wr;
+        c->u32c = 0;
+        c->u64a = s;
+        c->u64b = e;
+        return lock_remote_submit(c);
+    }
     vfs_lconf_t k;
     int r = vfs_lock_set(&ls->key, n4s_lock_owner_id(ls->owner), wr ? VFS_LK_WRITE : VFS_LK_READ, s, e, &k);
     /* courteous: 衝突の相手が lease の切れた client なら捨てて置き直す(相手が何人いても)*/
@@ -2227,20 +2293,7 @@ static int op_lock(n4c_t *c)
         if (who == ls->client || !n4s_courtesy_expire(who)) break;
         r = vfs_lock_set(&ls->key, n4s_lock_owner_id(ls->owner), wr ? VFS_LK_WRITE : VFS_LK_READ, s, e, &k);
     }
-    if (r > 0) {
-        if (ls->seqid == 0) n4s_state_free(ls);   /* 作ったばかりの stateid は捨てる */
-        E(c)->len = c->op_pos + 4u;
-        put_denied(c, &k);
-        return done(c, NFS4ERR_DENIED);
-    }
-    if (r < 0) { if (ls->seqid == 0) n4s_state_free(ls); return done_err(c, NFS4ERR_RESOURCE); }
-    if (++ls->seqid == 0) ls->seqid = 1;
-    cl->had_state = 1;
-    nfs4_stateid_t sid;
-    n4s_stateid_of(ls, &sid);
-    set_current(c, &sid);
-    put_stateid(E(c), &sid);
-    return done(c, NFS4_OK);
+    return lock_tail(c, ls, r, &k);
 }
 
 static int op_lockt(n4c_t *c)
@@ -2265,6 +2318,15 @@ static int op_lockt(n4c_t *c)
     const vfs_lkey_t key = { c->cur.fh.fsid, c->cur.fh.ino };
     vfs_lconf_t k;
     const int wr = lt == WRITE_LT || lt == WRITEW_LT;
+    if (vfs_lock_remote(&key)) {   /* 段階 13.3: 所有者へ聞く */
+        op_reset(c);
+        c->op.fh = c->cur.fh;
+        c->op.lk_owner = ow;
+        c->op.lk_type = wr ? VFS_LK_WRITE : VFS_LK_READ;
+        c->op.off = s;
+        c->op.len = e;
+        return submit(c, VFS_OP_LOCKT, lockt_remote_cont);
+    }
     if (vfs_lock_test(&key, ow, wr ? VFS_LK_WRITE : VFS_LK_READ, s, e, &k)) {
         put_denied(c, &k);
         return done(c, NFS4ERR_DENIED);
@@ -2293,7 +2355,7 @@ static int op_locku(n4c_t *c)
     st = n4s_state_find(&sid, cl ? cl->clientid : 0, &ls);
     if (st) return done_err(c, st);
     if (ls->kind != N4S_LOCK || ls->key.ino != c->cur.fh.ino) return done_err(c, NFS4ERR_BAD_STATEID);
-    if (vfs_lock_unlock(&ls->key, n4s_lock_owner_id(ls->owner), s, e) < 0) return done_err(c, NFS4ERR_RESOURCE);
+    if (vfs_lock_unlock_any(&ls->key, n4s_lock_owner_id(ls->owner), s, e) < 0) return done_err(c, NFS4ERR_RESOURCE);
     if (++ls->seqid == 0) ls->seqid = 1;
     n4s_stateid_of(ls, &sid);
     set_current(c, &sid);

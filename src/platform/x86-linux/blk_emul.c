@@ -11,6 +11,7 @@
  *   - 書き込みの PI は、ファイル側の klib(kpi.c、PCLMULQDQ の CRC16)とは**別の実装**(1 バイトずつの表引き)で照合する。
  * ===============================================================*/
 #include "blk_emul.h"
+#include "dc_ntb.h"
 #include "osal.h"
 #include "klib.h"
 #include "uart.h"
@@ -112,6 +113,7 @@ typedef struct {
     uint64_t step_hist[6];   /* <5 <10 <20 <50 <100 >=100 us */
     uint64_t ic_send_nopeer, mirror_writes, mirror_bytes, fences, mirror_pending;
     uint64_t mirror_applied, mirror_overflow;
+    uint64_t ic_sends, ic_mirror_lost, ic_fence_fail;   /* 段階 13.2(NTB の模擬)*/
 } ev_stat_t;
 
 static ev_vol_t   s_vol[BLKEMUL_MAX_VOLS];
@@ -271,8 +273,145 @@ static const char *ev_shm_dir(void)
     return d && *d ? d : EV_SHM_DIR;
 }
 
+/* ---- 段階 13: 2 台のコントローラで分け合うブロック側(ivshmem)----
+ * UFS_DC_SHARED = 共有の領域(VM の中では ivshmem の BAR2 の sysfs の resource2、ホストでは /dev/shm/ufs_dc_shared)、
+ * UFS_DC_ID = 自分のコントローラの番号(0 / 1)。置くと、ボリュームと写しの領域を /dev/shm の代わりにこの領域から名前で取る
+ * (写しの領域はコントローラごとに "ufs_mirror<ID>")。頭(2 MiB)の作りは tools/dc_watch.py と同じ:
+ *   0: magic、8: 割り当ての錠、16: 大きさ、24: 次に割り当てる位置
+ *   64 + 64*k: コントローラ k の欄(心拍 / 起動の世代 / 締め出した世代 / 知らせの番号・種類・引数)
+ *   256 + 48*i: 名前の表(名前 32 バイト、位置、大きさ)
+ * 締め出し: 見張り(ブロック側の役)が欄の「締め出した世代」に死んだ世代を書く。自分の世代と同じなら、要求を全部断る
+ * (始めていた書き込みも次の単位で打ち切る)。新しく起動した ufs は世代が上がるので、締め出されない。 */
+#define DC_MAGIC     0x3148534344534655ull   /* "UFSDCSH1" */
+#define DC_HDR_BYTES (2u << 20)
+#define DC_NENT      32u
+typedef struct {
+    volatile uint64_t hb, inc, fence_inc;
+    volatile uint32_t ev_seq, ev_type;
+    volatile uint64_t ev_arg;
+    uint64_t pad[3];
+} dc_ctl_t;
+typedef struct { char name[32]; uint64_t off, bytes; } dc_ent_t;
+typedef struct {
+    uint64_t magic;
+    volatile uint32_t lock, ver;
+    uint64_t size, next;
+    uint64_t pad[4];
+    dc_ctl_t ctl[2];
+    uint8_t  pad2[256 - 64 - 2 * sizeof(dc_ctl_t)];
+    dc_ent_t ent[DC_NENT];
+} dc_hdr_t;
+_Static_assert(sizeof(dc_ctl_t) == 64, "dc_ctl_t");
+_Static_assert(__builtin_offsetof(dc_hdr_t, ent) == 256, "dc_hdr_t");
+static dc_hdr_t *s_dc;            /* NULL = 分け合わない(今までどおり /dev/shm)*/
+static unsigned  s_dc_id;
+static uint64_t  s_dc_inc;        /* 自分の起動の世代 */
+static uint32_t  s_dc_ev_seen;
+static uint64_t  s_dc_hb_t;
+static uint64_t  s_dc_rejects, s_dc_events;
+
+static int dc_fenced(void) { return s_dc != NULL && s_dc->ctl[s_dc_id].fence_inc == s_dc_inc; }
+
+/* 段階 13.2: NTB の模擬(dc_ntb.c)が使う。頭の 4 KiB から、コントローラごとに 512 バイトの交換の欄 */
+int      blk_emul_dc_on(void) { return s_dc != NULL; }
+unsigned blk_emul_dc_id(void) { return s_dc_id; }
+uint64_t blk_emul_dc_inc(void) { return s_dc_inc; }
+void    *blk_emul_dc_area(unsigned k) { return s_dc ? (uint8_t *)s_dc + 4096u + 512u * (k & 1u) : NULL; }
+
+static int dc_attach(void)
+{
+    const char *spec = getenv("UFS_DC_SHARED"), *ids = getenv("UFS_DC_ID");
+    if (spec == NULL || !*spec) return 0;
+    if (ids == NULL || (*ids != '0' && *ids != '1')) { uart_printf("[dc] UFS_DC_ID が 0 / 1 でない\n"); return -1; }
+    /* 「ファイル」か「ファイル@位置+大きさ」(VM の中の /dev/mem。共有の領域を RAM の予約した範囲として見せる形)*/
+    char path[160];
+    snprintf(path, sizeof(path), "%s", spec);
+    off_t off = 0;
+    size_t bytes = 0;
+    char *at = strchr(path, '@');
+    if (at != NULL) {
+        *at = '\0';
+        char *e = NULL;
+        off = (off_t)strtoull(at + 1, &e, 0);
+        if (e == NULL || *e != '+') { uart_printf("[dc] UFS_DC_SHARED が読めない: %s\n", spec); return -1; }
+        bytes = (size_t)strtoull(e + 1, NULL, 0);
+    }
+    const int fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) { uart_printf("[dc] %s を開けない\n", path); return -1; }
+    struct stat st;
+    if (bytes == 0 && fstat(fd, &st) == 0) bytes = (size_t)st.st_size;
+    if (bytes == 0) { close(fd); uart_printf("[dc] %s の大きさが分からない\n", path); return -1; }
+    void *m = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, off);
+    close(fd);
+    if (m == MAP_FAILED) { uart_printf("[dc] %s を写せない\n", path); return -1; }
+    dc_hdr_t *h = (dc_hdr_t *)m;
+    if (h->magic != DC_MAGIC || h->size != bytes) {
+        uart_printf("[dc] 共有の領域の頭が無い(magic %llx、大きさ %llu / %llu。tools/dc_watch.py init で作る)\n",
+                    (unsigned long long)h->magic, (unsigned long long)h->size, (unsigned long long)bytes);
+        munmap(m, bytes); return -1;
+    }
+    s_dc = h;
+    s_dc_id = (unsigned)(*ids - '0');
+    s_dc_inc = __atomic_add_fetch(&h->ctl[s_dc_id].inc, 1u, __ATOMIC_ACQ_REL);
+    s_dc_ev_seen = h->ctl[s_dc_id].ev_seq;
+    /* 心拍はジョブの巡回が始まってから(dc_poll)。ここで進めると、NIC の立ち上げの数秒の間に見張りが「死んだ」と見る */
+    uart_printf("[dc] 共有の領域 %s(%llu MiB)、コントローラ %u、起動の世代 %llu\n", spec, (unsigned long long)(bytes >> 20), s_dc_id,
+                (unsigned long long)s_dc_inc);
+    return 0;
+}
+
+/* 名前で取る。同じ名前・大きさがあればそれ(*had = 1)、無ければ末尾に足す。消すことはしない */
+static void *dc_map(const char *name, size_t bytes, int *had)
+{
+    dc_hdr_t *h = s_dc;
+    *had = 0;
+    while (__atomic_exchange_n(&h->lock, 1u, __ATOMIC_ACQUIRE)) { }
+    void *r = NULL;
+    unsigned i;
+    for (i = 0; i < DC_NENT && h->ent[i].name[0]; i++) {
+        if (strncmp(h->ent[i].name, name, sizeof(h->ent[i].name)) != 0) continue;
+        if (h->ent[i].bytes == bytes) { r = (uint8_t *)h + h->ent[i].off; *had = 1; }
+        else uart_printf("[dc] %s の大きさが違う(%llu / %llu)\n", name, (unsigned long long)h->ent[i].bytes, (unsigned long long)bytes);
+        goto out;
+    }
+    if (i < DC_NENT && h->next + bytes <= h->size) {
+        snprintf(h->ent[i].name, sizeof(h->ent[i].name), "%s", name);
+        h->ent[i].off = h->next;
+        h->ent[i].bytes = bytes;
+        h->next = (h->next + bytes + (2u << 20) - 1u) & ~(uint64_t)((2u << 20) - 1u);
+        r = (uint8_t *)h + h->ent[i].off;
+        memset(r, 0, bytes);
+    } else {
+        uart_printf("[dc] %s(%llu バイト)を置く場所が無い\n", name, (unsigned long long)bytes);
+    }
+out:
+    __atomic_store_n(&h->lock, 0u, __ATOMIC_RELEASE);
+    return r;
+}
+
+/* step ごと: 心拍(1 ms ごと)と、見張りからの知らせ */
+static void dc_poll(void)
+{
+    if (s_dc == NULL) return;
+    const uint64_t now = timer_now();
+    if (now - s_dc_hb_t >= timer_freq() / 1000u) { s_dc_hb_t = now; s_dc->ctl[s_dc_id].hb++; }
+    const uint32_t seq = __atomic_load_n(&s_dc->ctl[s_dc_id].ev_seq, __ATOMIC_ACQUIRE);
+    if (seq == s_dc_ev_seen) return;
+    s_dc_ev_seen = seq;
+    s_dc_events++;
+    ufs_event_t ev = { s_dc->ctl[s_dc_id].ev_type, 0, s_dc->ctl[s_dc_id].ev_arg };
+    uart_printf("[dc] 見張りからの知らせ: %s(コントローラ %llu)\n",
+                ev.type == UFS_EV_PEER_DOWN ? "相方の死" : ev.type == UFS_EV_PEER_UP ? "相方の復帰" : "?", (unsigned long long)ev.arg);
+    ufs_event(&ev);
+}
+
 static void *ev_shm_map(const char *name, size_t bytes, int *had)
 {
+    if (s_dc != NULL) {
+        char nm[32];
+        if (!strcmp(name, "ufs_mirror")) { snprintf(nm, sizeof(nm), "ufs_mirror%u", s_dc_id); name = nm; }
+        return dc_map(name, bytes, had);
+    }
     char path[160];
     snprintf(path, sizeof(path), "%s/%s", ev_shm_dir(), name);
     *had = 0;
@@ -288,6 +427,7 @@ static void *ev_shm_map(const char *name, size_t bytes, int *had)
 
 static void ev_shm_unlink(const char *name)
 {
+    if (s_dc != NULL) return;   /* 分け合う領域は消さない(同じ名前・大きさで作り直すと同じ場所を使う)*/
     char path[160];
     snprintf(path, sizeof(path), "%s/%s", ev_shm_dir(), name);
     (void)unlink(path);
@@ -477,6 +617,7 @@ static int ev_submit(const ev_req_t *r)
 {
     const unsigned me = smp_core_index();
     if (me < 32u && (__atomic_load_n(&s_fenced, __ATOMIC_ACQUIRE) & (1u << me))) { s_fence_rejects++; return BLK_EIO; }
+    if (dc_fenced()) { s_dc_rejects++; return BLK_EIO; }   /* 段階 13: 見張りに締め出された */
     smp_spin_lock(&s_lock);
     if (s_q_count + ev_cq_n() >= s_q_cap) {   /* 完了を待ち行列に積んで cb を待つ分も数える(SMP)*/
         s_st.busy_rejects++;
@@ -601,11 +742,17 @@ static int op_snap_open(blk_vol_t v, blk_snap_id_t s, blk_vol_t *ro_out)
 }
 
 /* ---- 二重化(1 コントローラ)---- */
-static int op_self_id(void) { return 0; }
-static int op_peer_alive(void) { return 0; }
+static int op_self_id(void) { return s_dc ? (int)s_dc_id : 0; }
+static int op_peer_alive(void) { return dc_ntb_connected(); }
 static int op_ic_send(const void *msg, uint32_t len, blk_done_fn cb, void *arg)
 {
-    (void)msg; (void)len; (void)cb; (void)arg;
+    const int r = dc_ntb_connected() ? dc_ntb_send(msg, len) : -1;
+    if (r == 0) {   /* 段階 13.2: 相方へ SEND(送り出しの環へ写したので、すぐ完了)*/
+        s_st.ic_sends++;
+        if (cb) cb(arg, BLK_OK);
+        return BLK_OK;
+    }
+    if (r == -2) return BLK_EBUSY;   /* 段階 13.3: 相方の受け枠が空くまで待つ */
     s_st.ic_send_nopeer++;
     return BLK_ENOPEER;
 }
@@ -627,6 +774,10 @@ static int op_ic_mirror_write(uint32_t off, const void *src, uint32_t len)
     s_st.mirror_writes++;
     s_st.mirror_bytes += len;
     s_st.mirror_pending++;
+    if (dc_ntb_connected()) {   /* 段階 13.2: 相方の受け口へ RDMA_WRITE(待たない)*/
+        if (dc_ntb_mirror_write(off, src, len) != 0) s_st.ic_mirror_lost++;
+        return BLK_OK;
+    }
     if (s_peer == NULL) return BLK_OK;
     /* posted write: 溜めるだけ(相方に届いたかはダミーリードまで分からない)。溢れたら先に届いたことにする */
     if (s_pend_n >= EV_PEND_RECS || len > EV_MIRROR_BYTES - s_pend_used) { s_st.mirror_overflow++; ev_pend_apply(); }
@@ -639,10 +790,15 @@ static int op_ic_mirror_write(uint32_t off, const void *src, uint32_t len)
     s_pend_used += len;
     return BLK_OK;
 }
+uint32_t g_dc_nofence;   /* 段階 13.2 の陰性対照(`dc nofence 1`): ic_fence でダミーリードをしない */
 static void op_ic_fence(void)
 {
     s_st.fences++;
     s_st.mirror_pending = 0;
+    if (dc_ntb_connected()) {
+        if (!g_dc_nofence && dc_ntb_fence() != 0) s_st.ic_fence_fail++;
+        return;
+    }
     if (s_peer) ev_pend_apply();
 }
 
@@ -734,6 +890,11 @@ static int ev_more(const unsigned *budget, unsigned cost, int check_time)
 static int ev_run(ev_req_t *r, unsigned *budget)
 {
     ev_vol_t *v = ev_vol(r->vol);
+    if (dc_fenced()) {   /* 段階 13: 締め出された後は、始めていた要求も打ち切る(一部だけ書いたなら EABORT)*/
+        s_dc_rejects++;
+        r->status = r->prog ? BLK_EABORT : BLK_EIO;
+        return 1;
+    }
     if (!r->started) {
         r->started = 1;
         r->n_eff = r->nblk;
@@ -867,6 +1028,7 @@ static job_result_t ev_step(job_t *self)
     int worked = 0, untimed = 0;
     s_step_deadline = t0 + timer_freq() * EV_STEP_US / 1000000u;
     s_step_units = 0;
+    dc_poll();
     while (n < EV_STEP_REQS && budget > 0 && !(s_step_units && timer_now() >= s_step_deadline)) {
         smp_spin_lock(&s_lock);
         if (s_q_count == 0) { smp_spin_unlock(&s_lock); break; }
@@ -1009,6 +1171,7 @@ int blk_emul_init(uint64_t vol0_mib, unsigned done_core)
 {
     if (s_job != NULL) return 0;
     ev_crc16_init();
+    if (dc_attach() != 0) return -1;
     if (ev_vol_create(0, (vol0_mib << 20) / BLK_LBA_DATA) != 0) {
         uart_printf("[blkemul] ボリューム 0(%llu MiB)を作れない\n", (unsigned long long)vol0_mib);
         return -1;
@@ -1036,6 +1199,10 @@ static void ev_show(void)
 {
     uart_printf("blkemul: delay %u us、待ち行列 %u / %u、picheck %s、pistrict %s\n", (unsigned)s_delay_us, s_q_count, s_q_cap,
                 s_picheck ? "on" : "off", s_pistrict ? "on" : "off");
+    if (s_dc != NULL)
+        uart_printf("blkemul: 分け合う領域: コントローラ %u、世代 %llu(締め出し %llu)、心拍 %llu、締め出しで断った %llu、知らせ %llu\n",
+                    s_dc_id, (unsigned long long)s_dc_inc, (unsigned long long)s_dc->ctl[s_dc_id].fence_inc,
+                    (unsigned long long)s_dc->ctl[s_dc_id].hb, (unsigned long long)s_dc_rejects, (unsigned long long)s_dc_events);
     for (unsigned i = 0; i < BLKEMUL_MAX_VOLS; i++) {
         const ev_vol_t *v = &s_vol[i];
         if (!v->in_use) continue;
@@ -1070,6 +1237,10 @@ static void ev_show(void)
                 (unsigned long long)s_st.mirror_bytes, (unsigned long long)s_st.fences,
                 (unsigned long long)s_st.mirror_pending, (unsigned long long)s_st.mirror_applied,
                 (unsigned long long)s_st.mirror_overflow);
+    if (s_dc != NULL)
+        uart_printf("  NTB: 繋がり %s、send %llu、写しを送れなかった %llu、fence の失敗 %llu、fence を省く %s\n",
+                    dc_ntb_connected() ? "あり" : "無し", (unsigned long long)s_st.ic_sends,
+                    (unsigned long long)s_st.ic_mirror_lost, (unsigned long long)s_st.ic_fence_fail, g_dc_nofence ? "はい" : "いいえ");
     uart_printf("  write log: %s vol %u、%llu 件、データ %llu バイト%s\n", s_wl_on ? "on" : "off", s_wl_vol,
                 (unsigned long long)s_wl_n, (unsigned long long)s_wl_data_used, s_wl_overflow ? "(溢れた)" : "");
 }

@@ -1447,6 +1447,20 @@ int mlx5_net_set_allmulti(int on)
     return rc;
 }
 
+/* 段階 13: 装置 1 つ(VM に渡した VF)だけで立てる。ほかの所が名前で引くので "mlx5-pf1" として登録する。MAC の末尾は IP の末尾
+ * (ホストが VF に割り当てた MAC と合わせる。tools/dc_host.sh)*/
+int mlx5_net_register_single(mlx5_dev_t *dev, uint32_t ip)
+{
+    mlx5_netif_setup(&s_ctx_pf1, &s_state_pf1, dev, "mlx5-pf1", ip, (uint8_t)(ip & 0xffu));
+    if (dev->is_vf) (void)mlx5_nic_vport_set_uc_mac(dev, s_ctx_pf1.mac);
+    netif_register(&s_ctx_pf1);
+    netif_activate(&s_ctx_pf1);
+    mlx5_monitor_set_devs(dev, dev);
+    uart_printf("[mlx5net] single registered: %u.%u.%u.%u(mlx5-pf1)\n", (unsigned)(ip >> 24), (unsigned)((ip >> 16) & 0xffu),
+                (unsigned)((ip >> 8) & 0xffu), (unsigned)(ip & 0xffu));
+    return 0;
+}
+
 int mlx5_net_register_dual(mlx5_dev_t *dev0, mlx5_dev_t *dev1)
 {
     mlx5_netif_setup(&s_ctx_pf0, &s_state_pf0, dev0, "mlx5-pf0",

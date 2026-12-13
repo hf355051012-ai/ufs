@@ -835,6 +835,8 @@ static job_result_t smb_step(job_t *self)
             osal_log(OSAL_LOG_WARN, "smb: 枠 %u が %llu 秒返らない: 状態 %d、接続 %u 世代 %u(いまの世代 %u、持ち主なし %u)、"
                      "コマンド 0x%x、MessageId %llu、仕事 %u\n", x->idx, (unsigned long long)(get_us_from(x->t_get) / 1000000u),
                      x->st, x->ci, x->gen, s_conns[x->ci].gen, x->orphan, x->cmd, (unsigned long long)x->mid, x->w.kind);
+            static int s_stall_dumped;   /* FS の待ちを書き出すのは最初の 1 回だけ */
+            if (!s_stall_dumped && vfs_stall_hook != NULL) { s_stall_dumped = 1; vfs_stall_hook(); }
         }
     }
     const uint64_t us = get_us_from(t0);
