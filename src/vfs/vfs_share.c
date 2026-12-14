@@ -24,6 +24,8 @@ static uint32_t s_head[VFS_SHARE_HASH];
 static uint32_t s_free = NIL, s_n;
 static int      s_inited;
 static struct { uint64_t tag; int (*fn)(const vfs_lkey_t *, uint32_t, uint32_t); } s_check[4];
+static int  (*s_dlg_allow)(const vfs_lkey_t *k, uint32_t dtype);
+static void (*s_dlg_recall)(const vfs_lkey_t *k, uint32_t access);
 
 static uint32_t hash(const vfs_lkey_t *k)
 {
@@ -56,6 +58,39 @@ void vfs_share_set_check(uint64_t tag, int (*fn)(const vfs_lkey_t *k, uint32_t a
 }
 
 int vfs_share_remote(const vfs_lkey_t *k) { return vfs_fwd_fsid_fs(k->fsid) >= 0; }
+
+void vfs_share_set_deleg(int (*allow)(const vfs_lkey_t *k, uint32_t dtype), void (*recall)(const vfs_lkey_t *k, uint32_t access))
+{
+    s_dlg_allow = allow;
+    s_dlg_recall = recall;
+}
+
+void vfs_share_recall_local(const vfs_lkey_t *k, uint32_t access) { if (s_dlg_recall) s_dlg_recall(k, access); }
+
+int vfs_share_peer_deleg_conflict(const vfs_lkey_t *k, uint32_t access)
+{
+    if (!s_inited || s_n == 0) return 0;
+    for (uint32_t i = s_head[hash(k)]; i != NIL; i = s_sh[i].next) {
+        const sh_t *s = &s_sh[i];
+        if (s->key.fsid != k->fsid || s->key.ino != k->ino || VFS_SOWN_TAG(s->owner) != VFS_SOWN_NFS4D) continue;
+        /* 読みの delegation には書きの open、書きの delegation には何でも */
+        if (s->access == 2u || (access & 2u)) { vfs_fwd_recall_send(k->fsid, k->ino, access); return 1; }
+    }
+    return 0;
+}
+
+int vfs_share_peer_blocks_deleg(const vfs_lkey_t *k, uint32_t dtype)
+{
+    if (!s_inited || s_n == 0) return 0;
+    for (uint32_t i = s_head[hash(k)]; i != NIL; i = s_sh[i].next) {
+        const sh_t *s = &s_sh[i];
+        if (s->key.fsid != k->fsid || s->key.ino != k->ino) continue;
+        const uint64_t tag = VFS_SOWN_TAG(s->owner);
+        if (tag == VFS_SOWN_NFS4 && (dtype == 2u || (s->access & 2u))) return 1;    /* 相方の客の open */
+        if (tag == VFS_SOWN_NFS4D && (dtype == 2u || s->access == 2u)) return 1;   /* 相方の客の delegation */
+    }
+    return 0;
+}
 
 static uint32_t find(const vfs_lkey_t *k, uint64_t owner, uint32_t **link)
 {
@@ -116,15 +151,37 @@ void vfs_share_exec(vfs_op_t *op)
         for (uint32_t h = 0; h < VFS_SHARE_HASH; h++)
             for (uint32_t *l = &s_head[h]; *l != NIL;) {
                 const uint32_t i = *l;
-                if (VFS_SOWN_TAG(s_sh[i].owner) == tag && (s_sh[i].owner & VFS_LOWN_PEER)) drop(l, i);
+                const uint64_t t = VFS_SOWN_TAG(s_sh[i].owner);   /* NFSv4 の再起動は delegation の分も */
+                if ((t == tag || (tag == VFS_SOWN_NFS4 && t == VFS_SOWN_NFS4D)) && (s_sh[i].owner & VFS_LOWN_PEER)) drop(l, i);
                 else l = &s_sh[i].next;
             }
         op->status = VFS_OK;
         return;
     }
     const uint32_t access = op->lk_type & 0xFFu, deny = (op->lk_type >> 8) & 0xFFu;
+    const uint32_t want_dlg = (op->lk_type >> VFS_SHARE_DLG_SH) & 3u;
+    op->count = 0;
     uint32_t *link = NULL;
     const uint32_t me = find(&k, owner, &link);
+    if (tag == VFS_SOWN_NFS4D && access != 0) {   /* 相方の客の delegation を置く(照らすのは渡す前に済んでいる)*/
+        uint32_t i = me;
+        if (i == NIL) {
+            if (s_free == NIL) { op->status = VFS_ENOLCK; return; }
+            i = s_free;
+            s_free = s_sh[i].next;
+            s_sh[i].key = k;
+            s_sh[i].owner = owner;
+            s_sh[i].used = 1;
+            uint32_t *h = &s_head[hash(&k)];
+            s_sh[i].next = *h;
+            *h = i;
+            s_n++;
+        }
+        s_sh[i].access = access;
+        s_sh[i].deny = 0;
+        op->status = VFS_OK;
+        return;
+    }
     if (access == 0) {   /* 外す */
         if (me != NIL) drop(link, me);
         op->status = VFS_OK;
@@ -133,8 +190,11 @@ void vfs_share_exec(vfs_op_t *op)
     /* 弱める(今の合格の部分集合)は照らさない(OPEN_DOWNGRADE。衝突は起きえない)*/
     const int weaker = me != NIL && !(access & ~s_sh[me].access) && !(deny & ~s_sh[me].deny);
     if (!weaker) {
-        for (uint32_t i = 0; i < 4u; i++)
-            if (s_check[i].fn && s_check[i].tag == tag && s_check[i].fn(&k, access, deny)) { op->status = VFS_EAGAIN; return; }
+        for (uint32_t i = 0; i < 4u; i++) {
+            if (s_check[i].fn == NULL || s_check[i].tag != tag) continue;
+            const int r = s_check[i].fn(&k, access, deny);
+            if (r) { op->status = r == 2 ? VFS_EBUSY : VFS_EAGAIN; return; }
+        }
         if (peer_conflict(&k, tag, access, deny, owner)) { op->status = VFS_EAGAIN; return; }
     }
     uint32_t i = me;
@@ -154,4 +214,14 @@ void vfs_share_exec(vfs_op_t *op)
     s_sh[i].access = access;
     s_sh[i].deny = deny;
     op->status = VFS_OK;
+    /* 段階 13.3: 相方の客へ delegation を渡してよいか(自分の客の open / delegation と照らす)。よければ表に置いて種類を返す */
+    if (want_dlg && tag == VFS_SOWN_NFS4 && s_dlg_allow && s_dlg_allow(&k, want_dlg)) {
+        vfs_op_t d;
+        kmemset(&d, 0, sizeof(d));
+        d.fh = op->fh;
+        d.lk_owner = VFS_SOWN_NFS4D | VFS_LOWN_PEER | (op->off & 0xFFFFFFFFu);
+        d.lk_type = want_dlg;
+        vfs_share_exec(&d);
+        if (d.status == VFS_OK) op->count = want_dlg;
+    }
 }

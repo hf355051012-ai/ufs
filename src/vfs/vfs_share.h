@@ -19,6 +19,15 @@
  * lk_type = VFS_SHARE_CLEAR なら、lk_owner のプロトコルの、相方の客の予約を全部外す(相方のプロトコルの再起動)。
  * 結果: VFS_OK、衝突なら VFS_EAGAIN、表が満ちたら VFS_ENOLCK。
  *
+ * NFSv4 のファイルの delegation(段階 13.3): 所有者は相方の客の delegation もこの表に持つ(持ち主 = VFS_SOWN_NFS4D | 相方の
+ * client の番号、access = 種類 1 読み / 2 書き)。
+ *   - 所有者でない側の OPEN は、VFS_OP_SHARE の lk_type の 16〜17 ビットに渡したい delegation の種類を入れ、op->off に client の番号を
+ *     入れる。所有者は共有の予約を認めた後、自分の客の open / delegation と照らして渡してよければ表に置き、op->count に種類を返す
+ *     (0 = 渡さない)。所有者でない側はそれより強い delegation を渡さない。渡さなかったら(認められたのに)外しを送る。
+ *   - 相方から来た OPEN は、所有者の客の delegation と衝突すれば、所有者が自分の客へ呼び戻しを出して VFS_EBUSY を返す(相方は DELAY)。
+ *   - 所有者の客の OPEN が相方の客の delegation と衝突すれば、所有者は相方へ RECALL のメッセージを送り、自分の客には DELAY を返す。
+ *     相方は自分の客へ CB_RECALL を出し、返る(または取り消す)と外しを送る。
+ *
  * freestanding(klib だけ)。呼ぶのはプロトコルのコアから。
  * ===============================================================*/
 #include <stdint.h>
@@ -28,12 +37,23 @@
 #define VFS_SHARE_HASH  4096u
 #define VFS_SOWN_NLM    (1ull << 56)
 #define VFS_SOWN_NFS4   (2ull << 56)
+#define VFS_SOWN_NFS4D  (3ull << 56)
+#define VFS_SHARE_DLG_SH 16u
 #define VFS_SHARE_CLEAR 0xFFFF0000u
 #define VFS_SOWN_TAG(o) ((o) & (0x7Full << 56))
 
 struct vfs_op;
-/* プロトコルが差す: 自分の客の予約と衝突するか(1 = 衝突)。tag = VFS_SOWN_* */
+/* プロトコルが差す: 自分の客の予約と衝突するか(1 = 衝突、2 = 待たせる(自分の客の delegation を呼び戻している))。tag = VFS_SOWN_* */
 void vfs_share_set_check(uint64_t tag, int (*fn)(const vfs_lkey_t *k, uint32_t access, uint32_t deny));
+/* NFSv4 が差す: allow = 相方の客にこの種類の delegation を渡してよいか(自分の客の open / delegation と照らす)。
+ * recall = 相方の所有者から呼び戻しを頼まれた(自分の客の delegation のうち、access の open と衝突するものを呼び戻す)*/
+void vfs_share_set_deleg(int (*allow)(const vfs_lkey_t *k, uint32_t dtype), void (*recall)(const vfs_lkey_t *k, uint32_t access));
+/* 所有者: 相方の客の delegation が自分の客の access の open と衝突するか(1 = 衝突。相方へ呼び戻しを頼んだ)*/
+int  vfs_share_peer_deleg_conflict(const vfs_lkey_t *k, uint32_t access);
+/* 所有者: 自分の客へ dtype の delegation を渡すのを相方の客の open / delegation が妨げるか */
+int  vfs_share_peer_blocks_deleg(const vfs_lkey_t *k, uint32_t dtype);
+/* vfs_fwd が呼ぶ: 相方から呼び戻しを頼まれた */
+void vfs_share_recall_local(const vfs_lkey_t *k, uint32_t access);
 /* このファイルの判定が相方(所有者)にあるか */
 int  vfs_share_remote(const vfs_lkey_t *k);
 /* 所有者: 相方の客の予約と衝突するか(tag のプロトコルの分だけ)*/

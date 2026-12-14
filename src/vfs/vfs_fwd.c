@@ -28,7 +28,7 @@ int  fs_ops_gate_take(vfs_op_t *op);
 void fs_ops_gate_release(vfs_op_t *op);
 void fs_ops_proto_hook(uint64_t fsid, uint64_t ino, uint32_t origin);   /* プロトコルの口へだけ渡す */
 
-enum { M_OP = 0x46570001u, M_DATA, M_REPLY, M_RDATA, M_ROOTQ, M_ROOTA, M_HOOK, M_LKNOTE };
+enum { M_OP = 0x46570001u, M_DATA, M_REPLY, M_RDATA, M_ROOTQ, M_ROOTA, M_HOOK, M_LKNOTE, M_RECALL };
 
 typedef struct { uint32_t type, len, slot, gen; } mhdr_t;
 typedef struct {
@@ -106,7 +106,7 @@ static uint32_t s_sq_h, s_sq_t;
 #define SQ_N (2u * FWD_SLOTS + 1u)
 /* 枠を待つ操作(op->p.fnext で繋ぐ)*/
 static vfs_op_t *s_wait_h, *s_wait_t;
-static struct { uint64_t fsid, ino; uint32_t origin, kind; } s_hq[FWD_HOOKQ];   /* kind: M_HOOK / M_LKNOTE */
+static struct { uint64_t fsid, ino; uint32_t origin, kind; } s_hq[FWD_HOOKQ];   /* kind: M_HOOK / M_LKNOTE / M_RECALL(origin = access)*/
 static vfs_op_t s_iop[FWD_IOPS];
 static uint32_t s_iop_free[FWD_IOPS], s_iop_nfree;
 static uint32_t s_hq_h, s_hq_t;
@@ -118,7 +118,7 @@ static uint64_t s_loop_h, s_loop_t;
 static struct {
     uint64_t ops, done, by_type[VFS_OP_MAX_], msgs_tx, msgs_rx, bytes_tx, bytes_rx, busy, waits_slot, waits_area, waits_gate,
              served, hooks_tx, hooks_rx, hook_drop, stale, bad, lk_fwd, lk_served, lk_unlock_sent, lk_unlock_drop, lk_notes,
-             sh_fwd, sh_served, sh_denied, sh_post;
+             sh_fwd, sh_served, sh_denied, sh_post, sh_busy, dlg_granted, recall_tx, recall_rx;
     uint64_t lat_sum_ns, lat_max_ns;
     uint32_t inflight, inflight_max;
 } s_st;
@@ -350,6 +350,8 @@ static void sv_exec(sv_t *s)
         s_st.sh_served++;
         vfs_share_exec(op);
         if (op->status == VFS_EAGAIN) s_st.sh_denied++;
+        if (op->status == VFS_EBUSY) s_st.sh_busy++;
+        if (op->count) s_st.dlg_granted++;
         sv_done(op);
         return;
     }
@@ -520,6 +522,13 @@ void vfs_fwd_recv(const void *msg, uint32_t len)
         fs_ops_proto_hook(m->fsid, m->ino, m->origin);
         break;
     }
+    case M_RECALL: {   /* 所有者の客の open と衝突した: 自分の客の delegation を呼び戻す */
+        const m_hook_t *m = (const m_hook_t *)msg;
+        const vfs_lkey_t k = { m->fsid, m->ino };
+        s_st.recall_rx++;
+        vfs_share_recall_local(&k, m->origin);
+        break;
+    }
     case M_LKNOTE: {   /* 所有者の表でロックが外れた: 自分の客の待つロックを見直す */
         const m_hook_t *m = (const m_hook_t *)msg;
         const vfs_lkey_t k = { m->fsid, m->ino };
@@ -577,6 +586,19 @@ void vfs_fwd_lock_changed(uint64_t fsid, uint64_t ino)
     s_hq[s_hq_t].origin = 0;
     s_hq[s_hq_t].kind = M_LKNOTE;
     s_hq_t = nt;
+}
+
+void vfs_fwd_recall_send(uint64_t fsid, uint64_t ino, uint32_t access)
+{
+    if (!s_on || s_loop) return;
+    const uint32_t nt = (s_hq_t + 1u) % FWD_HOOKQ;
+    if (nt == s_hq_h) { s_st.hook_drop++; return; }
+    s_hq[s_hq_t].fsid = fsid;
+    s_hq[s_hq_t].ino = ino;
+    s_hq[s_hq_t].origin = access;
+    s_hq[s_hq_t].kind = M_RECALL;
+    s_hq_t = nt;
+    s_st.recall_tx++;
 }
 
 static void iop_done(vfs_op_t *op)
@@ -854,9 +876,11 @@ void vfs_fwd_show(void)
     osal_log(OSAL_LOG_INFO, "vfs-fwd: 範囲ロック 頼んだ %llu・受けて判定した %llu・外しを送った %llu(落とした %llu)・外れた知らせ %llu\n",
              (unsigned long long)s_st.lk_fwd, (unsigned long long)s_st.lk_served, (unsigned long long)s_st.lk_unlock_sent,
              (unsigned long long)s_st.lk_unlock_drop, (unsigned long long)s_st.lk_notes);
-    osal_log(OSAL_LOG_INFO, "vfs-fwd: 共有の予約 頼んだ %llu・受けて判定した %llu(断った %llu)・外し / 弱めを送った %llu、相方の客の予約 %u\n",
-             (unsigned long long)s_st.sh_fwd, (unsigned long long)s_st.sh_served, (unsigned long long)s_st.sh_denied,
-             (unsigned long long)s_st.sh_post, vfs_share_count());
+    osal_log(OSAL_LOG_INFO, "vfs-fwd: 共有の予約 頼んだ %llu・受けて判定した %llu(断った %llu・待たせた %llu)・外し / 弱めを送った %llu、"
+             "相方の客の予約と delegation %u\n", (unsigned long long)s_st.sh_fwd, (unsigned long long)s_st.sh_served,
+             (unsigned long long)s_st.sh_denied, (unsigned long long)s_st.sh_busy, (unsigned long long)s_st.sh_post, vfs_share_count());
+    osal_log(OSAL_LOG_INFO, "vfs-fwd: delegation 相方の客へ渡すのを認めた %llu、呼び戻しを頼んだ %llu・頼まれた %llu\n",
+             (unsigned long long)s_st.dlg_granted, (unsigned long long)s_st.recall_tx, (unsigned long long)s_st.recall_rx);
     osal_log(OSAL_LOG_INFO, "vfs-fwd: 待ち 枠 %llu・領域 %llu・門 %llu。知らせ 送り %llu・受け %llu・捨てた %llu。古い答え %llu、壊れた %llu\n",
              (unsigned long long)s_st.waits_slot, (unsigned long long)s_st.waits_area, (unsigned long long)s_st.waits_gate,
              (unsigned long long)s_st.hooks_tx, (unsigned long long)s_st.hooks_rx, (unsigned long long)s_st.hook_drop,

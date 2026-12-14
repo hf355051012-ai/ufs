@@ -53,6 +53,8 @@ void vfs_fwd_lock_changed(uint64_t fsid, uint64_t ino);   /* 自分が所有者�
  * (fh は根)。範囲ロックの外し・共有の予約(vfs_share.c)が使う */
 void vfs_fwd_post(uint64_t fsid, uint64_t ino, int type, uint64_t owner, uint32_t lk_type, uint64_t off, uint64_t len);
 void vfs_fwd_post_all(int type, uint64_t owner, uint32_t lk_type);
+/* 相方の客の delegation の呼び戻しを相方へ頼む(所有者の客の access の open と衝突した)*/
+void vfs_fwd_recall_send(uint64_t fsid, uint64_t ino, uint32_t access);
 
 void vfs_fwd_recv(const void *msg, uint32_t len);   /* ufs_ic_recv から */
 void vfs_fwd_event(uint32_t type, uint64_t arg);    /* ufs_event から */

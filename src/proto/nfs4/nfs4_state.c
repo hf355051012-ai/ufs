@@ -464,6 +464,9 @@ static void state_drop(n4_state_t *s)
     if (s->owner < N4_OWNERS && s_own_nst[s->owner]) s_own_nst[s->owner]--;
     /* 段階 13.3: 所有者でない FS の open なら、所有者の表から共有の予約を外させる(持ち主 = open-owner の番号。答えは待たない)*/
     if (s->kind == N4S_OPEN && vfs_share_remote(&s->key)) vfs_share_send(&s->key, n4s_share_owner(s->owner), 0, 0);
+    /* ファイルの delegation も(持ち主 = client の番号。取り消して外しを送った後でも、もう一度送って害は無い)*/
+    if (s->kind == N4S_DELEG && s->dtype != N4_DT_DIR && vfs_share_remote(&s->key))
+        vfs_share_send(&s->key, VFS_SOWN_NFS4D | s->client, 0, 0);
     if (s->kind == N4S_OPEN) s_nst_open--;
     if (s->kind == N4S_LOCK) s_nst_lock--;
     if (s->kind == N4S_DELEG && s->dtype == N4_DT_DIR && g_n4_ndirdeleg) g_n4_ndirdeleg--;   /* 段階 10 */

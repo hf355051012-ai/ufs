@@ -61,6 +61,7 @@ typedef struct n4c {
     /* OPEN */
     uint32_t      o_access, o_deny, o_type, o_how, o_claim, o_ownerlen, o_created;
     uint32_t      o_share;        /* 段階 13.3: 所有者が共有の予約を認めた(0 = まだ聞いていない、1 = 認めた)*/
+    uint32_t      o_dlg;          /* 段階 13.3: 所有者が相方の客(自分の客)へ渡すのを認めた delegation の種類(0 = 渡さない)*/
     const uint8_t *o_owner;
     uint8_t       o_verf[NFS4_VERIFIER];
     vfs_fh_t      o_dir;
@@ -1654,10 +1655,12 @@ enum { CLAIM_NULL = 0, CLAIM_PREVIOUS = 1, CLAIM_DELEGATE_CUR = 2, CLAIM_DELEGAT
  * ほかの OPEN が衝突したら(読みの delegation に書きの OPEN、書きの delegation に何でも)CB_RECALL を送り DELAY で答える。
  * lease の間に DELEGRETURN が来なければ取り消す(revoked。その stateid の READ / TEST_STATEID は DELEG_REVOKED、
  * SEQUENCE の旗 RECALLABLE_STATE_REVOKED は FREE_STATEID まで立てる)。*/
-static uint32_t deleg_conflict(n4c_t *c, const vfs_lkey_t *k, uint32_t access, uint32_t client)
+/* peer = 1: 自分が所有者の FS なら、相方の客の delegation とも照らす(衝突すれば相方へ呼び戻しを頼んで DELAY。段階 13.3)*/
+static uint32_t deleg_conflict(n4c_t *c, const vfs_lkey_t *k, uint32_t access, uint32_t client, int peer)
 {
     (void)c;
     uint32_t st = 0;
+    if (peer && vfs_share_peer_deleg_conflict(k, access)) st = NFS4ERR_DELAY;
     /* そのファイルの鎖だけを見る(段階 10、PLAN.md 7.1 の区切り D)*/
     for (n4_state_t *d = n4s_file_next(k, NULL); d; d = n4s_file_next(k, d)) {
         if (!d->in_use || d->kind != N4S_DELEG || d->revoked) continue;
@@ -1672,6 +1675,7 @@ static uint32_t deleg_conflict(n4c_t *c, const vfs_lkey_t *k, uint32_t access, u
         if (d->recall_t == 0 || get_us_from(d->recall_t) >= (uint64_t)NFS4_LEASE_S * 1000000ull) {
             d->revoked = 1;
             g_n4_client[d->client].revoked++;
+            if (vfs_share_remote(k)) vfs_share_send(k, VFS_SOWN_NFS4D | d->client, 0, 0);   /* 段階 13.3: 所有者の表から外させる */
             osal_log(OSAL_LOG_INFO, "nfs4: 返らない delegation を取り消した(client %llx)\n",
                      (unsigned long long)g_n4_client[d->client].clientid);
             continue;
@@ -1701,6 +1705,8 @@ static n4_state_t *deleg_grant(n4c_t *c, const vfs_lkey_t *k, uint32_t client, u
         if (first->client == client && first->dtype == (wr ? 2u : 1u)) return first;   /* もう持っている */
         return NULL;
     }
+    /* 段階 13.3: 所有者でない FS は所有者が認めた種類まで。所有者の FS は相方の客の open / delegation が妨げないこと */
+    if (vfs_share_remote(k) ? c->o_dlg < (wr ? 2u : 1u) : vfs_share_peer_blocks_deleg(k, wr ? 2u : 1u)) return NULL;
     n4_state_t *d = n4s_state_new(N4S_DELEG, client, N4_OWNERS, k, N4_STATES);
     if (d == NULL) return NULL;
     d->fh = c->cur.fh;
@@ -1728,6 +1734,7 @@ static int open_share_done(n4c_t *c)
     if (c->op.status == VFS_EAGAIN) return done_err(c, NFS4ERR_SHARE_DENIED);
     if (c->op.status != VFS_OK) return done_err(c, c->op.status == VFS_ENOLCK ? NFS4ERR_RESOURCE : NFS4ERR_DELAY);
     c->o_share = 1;
+    c->o_dlg = (uint32_t)c->op.count;
     return open_finish(c);   /* もう一度、自分の表で照らしてから置く(聞いている間に変わったかもしれない)*/
 }
 
@@ -1743,7 +1750,7 @@ static int open_finish(n4c_t *c)
     n4_state_t *s = NULL;
     for (n4_state_t *t = n4s_file_next(&k, NULL); t; t = n4s_file_next(&k, t))
         if (t->in_use && !t->closed && t->kind == N4S_OPEN && t->owner == oi && (s == NULL || t < s)) s = t;
-    const uint32_t dst = deleg_conflict(c, &k, c->o_access, ci);
+    const uint32_t dst = deleg_conflict(c, &k, c->o_access, ci, 1);
     if (dst) { open_share_undo(c, &k, s); return done_err(c, dst); }
     if (n4s_share_conflict(&k, c->o_access, c->o_deny, s)) { open_share_undo(c, &k, s); return done_err(c, NFS4ERR_SHARE_DENIED); }
     if (!c->o_share && vfs_share_remote(&k)) {   /* 段階 13.3: 所有者でない FS: 合わせた access / deny を所有者に照らしてもらう */
@@ -1751,6 +1758,13 @@ static int open_finish(n4c_t *c)
         c->op.fh = c->cur.fh;
         c->op.lk_owner = n4s_share_owner(oi);
         c->op.lk_type = ((s ? s->access : 0u) | c->o_access) | (((s ? s->deny : 0u) | c->o_deny) << 8);
+        /* 渡したい delegation の種類(deleg_grant の前の条件と同じ)。client の番号は所有者の表の持ち主になる */
+        const uint32_t want = c->u32e & 0xFF00u;
+        const int wr = (want == 0x200u || want == 0x300u) && (c->o_access & OPEN4_SHARE_ACCESS_WRITE);
+        if ((want == 0x100u || want == 0x300u || (want == 0x200u && wr)) && c->o_claim != CLAIM_PREVIOUS &&
+            n4cb_session_of(ci) != N4_SESSIONS)
+            c->op.lk_type |= (wr ? 2u : 1u) << VFS_SHARE_DLG_SH;
+        c->op.off = ci;
         c->op.type = VFS_OP_SHARE;
         c->op.cred = &c->cred;
         c->op.done = op_done;
@@ -1782,6 +1796,13 @@ static int open_finish(n4c_t *c)
     n4a_put_bitmap(e, c->sset);
     const uint32_t want = c->u32e & 0xFF00u;
     n4_state_t *dl = deleg_grant(c, &k, ci, want);
+    if (c->o_dlg && dl == NULL) {   /* 段階 13.3: 所有者は認めたが渡さなかった: 前から持つものが無ければ所有者の表から外させる */
+        const n4_state_t *have = NULL;
+        for (const n4_state_t *t = n4s_file_next(&k, NULL); t; t = n4s_file_next(&k, t))
+            if (t->in_use && t->kind == N4S_DELEG && t->client == ci && !t->revoked) have = t;
+        vfs_share_send(&k, VFS_SOWN_NFS4D | ci, have ? have->dtype : 0u, 0);
+    }
+    c->o_dlg = 0;
     if (dl) {
         nfs4_stateid_t ds;
         n4s_stateid_of(dl, &ds);
@@ -1940,6 +1961,7 @@ static int op_open(n4c_t *c)
     }
     c->o_created = 0;
     c->o_share = 0;
+    c->o_dlg = 0;
     kmemset(&c->pre, 0, sizeof(c->pre));
     kmemset(&c->dattr, 0, sizeof(c->dattr));
     if (c->o_claim == CLAIM_NULL) {
@@ -2825,9 +2847,34 @@ static job_result_t nfs4_step(job_t *self)
 
 
 
+/* ---- 段階 13.3: 所有者として相方の客の OPEN / delegation を照らす ---- */
+/* 相方の客の OPEN: 自分の客の delegation と衝突すれば呼び戻して待たせる(2)、自分の客の open と共有の予約が衝突すれば断る(1)*/
+static int peer_open_check(const vfs_lkey_t *k, uint32_t access, uint32_t deny)
+{
+    if (deleg_conflict(NULL, k, access, N4_CLIENTS, 0)) return 2;
+    return n4s_share_conflict_local(k, access, deny, NULL) ? 1 : 0;
+}
+
+/* 相方の客へ dtype の delegation を渡してよいか: 自分の客の open と delegation と照らす(deleg_grant と同じ決まり)*/
+static int peer_deleg_allow(const vfs_lkey_t *k, uint32_t dtype)
+{
+    if (n4s_in_grace()) return 0;
+    for (const n4_state_t *t = n4s_file_next(k, NULL); t; t = n4s_file_next(k, t)) {
+        if (!t->in_use || t->closed) continue;
+        if (t->kind == N4S_DELEG && !t->revoked && (dtype == 2u || t->dtype == 2u)) return 0;
+        if (t->kind == N4S_OPEN && (dtype == 2u || (t->access & OPEN4_SHARE_ACCESS_WRITE))) return 0;
+    }
+    return 1;
+}
+
+/* 所有者から呼び戻しを頼まれた: 自分の客の delegation のうち access の open と衝突するものを呼び戻す(返らなければ lease で取り消す)*/
+static void peer_recall(const vfs_lkey_t *k, uint32_t access) { (void)deleg_conflict(NULL, k, access, N4_CLIENTS, 0); }
+
 int nfs4_init(void)
 {
     n4s_init();
+    vfs_share_set_check(VFS_SOWN_NFS4, peer_open_check);   /* nfs4_state の差したもの(delegation を見ない)を置き換える */
+    vfs_share_set_deleg(peer_deleg_allow, peer_recall);
     n4cb_init();
     (void)vfs_set_dir_hook(dd_dir_changed);
     (void)vfs_set_dir_gate(dd_dir_gate);
