@@ -33,6 +33,7 @@
 #include "nfs4_int.h"
 #include "nlm.h"
 #include "vfs_stable.h"
+#include "vfs_share.h"
 #include "crypto.h"
 #include "klib.h"
 #include "osal.h"
@@ -264,9 +265,12 @@ void n4s_reboot(void)
     n4s_boot(0);
 }
 
+static int share_check(const vfs_lkey_t *k, uint32_t access, uint32_t deny) { return n4s_share_conflict_local(k, access, deny, NULL); }
+
 void n4s_init(void)
 {
     if (g_n4_boot == 0) new_boot();
+    vfs_share_set_check(VFS_SOWN_NFS4, share_check);   /* 段階 13.3: 相方の客の OPEN を所有者の自分が照らす */
 }
 
 /* grace はサーバに 1 つ(NLM と共有。vfs_lock の grace)*/
@@ -458,6 +462,8 @@ static void state_drop(n4_state_t *s)
         }
     }
     if (s->owner < N4_OWNERS && s_own_nst[s->owner]) s_own_nst[s->owner]--;
+    /* 段階 13.3: 所有者でない FS の open なら、所有者の表から共有の予約を外させる(持ち主 = open-owner の番号。答えは待たない)*/
+    if (s->kind == N4S_OPEN && vfs_share_remote(&s->key)) vfs_share_send(&s->key, n4s_share_owner(s->owner), 0, 0);
     if (s->kind == N4S_OPEN) s_nst_open--;
     if (s->kind == N4S_LOCK) s_nst_lock--;
     if (s->kind == N4S_DELEG && s->dtype == N4_DT_DIR && g_n4_ndirdeleg) g_n4_ndirdeleg--;   /* 段階 10 */
@@ -559,6 +565,7 @@ void n4s_restart(void)
         n++;
     }
     (void)vfs_lock_release_if(pred_nfs4, NULL);   /* NFSv4 のロックだけ(NLM は `nlm restart` が別に模擬する)*/
+    vfs_share_clear_send(VFS_SOWN_NFS4);           /* 段階 13.3: 所有者でない FS の共有の予約を所有者の表から外させる */
     kmemset(g_n4_client, 0, sizeof(g_n4_client));
     kmemset(g_n4_session, 0, sizeof(g_n4_session));
     kmemset(g_n4_sess_cl, 0, sizeof(g_n4_sess_cl));
@@ -791,7 +798,17 @@ int n4s_courtesy_expire(uint32_t client)
     return 1;
 }
 
+/* 段階 13.3: 所有者の表に置く持ち主の値(open-owner の番号。(持ち主, ファイル) に open は 1 つ)*/
+uint64_t n4s_share_owner(uint32_t oi) { return VFS_SOWN_NFS4 | oi; }
+
+/* 自分の客の open と、所有者の表にある相方の客の open(自分が所有者の FS のとき)の両方を照らす */
 int n4s_share_conflict(const vfs_lkey_t *k, uint32_t access, uint32_t deny, const n4_state_t *except)
+{
+    if (n4s_share_conflict_local(k, access, deny, except)) return 1;
+    return vfs_share_peer_conflict(k, VFS_SOWN_NFS4, access, deny);
+}
+
+int n4s_share_conflict_local(const vfs_lkey_t *k, uint32_t access, uint32_t deny, const n4_state_t *except)
 {
     /* 衝突の相手が lease の切れた client なら捨てて見直す(相手が何人いても。client の数で終わる)。
      * 相手はそのファイルの鎖で探し、前と同じく番号の一番小さい相手を選ぶ(段階 10)*/

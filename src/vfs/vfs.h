@@ -173,6 +173,8 @@ enum {
      * 含む)、持ち主は lk_owner、種類は lk_type(VFS_LK_*)。LOCK / LOCKT が衝突すれば status = VFS_EAGAIN で lkc_* に相手の 1 つ、
      * 表が満ちれば VFS_ENOLCK。LOCK が置けたら、所有者でない側の表にも同じものを写す(持ち主ごとの問い合わせと片付けは写しで答える)*/
     VFS_OP_LOCK, VFS_OP_LOCKT, VFS_OP_LOCKU,
+    /* 段階 13.3: 共有の予約(NFSv4 の OPEN の access / deny、NLM の SHARE)を所有者で判定する。引数と結果は vfs_share.h */
+    VFS_OP_SHARE,
     /* FS の内側で使う(呼び出し側は使わない) */
     VFS_OP_MOUNT_, VFS_OP_UNMOUNT_, VFS_OP_REAP_, VFS_OP_FREEZE_, VFS_OP_THAW_,
     VFS_OP_FI_,              /* 複数コア: ほかのノードの解放の記録を当てる(段階 12)*/

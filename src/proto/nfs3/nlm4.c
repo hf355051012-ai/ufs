@@ -22,6 +22,7 @@
 #include "rpcbind.h"
 #include "rpc_clnt.h"
 #include "vfs_lock.h"
+#include "vfs_share.h"
 #include "vfs.h"
 #include "klib.h"
 #include "osal.h"
@@ -381,7 +382,7 @@ static void on_unlock(const vfs_lkey_t *k) { (void)k; s_rescan = 1; s_note_gen++
 /* ---- 所有者でない FS のロック(段階 13.3)----
  * TEST / LOCK は所有者へ聞いて答える(RPC_ASYNC で後から答える。*_MSG は答えを *_RES で送る)。待つロックの置き直しも所有者へ聞く */
 #define NLM_AOPS 256u
-enum { A_TEST = 1, A_LOCK, A_PROBE };
+enum { A_TEST = 1, A_LOCK, A_PROBE, A_SHARE };
 typedef struct {
     vfs_op_t    op;
     int         kind, used;
@@ -398,7 +399,7 @@ typedef struct {
 } nlm_aop_t;
 static nlm_aop_t s_aop[NLM_AOPS];
 static int       s_async;                /* いまの手続きは後で答える */
-static struct { uint64_t test, lock, probe, busy, udp; } s_ast;
+static struct { uint64_t test, lock, probe, share, busy, udp; } s_ast;
 
 static nlm_aop_t *aop_get(void)
 {
@@ -523,6 +524,8 @@ static int pred_hosts(uint64_t o, void *arg)
 static void share_free(uint32_t i)
 {
     if (!bm_get(s_share_used, i)) return;
+    /* 段階 13.3: 所有者でない FS の共有なら、所有者の表からも外させる(答えは待たない)*/
+    if (vfs_share_remote(&s_share[i].key)) vfs_share_send(&s_share[i].key, VFS_SOWN_NLM | i, 0, 0);
     chain_del(&s_sh_head[key_hash(&s_share[i].key)], s_sh_next, i);
     bm_off(s_share_used, i);
     if (s_host_nshare[s_share_host[i]]) s_host_nshare[s_share_host[i]]--;
@@ -803,6 +806,27 @@ static void do_granted(xdr_dec_t *a, xdr_enc_t *r, int *bad)
     put_res(r, ck, ckn, NLM4_DENIED);
 }
 
+/* 段階 13.3: 所有者に断られた仮の共有を戻す(prev = mode | access << 8、0x10000 = 新しく作ったので空ける)*/
+static void share_undo(uint32_t i, uint32_t prev)
+{
+    if (i >= NLM_SHARES || !bm_get(s_share_used, i)) return;
+    if (prev & 0x10000u) { share_free(i); return; }
+    s_share[i].mode = prev & 0xFFu;
+    s_share[i].access = (prev >> 8) & 0xFFu;
+    if (vfs_share_remote(&s_share[i].key)) vfs_share_send(&s_share[i].key, VFS_SOWN_NLM | i, s_share[i].access, s_share[i].mode);
+}
+
+/* 段階 13.3: 相方の客の SHARE を所有者の自分が照らす(自分の客の共有と衝突するか)*/
+static int share_check(const vfs_lkey_t *k, uint32_t access, uint32_t mode)
+{
+    for (uint16_t j = s_sh_head[key_hash(k)]; j; j = s_sh_next[j - 1u]) {
+        const nlm_share_t *s = &s_share[j - 1u];
+        if (s->key.fsid != k->fsid || s->key.ino != k->ino) continue;
+        if ((s->access & mode) || (s->mode & access)) return 1;
+    }
+    return 0;
+}
+
 /* SHARE / UNSHARE。res は nlm4_shareres(cookie, stat, sequence)*/
 static void do_share(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r, int *bad, int un)
 {
@@ -841,6 +865,10 @@ static void do_share(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r, int *bad, int u
             }
             if (!un && ((s->access & mode) || (s->mode & access))) stat = NLM4_DENIED;
         }
+        /* 段階 13.3: 自分が所有者の FS なら、相方の客の共有とも照らす */
+        if (!un && stat == NLM4_GRANTED && vfs_share_peer_conflict(&k, VFS_SOWN_NLM, access, mode)) stat = NLM4_DENIED;
+        uint32_t prev = 0x10000u;   /* 所有者に断られたときに戻す値(mode | access << 8、0x10000 = 新しく作った)*/
+        if (!un && stat == NLM4_GRANTED && mine != NLM_SHARES) prev = s_share[mine].mode | (s_share[mine].access << 8);
         if (un) {
             if (mine != NLM_SHARES) share_free(mine);
         } else if (stat == NLM4_GRANTED) {
@@ -862,6 +890,24 @@ static void do_share(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r, int *bad, int u
                 kmemcpy(m->oh, l.oh, ohn);
                 m->mode = mode; m->access = access;
             }
+        }
+        /* 段階 13.3: 所有者でない FS: 置いたもの(仮)を所有者に照らしてもらい、後で答える(断られたら戻す)*/
+        if (!un && stat == NLM4_GRANTED && vfs_share_remote(&k)) {
+            nlm_aop_t *ap = remote_start(ctx, A_SHARE, ck, ckn);
+            if (ap != NULL) {
+                ap->widx = mine;
+                ap->wcookie = prev;
+                ap->op.type = VFS_OP_SHARE;
+                ap->op.fh.fsid = k.fsid;
+                ap->op.fh.ino = k.ino;
+                ap->op.lk_owner = VFS_SOWN_NLM | mine;
+                ap->op.lk_type = access | (mode << 8);
+                ap->op.done = aop_done;
+                if (vfs_share_submit(&ap->op) == 0) { s_ast.share++; s_async = 1; return; }
+                ap->used = 0;
+            }
+            share_undo(mine, prev);
+            stat = NLM4_DENIED_NOLOCKS;
         }
     }
     put_res(r, ck, ckn, stat);
@@ -908,6 +954,16 @@ static void aop_done(vfs_op_t *op)
     a->used = 0;
     const int rc = op->status == VFS_OK ? 0 : op->status == VFS_EAGAIN ? 1 : -1;
     const vfs_lkey_t k = { op->fh.fsid, op->fh.ino };
+    if (a->kind == A_SHARE) {   /* 段階 13.3: 所有者の答え。断られたら仮に置いたものを戻す */
+        if (rc != 0) share_undo(a->widx, a->wcookie);
+        const uint32_t sv = s_vers;
+        s_vers = a->vers;
+        put_res(&a->call->enc, a->ck, a->ckn, rc == 0 ? NLM4_GRANTED : rc > 0 ? NLM4_DENIED : NLM4_DENIED_NOLOCKS);
+        xdr_put_u32(&a->call->enc, 0);   /* sequence */
+        s_vers = sv;
+        rpc_call_finish(a->call, RPC_SUCCESS);
+        return;
+    }
     if (a->kind == A_PROBE) {
         nlm_wait_t *w = &s_wait[a->widx];
         if (w->st != W_PROBE || w->cookie != a->wcookie) {   /* 待ちが消えた(客が諦めた): 置けたものは外す */
@@ -1090,6 +1146,7 @@ static job_result_t nlm_step(job_t *self)
 int nlm_init(void)
 {
     vfs_lock_set_notify(on_unlock);
+    vfs_share_set_check(VFS_SOWN_NLM, share_check);
     if (rpc_find_program(NLM_PROG) == NULL && rpc_register(&s_nlm_prog) != 0) return -1;
     if (rpc_find_program(NSM_PROG) == NULL && rpc_register(&s_nsm_prog) != 0) return -1;
     int rc = 0;
@@ -1140,6 +1197,7 @@ static void send_notify(uint32_t hi)
 void nlm_clear(void)
 {
     vfs_lock_clear();
+    vfs_share_clear_send(VFS_SOWN_NLM);   /* 段階 13.3: 所有者でない FS の共有を所有者の表から外させる */
     for (uint32_t i = bm_next(s_wait_used, NLM_WAITS, 0); i < NLM_WAITS; i = bm_next(s_wait_used, NLM_WAITS, i + 1u)) wait_free(&s_wait[i]);
     kmemset(s_share, 0, sizeof(s_share));
     kmemset(s_sh_head, 0, sizeof(s_sh_head));
@@ -1329,10 +1387,10 @@ void nlm_show(void)
     osal_log(OSAL_LOG_INFO, "nlm: GRANTED の知らせ %u(受けた %u、要らない %u、届かない %u)、*_RES %u(失敗 %u)、客の表が一杯 %u、"
              "待ちの表が一杯 %u\n", s_st.granted_sent, s_st.granted_ok, s_st.granted_denied, s_st.granted_fail, s_st.res_sent,
              s_st.res_fail, s_st.no_host, s_st.no_wait);
-    if (s_ast.test || s_ast.lock || s_ast.probe || s_ast.busy || s_ast.udp)
-        osal_log(OSAL_LOG_INFO, "nlm: 所有者へ聞いた TEST %llu / LOCK %llu / 待ちの置き直し %llu、空きが無い %llu、UDP で聞けない %llu\n",
+    if (s_ast.test || s_ast.lock || s_ast.probe || s_ast.share || s_ast.busy || s_ast.udp)
+        osal_log(OSAL_LOG_INFO, "nlm: 所有者へ聞いた TEST %llu / LOCK %llu / 待ちの置き直し %llu / SHARE %llu、空きが無い %llu、UDP で聞けない %llu\n",
                  (unsigned long long)s_ast.test, (unsigned long long)s_ast.lock, (unsigned long long)s_ast.probe,
-                 (unsigned long long)s_ast.busy, (unsigned long long)s_ast.udp);
+                 (unsigned long long)s_ast.share, (unsigned long long)s_ast.busy, (unsigned long long)s_ast.udp);
     osal_log(OSAL_LOG_INFO, "nsm: 呼び出し NULL %u / STAT %u / MON %u / UNMON %u / UNMON_ALL %u / SIMU_CRASH %u / NOTIFY %u、"
              "SM_NOTIFY を送った %u(届いた %u、届かない %u)、受けた %u(外した %u)\n", s_st.nsm_calls[0], s_st.nsm_calls[1],
              s_st.nsm_calls[2], s_st.nsm_calls[3], s_st.nsm_calls[4], s_st.nsm_calls[5], s_st.nsm_calls[6], s_st.notify_sent,

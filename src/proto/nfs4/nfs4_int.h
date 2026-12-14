@@ -173,6 +173,8 @@ void     n4s_stateid_of(const n4_state_t *s, nfs4_stateid_t *sid);
 void     n4s_state_free(n4_state_t *s);
 /* 同じファイルの open で、共有の予約が衝突するか(except は自分の open。NULL 可)*/
 int      n4s_share_conflict(const vfs_lkey_t *k, uint32_t access, uint32_t deny, const n4_state_t *except);
+int      n4s_share_conflict_local(const vfs_lkey_t *k, uint32_t access, uint32_t deny, const n4_state_t *except);
+uint64_t n4s_share_owner(uint32_t oi);
 int      n4s_courtesy_expire(uint32_t client);
 /* open が持つ lock の stateid があるか(CLOSE の LOCKS_HELD)*/
 int      n4s_open_has_locks(const n4_state_t *open);

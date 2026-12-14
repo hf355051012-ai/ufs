@@ -41,7 +41,7 @@ CORE_OBJS := crc32c crc16t10 dif crypto crypto_dh crypto_aes crypto_aes_x86 cryp
 KLIB_OBJS := kmem kfmt kpi ksort kpar kbig
 PROTO_OBJS := xdr rpc_rm rpc rpcbind rpc_svc rpc_clnt nfs_export nfs3 mount3 nlm4 nfs4 nfs4_state nfs4_attr nfs4_cb \
               smb_svc smb2 smb2_ntlm smb2_file smb2_sec
-VFS_OBJS   := vfs_lock vfs_stable vfs_acl vfs_fwd
+VFS_OBJS   := vfs_lock vfs_stable vfs_acl vfs_fwd vfs_share
 FS_OBJS    := fs_bc fs_bt fs_alloc fs_jnl fs_ops fs_file fs_mkfs fs_fsck fs_node
 
 OBJS := $(addprefix $(BUILD_DIR)/,$(addsuffix .o,$(PLATFORM_OBJS) $(CORE_OBJS) $(KLIB_OBJS) $(PROTO_OBJS) $(VFS_OBJS) $(FS_OBJS)))

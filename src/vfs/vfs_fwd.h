@@ -49,6 +49,10 @@ int  vfs_fwd_hooking(void);
 int  vfs_fwd_fsid_fs(uint64_t fsid);   /* fsid が所有者でない FS のものなら、その FS の番号。でなければ負 */
 void vfs_fwd_lock_unlock_send(uint64_t fsid, uint64_t ino, uint64_t owner, uint64_t start, uint64_t end);
 void vfs_fwd_lock_changed(uint64_t fsid, uint64_t ino);   /* 自分が所有者のファイルのロックが外れた / 弱まった */
+/* 答えを待たない操作を、fsid の所有者へ送る(所有者でない FS のものでなければ何もしない)。post_all は所有者でない FS の全部へ
+ * (fh は根)。範囲ロックの外し・共有の予約(vfs_share.c)が使う */
+void vfs_fwd_post(uint64_t fsid, uint64_t ino, int type, uint64_t owner, uint32_t lk_type, uint64_t off, uint64_t len);
+void vfs_fwd_post_all(int type, uint64_t owner, uint32_t lk_type);
 
 void vfs_fwd_recv(const void *msg, uint32_t len);   /* ufs_ic_recv から */
 void vfs_fwd_event(uint32_t type, uint64_t arg);    /* ufs_event から */

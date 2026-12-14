@@ -2797,7 +2797,7 @@ int vfs_submit(vfs_fs_t id, vfs_op_t *op)
 {
     if (vfs_fwd_remote(id)) return vfs_fwd_submit(id, op);   /* 所有者でない FS: 所有者へ転送(段階 13.3)*/
     if (id >= FS_MAX_MOUNTS || op == NULL || op->type <= 0 || op->type >= VFS_OP_MOUNT_) return -VFS_EINVAL;
-    if (op->type >= VFS_OP_LOCK && op->type <= VFS_OP_LOCKU) return -VFS_EINVAL;   /* 自分の FS のロックは vfs_lock_* を直に */
+    if (op->type >= VFS_OP_LOCK && op->type <= VFS_OP_SHARE) return -VFS_EINVAL;   /* 自分の FS のロック・共有の予約は vfs_lock_* / vfs_share_* を直に */
     fs_t *fs = &g_fs[id];
     if (!fs->in_use || !fs->mounted) return -VFS_EINVAL;
     if (op->p.in_list) return -VFS_EBUSY;

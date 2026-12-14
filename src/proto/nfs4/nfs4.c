@@ -9,6 +9,7 @@
  * ===============================================================*/
 #include "nfs4_int.h"
 #include "nfs3.h"
+#include "vfs_share.h"
 #include "rpcbind.h"
 #include "klib.h"
 #include "osal.h"
@@ -59,6 +60,7 @@ typedef struct n4c {
     char          name2[256];
     /* OPEN */
     uint32_t      o_access, o_deny, o_type, o_how, o_claim, o_ownerlen, o_created;
+    uint32_t      o_share;        /* 段階 13.3: 所有者が共有の予約を認めた(0 = まだ聞いていない、1 = 認めた)*/
     const uint8_t *o_owner;
     uint8_t       o_verf[NFS4_VERIFIER];
     vfs_fh_t      o_dir;
@@ -1708,6 +1710,27 @@ static n4_state_t *deleg_grant(n4c_t *c, const vfs_lkey_t *k, uint32_t client, u
     return d;
 }
 
+/* 段階 13.3: 所有者が認めた後に、こちらで断ることになった(認めた後に自分の表が変わった): 所有者の表を前の値へ戻させる */
+static void open_share_undo(n4c_t *c, const vfs_lkey_t *k, const n4_state_t *s)
+{
+    if (!c->o_share) return;
+    c->o_share = 0;
+    const n4_client_t *cl = sess_client(c);
+    if (cl == NULL) return;
+    const uint32_t oi = n4s_owner_get(n4s_client_index(cl), N4O_OPEN, c->o_owner, c->o_ownerlen, 0);
+    if (oi == N4_OWNERS) return;
+    vfs_share_send(k, n4s_share_owner(oi), s ? s->access : 0u, s ? s->deny : 0u);
+}
+
+static int open_finish(n4c_t *c);
+static int open_share_done(n4c_t *c)
+{
+    if (c->op.status == VFS_EAGAIN) return done_err(c, NFS4ERR_SHARE_DENIED);
+    if (c->op.status != VFS_OK) return done_err(c, c->op.status == VFS_ENOLCK ? NFS4ERR_RESOURCE : NFS4ERR_DELAY);
+    c->o_share = 1;
+    return open_finish(c);   /* もう一度、自分の表で照らしてから置く(聞いている間に変わったかもしれない)*/
+}
+
 static int open_finish(n4c_t *c)
 {
     n4_client_t *cl = sess_client(c);
@@ -1721,15 +1744,28 @@ static int open_finish(n4c_t *c)
     for (n4_state_t *t = n4s_file_next(&k, NULL); t; t = n4s_file_next(&k, t))
         if (t->in_use && !t->closed && t->kind == N4S_OPEN && t->owner == oi && (s == NULL || t < s)) s = t;
     const uint32_t dst = deleg_conflict(c, &k, c->o_access, ci);
-    if (dst) return done_err(c, dst);
-    if (n4s_share_conflict(&k, c->o_access, c->o_deny, s)) return done_err(c, NFS4ERR_SHARE_DENIED);
+    if (dst) { open_share_undo(c, &k, s); return done_err(c, dst); }
+    if (n4s_share_conflict(&k, c->o_access, c->o_deny, s)) { open_share_undo(c, &k, s); return done_err(c, NFS4ERR_SHARE_DENIED); }
+    if (!c->o_share && vfs_share_remote(&k)) {   /* 段階 13.3: 所有者でない FS: 合わせた access / deny を所有者に照らしてもらう */
+        op_reset(c);
+        c->op.fh = c->cur.fh;
+        c->op.lk_owner = n4s_share_owner(oi);
+        c->op.lk_type = ((s ? s->access : 0u) | c->o_access) | (((s ? s->deny : 0u) | c->o_deny) << 8);
+        c->op.type = VFS_OP_SHARE;
+        c->op.cred = &c->cred;
+        c->op.done = op_done;
+        c->op.ctx = c;
+        c->cont = open_share_done;
+        if (vfs_share_submit(&c->op) != 0) { s_st.submit_fail++; return done_err(c, NFS4ERR_DELAY); }
+        return N4_ASYNC;
+    }
     if (s) {
         s->access |= c->o_access;
         s->deny |= c->o_deny;
         if (++s->seqid == 0) s->seqid = 1;
     } else {
         s = n4s_state_new(N4S_OPEN, ci, oi, &k, N4_STATES);
-        if (s == NULL) return done_err(c, NFS4ERR_RESOURCE);
+        if (s == NULL) { open_share_undo(c, &k, NULL); return done_err(c, NFS4ERR_RESOURCE); }
         s->fh = c->cur.fh;
         s->exp_id = c->cur.exp_id;
         s->access = c->o_access;
@@ -1903,6 +1939,7 @@ static int op_open(n4c_t *c)
         return done_err(c, NFS4ERR_GRACE);
     }
     c->o_created = 0;
+    c->o_share = 0;
     kmemset(&c->pre, 0, sizeof(c->pre));
     kmemset(&c->dattr, 0, sizeof(c->dattr));
     if (c->o_claim == CLAIM_NULL) {
@@ -1984,6 +2021,7 @@ static int op_open_downgrade(n4c_t *c)
     if (acc == 0 || acc > 3u || deny > 3u || (acc & ~s->access) || (deny & ~s->deny)) return done_err(c, NFS4ERR_INVAL);
     s->access = acc;
     s->deny = deny;
+    if (vfs_share_remote(&s->key)) vfs_share_send(&s->key, n4s_share_owner(s->owner), acc, deny);   /* 段階 13.3: 弱めたことを所有者へ */
     if (++s->seqid == 0) s->seqid = 1;
     n4s_stateid_of(s, &sid);
     set_current(c, &sid);

@@ -8,6 +8,7 @@
  */
 #include "vfs_fwd.h"
 #include "vfs_lock.h"
+#include "vfs_share.h"
 #include "klib.h"
 #include "osal.h"
 #include "timer.h"
@@ -116,7 +117,8 @@ static uint64_t s_loop_h, s_loop_t;
 
 static struct {
     uint64_t ops, done, by_type[VFS_OP_MAX_], msgs_tx, msgs_rx, bytes_tx, bytes_rx, busy, waits_slot, waits_area, waits_gate,
-             served, hooks_tx, hooks_rx, hook_drop, stale, bad, lk_fwd, lk_served, lk_unlock_sent, lk_unlock_drop, lk_notes;
+             served, hooks_tx, hooks_rx, hook_drop, stale, bad, lk_fwd, lk_served, lk_unlock_sent, lk_unlock_drop, lk_notes,
+             sh_fwd, sh_served, sh_denied, sh_post;
     uint64_t lat_sum_ns, lat_max_ns;
     uint32_t inflight, inflight_max;
 } s_st;
@@ -341,6 +343,13 @@ static void sv_exec(sv_t *s)
     if (op->type >= VFS_OP_LOCK && op->type <= VFS_OP_LOCKU) {   /* 範囲ロック: 自分の表で判定する */
         s_st.lk_served++;
         vfs_lock_exec(op);
+        sv_done(op);
+        return;
+    }
+    if (op->type == VFS_OP_SHARE) {   /* 共有の予約: 自分の表で判定する */
+        s_st.sh_served++;
+        vfs_share_exec(op);
+        if (op->status == VFS_EAGAIN) s_st.sh_denied++;
         sv_done(op);
         return;
     }
@@ -576,23 +585,41 @@ static void iop_done(vfs_op_t *op)
     s_iop_free[s_iop_nfree++] = (uint32_t)(op - s_iop);
 }
 
-/* 外しを所有者へ送る(答えは待たない)。ほかの操作と同じ待ちの列に入れるので、後の LOCK より先に届く */
-void vfs_fwd_lock_unlock_send(uint64_t fsid, uint64_t ino, uint64_t owner, uint64_t start, uint64_t end)
+/* 答えを待たない操作を所有者へ送る(範囲ロックの外し・共有の予約の外し / 弱め)。ほかの操作と同じ待ちの列に入れるので、
+ * 後の要求より先に届く */
+static void post_fs(int fs, uint64_t fsid, uint64_t ino, int type, uint64_t owner, uint32_t lk_type, uint64_t off, uint64_t len)
 {
-    const int fs = vfs_fwd_fsid_fs(fsid);
-    if (fs < 0) return;
     if (s_iop_nfree == 0) { s_st.lk_unlock_drop++; return; }
     vfs_op_t *op = &s_iop[s_iop_free[--s_iop_nfree]];
     kmemset(op, 0, sizeof(*op));
-    op->type = VFS_OP_LOCKU;
+    op->type = type;
     op->fh.fsid = fsid;
     op->fh.ino = ino;
     op->lk_owner = owner;
-    op->off = start;
-    op->len = end;
+    op->lk_type = lk_type;
+    op->off = off;
+    op->len = len;
     op->done = iop_done;
-    s_st.lk_unlock_sent++;
+    if (type == VFS_OP_LOCKU) s_st.lk_unlock_sent++; else s_st.sh_post++;
     if (vfs_fwd_submit((vfs_fs_t)fs, op) != 0) iop_done(op);
+}
+
+void vfs_fwd_post(uint64_t fsid, uint64_t ino, int type, uint64_t owner, uint32_t lk_type, uint64_t off, uint64_t len)
+{
+    const int fs = vfs_fwd_fsid_fs(fsid);
+    if (fs >= 0) post_fs(fs, fsid, ino, type, owner, lk_type, off, len);
+}
+
+void vfs_fwd_post_all(int type, uint64_t owner, uint32_t lk_type)
+{
+    if (!s_on || s_loop) return;
+    for (uint32_t k = 0; k < VFS_FWD_NFS; k++)
+        if (s_rfs[k].used && s_rfs[k].open) post_fs((int)(VFS_FWD_FS0 + k), s_rfs[k].root.fsid, s_rfs[k].root.ino, type, owner, lk_type, 0, 0);
+}
+
+void vfs_fwd_lock_unlock_send(uint64_t fsid, uint64_t ino, uint64_t owner, uint64_t start, uint64_t end)
+{
+    vfs_fwd_post(fsid, ino, VFS_OP_LOCKU, owner, 0, start, end);
 }
 
 static void release_hook(const vfs_lkey_t *k, uint64_t owner, uint64_t start, uint64_t end)
@@ -640,6 +667,7 @@ int vfs_fwd_submit(vfs_fs_t fs, vfs_op_t *op)
     s_st.ops++;
     s_st.by_type[op->type]++;
     if (op->type >= VFS_OP_LOCK && op->type <= VFS_OP_LOCKU) s_st.lk_fwd++;
+    if (op->type == VFS_OP_SHARE && op->done != iop_done) s_st.sh_fwd++;
     return 0;
 }
 
@@ -826,6 +854,9 @@ void vfs_fwd_show(void)
     osal_log(OSAL_LOG_INFO, "vfs-fwd: 範囲ロック 頼んだ %llu・受けて判定した %llu・外しを送った %llu(落とした %llu)・外れた知らせ %llu\n",
              (unsigned long long)s_st.lk_fwd, (unsigned long long)s_st.lk_served, (unsigned long long)s_st.lk_unlock_sent,
              (unsigned long long)s_st.lk_unlock_drop, (unsigned long long)s_st.lk_notes);
+    osal_log(OSAL_LOG_INFO, "vfs-fwd: 共有の予約 頼んだ %llu・受けて判定した %llu(断った %llu)・外し / 弱めを送った %llu、相方の客の予約 %u\n",
+             (unsigned long long)s_st.sh_fwd, (unsigned long long)s_st.sh_served, (unsigned long long)s_st.sh_denied,
+             (unsigned long long)s_st.sh_post, vfs_share_count());
     osal_log(OSAL_LOG_INFO, "vfs-fwd: 待ち 枠 %llu・領域 %llu・門 %llu。知らせ 送り %llu・受け %llu・捨てた %llu。古い答え %llu、壊れた %llu\n",
              (unsigned long long)s_st.waits_slot, (unsigned long long)s_st.waits_area, (unsigned long long)s_st.waits_gate,
              (unsigned long long)s_st.hooks_tx, (unsigned long long)s_st.hooks_rx, (unsigned long long)s_st.hook_drop,
