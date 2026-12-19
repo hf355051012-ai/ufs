@@ -40,6 +40,7 @@ int  rpc_svc_udp_start(uint16_t port);
 void rpc_svc_show(void);
 /* そのポートの接続を全部閉じる(サーバの再起動の模擬: 客に繋ぎ直させる)。戻り値 = 閉じた数 */
 uint32_t rpc_svc_tcp_drop(uint16_t port);
+uint32_t rpc_svc_tcp_drop_ip(uint32_t ip);   /* 段階 13.4 */
 
 /* back channel(段階 5、NFSv4.1 の CB): 客の接続の上でサーバから呼ぶ。
  *   rpc_svc_conn_call(): 記録(RPC の CALL。レコードマークは付けない)をその接続の送りの並びに積む。0 = 積んだ、

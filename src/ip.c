@@ -369,7 +369,7 @@ void ip_handle_frame(const uint8_t *payload, size_t len, const uint8_t *src_mac)
         icmp_handle(ip_payload, ip_payload_len, src_ip, src_mac);
     } else if (protocol == IP_PROTO_TCP) {
         uint32_t src_ip_host = ip_from_octets(src_ip[0], src_ip[1], src_ip[2], src_ip[3]);
-        tcp_input(ip_payload, (uint16_t)ip_payload_len, src_ip_host);
+        tcp_input(ip_payload, (uint16_t)ip_payload_len, src_ip_host, dst_ip);
     } else if (protocol == IP_PROTO_UDP) {
         uint8_t dst_ip_oct[4];
         dst_ip_oct[0] = in[IP_OFF_DST_IP + 0];

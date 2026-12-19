@@ -8,6 +8,7 @@
  *   接続が閉じたとき PROC の枠は持ち主を外して(orphan)、手続きの完了で捨てる。
  * ===============================================================*/
 #include "rpc_svc.h"
+#include "vfs_stable.h"
 #include "rpc.h"
 #include "rpc_rm.h"
 #include "osal.h"
@@ -331,10 +332,23 @@ static int slot_grow(rpc_call_t *call, uint32_t need)
 }
 
 /* ---- TCP ---- */
+/* 段階 13.4: 接続を安定記憶に記録する(相方が IP を引き取ったときの tickle ACK 用。IPv4 だけ)*/
+static void conn_rec(uint32_t slot, const tcpq_conn_t *q)
+{
+    netaddr_t l, r;
+    uint16_t lp = 0, rp = 0;
+    tcpq_addr(q, &l, &lp, &r, &rp);
+    if (l.family != NETADDR_V4 || r.family != NETADDR_V4) return;
+    vfs_conn_set(slot, ((uint32_t)l.a[0] << 24) | ((uint32_t)l.a[1] << 16) | ((uint32_t)l.a[2] << 8) | l.a[3], lp,
+                 ((uint32_t)r.a[0] << 24) | ((uint32_t)r.a[1] << 16) | ((uint32_t)r.a[2] << 8) | r.a[3], rp);
+}
+static uint32_t conn_slot(const svc_tcp_t *s, const svc_conn_t *c) { return (uint32_t)(s - s_tcp) * RPC_SVC_CONNS + (uint32_t)(c - s->conns); }
+
 /* 閉じる(網のコアに頼むだけで待たない。s_sync_close は網のコアで tcp_close() を使わせる陰性対照)。 */
 static void conn_close(svc_tcp_t *s, svc_conn_t *c, uint32_t *why)
 {
     (*why)++;
+    vfs_conn_clear(conn_slot(s, c));
     const uint64_t t = timer_now();
     tcpq_close(c->q, s_sync_close);
     c->q = NULL;
@@ -464,6 +478,25 @@ uint32_t rpc_svc_tcp_drop(uint16_t port)
         if (!s->in_use || s->port != port) continue;
         for (unsigned k = 0; k < RPC_SVC_CONNS; k++) {
             if (s->conns[k].st != SC_ACTIVE) continue;
+            conn_close(s, &s->conns[k], &s->closed_err);
+            n++;
+        }
+    }
+    return n;
+}
+
+/* 段階 13.4: 自分のアドレス ip(a.b.c.d を上位から)で受けた接続を全部閉じる(引き取った IP を相方へ返すとき)*/
+uint32_t rpc_svc_tcp_drop_ip(uint32_t ip)
+{
+    uint32_t n = 0;
+    for (unsigned i = 0; i < RPC_SVC_MAX_TCP; i++) {
+        svc_tcp_t *s = &s_tcp[i];
+        if (!s->in_use) continue;
+        for (unsigned k = 0; k < RPC_SVC_CONNS; k++) {
+            if (s->conns[k].st != SC_ACTIVE || s->conns[k].q == NULL) continue;
+            netaddr_t l;
+            tcpq_addr(s->conns[k].q, &l, NULL, NULL, NULL);
+            if (l.family != NETADDR_V4 || (((uint32_t)l.a[0] << 24) | ((uint32_t)l.a[1] << 16) | ((uint32_t)l.a[2] << 8) | l.a[3]) != ip) continue;
             conn_close(s, &s->conns[k], &s->closed_err);
             n++;
         }
@@ -875,6 +908,7 @@ static job_result_t svc_tcp_step(job_t *self)
     if (nq != NULL) {
         svc_conn_t *c = fc;
         c->q = nq;
+        conn_rec(conn_slot(s, c), nq);
         c->st = SC_ACTIVE;
         c->gen = ++s_conn_gen;
         if (c->gen == 0) c->gen = ++s_conn_gen;

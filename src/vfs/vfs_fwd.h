@@ -57,7 +57,21 @@ void vfs_fwd_post_all(int type, uint64_t owner, uint32_t lk_type);
 void vfs_fwd_recall_send(uint64_t fsid, uint64_t ino, uint32_t access);
 
 void vfs_fwd_recv(const void *msg, uint32_t len);   /* ufs_ic_recv から */
-void vfs_fwd_event(uint32_t type, uint64_t arg);    /* ufs_event から */
+void vfs_fwd_event(uint32_t type, uint64_t arg);    /* ufs_event から(ブロック側の模擬のコアから呼ばれる。印を立てるだけ)*/
+/* 段階 13.4 の引き継ぎ。相方の死(PEER_DOWN)を転送のジョブが拾うと、送るのをやめ(以後の送りは捨てる)、所有者として持っていた相方の客の
+ * ロック・共有の予約・delegation を外し、所有者でない FS の印を vfs_fwd_takeover_wanted に立てる。主ループ(ジョブの外。mount はジョブを回して
+ * 待つので)はその FS のボリュームを mount してから vfs_fwd_takeover(fs, local) を呼ぶ。以後 fs は local へ写し替える(vfs_fwd_local)。
+ * 転送中の操作と枠を待っていた操作は local へ出し直す(範囲ロックは自分の表で、共有の予約の頼みは VFS_EBUSY で返してやり直させる)*/
+uint32_t vfs_fwd_takeover_wanted(void);            /* mount を待つ所有者でない FS の印(ビット k = VFS_FWD_FS0 + k)*/
+int      vfs_fwd_takeover(vfs_fs_t fs, vfs_fs_t local);
+vfs_fs_t vfs_fwd_local(vfs_fs_t fs);              /* 引き継いだ FS なら写し替えた先、でなければ fs のまま */
+int      vfs_fwd_peer_dead(void);
+/* 段階 13.4 の復帰: 相方との小さな知らせ(種類と引数。プラットフォームの層が決める)。fn は転送のジョブ(送り手のコア)で呼ぶ */
+void     vfs_fwd_set_ctl(void (*fn)(uint32_t kind, uint32_t arg));
+void     vfs_fwd_ctl_send(uint32_t kind, uint32_t arg);
+/* 試験(段階 13.4 の確定済みの見分け): 所有者で、種類 type(VFS_OP_*)の転送された操作を実行して確定させても答えを返さない(0 = 止める)。
+ * nofix = 1 は陰性対照(引き継いで出し直すときに「もう済んでいた」誤りを直さない)*/
+void     vfs_fwd_set_test(int hold_type, int nofix);
 void vfs_fwd_show(void);
 void vfs_fwd_clear(void);
 

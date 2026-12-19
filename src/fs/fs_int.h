@@ -25,6 +25,8 @@
 #define FS_MAX_MOUNTS      (1u + FS_SNAP_MOUNTS)   /* 0 = 本体 */
 #define FS_SNAP_NCB        1024u     /* スナップショットの FS のキャッシュ(4 MiB)*/
 #define FS_TXN_MAX_BLOCKS  256u      /* 1 txn の写しの上限(ジャーナルの 1 記録)*/
+#define FS_TXN_TAGS        240u      /* 段階 13.4: 1 txn に残す転送された操作の番号の上限(記述子の空いた場所)*/
+#define FS_FWD_DONE        1024u     /* 段階 13.4: 再生で集めた番号(輪)*/
 #define FS_TXN_OP_BLOCKS   48u       /* 1 回の「変える」で汚す上限の見積もり(足りなければ次の txn を待つ)*/
 #define FS_TXN_FREES       512u
 #define FS_BUSY_MAX        2048u     /* 解放して確定 / checkpoint を待っている範囲 */
@@ -76,6 +78,8 @@ typedef struct {
     uint32_t jsub;                     /* 書きを出し終えたブロック数(UINT32_MAX = 確定のブロックをまだ作っていない)*/
     uint64_t t_close;
     uint64_t stamp;                    /* 閉じたときに全部のコアの通しの番号から取る(写しの頭の gen。段階 12)*/
+    uint32_t ntags;                    /* 段階 13.4: この txn で変えた、転送された操作の番号 */
+    uint64_t tags[FS_TXN_TAGS];
 } fs_txn_t;
 
 /* ---- B+ 木 ---- */
@@ -364,6 +368,13 @@ typedef struct fs {
     int             jw_err;
     int             rp_pending, rp_err;
     uint64_t        rp_targets[FS_TXN_MAX_BLOCKS];
+    uint64_t        rp_ftags[FS_TXN_TAGS];      /* 段階 13.4: 再生中の txn の転送された操作の番号(確定を確かめたら下へ)*/
+    uint32_t        rp_nftags;
+    uint32_t        fwd_tag_drop;                /* 段階 13.4: txn の番号の置き場が溢れた数 */
+    uint64_t        rtags[256];                  /* 段階 13.4: 最近閉じた txn の転送された操作の番号(輪。jsb に書く)*/
+    uint32_t        rtag_n;
+    uint64_t        fwd_done[FS_FWD_DONE];      /* 再生で確定を確かめた txn の番号(輪)*/
+    uint32_t        fwd_done_n;
     uint64_t        rp_home_gen[FS_TXN_MAX_BLOCKS];
     uint8_t         sc_cm[FS_BLOCK], sc_d[FS_BLOCK], sc_j[FS_BLOCK], sc_m[FS_BLOCK], sc_tmp[FS_BLOCK];
     uint8_t         sc_xa[FS_BLOCK], sc_blk[FS_BLOCK], sc_wtmp[FS_BLOCK], sc_iotmp[FS_BLOCK];

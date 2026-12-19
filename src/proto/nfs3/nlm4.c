@@ -52,6 +52,8 @@ static const char *const s_pname[NLMPROC4_NPROC] = {
     "SHARE", "UNSHARE", "NM_LOCK", "FREE_ALL",
 };
 
+static uint32_t s_boot_hosts;   /* 起動・引き継ぎで SM_NOTIFY を送った客の数(grace が終わったら 0)*/
+
 /* ---- 表 ---- */
 typedef struct {
     int       in_use;
@@ -68,6 +70,7 @@ typedef struct {
     uint32_t  notify_tries;
     uint64_t  notify_next;
     uint64_t  used_t;         /* 最後にこの客の要求を受けた時刻(片付け。段階 10)*/
+    int32_t   vstate;         /* 段階 13.4: 0 でなければ SM_NOTIFY でこの状態番号を送る(引き取った IP の客)*/
 } nlm_host_t;
 #define NLM_NOTIFY_RETRY_US 5000000ull
 #define NLM_NOTIFY_TRIES    60u
@@ -239,8 +242,10 @@ static uint32_t host_get(const char *name, uint32_t nlen, const netaddr_t *addr,
     uint32_t hit = NLM_HOSTS;
     for (uint16_t j = s_hn_head[name_hash(name, nlen)]; j; j = s_hn_next[j - 1u]) {
         const nlm_host_t *h = &s_host[j - 1u];
+        /* 段階 13.4: 客が繋いできた自分のアドレスも比べる(knfsd の nlmsvc_lookup_host と同じ。引き取った相手側の IP に繋いだ客を、
+         * 自分の IP に繋いだ同じ客と分け、IP を返すときにその分だけを片付ける)*/
         if (h->in_use && kstrnlen(h->name, NLM_NAME_MAX + 1u) == nlen && kmemcmp(h->name, name, nlen) == 0 &&
-            netaddr_eq(&h->addr, addr) && j - 1u < hit)
+            netaddr_eq(&h->addr, addr) && netaddr_eq(&h->local, local) && j - 1u < hit)
             hit = j - 1u;
     }
     if (hit != NLM_HOSTS) { s_host[hit].used_t = timer_now(); return hit; }
@@ -1140,6 +1145,7 @@ static job_result_t nlm_step(job_t *self)
         if (h->in_use && !h->notify_inflight && get_us_from(h->notify_next) >= NLM_NOTIFY_RETRY_US) { send_notify(i); sent++; }
     }
     host_gc_step();
+    if (s_boot_hosts && !nlm_in_grace()) s_boot_hosts = 0;   /* 段階 13.4: grace が終わったら、次の grace を NFSv4 が早く終えてよいように */
     return JOB_WAITING;
 }
 
@@ -1184,7 +1190,7 @@ static void send_notify(uint32_t hi)
     char me[64];
     ip_str(me, sizeof(me), &h->local);
     xdr_put_string(&e, me);           /* mon_name: 客が mount に使った名前(ここではアドレス)*/
-    xdr_put_u32(&e, (uint32_t)s_state);
+    xdr_put_u32(&e, (uint32_t)(h->vstate ? h->vstate : s_state));
     s_st.notify_sent++;
     h->notify_inflight = 1;
     if (rpc_clnt_call(&h->local, &h->addr, 0, NSM_PROG, 1u, SM_NOTIFY, a, e.len, notify_done, (void *)(uintptr_t)hi) != 0) {
@@ -1218,7 +1224,8 @@ static uint32_t notify_all_ex(int now)
         /* 同じアドレスの客には 1 回だけ(番号の小さいほう)。同じアドレスの客はアドレスの鎖で探す(段階 10)*/
         int dup = 0;
         for (uint16_t j = s_ha_head[addr_hash(&h->addr)]; j && !dup; j = s_ha_next[j - 1u])
-            if (j - 1u < i && s_host[j - 1u].in_use && s_host[j - 1u].monitored && netaddr_eq(&s_host[j - 1u].addr, &h->addr)) dup = 1;
+            if (j - 1u < i && s_host[j - 1u].in_use && s_host[j - 1u].monitored && netaddr_eq(&s_host[j - 1u].addr, &h->addr) &&
+                netaddr_eq(&s_host[j - 1u].local, &h->local)) dup = 1;   /* 段階 13.4: mon_name(自分のアドレス)ごとに 1 回 */
         if (dup) continue;
         bm_on(s_host_ntf, i);
         h->notify_tries = 0;
@@ -1268,8 +1275,8 @@ static void host_store(uint32_t hi)
     h->stored = 1;
 }
 
-static uint32_t s_boot_hosts;
-static int s_booted;
+static int s_booted, s_rejoin;
+void nlm_set_rejoin(int on) { s_rejoin = on; }
 uint32_t nlm_boot_hosts(void) { return s_boot_hosts; }
 
 /* 段階 12: コア 0 の停止の後の立て直し(状態番号を進めて、見張っていた客へ知らせ直す)*/
@@ -1299,6 +1306,12 @@ void nlm_boot(int fresh)
     kmemcpy(a, &st, sizeof(st));
     vfs_stable_write(VFS_ST_NSM, 0, sizeof(st));
     uint32_t n = 0;
+    if (s_rejoin) {
+        /* 段階 13.4: 戻る側。自分の記録は死ぬ前のもの(相手側が引き取って記録し直している)。捨てて、IP を返してもらってから
+         * 相手側の記録のコピーから取り込む(今送ると、客の取り戻しが IP をまだ名乗っている相手側へ行く)*/
+        for (uint32_t i = 0; i < NSM_DISK_HOSTS; i++) d[i].in_use = 0;
+        vfs_stable_write(VFS_ST_NSM, 64u, NSM_DISK_HOSTS * (uint32_t)sizeof(nsm_disk_host_t));
+    }
     for (uint32_t i = 0; i < NSM_DISK_HOSTS && i < NLM_HOSTS; i++) {
         if (!d[i].in_use) continue;
         nlm_host_t *h = &s_host[i];
@@ -1323,6 +1336,92 @@ void nlm_boot(int fresh)
 }
 
 void nlm_set_grace(uint32_t sec) { s_grace_s = sec; }
+
+/* ---- 段階 13.4: デュアルコントローラの引き継ぎ ---- */
+static int addr_is(const netaddr_t *a, uint32_t ip)
+{
+    return a->family == NETADDR_V4 && a->a[0] == (uint8_t)(ip >> 24) && a->a[1] == (uint8_t)(ip >> 16) &&
+           a->a[2] == (uint8_t)(ip >> 8) && a->a[3] == (uint8_t)ip;
+}
+
+uint32_t nlm_takeover(const void *area, uint32_t size, uint32_t ip, int notify)
+{
+    if (area == NULL || size < 64u + NSM_DISK_HOSTS * (uint32_t)sizeof(nsm_disk_host_t)) {
+        osal_log(OSAL_LOG_WARN, "nlm: 相手側の NSM の記録が無い(NFSv3 の客のロックは取り戻せない)\n");
+        return 0;
+    }
+    const uint8_t *a = (const uint8_t *)area;
+    int32_t pst = 0;
+    kmemcpy(&pst, a, sizeof(pst));
+    /* 送る状態番号: 客の statd は同じ mon_name で前と同じ番号を受けても再起動と見ない。同じ IP は 2 台が交互に名乗るので、
+     * 両方の番号より大きく、かつ時刻(秒。奇数)より小さくない番号にする(前に送ったものより必ず大きい)*/
+    int32_t vst = (pst > s_state ? pst : s_state);
+    vst = vst <= 0 ? 3 : ((vst | 1) + 2);
+    const int32_t sec = (int32_t)((osal_wallclock_ns() / 1000000000ull) & 0x7FFFFFFEull) | 1;
+    if (sec > vst) vst = sec;
+    const nsm_disk_host_t *pd = (const nsm_disk_host_t *)(const void *)(a + 64);
+    uint32_t n = 0, nf = 0;
+    for (uint32_t i = 0; i < NSM_DISK_HOSTS; i++) {
+        if (!pd[i].in_use || !addr_is(&pd[i].local, ip)) continue;
+        const uint32_t hi = host_get(pd[i].name, (uint32_t)kstrnlen(pd[i].name, NLM_NAME_MAX + 1u), &pd[i].addr, &pd[i].local);
+        if (hi == NLM_HOSTS) { nf++; continue; }
+        nlm_host_t *h = &s_host[hi];
+        h->monitored = 1;
+        h->vstate = vst;
+        host_store(hi);
+        n++;
+    }
+    vfs_stable_fence();
+    osal_log(OSAL_LOG_WARN, "nlm: 相手側の NSM の記録から %u.%u.%u.%u の客 %u を取り込んだ(状態 %d を送る%s)\n", (unsigned)(ip >> 24),
+             (unsigned)((ip >> 16) & 0xffu), (unsigned)((ip >> 8) & 0xffu), (unsigned)(ip & 0xffu), n, vst, nf ? "、表が一杯で落とした客がある" : "");
+    if (notify && n) (void)nlm_notify_ip(ip);
+    return n;
+}
+
+uint32_t nlm_notify_ip(uint32_t ip)
+{
+    uint32_t n = 0;
+    for (uint32_t i = bm_next(s_host_used, NLM_HOSTS, 0); i < NLM_HOSTS; i = bm_next(s_host_used, NLM_HOSTS, i + 1u)) {
+        nlm_host_t *h = &s_host[i];
+        if (!h->in_use || !h->monitored || !h->vstate || !addr_is(&h->local, ip)) continue;
+        bm_on(s_host_ntf, i);
+        h->notify_tries = 0;
+        h->notify_inflight = 0;
+        h->notify_next = 0;
+        n++;
+    }
+    if (n) {
+        vfs_lock_grace_begin(ticks_to_us(timer_now()), s_grace_s);
+        s_boot_hosts += n;   /* NFSv4 が grace を早く終えない(NLM の客の取り戻しの終わりは分からない)*/
+    }
+    osal_log(OSAL_LOG_WARN, "nlm: %u.%u.%u.%u の客 %u 台へ SM_NOTIFY を送る%s\n", (unsigned)(ip >> 24), (unsigned)((ip >> 16) & 0xffu),
+             (unsigned)((ip >> 8) & 0xffu), (unsigned)(ip & 0xffu), n, n ? "、grace に入る" : "");
+    return n;
+}
+
+uint32_t nlm_release_ip(uint32_t ip)
+{
+    static uint8_t set[NLM_HOSTS];
+    kmemset(set, 0, sizeof(set));
+    uint32_t nh = 0;
+    for (uint32_t i = bm_next(s_host_used, NLM_HOSTS, 0); i < NLM_HOSTS; i = bm_next(s_host_used, NLM_HOSTS, i + 1u))
+        if (s_host[i].in_use && addr_is(&s_host[i].local, ip)) { set[i] = 1; nh++; }
+    if (nh == 0) return 0;
+    const uint32_t freed = release_hosts(set);
+    nsm_disk_host_t *d = disk_hosts();
+    for (uint32_t i = 0; i < NLM_HOSTS; i++) {
+        if (!set[i]) continue;
+        if (s_host[i].stored && d && i < NSM_DISK_HOSTS) {
+            d[i].in_use = 0;
+            vfs_stable_write(VFS_ST_NSM, 64u + i * (uint32_t)sizeof(nsm_disk_host_t), 4u);
+        }
+        host_unlink(i);
+    }
+    vfs_stable_fence();
+    osal_log(OSAL_LOG_WARN, "nlm: %u.%u.%u.%u の客 %u を片付けた(ロックなど %u 個)\n", (unsigned)(ip >> 24), (unsigned)((ip >> 16) & 0xffu),
+             (unsigned)((ip >> 8) & 0xffu), (unsigned)(ip & 0xffu), nh, freed);
+    return nh;
+}
 
 /* ---- 客の片付け(段階 10。knfsd の nlm_gc_hosts と同じ考え)----
  * 回る位置から 1 回の step で NLM_GC_N 客を見る。ロック・待ち・共有を何も持たず、NLM_HOST_IDLE_US の間要求が無く、

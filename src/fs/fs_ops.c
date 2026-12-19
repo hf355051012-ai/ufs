@@ -14,6 +14,7 @@
  * ===============================================================*/
 #include "vfs_acl.h"
 #include "vfs_fwd.h"
+#include "vfs_share.h"
 #include "fs_int.h"
 
 fs_t g_fs[FS_MAX_MOUNTS];
@@ -341,10 +342,15 @@ static uint32_t gate_keys(const vfs_op_t *op, const vfs_fh_t *k[2])
 
 static int gate_blocked(const vfs_op_t *op)
 {
-    if (s_dir_gate == NULL) return 0;
     const vfs_fh_t *k[2];
     const uint32_t n = gate_keys(op, k);
     int b = 0;
+    /* 段階 13.3: 所有者の FS は、相方の客の操作でなければ、相方の客のディレクトリの delegation も呼び戻して待つ
+     * (相方の客の操作は、相方が自分の門で呼び戻してから送ってくる)*/
+    const uint32_t o = op->p.origin;
+    if (!(o != VFS_ORIGIN_GONE && (o & 0xC0000000u) == VFS_ORIGIN_REMOTE))
+        for (uint32_t i = 0; i < n; i++) b |= vfs_share_peer_dir_gate(k[i]->fsid, k[i]->ino);
+    if (s_dir_gate == NULL) return b;
     /* 相方の客の操作(段階 13.3)は、こちらの門には「分からない」として聞く。折り返しの形では頼む側で聞いた */
     int skip = 0;
     const uint32_t org = vfs_fwd_origin_local(op->p.origin, &skip);
@@ -2571,8 +2577,9 @@ void fs_ops_priv_reset(vfs_op_t *op)
 {
     const uint8_t fnode = op->p.fnode, gate = op->p.gate;
     const uint32_t origin = op->p.origin;
-    const uint64_t t = op->p.t_submit;
+    const uint64_t t = op->p.t_submit, ftag = op->p.fwd_tag;
     kmemset(&op->p, 0, sizeof(op->p));
+    op->p.fwd_tag = ftag;
     op->p.routed = 1;
     op->p.fnode = fnode;
     op->p.gate = gate;
@@ -2785,6 +2792,7 @@ static job_result_t fs_job_step(job_t *self)
 /* ---- 公開の入口 ---- */
 int vfs_fsid_ok(vfs_fs_t id, uint64_t fsid)
 {
+    id = vfs_fwd_local(id);
     if (vfs_fwd_remote(id)) return vfs_fwd_fsid_ok(id, fsid);   /* 所有者でない FS(段階 13.3)*/
     if (id >= FS_MAX_MOUNTS || !g_fs[id].mounted) return 0;
     if (g_fs[id].sbc.fsid == fsid) return 1;
@@ -2795,6 +2803,7 @@ int vfs_fsid_ok(vfs_fs_t id, uint64_t fsid)
 
 int vfs_submit(vfs_fs_t id, vfs_op_t *op)
 {
+    id = vfs_fwd_local(id);   /* 段階 13.4: 引き継いだ FS は自分の FS へ */
     if (vfs_fwd_remote(id)) return vfs_fwd_submit(id, op);   /* 所有者でない FS: 所有者へ転送(段階 13.3)*/
     if (id >= FS_MAX_MOUNTS || op == NULL || op->type <= 0 || op->type >= VFS_OP_MOUNT_) return -VFS_EINVAL;
     if (op->type >= VFS_OP_LOCK && op->type <= VFS_OP_SHARE) return -VFS_EINVAL;   /* 自分の FS のロック・共有の予約は vfs_lock_* / vfs_share_* を直に */
@@ -2802,7 +2811,9 @@ int vfs_submit(vfs_fs_t id, vfs_op_t *op)
     if (!fs->in_use || !fs->mounted) return -VFS_EINVAL;
     if (op->p.in_list) return -VFS_EBUSY;
     const uint32_t origin = op->origin;
+    const uint64_t ftag = op->fwd_tag;
     op->origin = 0;
+    op->fwd_tag = 0;
     /* ハンドルがこの FS の下に mount したスナップショットのものなら、そちらへ(段階 7)*/
     if (op->fh.fsid != fs->sbc.fsid) {
         for (uint32_t k = 1; k < FS_MAX_MOUNTS; k++)
@@ -2810,6 +2821,7 @@ int vfs_submit(vfs_fs_t id, vfs_op_t *op)
     }
     kmemset(&op->p, 0, sizeof(op->p));
     op->p.origin = origin;
+    op->p.fwd_tag = ftag;
     op->status = 0;
     op->count = 0;
     op->eof = 0;
@@ -2819,8 +2831,18 @@ int vfs_submit(vfs_fs_t id, vfs_op_t *op)
     return 0;
 }
 
+int vfs_fwd_committed(vfs_fs_t id, uint64_t tag)
+{
+    if (id >= FS_MAX_MOUNTS || tag == 0) return 0;
+    const fs_t *fs = &g_fs[id];
+    const uint32_t n = fs->fwd_done_n < FS_FWD_DONE ? fs->fwd_done_n : FS_FWD_DONE;
+    for (uint32_t i = 0; i < n; i++) if (fs->fwd_done[i] == tag) return 1;
+    return 0;
+}
+
 int vfs_root(vfs_fs_t id, vfs_fh_t *fh)
 {
+    id = vfs_fwd_local(id);
     if (vfs_fwd_remote(id)) return vfs_fwd_root(id, fh);
     if (id >= FS_MAX_MOUNTS || !g_fs[id].mounted) return -VFS_EINVAL;
     fh->fsid = g_fs[id].sbc.fsid;

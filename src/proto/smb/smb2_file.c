@@ -11,6 +11,8 @@
 #include "smb2.h"
 #include "osal.h"
 #include "klib.h"
+#include "vfs_share.h"
+#include "vfs_fwd.h"
 
 #define SMB_OPENS 4096u   /* 1,024 台の客 × 4(段階 10、PLAN.md 7.1 の区切り D。番号は 16 ビットの鎖に入る大きさまで)*/
 #define NAME_MAX_ 255u
@@ -60,6 +62,7 @@ typedef struct {
     uint8_t  replay_ok;        /* CREATE の再送に同じ開いたものを返せる(ほかの要求で使うまで。replay.replay6)*/
     uint8_t  lseq[64];         /* LOCK の LockSequence(durable のとき。0 = 無効、それ以外 = 番号 + 1)*/
     uint16_t chseq;            /* ChannelSequence(MS-SMB2 3.3.5.2.10)*/
+    uint32_t sh_id;            /* 段階 13.3: 所有者の表の共有モードの番号(0 = 置いていない)*/
     /* 名前つきのストリーム(下の「名前つきのストリーム」): fh = ストリーム、base = 元のファイル、sdir = ストリームのディレクトリ。
      * parent / leaf / path は元のファイルのもの */
     uint8_t  is_stream;
@@ -331,6 +334,11 @@ static void open_free(open_t *o)
     lk_drop_open(i, o->gen);
     ol_release(o);
     nt_release(o);
+    if (o->sh_id) {   /* 段階 13.3: 所有者の表の共有モードを外させる */
+        const vfs_lkey_t k = { o->fh.fsid, o->fh.ino };
+        vfs_share_send(&k, VFS_SOWN_SMB | o->sh_id, 0, 0);
+        o->sh_id = 0;
+    }
     if (o->in_use) {   /* 引く仕組みから外す(段階 10、PLAN.md 7.1 の区切り D)*/
         s_oused[i >> 6] &= ~(1ull << (i & 63u));
         s_open_n--;
@@ -667,11 +675,26 @@ typedef struct {
     uint32_t nopen;            /* リース: これを使う開いたものの数 */
     uint32_t oi, ogen;         /* oplock: 開いたもの */
     uint64_t deadline;         /* 応答の期限 */
+    uint64_t lid;              /* 段階 13.3: 所有者でない FS のとき、所有者の表の番号(VFS_SOWN_SMBL の下。0 = 知らせない)*/
 } holder_t;
 static holder_t s_hold[SMB_HOLDERS];
 static struct { uint64_t leases, oplocks, breaks, acks, timeouts, waits, write_breaks; } s_ol;
 
 static uint64_t file_key(uint64_t fsid, uint64_t ino) { return ino * 0x9E3779B97F4A7C15ull ^ fsid; }
+/* 段階 13.3: 所有者でない FS の持ち主の状態を所有者へ知らせる(0 = 外す。答えは待たない)*/
+static void ol_sync(const holder_t *h, uint32_t st)
+{
+    if (h->lid == 0) return;
+    const vfs_lkey_t k = { h->fsid, h->ino };
+    vfs_share_send(&k, VFS_SOWN_SMBL | h->lid, st, 0);
+}
+static uint64_t lease_lid(const uint8_t *key, const uint8_t *guid)
+{
+    uint64_t x = kld_le64(key) ^ (kld_le64(key + 8) * 0xC2B2AE3D27D4EB4Full) ^ (kld_le64(guid) * 0x165667B19E3779F9ull) ^
+                 (kld_le64(guid + 8) * 0x27D4EB2F165667C5ull);
+    x *= 0x9E3779B97F4A7C15ull;
+    return (x & (VFS_SOWN_SMBL_OPLOCK - 1u)) | 1u;
+}
 static void ol_wake_file(uint64_t fsid, uint64_t ino) { smb2_async_wake_key(AW_OPEN, file_key(fsid, ino), 0); }
 
 static uint8_t st_of_level(uint8_t l) { return l == OPL_BATCH ? (LS_R | LS_H | LS_W) : l == OPL_EXCL ? (LS_R | LS_W) : l == OPL_II ? LS_R : 0; }
@@ -775,6 +798,7 @@ static int hold_dest(const holder_t *h, uint32_t *si)
 static void hold_free(holder_t *h)
 {
     const uint64_t fsid = h->fsid, ino = h->ino;
+    if (h->in_use) ol_sync(h, 0);
     if (h->in_use) {   /* 引く仕組みから外す(段階 10、PLAN.md 7.1 の区切り D)*/
         const uint32_t k = (uint32_t)(h - s_hold);
         lnk_del(s_h_fl, &s_hf_head[fbkt(h->fsid, h->ino)], k);
@@ -833,6 +857,7 @@ static int hold_break2(holder_t *h, uint8_t to, int chained)
         return 1;
     }
     h->state = to;
+    ol_sync(h, to);
     if (!h->is_lease && to == 0) { o_set_hi(&s_open[h->oi], 0); s_open[h->oi].oplock = 0; hold_free(h); }
     return 0;
 }
@@ -844,25 +869,34 @@ static void hold_expire(holder_t *h)
     s_ol.timeouts++;
     hold_brk(h, 0);
     h->state = 0;
+    ol_sync(h, 0);
     if (!h->is_lease) { o_set_hi(&s_open[h->oi], 0); s_open[h->oi].oplock = 0; hold_free(h); return; }
     ol_wake_file(h->fsid, h->ino);
 }
 
 /* 開く前の検査: 要るブレークを送る。戻り値 0 = 進める、1 = 待つ(*deadline に待つ期限)*/
+static int ol_check_k(const vfs_fh_t *fh, uint32_t acc, int lease, const uint8_t *lkey, const uint8_t *guid, int overwrite,
+                      int violation, int doc, uint64_t *deadline);
 static int ol_check(smb_slot_t *sl, const vfs_fh_t *fh, int overwrite, int violation, int doc, uint64_t *deadline)
 {
-    const uint32_t acc = (uint32_t)sl->r.b;
-    const int st_l = is_stat_open(acc) && !overwrite, st_o = is_stat_open_oplock(acc) && !overwrite;
-    if (st_l && st_o) return 0;
     uint8_t guid[16];
     uint32_t ci, gen;
     const int lease = sl->r.lease_ver != 0 && smb2_sess_conn(sl->r.sess_idx, &ci, &gen, guid) == 0;
+    return ol_check_k(fh, (uint32_t)sl->r.b, lease, sl->r.lease_key, guid, overwrite, violation, doc, deadline);
+}
+/* 開く前の検査の本体(段階 13.3 で相方の客の開きにも使うよう分けた。lease = 開く人のリースキー lkey / guid の持ち主は除く)*/
+static int ol_check_k(const vfs_fh_t *fh, uint32_t acc, int lease, const uint8_t *lkey, const uint8_t *guid, int overwrite,
+                      int violation, int doc, uint64_t *deadline)
+{
+    const int st_l = is_stat_open(acc) && !overwrite, st_o = is_stat_open_oplock(acc) && !overwrite;
+    *deadline = 0;
+    if (st_l && st_o) return 0;
     int wait = 0;
     *deadline = 0;
     H_FILE_EACH(c, nx, fh) {   /* ファイルの鎖を番号の小さい順に(段階 10、PLAN.md 7.1 の区切り D)*/
         holder_t *h = &s_hold[c - 1u];
         if (!same_file(h, fh)) continue;
-        if (lease && h->is_lease && kmemcmp(h->key, sl->r.lease_key, 16) == 0 && kmemcmp(h->guid, guid, 16) == 0) continue;
+        if (lease && h->is_lease && kmemcmp(h->key, lkey, 16) == 0 && kmemcmp(h->guid, guid, 16) == 0) continue;
         hold_expire(h);
         if (!h->in_use) continue;
         if (h->is_lease ? st_l : st_o) continue;
@@ -902,6 +936,80 @@ static int ol_check(smb_slot_t *sl, const vfs_fh_t *fh, int overwrite, int viola
     return wait;
 }
 
+/* ---- 所有者でない FS の共有モードとリース(段階 13.3、PLAN.md 7.2)----
+ * 判定は所有者のコントローラの表(vfs_share)で行う。所有者でない側は自分の客の分を照らした後に VFS_OP_SHARE で所有者に照らしてもらい
+ * (sh_ask)、置けた番号を開いたものに持つ。持ち主(リース / oplock)の状態は変わるたびに所有者へ知らせる(ol_sync)。
+ * 所有者の側は、自分の客の開く・書くで相方の客の持ち主を落とす要があれば RECALL を送り、開く要求は SH_POLL_NS ごとにやり直して待つ */
+#define SH_POLL_NS (20ull * 1000000ull)
+static struct { uint64_t asks, granted, denied, busy, recalls, recalls_rx, polls, wrote; } s_sh;
+static uint32_t s_sh_seq;
+
+/* この要求で所有者の表に置いたものを外させる(リースの持ち主がもうあれば、その状態に戻す)*/
+static void sh_undo(smb_slot_t *sl)
+{
+    if (!sl->r.sh_state) return;
+    const vfs_lkey_t k = { sl->r.shop.fh.fsid, sl->r.shop.fh.ino };
+    vfs_share_send(&k, VFS_SOWN_SMB | sl->r.sh_id, 0, 0);
+    const uint64_t lid = sl->r.shop.off;
+    if (lid) {
+        uint32_t st = 0;
+        if (!(lid & VFS_SOWN_SMBL_OPLOCK)) {
+            uint8_t guid[16];
+            uint32_t ci, gen;
+            const holder_t *h = smb2_sess_conn(sl->r.sess_idx, &ci, &gen, guid) == 0 ? lease_find(sl->r.lease_key, guid) : NULL;
+            if (h && same_file(h, &sl->r.shop.fh)) st = h->state;
+        }
+        vfs_share_send(&k, VFS_SOWN_SMBL | lid, st, 0);
+    }
+    sl->r.sh_state = 0;
+}
+
+/* 所有者の客が書いた: 相方の客の持ち主の R を落とさせる */
+static void ol_peer_write(const vfs_fh_t *fh)
+{
+    const vfs_lkey_t k = { fh->fsid, fh->ino };
+    uint32_t pa[16];
+    const uint32_t n = vfs_share_peer_list(&k, VFS_SOWN_SMBL, NULL, pa, 16u);
+    for (uint32_t i = 0; i < n; i++)
+        if (pa[i] & LS_R) {
+            s_sh.recalls++;
+            vfs_fwd_recall_send(k.fsid, k.ino, VFS_SHARE_RECALL_SMB | VFS_SHARE_RC_WRITE);
+            return;
+        }
+}
+
+/* 所有者の客の開き: 相方の客の持ち主に要るブレークを頼む。戻り値 1 = 待つ(ol_check_k と同じ決め方)*/
+static int ol_peer_check(uint32_t acc, const vfs_fh_t *fh, int overwrite, int violation, int doc)
+{
+    const int st_l = is_stat_open(acc) && !overwrite, st_o = is_stat_open_oplock(acc) && !overwrite;
+    if (st_l && st_o) return 0;
+    const vfs_lkey_t k = { fh->fsid, fh->ino };
+    uint64_t pw[16];
+    uint32_t pa[16];
+    const uint32_t n = vfs_share_peer_list(&k, VFS_SOWN_SMBL, pw, pa, 16u);
+    int need = 0, wait = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint8_t s = (uint8_t)pa[i];
+        const int opl = (pw[i] & VFS_SOWN_SMBL_OPLOCK) != 0;
+        if (s == 0 || (opl ? st_o : st_l)) continue;
+        if (violation && !(s & LS_H)) continue;
+        uint8_t to = violation ? s : (uint8_t)(s & (uint8_t)~LS_W);
+        if (overwrite) { to &= (uint8_t)~LS_R; if (to == LS_H) to = 0; }
+        if ((violation || doc) && (s & LS_H)) to &= (uint8_t)~LS_H;
+        if (opl && to == (LS_R | LS_H)) to = LS_R;
+        if (opl && to == LS_H) to = 0;
+        if (to == s) continue;
+        need = 1;
+        if ((s & LS_W) || to != 0 || violation) wait = 1;
+    }
+    if (need) {
+        s_sh.recalls++;
+        vfs_fwd_recall_send(k.fsid, k.ino, VFS_SHARE_RECALL_SMB | (overwrite ? VFS_SHARE_RC_OVERWRITE : 0u) |
+                                               (violation ? VFS_SHARE_RC_VIOLATION : 0u) | (doc ? VFS_SHARE_RC_DOC : 0u));
+    }
+    return wait;
+}
+
 /* 開いたもののリースの応答の文脈 RqLs(v1 32 バイト / v2 52 バイト)。戻り値 = 長さ(0 = リースが無い)*/
 static uint32_t ol_lease_ctx(const open_t *o, uint8_t *ctx)
 {
@@ -936,6 +1044,22 @@ static uint32_t ol_grant(smb_slot_t *sl, open_t *o, uint8_t *ctx)
     uint32_t ci, gen;
     if (smb2_sess_conn(sl->r.sess_idx, &ci, &gen, guid) != 0) kmemset(guid, 0, 16);
     holder_t *mine = NULL;
+    /* 段階 13.3: 所有者でない FS は所有者が与えてよいとした状態まで(cap)。所有者の FS は相方の客の開きと持ち主も数える */
+    const vfs_lkey_t fk = { o->fh.fsid, o->fh.ino };
+    const int remote = vfs_share_remote(&fk);
+    const uint8_t cap = remote ? (sl->r.sh_state ? sl->r.sh_cap : 0u) : 7u;
+    int p_others = 0, p_any = 0, p_ii = 0, p_h = 0;
+    if (!remote) {
+        uint64_t pw[16]; uint32_t pa[16];
+        if (vfs_share_peer_list(&fk, VFS_SOWN_SMB, NULL, NULL, 1u)) p_others = 1;
+        const uint32_t pn = vfs_share_peer_list(&fk, VFS_SOWN_SMBL, pw, pa, 16u);
+        for (uint32_t i = 0; i < pn; i++) {
+            if (pa[i] == 0) continue;
+            p_any = 1;
+            if (pw[i] & VFS_SOWN_SMBL_OPLOCK) p_ii = 1;
+            if (pa[i] & LS_H) p_h = 1;
+        }
+    }
     if (sl->r.lease_ver && (!o->is_dir || sl->r.lease_ver == 2)) {
         mine = lease_find(sl->r.lease_key, guid);   /* リースキーの鎖(段階 10、PLAN.md 7.1 の区切り D)*/
         if (mine && (mine->fsid != o->fh.fsid || mine->ino != o->fh.ino)) {
@@ -960,6 +1084,7 @@ static uint32_t ol_grant(smb_slot_t *sl, open_t *o, uint8_t *ctx)
         if (!h->is_lease) other_ii = 1;
         if (h->state & LS_H) other_h = 1;
     }
+    others |= p_others; other_any |= p_any; other_ii |= p_ii; other_h |= p_h;
     uint8_t *b = smb_rb(sl);
     if (sl->r.lease_ver == 0) {
         /* oplock */
@@ -972,14 +1097,18 @@ static uint32_t ol_grant(smb_slot_t *sl, open_t *o, uint8_t *ctx)
         /* 属性だけの開きは、ほかに持ち主も開いたものも無いときだけ(oplock.batch9 / exclusive4)*/
         if (is_stat_open_oplock(o->access) && !(disp_of(sl) == DISP_OVERWRITE || disp_of(sl) == DISP_OVERWRITE_IF ||
                                                  disp_of(sl) == DISP_SUPERSEDE) && (others || other_any)) st = 0;
+        st &= cap;
         const uint8_t lv = level_of_st(st);
-        if (lv == OPL_NONE) return 0;
+        const uint64_t olid = remote && sl->r.sh_state ? VFS_SOWN_SMBL_OPLOCK | sl->r.sh_id : 0u;
+        if (lv == OPL_NONE) { if (olid) vfs_share_send(&fk, VFS_SOWN_SMBL | olid, 0, 0); return 0; }
         const unsigned k = hold_alloc();
-        if (k == SMB_HOLDERS) return 0;
+        if (k == SMB_HOLDERS) { if (olid) vfs_share_send(&fk, VFS_SOWN_SMBL | olid, 0, 0); return 0; }
         holder_t *h = &s_hold[k];
         h->state = st_of_level(lv);
         h->fsid = o->fh.fsid;
         h->ino = o->fh.ino;
+        h->lid = olid;
+        ol_sync(h, h->state);
         hold_link(h);
         h->oi = oi;
         h->ogen = o->gen;
@@ -1002,6 +1131,7 @@ static uint32_t ol_grant(smb_slot_t *sl, open_t *o, uint8_t *ctx)
             int ok = 1;
             if ((req & LS_W) && (others || other_any)) ok = 0;
             if ((req & LS_H) && other_ii) ok = 0;
+            if (req & ~(uint32_t)(mine->state | cap)) ok = 0;
             if (ok) { mine->state = (uint8_t)req; if (mine->ver == 2) mine->epoch++; }
         }
     } else {
@@ -1020,10 +1150,14 @@ static uint32_t ol_grant(smb_slot_t *sl, open_t *o, uint8_t *ctx)
         if (others || other_any) st &= (uint8_t)~LS_W;
         if (other_ii) st &= (uint8_t)~LS_H;
         if (lk_any(&o->fh)) st = 0;   /* 範囲ロックのあるファイルには与えない(lease.lease-epoch)*/
+        st &= cap;
+        if (remote && sl->r.sh_state) mine->lid = lease_lid(mine->key, mine->guid);
         mine->state = st;
         mine->epoch = (uint16_t)(sl->r.lease_epoch + (st ? 1u : 0u));
         s_ol.leases++;
     }
+    if (remote && sl->r.sh_state && mine->lid == 0) mine->lid = lease_lid(mine->key, mine->guid);
+    if (remote && sl->r.sh_state) ol_sync(mine, mine->state);   /* 所有者が置いた cap を本当の状態に直す */
     mine->nopen++;
     o_set_hi(o, (uint32_t)(mine - s_hold) + 1u);
     o->oplock = OPL_LEASE;
@@ -1073,6 +1207,7 @@ static void ol_write_break(const open_t *o)
         s_ol.write_breaks++;
         (void)hold_break(h, 0);
     }
+    ol_peer_write(&o->fh);
 }
 
 /* o のファイルのほかの持ち主の H を落とす(名前を変える / 消す)。戻り値 1 = 応答を待つ(*deadline)*/
@@ -1142,6 +1277,7 @@ static int do_oplock_break(smb_slot_t *sl)
         h->state = (uint8_t)st;
         hold_brk(h, 0);
         s_ol.acks++;
+        ol_sync(h, h->state);
         if (h->pend != 0xFF && (h->state & ~h->pend)) {
             /* 途中で求められた分を続けて。H を持っていれば先に H だけ落とす(RH → R → 無し。lease.breaking3)*/
             uint8_t nt = h->state & h->pend;
@@ -1172,7 +1308,7 @@ static int do_oplock_break(smb_slot_t *sl)
     s_ol.acks++;
     hold_brk(h, 0);
     if (lv == OPL_NONE) { o_set_hi(o, 0); o->oplock = 0; hold_free(h); }
-    else { h->state = LS_R; o->oplock = OPL_II; ol_wake_file(h->fsid, h->ino); }
+    else { h->state = LS_R; o->oplock = OPL_II; ol_sync(h, LS_R); ol_wake_file(h->fsid, h->ino); }
     kmemset(r, 0, 24);
     kst_le16(r, 24);
     r[2] = lv;
@@ -1726,17 +1862,52 @@ static uint32_t dh_grant(smb_slot_t *sl, open_t *o, uint8_t *ctx)
 }
 
 static int create_fail_at(smb_slot_t *sl, uint32_t st, int line);
+static uint32_t acc3_of(uint32_t a);
+static uint32_t sh_want(smb_slot_t *sl, int isdir, uint64_t *lid);
+static int sh_ask(smb_slot_t *sl, uint32_t a3, uint32_t dfl, uint32_t want, uint64_t lid);
 static int create_reply(smb_slot_t *sl, const vfs_attr_t *a, const vfs_fh_t *fh, const vfs_fh_t *parent, uint32_t act, int root)
 {
     vfs_fs_t fs; vfs_fh_t rt; int ipc; uint64_t vid;
     (void)smb2_req_share(sl, &fs, &rt, &ipc, &vid);
+    /* 段階 13.3: 所有者でない FS に作ったファイルも、所有者の表に置いてもらう(所有者の客が先に開いていることもある)*/
+    if (!root && act == ACT_CREATED && !sl->r.sh_state && !sl->r.sname[0] && parent) {
+        const vfs_lkey_t k = { fh->fsid, fh->ino };
+        if (vfs_share_remote(&k)) {
+            const uint32_t sacc = (uint32_t)sl->r.b, share = (uint32_t)(sl->r.b >> 32);
+            const uint32_t a3 = acc3_of(sacc);
+            uint64_t lid;
+            const uint32_t want = sh_want(sl, a->type == VFS_DIR, &lid);
+            const int stat = is_stat_open(sacc) && is_stat_open_oplock(sacc);
+            if (a3 || want) {
+                const vfs_attr_t at = *a;
+                const vfs_fh_t f = *fh, pa = *parent;
+                sl->r.op.attr = at;
+                sl->r.op.out_fh = f;
+                sl->r.op.fh = pa;
+                sl->r.sh_kind = 2;
+                return sh_ask(sl, a3, ((~share) & 7u) | ((copts_of(sl) & CO_DELETE_ON_CLOSE) ? 0x20u : 0u) | (stat ? 0x40u : 0u),
+                              want, lid);
+            }
+        }
+    }
     /* ディレクトリを TEMPORARY の属性で開くのは誤り(Samba の open_directory と同じ。create.dosattr_tmp_dir)*/
     if (a->type == VFS_DIR && ((uint32_t)(sl->r.d >> 32) & FA_TEMPORARY)) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
     uint64_t p, v;
     open_t *o = open_new(sl, &p, &v);
-    if (o == NULL) { sl->r.create_err = ST_INSUFFICIENT_RESOURCES; return smb_err(sl, ST_INSUFFICIENT_RESOURCES); }
+    if (o == NULL) { sh_undo(sl); sl->r.create_err = ST_INSUFFICIENT_RESOURCES; return smb_err(sl, ST_INSUFFICIENT_RESOURCES); }
     o->fs = fs;
     o->fh = *fh;
+    /* 段階 13.3: 共有モードの持ち主を開いたものへ移す。sh_state は ol_grant が cap を読むまで残す */
+    if (sl->r.sh_state && fh_eq(fh, &sl->r.shop.fh)) {
+        o->sh_id = sl->r.sh_id;
+        /* 上書きは書く開きとして照らした。開いた後は本来のアクセスに弱める(自分の表と同じ値。後の開きを所有者で誤って断らない)*/
+        const uint32_t sent = sl->r.shop.lk_type & 0xFFu, plain = acc3_of((uint32_t)sl->r.b) | 8u;
+        if (sent != plain) {
+            const vfs_lkey_t k = { fh->fsid, fh->ino };
+            vfs_share_send(&k, VFS_SOWN_SMB | o->sh_id, plain, (sl->r.shop.lk_type >> 8) & 0xFFu);
+        }
+    }
+    else sl->r.sh_state = 0;
     if (parent) o->parent = *parent;
     o->root = (uint8_t)root;
     o->is_dir = a->type == VFS_DIR;
@@ -1803,6 +1974,7 @@ static int create_reply(smb_slot_t *sl, const vfs_attr_t *a, const vfs_fh_t *fh,
     }
     {
         const uint32_t ll = ol_grant(sl, o, b + o8);
+        sl->r.sh_state = 0;   /* ここから先の誤りは open_free が持ち主を外させる */
         if (ll == ~0u) {
             open_free(o);
             sl->r.last_fid_p = sl->r.last_fid_v = ~0ull;
@@ -1840,7 +2012,12 @@ static int create_reply(smb_slot_t *sl, const vfs_attr_t *a, const vfs_fh_t *fh,
 static int create_fail_at(smb_slot_t *sl, uint32_t st, int line)
 {
     static unsigned n;
+    sh_undo(sl);
     if (st == ST_INVALID_PARAMETER && n < 20u) { n++; osal_log(OSAL_LOG_INFO, "smb2: CREATE INVALID_PARAMETER(行 %d)\n", line); }
+    else if (st != ST_OBJECT_NAME_NOT_FOUND && st != ST_OBJECT_NAME_COLLISION && n < 40u) {   /* 段階 13.4: 引き継ぎの調べ */
+        n++;
+        osal_log(OSAL_LOG_INFO, "smb2: CREATE が %08x で失敗(行 %d)\n", st, line);
+    }
     sl->r.create_err = st;
     return smb_err(sl, st);
 }
@@ -2461,6 +2638,156 @@ static int acc_decide(smb_slot_t *sl)
     return create_found(sl);
 }
 
+/* ---- 段階 13.3 の続き: 所有者の側の照らしと、所有者でない側の問い合わせ ---- */
+static uint32_t acc3_of(uint32_t a)
+{
+    return ((a & (A_READ | A_EXECUTE)) ? 1u : 0u) | ((a & (A_WRITE | A_APPEND)) ? 2u : 0u) | ((a & A_DELETE) ? 4u : 0u);
+}
+static uint32_t acc_of3(uint32_t a3) { return ((a3 & 1u) ? A_READ : 0u) | ((a3 & 2u) ? A_WRITE : 0u) | ((a3 & 4u) ? A_DELETE : 0u); }
+
+/* 所有者: 相方の客の開きを自分の客の開いたもの・持ち主と照らす(vfs_share_set_check。1 = 共有の違反、2 = ブレークの応答を待つ)。
+ * deny の 0x10 = 上書き、0x20 = 閉じて消す、0x40 = 属性だけの開き(ブレークを起こさない)*/
+static int smb_peer_check(const vfs_lkey_t *k, uint32_t access, uint32_t deny)
+{
+    const vfs_fh_t fh = { k->fsid, k->ino, 0 };
+    const uint32_t a = acc_of3(access & 7u);
+    const uint32_t sh = (access & 7u) ? share_check(&fh, a, (~deny) & 7u, NULL) : ST_SUCCESS;
+    if (sh == ST_DELETE_PENDING) return 1;
+    uint64_t dl;
+    if (!(deny & 0x40u) &&
+        ol_check_k(&fh, a | A_READ, 0, NULL, NULL, (deny & 0x10u) != 0, sh == ST_SHARING_VIOLATION, (deny & 0x20u) != 0, &dl))
+        return 2;
+    return sh != ST_SUCCESS;
+}
+
+/* 所有者: 相方の客に与えてよいリース / oplock の状態(want: R 1 / H 2 / W 4、oplock なら 8)。ol_grant の決め方と同じ */
+static uint32_t smb_peer_allow(const vfs_lkey_t *k, uint32_t want)
+{
+    const vfs_fh_t fh = { k->fsid, k->ino, 0 };
+    int others = 0, any = 0, ii = 0, hh = 0;
+    O_FH_EACH(c, &fh) {
+        const open_t *e = &s_open[c - 1u];
+        if (e->in_use && fh_eq(&e->fh, &fh) && !e->stat) others = 1;
+    }
+    H_FILE_EACH(c, nx, &fh) {
+        const holder_t *h = &s_hold[c - 1u];
+        if (!same_file(h, &fh) || h->state == 0) continue;
+        any = 1;
+        if (!h->is_lease) ii = 1;
+        if (h->state & LS_H) hh = 1;
+    }
+    uint32_t st = want & 7u;
+    if (others || any) st &= ~(uint32_t)LS_W;
+    if (want & 8u) {
+        if (hh) st = 0;
+    } else {
+        if (ii) st &= ~(uint32_t)LS_H;
+        if (lk_any(&fh)) st = 0;
+    }
+    return st;
+}
+
+/* 自分の客の持ち主の R を全部落とす(相方の客が書いた。応答は待たない)*/
+static void ol_break_writes(const vfs_fh_t *fh)
+{
+    H_FILE_EACH(c, nx, fh) {
+        holder_t *h = &s_hold[c - 1u];
+        if (!same_file(h, fh) || h->breaking || !(h->state & LS_R)) continue;
+        if (!h->is_lease && h->state != LS_R) continue;
+        s_ol.write_breaks++;
+        (void)hold_break(h, 0);
+    }
+}
+/* 相方の所有者から: 自分の客の持ち主を落とす */
+static void smb_peer_recall(const vfs_lkey_t *k, uint32_t f)
+{
+    const vfs_fh_t fh = { k->fsid, k->ino, 0 };
+    s_sh.recalls_rx++;
+    if (f & VFS_SHARE_RC_WRITE) { ol_break_writes(&fh); return; }
+    uint64_t dl;
+    (void)ol_check_k(&fh, A_READ, 0, NULL, NULL, (f & VFS_SHARE_RC_OVERWRITE) != 0, (f & VFS_SHARE_RC_VIOLATION) != 0,
+                     (f & VFS_SHARE_RC_DOC) != 0, &dl);
+}
+/* 所有者: 相方の客がこのファイルを書いた */
+static void smb_peer_wrote(const vfs_lkey_t *k)
+{
+    const vfs_fh_t fh = { k->fsid, k->ino, 0 };
+    if (s_hf_head[fbkt(fh.fsid, fh.ino)] == 0) return;
+    s_sh.wrote++;
+    ol_break_writes(&fh);
+}
+
+static int create_found(smb_slot_t *sl);
+static void sh_park(smb_slot_t *sl, uint64_t deadline)
+{
+    sl->r.park_kind = AW_OPEN;
+    sl->r.park_oi = ~0u;
+    sl->r.park_ogen = 0;
+    sl->r.park_key = file_key(sl->r.op.out_fh.fsid, sl->r.op.out_fh.ino);
+    sl->r.park_deadline = deadline;
+}
+static int sh_after(smb_slot_t *sl)
+{
+    const uint32_t st = sl->r.shop.status;
+    if (st == VFS_OK) {
+        s_sh.granted++;
+        sl->r.sh_state = 1;
+        sl->r.sh_cap = (uint8_t)sl->r.shop.count;
+        if (sl->r.sh_kind == 2) {   /* 作ったファイル: 開いたものを作って答える */
+            const vfs_attr_t at = sl->r.op.attr;
+            const vfs_fh_t fh = sl->r.op.out_fh, parent = sl->r.op.fh;
+            return create_reply(sl, &at, &fh, &parent, ACT_CREATED, 0);
+        }
+        return create_found(sl);   /* 待つ間に変わったかもしれないので、自分の側から照らし直す */
+    }
+    if (st == VFS_EBUSY && sl->r.can_park) {   /* 所有者が自分の客の持ち主をブレークしている: 間を置いてやり直す */
+        s_sh.busy++;
+        sh_park(sl, osal_wallclock_ns() + SH_POLL_NS);
+        return SMB2_PARK;
+    }
+    if (st == VFS_EAGAIN || st == VFS_EBUSY) { s_sh.denied++; return create_fail_at(sl, ST_SHARING_VIOLATION, __LINE__); }
+    return create_fail_at(sl, ST_INSUFFICIENT_RESOURCES, __LINE__);
+}
+/* 求めるリース / oplock(ol_grant が与えうるもの。R 1 / H 2 / W 4、oplock なら 8)*/
+static uint32_t sh_want(smb_slot_t *sl, int isdir, uint64_t *lid)
+{
+    uint32_t want = 0;
+    *lid = 0;
+    if (sl->r.lease_ver && (!isdir || sl->r.lease_ver == 2)) {
+        want = sl->r.lease_state & (LS_R | LS_H | LS_W);
+        if (isdir) want &= LS_R | LS_H;
+        if (!lease_valid(want)) want = 0;
+        uint8_t g[16];
+        uint32_t ci, gen;
+        if (want && smb2_sess_conn(sl->r.sess_idx, &ci, &gen, g) == 0) *lid = lease_lid(sl->r.lease_key, g);
+        else want = 0;
+    } else if (!sl->r.lease_ver && !isdir) {
+        const uint8_t q = sl->r.oplock_req;
+        if (q == OPL_II || q == OPL_EXCL || q == OPL_BATCH) want = st_of_level(q) | 8u;
+    }
+    return want;
+}
+static int sh_ask(smb_slot_t *sl, uint32_t a3, uint32_t dfl, uint32_t want, uint64_t lid)
+{
+    vfs_op_t *op = &sl->r.shop;
+    kmemset(op, 0, sizeof(*op));
+    if (++s_sh_seq == 0) s_sh_seq = 1;
+    sl->r.sh_id = s_sh_seq;
+    op->fh = sl->r.op.out_fh;
+    op->lk_owner = VFS_SOWN_SMB | sl->r.sh_id;
+    /* データを触らない開きは、ほかの開きと共有モードで当たらない(share_one と同じ)。所有者の表の照らし(deny & access / access & deny)
+     * で当たらないよう、許さないもの(下 3 ビット)を 0 にして送る */
+    if (a3 == 0) dfl &= ~7u;
+    op->lk_type = (a3 | 8u) | (dfl << 8) | (want << VFS_SHARE_DLG_SH);
+    op->off = want ? (lid ? lid : (VFS_SOWN_SMBL_OPLOCK | sl->r.sh_id)) : 0u;
+    op->done = op_done;
+    op->ctx = sl;
+    sl->r.cont = sh_after;
+    s_sh.asks++;
+    if (vfs_share_submit(op) != 0) { s_st.submit_fail++; return create_fail_at(sl, ST_INSUFFICIENT_RESOURCES, __LINE__); }
+    return SMB2_ASYNC;
+}
+
 static int create_found(smb_slot_t *sl)
 {
     const uint32_t disp = disp_of(sl), opts = copts_of(sl);
@@ -2479,22 +2806,43 @@ static int create_found(smb_slot_t *sl)
     {
         const int ow = disp == DISP_OVERWRITE || disp == DISP_OVERWRITE_IF || disp == DISP_SUPERSEDE;
         const uint32_t sacc = (uint32_t)sl->r.b | (ow ? A_WRITE : 0u);   /* 上書きは書く開きとして照らす */
-        const uint32_t sh = share_check(&sl->r.op.out_fh, sacc, (uint32_t)(sl->r.b >> 32), NULL);
+        const uint32_t share = (uint32_t)(sl->r.b >> 32);
+        const int doc = (opts & CO_DELETE_ON_CLOSE) != 0;
+        /* 段階 13.3: 所有者の FS は相方の客の開いたものとも照らす。所有者でない FS は最後に所有者に照らしてもらう */
+        const vfs_lkey_t fk = { sl->r.op.out_fh.fsid, sl->r.op.out_fh.ino };
+        const int remote = vfs_share_remote(&fk);
+        const uint32_t a3 = acc3_of(sacc), d3 = (~share) & 7u;
+        uint32_t sh = share_check(&sl->r.op.out_fh, sacc, share, NULL);
+        if (!remote && sh == ST_SUCCESS && a3 && vfs_share_peer_conflict(&fk, VFS_SOWN_SMB, a3, d3)) sh = ST_SHARING_VIOLATION;
         uint64_t dl;
         if (sh == ST_DELETE_PENDING) return create_fail_at(sl, sh, __LINE__);   /* 消える途中: ブレークしない(oplock.doc)*/
-        if (ol_check(sl, &sl->r.op.out_fh, ow, sh == ST_SHARING_VIOLATION, (opts & CO_DELETE_ON_CLOSE) != 0, &dl) && sl->r.can_park) {
-            /* ブレークの応答を待つ(応答・閉じる・期限で起こされ、CREATE をやり直す)*/
-            sl->r.park_kind = AW_OPEN;
-            sl->r.park_oi = ~0u;
-            sl->r.park_ogen = 0;
-            sl->r.park_key = file_key(sl->r.op.out_fh.fsid, sl->r.op.out_fh.ino);
-            sl->r.park_deadline = dl;
+        const int w = ol_check(sl, &sl->r.op.out_fh, ow, sh == ST_SHARING_VIOLATION, doc, &dl);
+        const int pw = !remote && ol_peer_check(sacc, &sl->r.op.out_fh, ow, sh == ST_SHARING_VIOLATION, doc);
+        if ((w || pw) && sl->r.can_park) {
+            /* ブレークの応答を待つ(応答・閉じる・期限で起こされ、CREATE をやり直す)。相方の客の持ち主は間を置いてやり直して見る */
+            sh_undo(sl);
+            uint64_t d = w ? dl : 0u;
+            if (pw) {
+                s_sh.polls++;
+                const uint64_t pd = osal_wallclock_ns() + SH_POLL_NS;
+                if (d == 0 || pd < d) d = pd;
+            }
+            sh_park(sl, d);
             return SMB2_PARK;
         }
         if (sh != ST_SUCCESS) {
             /* 切れた durable を閉じた(purge)なら、もう一度照らす */
-            const uint32_t sh2 = share_check(&sl->r.op.out_fh, sacc, (uint32_t)(sl->r.b >> 32), NULL);
+            uint32_t sh2 = share_check(&sl->r.op.out_fh, sacc, share, NULL);
+            if (!remote && sh2 == ST_SUCCESS && a3 && vfs_share_peer_conflict(&fk, VFS_SOWN_SMB, a3, d3)) sh2 = ST_SHARING_VIOLATION;
             if (sh2 != ST_SUCCESS) return create_fail_at(sl, sh2, __LINE__);
+        }
+        if (remote && !sl->r.sh_state) {
+            uint64_t lid;
+            const uint32_t want = sh_want(sl, a->type == VFS_DIR, &lid);
+            sl->r.sh_kind = 1;
+            const int stat = is_stat_open(sacc) && is_stat_open_oplock(sacc) && !ow;
+            if (a3 || want)
+                return sh_ask(sl, a3, d3 | (ow ? 0x10u : 0u) | (doc ? 0x20u : 0u) | (stat ? 0x40u : 0u), want, lid);
         }
     }
     if (disp == DISP_OVERWRITE || disp == DISP_OVERWRITE_IF || disp == DISP_SUPERSEDE) {
@@ -4885,4 +5233,15 @@ void smb2_file_show(void)
              (unsigned long long)s_dh.granted, (unsigned long long)s_dh.disconnected, s_disc_n,
              (unsigned long long)s_dh.reconnected, (unsigned long long)s_dh.expired, (unsigned long long)s_dh.purged,
              (unsigned long long)s_dh.replays);
+    osal_log(OSAL_LOG_INFO, "smb2: 所有者でない FS(段階 13.3): 所有者に照らした %llu(置けた %llu / 違反 %llu / 待たせた %llu)。"
+             "所有者として: 相方の持ち主を落とすよう頼んだ %llu、開く要求をやり直して待った %llu、頼まれた %llu、相方の書き込みを見た %llu\n",
+             (unsigned long long)s_sh.asks, (unsigned long long)s_sh.granted, (unsigned long long)s_sh.denied,
+             (unsigned long long)s_sh.busy, (unsigned long long)s_sh.recalls, (unsigned long long)s_sh.polls,
+             (unsigned long long)s_sh.recalls_rx, (unsigned long long)s_sh.wrote);
+}
+
+void smb2_file_init(void)
+{
+    vfs_share_set_check(VFS_SOWN_SMB, smb_peer_check);
+    vfs_share_set_smb(smb_peer_allow, smb_peer_recall, smb_peer_wrote);
 }

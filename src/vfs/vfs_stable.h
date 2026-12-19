@@ -19,7 +19,7 @@
 #include <stdint.h>
 #include "blk_api.h"
 
-enum { VFS_ST_NFS4 = 0, VFS_ST_NSM = 1, VFS_ST_AREAS_ };
+enum { VFS_ST_NFS4 = 0, VFS_ST_NSM = 1, VFS_ST_CONN = 2, VFS_ST_AREAS_ };
 
 /* 起動時に 1 回。写しの領域を見て、前の中身が読めれば 1、無かった / 壊れていたので作り直したら 0、領域が無ければ負。
  * 起動の回数を 1 進めて記録する */
@@ -31,11 +31,22 @@ void    *vfs_stable_area(uint32_t id, uint32_t *size);
 void     vfs_stable_write(uint32_t id, uint32_t off, uint32_t len);
 /* 応答の前に呼ぶ: 写しが溜まっていればダミーリードで確定する */
 void     vfs_stable_fence(void);
+/* 段階 13.4: 相方の安定記憶のコピー(base, size。生き残った側が受けていたもの)の中の区画 id。見出しの印と版が合わなければ NULL */
+const void *vfs_stable_area_in(const void *base, uint32_t size, uint32_t id, uint32_t *asize);
 /* 陰性対照(`stable late <秒>`): 応答の前に確定せず、tick でその秒数ごとにまとめて確定する(落ちると直前の記録が欠ける)。0 = 戻す */
 void     vfs_stable_set_late(uint32_t sec);
 void     vfs_stable_tick(void);
 /* 全部を 0 に戻す(nfs start fresh)*/
 void     vfs_stable_clear(void);
 void     vfs_stable_show(void);
+
+/* 段階 13.4: TCP の接続の記録(VFS_ST_CONN。相方が IP を引き取ったとき、相方はこれを見てクライアントへ tickle ACK を送り、
+ * 古い接続をすぐ切らせる。CTDB と同じ考え)。slot は受け口が決める番号(RPC = ポートの番号 × 512 + 接続、SMB = 2048 + 接続)。
+ * 書くのはプロトコルのコアだけ。確定(fence)は待たない(欠けても、クライアントが繋ぎ直すのが遅れるだけ)。アドレスは a.b.c.d を上位から */
+#define VFS_CONN_SLOTS 4096u
+#define VFS_CONN_SMB0  2048u
+typedef struct { uint32_t in_use, lip, rip; uint16_t lport, rport; } vfs_conn_rec_t;
+void     vfs_conn_set(uint32_t slot, uint32_t lip, uint16_t lport, uint32_t rip, uint16_t rport);
+void     vfs_conn_clear(uint32_t slot);
 
 #endif /* VFS_STABLE_H */

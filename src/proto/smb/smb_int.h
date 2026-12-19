@@ -88,8 +88,13 @@ typedef struct {
     uint32_t acc_allowed;      /* そのファイルで許すもの(MxAc で返す)*/
     vfs_fh_t acc_fh, acc_parent;
     vfs_attr_t acc_attr, acc_dattr;
+    /* 段階 13.3: 所有者でない FS の共有モードとリースを所有者に照らしてもらった(sh_state 1 = 所有者の表に置いた)。
+     * sh_id = この開きの番号(VFS_SOWN_SMB の下)、sh_cap = 所有者が与えてよいとしたリース / oplock の状態 */
+    uint8_t  sh_state, sh_cap, sh_kind;   /* sh_kind: 1 = あるファイルを開く(create_found)、2 = 作った(create_reply)*/
+    uint32_t sh_id;
     /* 後で答える(FS の完了を待つ)*/
     vfs_op_t op;
+    vfs_op_t shop;             /* 段階 13.3: 所有者への VFS_OP_SHARE(op の中身を壊さないよう別に持つ)*/
     vfs_cred_t cred;
     int (*cont)(smb_slot_t *sl);
     uint64_t a, b, c, d;       /* 続きのための作業の値 */
@@ -277,6 +282,7 @@ void smb2_file_detach(uint32_t si);
 /* 切れた durable の期限を見る(運び手が step ごとに)*/
 void smb2_file_tick(void);
 void smb2_file_show(void);
+void smb2_file_init(void);
 
 /* ---- 応答を書く小物 ---- */
 static inline uint8_t *smb_rh(smb_slot_t *sl) { return sl->rep + SMB_REP_BODY + sl->r.out_off; }

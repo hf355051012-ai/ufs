@@ -28,6 +28,13 @@
  *   - 所有者の客の OPEN が相方の客の delegation と衝突すれば、所有者は相方へ RECALL のメッセージを送り、自分の客には DELAY を返す。
  *     相方は自分の客へ CB_RECALL を出し、返る(または取り消す)と外しを送る。
  *
+ * SMB(段階 13.3): 共有モードは持ち主 VFS_SOWN_SMB | 開いたものの番号、access = 読み 1 / 書き 2 / 消す 4 と、数に入る開きの印 8、
+ * deny = 許さないもの(ShareAccess の否定)と、上書き 0x10・閉じて消す 0x20 の印(照らす式には効かない)。lk_type の 16〜19 ビットに
+ * 求めるリース / oplock の状態(R 1 / H 2 / W 4、oplock なら 8)、op->off にその持ち主の番号(VFS_SOWN_SMBL の下)を入れる。所有者は
+ * 自分の客の開いたもの・持ち主と照らして与えてよい状態を op->count に返し、相方の持ち主を VFS_SOWN_SMBL | 番号(access = 状態)で表に置く。
+ * 相方は持ち主の状態が変わるたびに送り直す(0 なら外す)。所有者の客の開く・書くが相方の持ち主を落とす要があれば RECALL
+ * (VFS_SHARE_RECALL_SMB | 印)を送り、相方は自分の客へブレークを出す。相方から来た書き込みは vfs_share_peer_wrote で所有者の客の R を落とす。
+ *
  * freestanding(klib だけ)。呼ぶのはプロトコルのコアから。
  * ===============================================================*/
 #include <stdint.h>
@@ -38,6 +45,16 @@
 #define VFS_SOWN_NLM    (1ull << 56)
 #define VFS_SOWN_NFS4   (2ull << 56)
 #define VFS_SOWN_NFS4D  (3ull << 56)
+#define VFS_SOWN_SMB    (4ull << 56)
+#define VFS_SOWN_SMBL   (5ull << 56)
+#define VFS_SOWN_NFS4DD  (6ull << 56)   /* 相方の客の NFSv4 のディレクトリの delegation(番号 = client の番号。段階 13.3)*/
+#define VFS_SOWN_SMBL_OPLOCK (1ull << 55)    /* SMBL の番号: oplock(開いたもの 1 つ)の持ち主 */
+#define VFS_SHARE_RECALL_SMB 0x80000000u    /* RECALL の値: SMB の持ち主を落とす。下の印を合わせる */
+#define VFS_SHARE_RECALL_DIR 0x40000000u    /* RECALL の値: そのディレクトリの delegation を呼び戻す */
+#define VFS_SHARE_RC_OVERWRITE 0x1u
+#define VFS_SHARE_RC_VIOLATION 0x2u
+#define VFS_SHARE_RC_DOC       0x4u
+#define VFS_SHARE_RC_WRITE     0x8u
 #define VFS_SHARE_DLG_SH 16u
 #define VFS_SHARE_CLEAR 0xFFFF0000u
 #define VFS_SOWN_TAG(o) ((o) & (0x7Full << 56))
@@ -52,6 +69,18 @@ void vfs_share_set_deleg(int (*allow)(const vfs_lkey_t *k, uint32_t dtype), void
 int  vfs_share_peer_deleg_conflict(const vfs_lkey_t *k, uint32_t access);
 /* 所有者: 自分の客へ dtype の delegation を渡すのを相方の客の open / delegation が妨げるか */
 int  vfs_share_peer_blocks_deleg(const vfs_lkey_t *k, uint32_t dtype);
+/* SMB が差す: allow = 相方の客にこの状態のリース / oplock を与えてよいか(与えてよい状態を返す)。recall = 相方の所有者から
+ * 落とすよう頼まれた(VFS_SHARE_RC_* の印)。wrote = 相方の客がファイルを書いた(自分の客の R を落とす)*/
+void vfs_share_set_smb(uint32_t (*allow)(const vfs_lkey_t *k, uint32_t want), void (*recall)(const vfs_lkey_t *k, uint32_t flags),
+                       void (*wrote)(const vfs_lkey_t *k));
+/* 所有者: 相方の客の tag の項目を並べる(持ち主と access。戻り値 = 数、max まで)*/
+uint32_t vfs_share_peer_list(const vfs_lkey_t *k, uint64_t tag, uint64_t *owner, uint32_t *access, uint32_t max);
+/* vfs_fwd が呼ぶ: 相方の客がこのファイルを書いた */
+void vfs_share_peer_wrote(const vfs_lkey_t *k);
+/* 段階 13.3: ディレクトリの delegation。所有者でない側の nfs4 が呼び戻しの口を差す。所有者の門(fs_ops)は、相方の客の操作でなければ
+ * vfs_share_peer_dir_gate に聞き、相方の客のディレクトリの delegation があれば(100 ms ごとに)呼び戻しを頼んで 1 を返す(待て)*/
+void vfs_share_set_dir(void (*recall)(const vfs_lkey_t *k));
+int  vfs_share_peer_dir_gate(uint64_t fsid, uint64_t ino);
 /* vfs_fwd が呼ぶ: 相方から呼び戻しを頼まれた */
 void vfs_share_recall_local(const vfs_lkey_t *k, uint32_t access);
 /* このファイルの判定が相方(所有者)にあるか */
@@ -68,5 +97,6 @@ void vfs_share_clear_send(uint64_t tag);
 void vfs_share_exec(struct vfs_op *op);
 void vfs_share_clear(void);
 uint32_t vfs_share_count(void);
+void vfs_share_show(void);   /* 表の頭の 16 個を出す(試験)*/
 
 #endif /* VFS_SHARE_H */

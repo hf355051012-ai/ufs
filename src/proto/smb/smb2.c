@@ -515,6 +515,17 @@ void smb2_conn_open(uint32_t ci, uint32_t gen)
 }
 
 static void async_conn_gone(uint32_t ci, uint32_t gen);
+/* 段階 13.4 の調べ: よくある誤り(名前が無い・閉じた・続きが無い・終わりなど)のほかの誤りの応答をログに出す(60 回まで)*/
+static void err_note(uint16_t cmd, uint32_t st)
+{
+    static unsigned n;
+    if (st == 0xC0000034u || st == 0xC0000035u || st == 0xC0000128u || st == 0x80000006u || st == 0xC0000011u ||
+        st == 0x80000005u || st == 0x00000103u || st == 0xC000003Au || st == 0xC0000016u || n >= 60u) return;
+    n++;
+    osal_log(OSAL_LOG_INFO, "smb2: コマンド %u が %08x で答えた\n", cmd, st);
+}
+
+int g_smb2_nodurable;   /* 段階 13.4: 1 の間に消える接続のセッションは、durable な開いたものも閉じる(smb_svc_drop_ip)*/
 void smb2_conn_gone(uint32_t ci, uint32_t gen)
 {
     /* この接続のチャネル: 接続の影(1 個 8 バイト)だけを見る。この接続のチャネルが 1 つも無ければ見ない(区切り D)*/
@@ -542,7 +553,11 @@ void smb2_conn_gone(uint32_t ci, uint32_t gen)
     for (unsigned i = 0; i < SMB_SESSIONS; i++) {
         if (s_sown[i].cgen != gen || s_sown[i].ci != ci) continue;
         if (s_sess[i].st == SS_FREE || s_sess[i].ci != ci || s_sess[i].cgen != gen) continue;
-        if (s_sess[i].st != SS_DYING) { smb2_file_detach(i); sess_free(i); }   /* durable は切れた形で残す */
+        if (s_sess[i].st != SS_DYING) {
+            if (g_smb2_nodurable) smb2_file_drop(i, ~0u);   /* IP を返す: 客は相手側で開き直す */
+            smb2_file_detach(i);   /* durable は切れた形で残す */
+            sess_free(i);
+        }
         if (s_sess[i].st == SS_DYING) { crypto_wipe(&s_sess[i], sizeof(s_sess[i])); s_sess[i].st = SS_FREE; sess_unown(i); }
     }
     if (s_conn[ci].gen == gen) s_conn[ci].in_use = 0;
@@ -1140,6 +1155,17 @@ static int dispatch(smb_slot_t *sl)
         if (!ch->sign) {
             const uint32_t ti = tomb_find(sl, sid);
             if (ti != ~0u) { ch->tomb = (uint8_t)(ti + 1u); ch->sign = 1; }
+        }
+        {   /* 段階 13.4 の調べ */
+            static unsigned nlog;
+            if (nlog < 20u) {
+                uint32_t lip = 0, rip = 0;
+                smb_svc_local(sl->ci, &lip);
+                smb_svc_remote(sl->ci, &rip);
+                nlog++;
+                osal_log(OSAL_LOG_INFO, "smb2: セッション %llx が無い(コマンド %u、接続 %u、自分 %08x、客 %08x、消えたものの記録 %s)\n",
+                         (unsigned long long)sid, cmd, sl->ci, lip, rip, ch->tomb ? "あり" : "なし");
+            }
         }
         return err(sl, ST_USER_SESSION_DELETED);
     }
@@ -1985,7 +2011,7 @@ static uint32_t rerun_end(smb_slot_t *sl)
     uint8_t *rp = body(sl) + r->out_off;
     const uint16_t cmd = kld_le16(rp + 12);
     kst_le32(rp + 8, r->status);
-    if (r->status != ST_SUCCESS) s_st.errs[cmd < CMD_MAX_ ? cmd : CMD_MAX_]++;
+    if (r->status != ST_SUCCESS) { s_st.errs[cmd < CMD_MAX_ ? cmd : CMD_MAX_]++; err_note(cmd, r->status); }
     s_fin[k].n++;
     const uint32_t ai = r->ai - 1u;
     const uint32_t asi = s_ash[ai].si;
@@ -2193,7 +2219,7 @@ static uint32_t run(smb_slot_t *sl)
         if (d == SMB2_PARK) return park(sl);
         /* 応答 1 つが済んだ */
         kst_le32(rp + 8, r->status);
-        if (r->status != ST_SUCCESS && r->status != ST_MORE_PROCESSING_REQUIRED) s_st.errs[cmd < CMD_MAX_ ? cmd : CMD_MAX_]++;
+        if (r->status != ST_SUCCESS && r->status != ST_MORE_PROCESSING_REQUIRED) { s_st.errs[cmd < CMD_MAX_ ? cmd : CMD_MAX_]++; err_note(cmd, r->status); }
         r->last_status = r->status;
         s_fin[k].n++;
         r->prev_out = o;
@@ -2216,7 +2242,7 @@ void smb2_resume(smb_slot_t *sl)
     uint8_t *rp = body(sl) + r->out_off;
     const uint16_t cmd = kld_le16(rp + 12);
     kst_le32(rp + 8, r->status);
-    if (r->status != ST_SUCCESS) s_st.errs[cmd < CMD_MAX_ ? cmd : CMD_MAX_]++;
+    if (r->status != ST_SUCCESS) { s_st.errs[cmd < CMD_MAX_ ? cmd : CMD_MAX_]++; err_note(cmd, r->status); }
     r->last_status = r->status;
     s_fin[k].n++;
     r->prev_out = r->out_off;
@@ -2356,9 +2382,16 @@ int smb2_prep_step(smb_slot_t *sl, uint64_t t0, uint32_t budget_us)
 int smb2_init(void)
 {
     (void)osal_random(s_server_guid, sizeof(s_server_guid));
+    {   /* 段階 13.4: セッションの番号を起動ごとに違う所から振る。2 台が同じ番号を振ると、引き取った IP へ繋ぎ直した客の
+         * PreviousSessionId(止まった側で振られた番号)が、生き残った側の別の客のセッションに当たって消してしまう */
+        uint64_t r = 0;
+        (void)osal_random(&r, sizeof(r));
+        s_sess_ctr = (((osal_wallclock_ns() / 1000000000ull) & 0xFFFFFull) << 20) ^ (r & 0xFFFFFull);
+    }
     s_boot_ft = smb_now_filetime();
     kmemset(s_akind, 0xFF, sizeof(s_akind));   /* 空き(区切り E)*/
     kmemset(s_asi, 0xFF, sizeof(s_asi));
+    smb2_file_init();
     if (smb2_share_add("IPC$", 0, NULL) >= 0) s_share[0].ipc = 1;
     return 0;
 }

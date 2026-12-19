@@ -370,7 +370,8 @@ void tcp_input_addr(const uint8_t *pkt, uint16_t len,
                     const netaddr_t *src, const netaddr_t *dst);
 
 /* IPv4 用の薄いラッパ(ip.c から呼ぶ)。 */
-void tcp_input(const uint8_t *pkt, uint16_t len, uint32_t src_ip);
+/* ufs(段階 13.4): dst_ip(宛先、ホストバイトオーダー)も渡す。別名のインターフェースがあるときだけ照合に使う */
+void tcp_input(const uint8_t *pkt, uint16_t len, uint32_t src_ip, uint32_t dst_ip);
 
 #define TCP_MAX_LISTENERS 8u
 
@@ -481,5 +482,8 @@ void tcp_debug_inject(const tcp_conn_t *victim, uint8_t flags, uint32_t seq, uin
 void tcp_debug_inject_to(const netaddr_t *from, uint16_t from_port,
                          const netaddr_t *to, uint16_t to_port,
                          uint8_t flags, uint32_t seq, uint32_t ack, int mss);
+
+/* 段階 13.4(ufs): tickle ACK(tcp.c)*/
+void tcp_send_tickle(const netaddr_t *local_ip, uint16_t local_port, const netaddr_t *remote_ip, uint16_t remote_port);
 
 #endif /* TCP_H */

@@ -22,8 +22,10 @@
 static const struct { uint32_t off, size; } s_area[VFS_ST_AREAS_] = {
     { ST_HDR, 128u * 1024u },
     { ST_HDR + 128u * 1024u, 384u * 1024u },
+    { ST_HDR + 512u * 1024u, 64u * 1024u },   /* 段階 13.4: TCP の接続の記録(末尾に足したので版は変えない。前の領域では 0 = 無し)*/
 };
-#define ST_TOTAL (ST_HDR + 128u * 1024u + 384u * 1024u)
+#define ST_TOTAL (ST_HDR + 128u * 1024u + 384u * 1024u + 64u * 1024u)
+_Static_assert(VFS_CONN_SLOTS * sizeof(vfs_conn_rec_t) <= 64u * 1024u, "接続の記録が区画に入ること");
 _Static_assert(ST_TOTAL <= 1024u * 1024u - 64u, "写しの領域(模擬は 1 MiB、末尾 64 バイトは自己試験)に入ること");
 
 typedef struct {
@@ -79,6 +81,9 @@ int vfs_stable_attach(const blk_ops_t *ops)
     }
     h->boot++;
     put(0, sizeof(*h));
+    /* 段階 13.4: 接続の記録は前の起動のもの(その接続はもう無い)なので空にする */
+    kmemset(b + s_area[VFS_ST_CONN].off, 0, s_area[VFS_ST_CONN].size);
+    put(s_area[VFS_ST_CONN].off, s_area[VFS_ST_CONN].size);
     fence_now();
     osal_log(OSAL_LOG_INFO, "stable: %s、起動 %u 回目\n", had ? "前の記録を読んだ" : "記録が無いので作った", h->boot);
     return had;
@@ -108,6 +113,15 @@ void vfs_stable_fence(void)
 
 void vfs_stable_set_late(uint32_t sec) { s_late = sec; }
 
+const void *vfs_stable_area_in(const void *base, uint32_t size, uint32_t id, uint32_t *asize)
+{
+    if (base == NULL || size < ST_TOTAL || id >= VFS_ST_AREAS_) return NULL;
+    const st_hdr_t *h = (const st_hdr_t *)base;
+    if (h->magic != ST_MAGIC || h->version != ST_VERSION) return NULL;
+    if (asize) *asize = s_area[id].size;
+    return (const uint8_t *)base + s_area[id].off;
+}
+
 void vfs_stable_tick(void)
 {
     if (s_base == NULL || !s_dirty || !s_late) return;
@@ -133,4 +147,25 @@ void vfs_stable_show(void)
              (unsigned long long)s_st.fences, (unsigned long long)s_st.late_fences, s_dirty ? "確定待ちあり" : "確定待ち無し",
              s_late ? "、陰性対照(応答の前に確定しない。まとめて確定する間隔は下の秒)" : "");
     if (s_late) osal_log(OSAL_LOG_INFO, "stable: 確定の間隔 %u 秒\n", s_late);
+}
+
+/* ---- 段階 13.4: TCP の接続の記録 ---- */
+void vfs_conn_set(uint32_t slot, uint32_t lip, uint16_t lport, uint32_t rip, uint16_t rport)
+{
+    uint32_t sz = 0;
+    vfs_conn_rec_t *t = (vfs_conn_rec_t *)vfs_stable_area(VFS_ST_CONN, &sz);
+    if (t == NULL || slot >= VFS_CONN_SLOTS) return;
+    vfs_conn_rec_t *e = &t[slot];
+    e->lip = lip; e->rip = rip; e->lport = lport; e->rport = rport;
+    e->in_use = 1;
+    vfs_stable_write(VFS_ST_CONN, slot * (uint32_t)sizeof(*e), (uint32_t)sizeof(*e));
+}
+
+void vfs_conn_clear(uint32_t slot)
+{
+    uint32_t sz = 0;
+    vfs_conn_rec_t *t = (vfs_conn_rec_t *)vfs_stable_area(VFS_ST_CONN, &sz);
+    if (t == NULL || slot >= VFS_CONN_SLOTS || !t[slot].in_use) return;
+    t[slot].in_use = 0;
+    vfs_stable_write(VFS_ST_CONN, slot * (uint32_t)sizeof(vfs_conn_rec_t), 4u);
 }

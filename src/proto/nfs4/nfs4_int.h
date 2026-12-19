@@ -40,6 +40,7 @@ typedef struct {
     /* co_ownerid の SHA-256(段階 10、PLAN.md 7.1 の区切り D)。取り戻しの記録は co_ownerid そのものではなくこれで照らす
      * (1 件 2 KiB では 1,088 件が安定記憶の区画に入らない)。n4s_client_set_owner が owner と一緒に書く */
     uint8_t  odig[32];
+    uint32_t vsrv;               /* 段階 13.4: 繋いだ仮想サーバ(nfs4_set_vsrv)*/
 } n4_client_t;
 
 /* ---- session ---- */
@@ -133,10 +134,11 @@ uint32_t n4s_lease_left(const n4_client_t *c);
 void     n4s_tick(void);
 
 n4_client_t *n4s_client_by_id(uint64_t clientid);
-n4_client_t *n4s_client_by_owner(const uint8_t *owner, uint32_t len, int confirmed);
+n4_client_t *n4s_client_by_owner(const uint8_t *owner, uint32_t len, int confirmed, uint32_t vsrv);
+uint32_t n4s_vsrv_of(const netaddr_t *local);
 n4_client_t *n4s_client_new(void);
 /* co_ownerid を client に書く(要約 odig も一緒に。段階 10)*/
-void     n4s_client_set_owner(n4_client_t *c, const uint8_t *owner, uint32_t len);
+void     n4s_client_set_owner(n4_client_t *c, const uint8_t *owner, uint32_t len, uint32_t vsrv);
 uint32_t n4s_client_index(const n4_client_t *c);
 void     n4s_client_free(n4_client_t *c);          /* 状態を全部捨てる */
 int      n4s_client_has_state(const n4_client_t *c);

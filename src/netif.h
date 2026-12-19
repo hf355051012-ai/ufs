@@ -258,6 +258,7 @@ typedef struct netif {
     uint64_t    gateway6_valid_until;/* 同上。0=無期限(手動設定) */
     uint32_t    ra_link_mtu;         /* RA の MTU オプション。**記録するだけで適用しない** */
     uint8_t     ipv4_dup;       /* NETIF_DAD_*(IPv4 アドレス) */
+    uint8_t     arp_quiet;      /* ufs の段階 13.4: この IP の ARP に答えず守らない(相方がまだ名乗っている。返してもらったら下ろす)*/
     uint8_t     dup_mac6[ETH_ALEN];  /* IPv6 で衝突した相手の MAC(表示用) */
     uint8_t     dup_mac4[ETH_ALEN];  /* IPv4 で衝突した相手の MAC(表示用) */
     const nic_ops_t *nic;
@@ -347,6 +348,10 @@ void netif_activate(netif_t *ctx);
 
 #define NETIF_MAX_REGISTERED 4u
 void netif_register(netif_t *ctx);
+/* 別名(同じ NIC で別の IP を名乗る。受けたフレームは宛先 IP でこれへ回る。巡回はしない)を足す / 外す(ufs の段階 13.4 の IP の引き取り)*/
+void netif_register_alias(netif_t *ctx);
+/* 足した別名の数(減らさない。tcp_input() が宛先を照合に使うかを決める)*/
+extern volatile uint32_t g_netif_nalias;
 
 void netif_set_owner_core(netif_t *ctx, unsigned core);
 /* このコアが受信を見る(RSS の受信キューを持つ、または単一コアでインターフェースの持ち主)なら 1。 */

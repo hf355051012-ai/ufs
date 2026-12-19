@@ -20,6 +20,8 @@
 #include "uart.h"
 #include "timer.h"
 #include "net.h"
+#include "blk_emul.h"
+#include "vfs_stable.h"
 
 #include <string.h>
 #include <stdlib.h>
@@ -49,6 +51,7 @@ static mlx5_dev_t   *s_dev;
 static mlx5_qp_t     s_qp;
 static smp_spinlock_t s_lk;
 static volatile int  s_conn;
+static volatile int  s_cut;   /* 段階 13.4 の陰性対照(`dc cut on`): 相方の死を知らせずに通信だけ切る(送らない・受けたものを渡さない。繋がりは保つ)*/
 static int           s_started, s_fresh;   /* s_fresh = 作ったまま(INIT、RECV を積んである)*/
 static uint32_t      s_own_ip;
 static uint8_t       s_own_mac[6];
@@ -59,6 +62,8 @@ static uint8_t      *s_rx;                 /* 受け口(相方が書く)*/
 static uint8_t      *s_recv;               /* RECV の枠 */
 static uint8_t      *s_stage;              /* 送り出しの環 */
 static uint8_t      *s_scratch;            /* fence の READ の置き場 */
+static uint8_t      *s_rb;                 /* 段階 13.4: 相方の受け口から自分の写しを読み戻す置き場(1 MiB)*/
+static int           s_rb_done;            /* この起動で読み戻しを試した */
 static uint64_t      s_head, s_tail;       /* 環の位置(単調に増える)*/
 static uint64_t      s_wqe_end[512];
 static uint32_t      s_sq_done, s_rq_done, s_rq_handled;
@@ -129,6 +134,7 @@ static uint64_t peer_credit(void) { return __atomic_load_n((volatile uint64_t *)
 /* 0 = 積んだ、-1 = 相方なし / 長すぎる、-2 = 相方の受け枠が空いていない(後で出し直す)*/
 int dc_ntb_send(const void *msg, uint32_t len)
 {
+    if (s_cut) { s_st_busy++; return -2; }   /* 切れている: 送り手は出し直しを待つ */
     if (!s_conn || len == 0 || len > NTB_MSG_MAX) return -1;
     smp_spin_lock(&s_lk);
     if (s_sent - peer_credit() >= NTB_NRECV) { s_st_busy++; smp_spin_unlock(&s_lk); return -2; }
@@ -173,12 +179,14 @@ static int ntb_write(uint32_t off, const void *src, uint32_t len)
 
 int dc_ntb_mirror_write(uint32_t off, const void *src, uint32_t len)
 {
+    if (s_cut) return -1;
     if (off > NTB_MIR_BYTES || len > NTB_MIR_BYTES - off) return -1;
     return ntb_write(off, src, len);
 }
 
 int dc_ntb_fence(void)
 {
+    if (s_cut) { s_st_fence_fail++; return -1; }   /* 切れている(繋がりを切ったとは見ない)*/
     if (!s_conn) return -1;
     const uint64_t t0 = timer_now();
     smp_spin_lock(&s_lk);
@@ -265,6 +273,41 @@ static void ntb_remake(void)
     uart_printf("[ntb] 相方が立ち直したので QP を作り直した(QP %u%s)\n", s_qp.qpn, ok ? "" : "、失敗");
 }
 
+/* 段階 13.4 の復帰: 起動して初めて繋いだとき、相方の受け口にある自分の写し(落ちる前に相方へ書いていたもの)を RDMA READ で読み戻し、
+ * 安定記憶の見出しが正しければ自分の写しの領域へ写す(自分の写しはプロセスの中にあり、落ちると消える)。相方も起動したばかりなら
+ * 受け口は 0 なので何もしない。1 回だけの冷たい経路なので、1 MiB を読み終えるまで待つ */
+static void ntb_readback(void)
+{
+    if (s_rb_done) return;
+    s_rb_done = 1;
+    const uint64_t t0 = timer_now();
+    smp_spin_lock(&s_lk);
+    int rc = 0;
+    for (uint32_t off = 0; off < NTB_MIR_BYTES && rc == 0; off += 262144u) {
+        uint8_t *b = stage_take(0);
+        if (b == NULL) { rc = -1; break; }
+        s_wqe_end[s_qp.sq_pc & 511u] = s_head;
+        rc = mlx5_qp_post_rdma_read(s_dev, &s_qp, s_rb + off, 262144u, s_peer_rx + off, s_peer_mkey);
+    }
+    const uint32_t target = s_qp.sq_pc;
+    smp_spin_unlock(&s_lk);
+    if (rc != 0) { uart_printf("[ntb] 写しの読み戻しを出せない\n"); return; }
+    while ((int32_t)(__atomic_load_n(&s_sq_done, __ATOMIC_ACQUIRE) - target) < 0) {
+        if (!s_conn || ns_from(t0) > 1000000000ull) { uart_printf("[ntb] 写しの読み戻しが返らない\n"); return; }
+        smp_spin_lock(&s_lk);
+        ntb_poll_locked(64u);
+        smp_spin_unlock(&s_lk);
+    }
+    if (vfs_stable_area_in(s_rb, NTB_MIR_BYTES, 0, NULL) == NULL) { uart_printf("[ntb] 相方の受け口に自分の写しは無い(読み戻さない)\n"); return; }
+    const blk_ops_t *o = blk_emul_ops();
+    uint32_t sz = 0;
+    uint8_t *mine = (o && o->ic_mirror_base) ? (uint8_t *)o->ic_mirror_base(&sz) : NULL;
+    if (mine == NULL) return;
+    memcpy(mine, s_rb, sz < NTB_MIR_BYTES ? sz : NTB_MIR_BYTES);
+    uart_printf("[ntb] 相方の受け口から自分の写しを読み戻した(%u KiB、%llu us)\n", NTB_MIR_BYTES / 1024u,
+                (unsigned long long)(ns_from(t0) / 1000u));
+}
+
 static void ntb_connect(const ntb_info_t *p)
 {
     uint8_t gid[16], mac[6];
@@ -284,6 +327,22 @@ static void ntb_connect(const ntb_info_t *p)
     smp_spin_unlock(&s_lk);
     publish(s_own_ip, s_own_mac);   /* 繋いだ先を書く(相方が作ったままなら、これを見て繋ぐ)*/
     uart_printf("[ntb] 相方(世代 %llu、QP %u)へ%s\n", (unsigned long long)epoch, qpn, ok ? "繋いだ" : "繋げない");
+    /* 段階 13.4: 繋ぐ前に書いた写し(安定記憶の見出し・起動の処理の記録)は相方へ届いていない。繋いだら写しの領域を全部送り直す
+     * (後の書き込みは同じ QP で後に届くので、送り直しの途中で書き換わっても相方の側は最後の値になる)*/
+    if (ok) ntb_readback();
+    if (ok) {
+        const blk_ops_t *o = blk_emul_ops();
+        uint32_t sz = 0;
+        const uint8_t *b = (o && o->ic_mirror_base) ? (const uint8_t *)o->ic_mirror_base(&sz) : NULL;
+        if (sz > NTB_MIR_BYTES) sz = NTB_MIR_BYTES;
+        uint32_t sent = 0;
+        for (uint32_t off = 0; b && off < sz; off += 65536u) {
+            const uint32_t l = sz - off < 65536u ? sz - off : 65536u;
+            if (ntb_write(off, b + off, l) != 0) break;
+            sent += l;
+        }
+        uart_printf("[ntb] 写しの領域を送り直した(%u KiB)\n", sent / 1024u);
+    }
 }
 
 /* ---- 受けたメッセージ ---- */
@@ -318,7 +377,7 @@ static job_result_t ntb_step(job_t *self)
         if (s_fresh && (p->tgt_epoch == 0u || (p->tgt_epoch == blk_emul_dc_inc() && p->tgt_qpn == s_qp.qpn)))
             ntb_connect(p);
     }
-    if (!s_conn) return JOB_WAITING;
+    if (!s_conn || s_cut) return JOB_WAITING;
     smp_spin_lock(&s_lk);
     ntb_poll_locked(32u);
     smp_spin_unlock(&s_lk);
@@ -350,7 +409,8 @@ int dc_ntb_start(mlx5_dev_t *dev, uint32_t own_ip, const uint8_t own_mac[6])
     s_recv = (uint8_t *)dma_alloc((uint64_t)NTB_NRECV * NTB_MSG_MAX, 4096u, DMA_DEVICE).cpu;
     s_stage = (uint8_t *)dma_alloc(NTB_STAGE, 4096u, DMA_DEVICE).cpu;
     s_scratch = (uint8_t *)dma_alloc(4096u, 4096u, DMA_DEVICE).cpu;
-    if (!s_rx || !s_recv || !s_stage || !s_scratch) { uart_printf("[ntb] DMA の領域が取れない\n"); return -1; }
+    s_rb = (uint8_t *)dma_alloc(NTB_MIR_BYTES, 4096u, DMA_DEVICE).cpu;
+    if (!s_rx || !s_recv || !s_stage || !s_scratch || !s_rb) { uart_printf("[ntb] DMA の領域が取れない\n"); return -1; }
     memset(s_rx, 0, NTB_RX_BYTES + 4096u);
     uint8_t gid[16];
     mlx5_build_roce_gid_v4(own_ip, gid);
@@ -447,6 +507,11 @@ void dc_ntb_cmd(const char *arg)
         for (int i = 0; i < 1000; i++) if (dc_ntb_fence() != 0) break;
         uart_printf("dc fence: %llu 回、平均 %llu ns、最大 %llu ns\n", (unsigned long long)(s_st_fence - f0),
                     s_st_fence ? (unsigned long long)(s_fence_sum_ns / s_st_fence) : 0ull, (unsigned long long)s_fence_max_ns);
+    } else if (!strncmp(arg, "cut", 3)) {
+        const char *v = arg + 3;
+        while (*v == ' ') v++;
+        if (*v) s_cut = !strncmp(v, "on", 2) || *v == '1';
+        uart_printf("dc: cut %s(陰性対照: 相方の死を知らせずに通信だけ切る)\n", s_cut ? "on" : "off");
     } else if (!strncmp(arg, "nofence", 7)) {
         g_dc_nofence = (uint32_t)atoi(arg + 7);
         uart_printf("dc: ic_fence のダミーリードを%s(陰性対照)\n", g_dc_nofence ? "省く" : "する");

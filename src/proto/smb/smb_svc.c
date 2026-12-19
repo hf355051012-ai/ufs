@@ -7,6 +7,7 @@
  * (NetBIOS のセッションの要求など)か、長さが上限を超えれば閉じる。
  * ===============================================================*/
 #include "smb2.h"
+#include "vfs_stable.h"
 #include "smb_int.h"
 #include "osal.h"
 #include "klib.h"
@@ -264,8 +265,20 @@ static void slot_put(smb_slot_t *sl)
     s_slots_used--;
 }
 
+
+/* 段階 13.4: 接続を安定記憶に記録する(相方が IP を引き取ったときの tickle ACK 用。IPv4 だけ)*/
+static void conn_rec(uint32_t slot, const tcpq_conn_t *q)
+{
+    netaddr_t l, r;
+    uint16_t lp = 0, rp = 0;
+    tcpq_addr(q, &l, &lp, &r, &rp);
+    if (l.family != NETADDR_V4 || r.family != NETADDR_V4) return;
+    vfs_conn_set(slot, ((uint32_t)l.a[0] << 24) | ((uint32_t)l.a[1] << 16) | ((uint32_t)l.a[2] << 8) | l.a[3], lp,
+                 ((uint32_t)r.a[0] << 24) | ((uint32_t)r.a[1] << 16) | ((uint32_t)r.a[2] << 8) | r.a[3], rp);
+}
 static void conn_close(smb_conn_t *c, uint32_t *why)
 {
+    vfs_conn_clear(VFS_CONN_SMB0 + (uint32_t)(c - s_conns));
     (*why)++;
     tcpq_close(c->q, 0);   /* 閉じ終えるのは網のコア。この接続の枠はすぐ使い回せる */
     c->q = NULL;
@@ -345,6 +358,20 @@ static void slot_reply(smb_slot_t *sl, uint32_t ret)
 }
 
 void smb_svc_done(smb_slot_t *sl, uint32_t ret) { slot_reply(sl, ret); }
+
+extern int g_smb2_nodurable;
+uint32_t smb_svc_drop_ip(uint32_t ip)
+{
+    uint32_t n = 0;
+    g_smb2_nodurable = 1;
+    for (unsigned k = 0; k < SMB_CONNS; k++) {
+        if (s_conns[k].st != SC_ACTIVE || conn_ip(k, 0) != ip) continue;
+        conn_close(&s_conns[k], &s.closed_err);
+        n++;
+    }
+    g_smb2_nodurable = 0;
+    return n;
+}
 
 uint32_t smb_svc_drop(void)
 {
@@ -752,6 +779,7 @@ static job_result_t smb_step(job_t *self)
         s_cfree[nci >> 6] &= ~(1ull << (nci & 63u));
         act_set(nci);
         c->q = nq;
+        conn_rec(VFS_CONN_SMB0 + nci, nq);
         c->st = SC_ACTIVE;
         c->gen = ++s_gen;
         if (c->gen == 0) c->gen = ++s_gen;

@@ -1796,6 +1796,15 @@ void fs_cmd(const char *args)
         blk_emul_set_reorder(n > 1 ? (uint32_t)atoi(tok[1]) : 0u, n > 2 ? (uint32_t)atoi(tok[2]) : 0u);
         uart_printf("fs: 完了の入れ替え 0〜%d us\n", n > 1 ? atoi(tok[1]) : 0);
     }
+    else if (!strcmp(tok[0], "jsbtag")) {
+        extern uint32_t g_fs_test_no_jsbtag;
+        g_fs_test_no_jsbtag = n > 1 && !strcmp(tok[1], "0");
+        uart_printf("fs: jsbtag %s\n", g_fs_test_no_jsbtag ? "0(書かない、陰性対照)" : "1");
+    }
+    else if (!strcmp(tok[0], "ckpt")) {   /* 段階 13.4 の試験: 全部のノードで checkpoint を起こす(ジャーナルを空にし、jsb を書く)*/
+        for (uint32_t k = 0; k < FS_NODES_MAX; k++) { fs_t *f = fs_node_fs(k); if (f->mounted || k == 0) f->ckpt_req = 1; }
+        uart_printf("fs: ckpt を頼んだ\n");
+    }
     else if (!strcmp(tok[0], "nowait")) { g_fs_test_commit_nowait = n > 1 && !strcmp(tok[1], "on"); uart_printf("fs: nowait %d\n", g_fs_test_commit_nowait); }
     else uart_printf("fs: 知らない(fs help)\n");
 }

@@ -892,15 +892,19 @@ static volatile uint64_t s_timewait_reaped;
  *   tcp_input_addr(), tcp_pick_port()
  * ===============================================================*/
 static int tcp_timewait_find(const netaddr_t *remote_ip, uint16_t remote_port, uint16_t local_port,
-                             tcp_timewait_t *out)
+                             const netaddr_t *local_ip, tcp_timewait_t *out)
 {
     if (__atomic_load_n(&s_timewait_n, __ATOMIC_ACQUIRE) == 0u) return 0;
     smp_spin_lock(&s_timewait_lock);
     for (unsigned i = 0; i < TCP_TIMEWAIT_TOTAL; i++) {
+        /* ufs(段階 13.4): 自分の側のアドレスも比べる(local_ip が NULL なら比べない。一時ポートの選び)。客は 2 つの IP へ同じ送り元ポートで
+         * 繋ぐので、比べないと、引き取った IP 宛の客の返事(tickle ACK への ACK)が自分の IP の古い接続の TIME_WAIT に当たって捨てられ、
+         * RST が返らず、客が 52〜88 秒止まった */
         if (s_timewait[i].in_use &&
             s_timewait[i].remote_port == remote_port &&
             s_timewait[i].local_port == local_port &&
-            netaddr_eq(&s_timewait[i].remote_ip, remote_ip)) {
+            netaddr_eq(&s_timewait[i].remote_ip, remote_ip) &&
+            (local_ip == NULL || netaddr_eq(&s_timewait[i].local_ip, local_ip))) {
             if (out) *out = s_timewait[i];
             smp_spin_unlock(&s_timewait_lock);
             return 1;
@@ -914,7 +918,8 @@ static int tcp_timewait_find(const netaddr_t *remote_ip, uint16_t remote_port, u
  * 相手の FIN の再送が来た TIME_WAIT の期限を測り直す(RFC 9293 3.10.7.4: TIME-WAIT で FIN を
  * 受けたら ACK を返し、2MSL を測り直す)。
  * ===============================================================*/
-static void tcp_timewait_restart(const netaddr_t *remote_ip, uint16_t remote_port, uint16_t local_port)
+static void tcp_timewait_restart(const netaddr_t *remote_ip, uint16_t remote_port, uint16_t local_port,
+                                 const netaddr_t *local_ip)
 {
     if (__atomic_load_n(&s_timewait_n, __ATOMIC_ACQUIRE) == 0u) return;
     smp_spin_lock(&s_timewait_lock);
@@ -922,7 +927,8 @@ static void tcp_timewait_restart(const netaddr_t *remote_ip, uint16_t remote_por
         if (s_timewait[i].in_use &&
             s_timewait[i].remote_port == remote_port &&
             s_timewait[i].local_port == local_port &&
-            netaddr_eq(&s_timewait[i].remote_ip, remote_ip)) {
+            netaddr_eq(&s_timewait[i].remote_ip, remote_ip) &&
+            netaddr_eq(&s_timewait[i].local_ip, local_ip)) {
             s_timewait[i].started_ticks = timer_now();
             break;
         }
@@ -952,7 +958,8 @@ static void tcp_timewait_register(const netaddr_t *local_ip, uint16_t local_port
         /* 同じ 4-tuple が既にあれば上書きする(二重に持たない)。 */
         if (s_timewait[i].in_use && s_timewait[i].remote_port == remote_port &&
             s_timewait[i].local_port == local_port &&
-            netaddr_eq(&s_timewait[i].remote_ip, remote_ip)) { slot = (int)i; break; }
+            netaddr_eq(&s_timewait[i].remote_ip, remote_ip) &&
+            netaddr_eq(&s_timewait[i].local_ip, local_ip)) { slot = (int)i; break; }
     }
     if (slot < 0) {
         for (unsigned i = 0; i < TCP_TIMEWAIT_TOTAL; i++) {
@@ -3088,6 +3095,17 @@ static void tcp_send_bare(const netaddr_t *local_ip, uint16_t local_port,
  * ===============================================================*/
 static void tcp_send_bare_ack(const netaddr_t *local_ip, uint16_t local_port,
                                const netaddr_t *remote_ip, uint16_t remote_port,
+                               uint32_t seq, uint32_t ack, uint8_t ts_on, uint32_t tsecr);
+
+/* 段階 13.4(ufs): tickle ACK。接続の無い 4 つ組へ seq 0 / ack 0 の ACK を送る。相手に接続が残っていれば、相手は窓の外の
+ * セグメントとして正しい番号の ACK を返し、こちらには接続が無いので RST を返して、相手はすぐ接続を捨てる(CTDB と同じ)*/
+void tcp_send_tickle(const netaddr_t *local_ip, uint16_t local_port, const netaddr_t *remote_ip, uint16_t remote_port)
+{
+    tcp_send_bare_ack(local_ip, local_port, remote_ip, remote_port, 0u, 0u, 0u, 0u);
+}
+
+static void tcp_send_bare_ack(const netaddr_t *local_ip, uint16_t local_port,
+                               const netaddr_t *remote_ip, uint16_t remote_port,
                                uint32_t seq, uint32_t ack, uint8_t ts_on, uint32_t tsecr)
 {
     /* Timestamps を合意していた接続なら TS を載せる(RFC 7323 3.2。載せないと、相手は
@@ -3238,7 +3256,7 @@ static int tcp_port_has_listener(uint16_t port)
  * コール元:
  *   tcp_input_addr()
  * ===============================================================*/
-static int tcp_conn_exists_any_core(const netaddr_t *src, uint16_t src_port, uint16_t dst_port)
+static int tcp_conn_exists_any_core(const netaddr_t *src, uint16_t src_port, uint16_t dst_port, const netaddr_t *dst)
 {
     for (unsigned c = 0; c < SMP_MAX_CORES; c++) {
         for (unsigned i = 0; i < s_high[c]; i++) {
@@ -3246,7 +3264,8 @@ static int tcp_conn_exists_any_core(const netaddr_t *src, uint16_t src_port, uin
             if (cn != NULL &&
                 src_port == cn->remote_port &&
                 dst_port == cn->local_port &&
-                netaddr_eq(src, (const netaddr_t *)&cn->remote_ip)) {
+                netaddr_eq(src, (const netaddr_t *)&cn->remote_ip) &&
+                (dst == NULL || netaddr_eq(dst, (const netaddr_t *)&cn->local_ip))) {   /* ufs(段階 13.4): 自分の側のアドレスも */
                 return 1;
             }
         }
@@ -3372,8 +3391,8 @@ static uint16_t tcp_pick_port(unsigned core, const netaddr_t *local, const netad
         const uint16_t p = (uint16_t)(TCP_EPHEMERAL_BASE + ((off + next + k) % TCP_EPHEMERAL_NUM));
         if (rss && net_rss_core_v4(rip, lip, dport, p) != (int)core) continue;
         if (tcp_port_has_listener(p)) continue;
-        if (tcp_conn_exists_any_core(dst, dport, p)) continue;
-        if (tcp_timewait_find(dst, dport, p, NULL)) continue;
+        if (tcp_conn_exists_any_core(dst, dport, p, NULL)) continue;
+        if (tcp_timewait_find(dst, dport, p, NULL, NULL)) continue;
         (void)__atomic_add_fetch(&s_tcp_next_ephemeral, k + 1u, __ATOMIC_RELAXED);
         return p;
     }
@@ -7708,7 +7727,7 @@ static void tcp_input_noconn(unsigned core, const volatile uint8_t *in, uint16_t
      * なく)。閉じた直後の相手から届く遅延セグメントを「閉じたポート宛」と
      * 誤判定して RST を返すと、相手の TIME_WAIT を勝手に潰すことになる。 */
     tcp_timewait_t tw;
-    if (tcp_timewait_find(src, src_port, dst_port, &tw)) {
+    if (tcp_timewait_find(src, src_port, dst_port, dst, &tw)) {
         if ((flags & TCP_FLAG_FIN) && !(flags & TCP_FLAG_RST)) {
             const uint32_t fin_seq = rd32be(in + TCP_OFF_SEQ);
             const uint16_t fin_payload_len = (uint16_t)(len - hdr_len);
@@ -7716,7 +7735,7 @@ static void tcp_input_noconn(unsigned core, const volatile uint8_t *in, uint16_t
             if (tw.ts_ok) (void)tcp_find_tsval(in, hdr_len, &tsecr);
             tcp_send_bare_ack(&tw.local_ip, tw.local_port, &tw.remote_ip, tw.remote_port,
                               tw.local_seq, fin_seq + fin_payload_len + 1u, tw.ts_ok, tsecr);
-            tcp_timewait_restart(src, src_port, dst_port);
+            tcp_timewait_restart(src, src_port, dst_port, dst);
         }
         return;
     }
@@ -7730,7 +7749,7 @@ static void tcp_input_noconn(unsigned core, const volatile uint8_t *in, uint16_t
     if (dst && dst->family == NETADDR_V6 && dst->a[0] == 0xFFu) return;
     const int listening = tcp_port_has_listener(dst_port);
     if (listening && !(flags & TCP_FLAG_ACK)) return;
-    if (tcp_conn_exists_any_core(src, src_port, dst_port)) return;
+    if (tcp_conn_exists_any_core(src, src_port, dst_port, dst)) return;
 
     netaddr_t nm_local = dst ? *dst : netaddr_v4(NET_SELF_IP);
     tcp_send_bare_rst(&nm_local, dst_port, src, src_port,
@@ -7873,10 +7892,13 @@ void tcp_input_addr(const uint8_t *pkt, uint16_t len,
          * 比較で済むうえ選択性が高いので、後半にある 17 バイトのアドレスへ
          * 触る回数を最小化できる(アドレスを netaddr_t 化した直後、この順序
          * が逆だったために 8KB read が 6% 落ちていた)。 */
+        /* ufs(段階 13.4): 自分の側のアドレスも比べる。同じ NIC で 2 つの IP を名乗ると(引き取った相方の IP)、客が両方の IP へ
+         * 同じ送り元ポートで繋ぐことがあり、比べないと片方の IP 宛のセグメントがもう一方の接続に渡る */
         if (s_conns[core][i] != NULL &&
             src_port == s_conns[core][i]->remote_port &&
             dst_port == s_conns[core][i]->local_port &&
-            netaddr_eq(src, (const netaddr_t *)&s_conns[core][i]->remote_ip)) {
+            netaddr_eq(src, (const netaddr_t *)&s_conns[core][i]->remote_ip) &&
+            (dst == NULL || netaddr_eq(dst, (const netaddr_t *)&s_conns[core][i]->local_ip))) {
             conn = s_conns[core][i];
             priv = s_privp[core][i];
             break;
@@ -8433,12 +8455,22 @@ void tcp_input_addr(const uint8_t *pkt, uint16_t len,
  * 引数:
  *   pkt / len - TCP セグメント
  *   src_ip    - 送信元 IPv4(ホストバイトオーダー)
+ *   dst_ip    - 宛先 IPv4(ホストバイトオーダー)
  * コール元:
  *   ip_handle_frame()
  * ===============================================================*/
-void tcp_input(const uint8_t *pkt, uint16_t len, uint32_t src_ip)
+void tcp_input(const uint8_t *pkt, uint16_t len, uint32_t src_ip, uint32_t dst_ip)
 {
     netaddr_t src = netaddr_v4(src_ip);
+    /* ufs(段階 13.4): 別名のインターフェース(引き取った相方の IP)があるときは宛先を渡す。NULL だと 4 つ組の照合
+     * (生きた接続・TIME_WAIT・RST を返す前の確かめ)が自分の側のアドレスを比べず、客が 2 つの IP へ同じ送り元ポートで
+     * 繋いでいると、引き取った IP 宛のセグメントが自分の IP の接続に渡って RST が返らない(客が繋ぎ直さず grace が続く)。
+     * 別名が無いときは前と同じく NULL(受信 1 個ごとに netaddr_t を作らない)。 */
+    if (__atomic_load_n(&g_netif_nalias, __ATOMIC_RELAXED) != 0u) {
+        netaddr_t dst = netaddr_v4(dst_ip);
+        tcp_input_addr(pkt, len, &src, &dst);
+        return;
+    }
     /* 宛先は「アクティブなインターフェースの IPv4」なので、実際に必要になる
      * 場面(受動 open / SW チェックサム)まで組み立てを遅らせる。 */
     tcp_input_addr(pkt, len, &src, NULL);

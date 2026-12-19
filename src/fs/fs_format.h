@@ -152,9 +152,16 @@ typedef struct {
     uint32_t clean;          /* 1 = 再生するものが無い */
     uint64_t tail_txn;       /* 頭(ログの先頭)から読む最初の txn の番号 */
     uint64_t stamp;          /* 書いたときの stamp(版 2。mount はこれと再生した記録の最大より後から払い出す)*/
+    /* 段階 13.4: 最近確定した txn に残っていた、転送された操作の番号(checkpoint で記録がジャーナルから外れても、引き継いだ側が
+     * 「確定済み」を見分けられるように)。前の形では 0 = 無し */
+    uint32_t ntags, rsv;
+    uint64_t tags[256];
 } fs_jsb_t;
 
 #define FS_JDESC_MAX ((FS_BLOCK - sizeof(fs_hdr_t) - 32u) / 8u)   /* 1 記録の写しの上限(507) */
+/* 段階 13.4: target[] の txn の最大ブロック数より後ろ(使っていない場所)に、転送された操作の番号を置く。最後の 1 つが
+ * FS_JDESC_TAGS_MAGIC << 32 | 個数(無ければ 0 = 前の形と同じ)*/
+#define FS_JDESC_TAGS_MAGIC 0x46574454u   /* "FWDT" */
 typedef struct {
     fs_hdr_t h;              /* gen = txn の番号 */
     uint64_t fsid;

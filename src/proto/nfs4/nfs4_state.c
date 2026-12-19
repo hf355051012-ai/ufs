@@ -145,6 +145,7 @@ typedef struct { uint8_t dig[32]; uint32_t len; uint8_t in_use, seen; uint16_t n
 static n4_rec_t s_rec[N4_RECLAIM];
 static uint16_t s_rhead[N4_RHASH];
 static uint32_t s_nrec;          /* 起動で読んだ記録の数 */
+static uint32_t s_node, s_node_set;   /* 段階 13.4: 自分のコントローラの番号(nfs4_set_node)*/
 static uint32_t s_nseen;         /* s_rec のうち RECLAIM_COMPLETE を済ませた数(grace を早く終えるか。段階 10 で数えて持つ)*/
 static int      s_grace_was;
 static uint64_t s_boot_t;        /* 起動の処理をした時刻(取り戻しにかかった時間を出す)*/
@@ -174,7 +175,7 @@ static void rec_add(uint32_t i, const uint8_t dig[32], uint32_t len)
  * SHA-256 の要約に縮めた(1 件 64 バイト、1,088 件で 68 KiB)。印は 1 ではなく形の印 N4_REC_MARK にする(前の形の区画を
  * 読み違えないため。区画の並び自体も変わったので vfs_stable の見出しの版も進めてあり、前の形の区画は作り直しになる)*/
 #define N4_REC_MARK 0x4E345232u   /* "N4R2" */
-typedef struct { uint32_t mark; uint32_t len; uint8_t dig[32]; uint8_t rsv[24]; } n4_disk_rec_t;
+typedef struct { uint32_t mark; uint32_t len; uint8_t dig[32]; uint32_t vsrv1; uint8_t rsv[20]; } n4_disk_rec_t;   /* vsrv1 = 仮想サーバ + 1(段階 13.4。0 = 前の形 = 0)*/
 _Static_assert(sizeof(n4_disk_rec_t) == 64u, "1 件 64 バイト");
 static n4_disk_rec_t *disk_recs(void)
 {
@@ -251,7 +252,8 @@ static void new_boot(void)
     uint32_t r = 0;
     (void)osal_random(&r, sizeof(r));
     g_n4_boot = (uint32_t)(osal_wallclock_ns() / 1000000000ull) ^ (r & 0xFFu);
-    if (g_n4_boot == 0) g_n4_boot = 1;
+    if (s_node_set) g_n4_boot = (g_n4_boot & ~1u) | (s_node & 1u);   /* 段階 13.4: 2 台で重ならない */
+    if (g_n4_boot == 0) g_n4_boot = 2;
     kst_be32(g_n4_write_verf, g_n4_boot);
     (void)osal_random(g_n4_write_verf + 4, 4);
 }
@@ -266,6 +268,95 @@ void n4s_reboot(void)
 }
 
 static int share_check(const vfs_lkey_t *k, uint32_t access, uint32_t deny) { return n4s_share_conflict_local(k, access, deny, NULL); }
+
+/* ---- 段階 13.4: 仮想サーバ ---- */
+static uint32_t s_vs_ip[4], s_vs_tag[4], s_vs_n;
+
+void nfs4_set_node(uint32_t id)
+{
+    s_node = id;
+    s_node_set = 1;
+    if (g_n4_boot) {   /* もう作ってあれば直す(まだなら new_boot が番号を入れる)*/
+        g_n4_boot = (g_n4_boot & ~1u) | (id & 1u);
+        if (g_n4_boot == 0) g_n4_boot = 2;
+        kst_be32(g_n4_write_verf, g_n4_boot);
+    }
+}
+
+void nfs4_set_vsrv(uint32_t tag, uint32_t ip)
+{
+    for (uint32_t i = 0; i < s_vs_n; i++) if (s_vs_ip[i] == ip) { s_vs_tag[i] = tag; return; }
+    if (s_vs_n < 4u) { s_vs_ip[s_vs_n] = ip; s_vs_tag[s_vs_n] = tag; s_vs_n++; }
+}
+
+uint32_t n4s_vsrv_of(const netaddr_t *local)
+{
+    if (local == NULL || local->family != NETADDR_V4) return s_node;
+    const uint32_t ip = netaddr_v4_host(local);
+    for (uint32_t i = 0; i < s_vs_n; i++) if (s_vs_ip[i] == ip) return s_vs_tag[i];
+    return s_node;
+}
+
+/* 相方の記録(引き継ぎ)。nfs4_takeover が写し、n4s_tick(プロトコルのコア)が取り込む */
+static struct { uint32_t len; uint8_t dig[32]; } s_tk_rec[N4_RECLAIM];
+static uint32_t s_tk_n;
+static volatile uint32_t s_tk_req;
+
+void nfs4_takeover(const void *area, uint32_t size, uint32_t tag)
+{
+    const n4_disk_rec_t *d = (const n4_disk_rec_t *)area;
+    uint32_t n = 0;
+    for (uint32_t i = 0; d && i < N4_RECLAIM && (i + 1u) * sizeof(*d) <= size; i++) {
+        if (d[i].mark != N4_REC_MARK || d[i].len == 0 || d[i].len > NFS4_OPAQUE_LIMIT) continue;
+        if ((d[i].vsrv1 ? d[i].vsrv1 - 1u : 0u) != tag) continue;
+        s_tk_rec[n].len = d[i].len;
+        kmemcpy(s_tk_rec[n].dig, d[i].dig, 32);
+        n++;
+    }
+    s_tk_n = n;
+    __atomic_store_n(&s_tk_req, 1u, __ATOMIC_RELEASE);
+}
+
+static volatile uint32_t s_rel_req, s_rel_done;   /* 仮想サーバの client を捨てる頼み(tag + 1)*/
+void nfs4_release_vsrv(uint32_t tag) { __atomic_store_n(&s_rel_done, 0u, __ATOMIC_RELEASE); __atomic_store_n(&s_rel_req, tag + 1u, __ATOMIC_RELEASE); }
+int nfs4_release_done(void) { return (int)__atomic_load_n(&s_rel_done, __ATOMIC_ACQUIRE); }
+
+static void release_tick(void)
+{
+    const uint32_t r = __atomic_load_n(&s_rel_req, __ATOMIC_ACQUIRE);
+    if (r == 0) return;
+    s_rel_req = 0;
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < N4_CLIENTS; i++) {
+        n4_client_t *c = &g_n4_client[i];
+        if (!c->in_use || c->vsrv != r - 1u) continue;
+        n4s_client_free(c);   /* state・ロック・session も。安定記憶の記録も消す(相方が先に読んでいる)*/
+        n++;
+    }
+    osal_log(OSAL_LOG_WARN, "nfs4: 仮想サーバ %u の client %u を捨てた(IP を返す)\n", r - 1u, n);
+    __atomic_store_n(&s_rel_done, 1u, __ATOMIC_RELEASE);
+}
+
+static void takeover_tick(void)
+{
+    release_tick();
+    if (!__atomic_load_n(&s_tk_req, __ATOMIC_ACQUIRE)) return;
+    s_tk_req = 0;
+    uint32_t added = 0;
+    for (uint32_t k = 0; k < s_tk_n && s_nrec < N4_RECLAIM; k++) {
+        int have = 0;
+        for (uint16_t j = s_rhead[rhash(s_tk_rec[k].dig)]; j; j = s_rec[j - 1u].next)
+            if (s_rec[j - 1u].in_use && s_rec[j - 1u].len == s_tk_rec[k].len && kmemcmp(s_rec[j - 1u].dig, s_tk_rec[k].dig, 32) == 0) have = 1;
+        if (have) continue;
+        rec_add(s_nrec, s_tk_rec[k].dig, s_tk_rec[k].len);
+        s_nrec++;
+        added++;
+    }
+    s_boot_t = timer_now();
+    if (added) vfs_lock_grace_begin(ticks_to_us(timer_now()), s_grace_s);   /* 取り戻す客が居なければ入らない(n4s_boot と同じ)*/
+    osal_log(OSAL_LOG_WARN, "nfs4: 相方の IP を引き取った: 相方の記録の client %u を取り戻せる記録に足した(全部で %u)%s\n",
+             added, s_nrec, added ? "、grace に入る" : "");
+}
 
 void n4s_init(void)
 {
@@ -290,26 +381,35 @@ n4_client_t *n4s_client_by_id(uint64_t clientid)
 }
 
 /* 持ち主で探す。同じ持ち主が何人か居れば番号の一番小さいもの(前は頭から舐めて最初のもの。段階 10 で鎖にした)*/
-n4_client_t *n4s_client_by_owner(const uint8_t *owner, uint32_t len, int confirmed)
+n4_client_t *n4s_client_by_owner(const uint8_t *owner, uint32_t len, int confirmed, uint32_t vsrv)
 {
     n4_client_t *best = NULL;
     for (uint16_t j = s_cohead[cohash(owner, len)]; j; j = s_colink[j - 1u].next) {
         n4_client_t *c = &g_n4_client[j - 1u];
-        if (c->in_use && c->confirmed == confirmed && c->ownerlen == len && kmemcmp(c->owner, owner, len) == 0 &&
+        if (c->in_use && c->confirmed == confirmed && c->vsrv == vsrv && c->ownerlen == len && kmemcmp(c->owner, owner, len) == 0 &&
             (best == NULL || c < best))
             best = c;
     }
     return best;
 }
 
-void n4s_client_set_owner(n4_client_t *c, const uint8_t *owner, uint32_t len)
+void n4s_client_set_owner(n4_client_t *c, const uint8_t *owner, uint32_t len, uint32_t vsrv)
 {
     const uint32_t ci = n4s_client_index(c);
     if (len > NFS4_OPAQUE_LIMIT) len = NFS4_OPAQUE_LIMIT;
     if (s_cobucket[ci]) { l_del(&s_cohead[s_cobucket[ci] - 1u], s_colink, ci); s_cobucket[ci] = 0; }
     c->ownerlen = len;
     kmemcpy(c->owner, owner, len);
-    sha256(owner, len, c->odig);   /* 1 KiB でも数 us(EXCHANGE_ID で 1 回)*/
+    c->vsrv = vsrv;
+    if (vsrv == 0) sha256(owner, len, c->odig);   /* 1 KiB でも数 us(EXCHANGE_ID で 1 回)*/
+    else {   /* 段階 13.4: 仮想サーバ 0 でなければ番号を前に付けて要約する(記録を仮想サーバごとに分ける。0 は前と同じ)*/
+        crypto_hash_ctx_t h;
+        const uint8_t t[4] = { (uint8_t)vsrv, (uint8_t)(vsrv >> 8), 'v', 's' };
+        (void)crypto_hash_init(&h, CRYPTO_SHA256);
+        crypto_hash_update(&h, t, 4);
+        crypto_hash_update(&h, owner, len);
+        crypto_hash_final(&h, c->odig);
+    }
     const uint32_t b = cohash(owner, len);
     l_push(&s_cohead[b], s_colink, ci);
     s_cobucket[ci] = (uint16_t)(b + 1u);
@@ -383,6 +483,7 @@ void n4s_record(n4_client_t *c)
     kmemset(&d[fr], 0, sizeof(d[fr]));
     d[fr].len = c->ownerlen;
     kmemcpy(d[fr].dig, c->odig, 32);
+    d[fr].vsrv1 = c->vsrv + 1u;
     disk_put(fr, (uint32_t)sizeof(n4_disk_rec_t));
     d[fr].mark = N4_REC_MARK;
     disk_put(fr, 4u);
@@ -465,8 +566,8 @@ static void state_drop(n4_state_t *s)
     /* 段階 13.3: 所有者でない FS の open なら、所有者の表から共有の予約を外させる(持ち主 = open-owner の番号。答えは待たない)*/
     if (s->kind == N4S_OPEN && vfs_share_remote(&s->key)) vfs_share_send(&s->key, n4s_share_owner(s->owner), 0, 0);
     /* ファイルの delegation も(持ち主 = client の番号。取り消して外しを送った後でも、もう一度送って害は無い)*/
-    if (s->kind == N4S_DELEG && s->dtype != N4_DT_DIR && vfs_share_remote(&s->key))
-        vfs_share_send(&s->key, VFS_SOWN_NFS4D | s->client, 0, 0);
+    if (s->kind == N4S_DELEG && vfs_share_remote(&s->key))
+        vfs_share_send(&s->key, (s->dtype == N4_DT_DIR ? VFS_SOWN_NFS4DD : VFS_SOWN_NFS4D) | s->client, 0, 0);
     if (s->kind == N4S_OPEN) s_nst_open--;
     if (s->kind == N4S_LOCK) s_nst_lock--;
     if (s->kind == N4S_DELEG && s->dtype == N4_DT_DIR && g_n4_ndirdeleg) g_n4_ndirdeleg--;   /* 段階 10 */
@@ -533,6 +634,7 @@ int n4s_reclaimable(const n4_client_t *c)
 #define N4_TICK_N 128u
 void n4s_tick(void)
 {
+    takeover_tick();
     /* 未確認の client は lease の間に確認されなければ消す(RFC 8881 18.35.4)。確認済みは lease の 2 倍延ばさなければ
      * 消す(それまでは courteous: 衝突したときだけ消す。n4s_courtesy_expire)。grace の間は消さない */
     grace_tick();

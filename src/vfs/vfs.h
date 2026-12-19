@@ -231,6 +231,7 @@ typedef struct {
     uint64_t t_submit;
     uint64_t tkt;            /* 段階 12: トークンを初めて待った順の番号(古いほど優先。0 = まだ待っていない)*/
     uint32_t origin;         /* vfs_op_t の origin を受けたもの */
+    uint64_t fwd_tag;        /* vfs_op_t の fwd_tag を受けたもの(段階 13.4)*/
     struct vfs_op *next, *prev;
     /* 複数コア(段階 12): 送り手(プロトコルのコア)だけが触る。ノードは触らない */
     struct vfs_op *fnext, *fprev;
@@ -263,6 +264,9 @@ typedef struct vfs_op {
     /* 変えた人(段階 10、ディレクトリの delegation): ディレクトリを変えたときに vfs_set_dir_hook の口へそのまま渡す値。
      * 0 = 分からない(NFSv3 / SMB / FS の内側)。NFSv4 は client の番号 + 1。vfs_submit が受け取って 0 に戻す(1 回だけ効く)*/
     uint32_t  origin;
+    /* 段階 13.4: 相手側のコントローラから転送された操作の番号(0 = 違う)。FS は変えた txn の記録にこれを残し、引き継いだ側が再生で
+     * 「確定済みか」を見分ける(vfs_fwd_committed)。vfs_submit が受け取って 0 に戻す */
+    uint64_t  fwd_tag;
     /* 範囲ロック(段階 13.3、VFS_OP_LOCK / LOCKT / LOCKU)*/
     uint64_t  lk_owner;
     uint32_t  lk_type;
@@ -316,6 +320,8 @@ int vfs_dir_busy(uint64_t fsid, uint64_t ino);
 uint64_t vfs_dir_gate_waits(void);   /* 門で待たせた操作の数(表示)*/
 
 /* 受けたら 0(完了は done で)。受けられなければ負(done は呼ばない)。 */
+/* 段階 13.4: FS id を mount したときに再生した txn に、転送された操作の番号 tag があったか(= 前の所有者で確定済み)*/
+int vfs_fwd_committed(vfs_fs_t id, uint64_t tag);
 int vfs_submit(vfs_fs_t fs, vfs_op_t *op);
 /* FS の根のハンドル(mount している間。根は作り直さないので世代はいつも 1)。0 = 成功 */
 int vfs_root(vfs_fs_t fs, vfs_fh_t *fh);

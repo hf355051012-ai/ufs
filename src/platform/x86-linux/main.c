@@ -302,6 +302,187 @@ static volatile int s_fwd_done;
 static int s_fwd_st;
 static void fwd_open_cb(void *a, int st) { (void)a; s_fwd_st = st; s_fwd_done = 1; }
 
+/* 段階 13.4: 相方の死の後、所有者でない FS(相方の FS 0 = VFS_FWD_FS0)を引き継ぐ。主ループから(mount はジョブを回して待つので
+ * ジョブの外で)。ボリュームは両方の共有の領域にあり、相方は見張りが締め出し済み。mount は全部のジャーナルを再生する */
+static int      s_dc_rejoin;
+static uint32_t s_dc_own_ip, s_dc_peer_ip;   /* 段階 13.4: 自分と相方の IP(相方は UFS_PEER_IP。既定は番号の隣)*/
+static netif_t  s_dc_alias;                  /* 引き取った相方の IP を名乗る別名 */
+static int      s_dc_ip_taken;
+
+/* Gratuitous ARP を間を空けて出す(段階 13.4)。同じ瞬間にまとめて出すと、1 つ落ちたときに全部が落ちる。0・1.2・2.5・5 秒に出す
+ * (Linux の客は Gratuitous ARP なら locktime の間でも近隣の項目を上書きする。客の長い止まりの原因は ARP ではなく、送るものが無い客が
+ * 古い接続のまま待つことだった。dc_tickle)*/
+static netif_t *s_garp_if;
+static uint64_t s_garp_t0;
+static uint32_t s_garp_n;
+static uint32_t s_garp_tk_ip;   /* GARP の 2 回目以降に合わせて tickle ACK も送り直す IP(0 = 送らない)*/
+static uint32_t dc_tickle(uint32_t ip);
+static void dc_garp_start(netif_t *ni, uint32_t tickle_ip)
+{
+    s_garp_if = ni;
+    s_garp_t0 = timer_now();
+    s_garp_n = 0;
+    s_garp_tk_ip = tickle_ip;
+}
+static void dc_garp_tick(void)
+{
+    static const uint32_t at_ms[4] = { 0, 1200, 2500, 5000 };
+    if (s_garp_if == NULL || s_garp_n >= 4u) return;
+    if ((timer_now() - s_garp_t0) * 1000ull / timer_freq() < at_ms[s_garp_n]) return;
+    netif_t *prev = g_active_ctx;
+    netif_activate(s_garp_if);
+    (void)arp_announce();
+    netif_activate(prev);
+    /* tickle ACK も送り直す(1 回目は呼び元が送る)。客の ARP の表が変わる前に送った tickle ACK への返事は古い MAC へ行って
+     * 失われる(100 回の 45 周目で 1 回、tickle ACK を送ったのに客が 52 秒止まった)。Linux は窓の外の ACK への返事を
+     * 500 ms に 1 回に抑える(tcp_invalid_ratelimit)ので、この間隔なら毎回返る。CTDB も複数回送る */
+    if (s_garp_n > 0u && s_garp_tk_ip != 0u) (void)dc_tickle(s_garp_tk_ip);
+    s_garp_n++;
+}
+
+/* 段階 13.4: 相方の安定記憶のコピーの接続の記録のうち、自分のアドレスが ip のものへ tickle ACK を送る。客が答えを待っているだけで
+ * 送るものが無いと、客は古い接続のまま次の要求まで(数十秒)何も送らず、繋ぎ直さない(殺した瞬間に ACK 待ちのデータが無いときに
+ * 42〜88 秒止まった)。tickle ACK に客が正しい番号の ACK を返し、こちらには接続が無いので RST を返して、客はすぐ繋ぎ直す */
+static uint32_t dc_tickle(uint32_t ip)
+{
+    uint32_t msz = 0, csz = 0, n = 0;
+    const uint8_t *pm = dc_ntb_peer_mirror(&msz);
+    const vfs_conn_rec_t *t = (const vfs_conn_rec_t *)vfs_stable_area_in(pm, msz, VFS_ST_CONN, &csz);
+    if (t == NULL) return 0;
+    for (uint32_t i = 0; i < VFS_CONN_SLOTS && (i + 1u) * sizeof(*t) <= csz; i++) {
+        if (!t[i].in_use || t[i].lip != ip) continue;
+        const netaddr_t l = netaddr_v4(t[i].lip), r = netaddr_v4(t[i].rip);
+        tcp_send_tickle(&l, t[i].lport, &r, t[i].rport);
+        n++;
+    }
+    return n;
+}
+
+/* 相方の IP を自分の NIC の別名として名乗り、Gratuitous ARP(RFC 5227 の Announcement)を出す */
+static void dc_take_ip(void)
+{
+    netif_t *pf = netif_find("mlx5-pf1");
+    if (pf == NULL || s_dc_peer_ip == 0 || s_dc_ip_taken) return;
+    s_dc_alias = *pf;   /* 同じ NIC・MAC・近隣の表(同じサブネット)*/
+    s_dc_alias.name = "dc-peer";
+    s_dc_alias.ip = s_dc_peer_ip;
+    s_dc_alias.ip6_global_set = 0;
+    s_dc_alias.ip6_extra_cnt = 0;
+    s_dc_alias.arp_quiet = 0;
+    netif_register_alias(&s_dc_alias);
+    s_dc_ip_taken = 1;
+    dc_garp_start(&s_dc_alias, s_dc_peer_ip);
+    dc_garp_tick();
+    uart_printf("dc: 相方の IP %u.%u.%u.%u を引き取った(Gratuitous ARP を 0・1.2・2.5・5 秒に)\n", (unsigned)(s_dc_peer_ip >> 24),
+                (unsigned)((s_dc_peer_ip >> 16) & 0xffu), (unsigned)((s_dc_peer_ip >> 8) & 0xffu), (unsigned)(s_dc_peer_ip & 0xffu));
+}
+
+/* 段階 13.4 の復帰の知らせ(vfs_fwd の M_CTL。転送のジョブ = コア 0 で呼ばれる)*/
+enum { DC_CTL_IPREQ = 1, DC_CTL_IPREL = 2 };
+static volatile uint32_t s_ctl_req, s_ctl_rel;   /* 番号 + 1 */
+static void dc_ctl(uint32_t kind, uint32_t arg)
+{
+    if (kind == DC_CTL_IPREQ) s_ctl_req = arg + 1u;
+    else if (kind == DC_CTL_IPREL) s_ctl_rel = arg + 1u;
+}
+
+/* 相方の死: 相方の安定記憶のコピーから NFSv4 の client の記録を取り、grace に入ってから相方の IP を名乗る */
+static void dc_take_peer_ip(void)
+{
+    const uint32_t peer_id = blk_emul_dc_id() ^ 1u;
+    nfs4_set_vsrv(peer_id, s_dc_peer_ip);
+    uint32_t msz = 0, asz = 0;
+    const uint8_t *pm = dc_ntb_peer_mirror(&msz);
+    const void *a4 = vfs_stable_area_in(pm, msz, VFS_ST_NFS4, &asz);
+    if (a4 == NULL) uart_printf("dc: !! 相方の安定記憶のコピーが読めない(客の取り戻しは断られる)\n");
+    nfs4_takeover(a4, asz, peer_id);
+    dc_take_ip();
+    const uint32_t nt = dc_tickle(s_dc_peer_ip);
+    if (nt) uart_printf("dc: 相方の IP の接続 %u 本へ tickle ACK を送った\n", nt);
+    /* NFSv3 の客: 相方の NSM の記録から、相方の IP に繋いでいた客を取り込み、その IP から SM_NOTIFY を送る(別名を名乗った後)*/
+    uint32_t nsz = 0;
+    const void *an = vfs_stable_area_in(pm, msz, VFS_ST_NSM, &nsz);
+    (void)nlm_takeover(an, nsz, s_dc_peer_ip, 1);
+}
+
+/* 相方が戻って自分の IP を返せと言ってきた: その仮想サーバの client を捨て、別名を外して答える */
+static void dc_release_ip(uint32_t tag)
+{
+    const uint64_t t0 = timer_now();
+    nfs4_release_vsrv(tag);
+    while (!nfs4_release_done() && (timer_now() - t0) < 2ull * timer_freq()) job_scheduler_tick();
+    if (tag == (blk_emul_dc_id() ^ 1u) && s_dc_peer_ip) {
+        (void)nlm_release_ip(s_dc_peer_ip);   /* NFSv3 の客(記録も消す)*/
+        const uint32_t ns = smb_svc_drop_ip(s_dc_peer_ip);   /* SMB の客(相手側へ繋ぎ直させる)*/
+        const uint32_t nr = rpc_svc_tcp_drop_ip(s_dc_peer_ip);   /* NFS の客の接続(この IP の client はもう捨てた)*/
+        if (ns || nr) uart_printf("dc: 相方の IP で受けた接続を閉じた(SMB %u 本、RPC %u 本)\n", ns, nr);
+    }
+    if (s_dc_ip_taken && tag == (blk_emul_dc_id() ^ 1u)) {
+        if (s_garp_if == &s_dc_alias) s_garp_if = NULL;
+        netif_unregister(&s_dc_alias);
+        s_dc_ip_taken = 0;
+    }
+    vfs_fwd_ctl_send(DC_CTL_IPREL, tag);
+    uart_printf("dc: 相方へ IP を返した(仮想サーバ %u、%llu ms)\n", tag, (unsigned long long)((timer_now() - t0) * 1000ull / timer_freq()));
+}
+
+/* dc rejoin: 戻った側(UFS_DC_REJOIN=1 で起こし、nfs remote の後)。相方が自分の IP を名乗っていた間の客の記録を取って grace に入り、
+ * IP を返してもらってから Gratuitous ARP を出す */
+static void dc_rejoin(void)
+{
+    if (!vfs_fwd_on() || s_dc_own_ip == 0) { uart_printf("dc rejoin: DC の形で起動していない\n"); return; }
+    const uint32_t id = blk_emul_dc_id();
+    uint32_t msz = 0, asz = 0;
+    const uint8_t *pm = dc_ntb_peer_mirror(&msz);
+    const void *a4 = vfs_stable_area_in(pm, msz, VFS_ST_NFS4, &asz);
+    nfs4_takeover(a4, asz, id);
+    /* NFSv3 の客: 相方が自分の IP で記録した客を取り込む。SM_NOTIFY は IP を返してもらってから(取り戻しがこちらへ来るように)*/
+    uint32_t nsz = 0;
+    const void *an = vfs_stable_area_in(pm, msz, VFS_ST_NSM, &nsz);
+    const uint32_t nn = nlm_takeover(an, nsz, s_dc_own_ip, 0);
+    const uint64_t t0 = timer_now();
+    s_ctl_rel = 0;
+    vfs_fwd_ctl_send(DC_CTL_IPREQ, id);
+    while (s_ctl_rel != id + 1u && (timer_now() - t0) < 5ull * timer_freq()) job_scheduler_tick();
+    netif_t *pf = netif_find("mlx5-pf1");
+    if (pf == NULL) return;
+    pf->arp_quiet = 0;
+    pf->ipv4_dup = NETIF_DAD_PASSED;
+    dc_garp_start(pf, s_dc_own_ip);
+    dc_garp_tick();
+    const uint32_t nt = dc_tickle(s_dc_own_ip);   /* 相方が自分の IP で受けていた接続(相方は閉じた。客を早く繋ぎ直させる)*/
+    if (nt) uart_printf("dc rejoin: 相方が自分の IP で受けていた接続 %u 本へ tickle ACK を送った\n", nt);
+    if (nn) (void)nlm_notify_ip(s_dc_own_ip);
+    uart_printf("dc rejoin: %s(%llu ms)。自分の IP で Gratuitous ARP を出し始めた\n", s_ctl_rel == id + 1u ? "相方が IP を返した" : "!! 相方が答えない",
+                (unsigned long long)((timer_now() - t0) * 1000ull / timer_freq()));
+}
+
+static void dc_takeover(void)
+{
+    if (s_ctl_req) { const uint32_t t = s_ctl_req - 1u; s_ctl_req = 0; dc_release_ip(t); }
+    const uint32_t want = vfs_fwd_takeover_wanted();
+    if (!(want & 1u)) {   /* 所有者でない FS は無い(自分が所有者): IP と客だけ */
+        if (vfs_fwd_peer_dead() && !s_dc_ip_taken && s_dc_peer_ip) dc_take_peer_ip();
+        return;
+    }
+    const uint64_t t0 = timer_now();
+    uart_printf("dc: 相方の FS を引き継ぐ(ボリューム %u を mount)\n", NFS_VOL);
+    (void)blk_emul_vol_create_shm(NFS_VOL, 1024ul);   /* 1 = あるものを使う */
+    int rc = s_nfs_fs == 0 ? 0 : fs_test_mount(NFS_VOL);
+    vfs_fh_t root, old;
+    if (rc == 0 && (vfs_root(0, &root) != 0 || vfs_fwd_root(VFS_FWD_FS0, &old) != 0 || root.fsid != old.fsid)) rc = -100;
+    if (rc != 0) {
+        uart_printf("dc: !! 引き継げない(mount -> %d)。所有者でない FS の操作は止まったまま\n", rc);
+        (void)vfs_fwd_takeover(VFS_FWD_FS0, 0);   /* 待っている操作は出し直して誤りで返る */
+        return;
+    }
+    (void)vfs_fwd_takeover(VFS_FWD_FS0, 0);
+    s_nfs_fs = 0;
+    if (!s_dc_ip_taken && s_dc_peer_ip) dc_take_peer_ip();
+    uart_printf("dc: 引き継いだ(fsid %llx、mount まで %llu ms)\n", (unsigned long long)root.fsid,
+                (unsigned long long)((timer_now() - t0) * 1000ull / timer_freq()));
+}
+
 static void nfs_cmd(const char *arg)
 {
     char a1[64] = "", a2[64] = "", a3[64] = "";
@@ -575,12 +756,26 @@ static int nic_start_single(const char *bdf)
     udp_init();
     const uint32_t ip = ip_from_octets((uint8_t)o[0], (uint8_t)o[1], (uint8_t)o[2], (uint8_t)o[3]);
     mlx5_net_register_single(&s_dev1, ip);
+    if (blk_emul_dc_on()) {   /* 段階 13.4: 仮想サーバの番号(nfs4 の client を IP で分ける)と相方の IP */
+        const unsigned id = blk_emul_dc_id();
+        s_dc_own_ip = ip;
+        s_dc_peer_ip = id == 0 ? ip + 1u : ip - 1u;
+        const char *pips = getenv("UFS_PEER_IP");
+        unsigned q[4];
+        if (pips && *pips && sscanf(pips, "%u.%u.%u.%u", &q[0], &q[1], &q[2], &q[3]) == 4)
+            s_dc_peer_ip = ip_from_octets((uint8_t)q[0], (uint8_t)q[1], (uint8_t)q[2], (uint8_t)q[3]);
+        nfs4_set_node(id);
+        nfs4_set_vsrv(id, ip);
+        const char *rj = getenv("UFS_DC_REJOIN");   /* 戻った側: 相方から IP を返してもらうまで ARP に答えない(dc rejoin で下ろす)*/
+        if (rj && *rj == '1') { netif_t *pf = netif_find("mlx5-pf1"); if (pf) pf->arp_quiet = 1; s_dc_rejoin = 1; nlm_set_rejoin(1); }
+    }
     if (blk_emul_dc_on()) {   /* 段階 13.2: 相方との RC QP(NTB の模擬)*/
         const netif_t *ni = netif_find("mlx5-pf1");
         if (ni == NULL || dc_ntb_start(&s_dev1, ip, ni->mac) != 0) uart_printf("[main] NTB の模擬を立てられない\n");
         else if (vfs_fwd_attach(blk_emul_ops(), 0, 0) != 0) uart_printf("[main] 所有者への転送を立てられない\n");   /* 段階 13.3 */
+        else vfs_fwd_set_ctl(dc_ctl);   /* 段階 13.4 */
     }
-    net_dup_addr_detect(netif_find("mlx5-pf1"));
+    if (!s_dc_rejoin) net_dup_addr_detect(netif_find("mlx5-pf1"));   /* 戻った側は相方がまだ名乗っているので調べない */
     ipv6_slaac_solicit(netif_find("mlx5-pf1"), SLAAC_RS_NUM, SLAAC_RS_INTERVAL_MS);
     ipv6_mld_report_all(netif_find("mlx5-pf1"));
     return nic_start_rest();
@@ -842,9 +1037,24 @@ static void dispatch(char *line)
         if (*arg) g_tcp_rwin_cap = (uint32_t)strtoul(arg, NULL, 0);
         uart_printf("tcprwin: %u(0 = 既定 = 受信キューの枠 x MSS / 2)\n", g_tcp_rwin_cap);
     } else if (!strcmp(line, "dc")) {
-        dc_ntb_cmd(arg);
-    } else if (!strcmp(line, "fwd")) {   /* 段階 13.3: 所有者への転送の状態(fwd [clear])*/
+        if (!strncmp(arg, "rejoin", 6)) dc_rejoin(); else dc_ntb_cmd(arg);
+    } else if (!strcmp(line, "fwd")) {   /* 段階 13.3: 所有者への転送の状態(fwd [clear])。13.4 の試験: fwd hold remove|rename|mkdir|create|off、fwd nofix 0|1 */
+        static int hold, nofix;
         if (!strncmp(arg, "clear", 5)) vfs_fwd_clear();
+        else if (!strncmp(arg, "hold", 4)) {
+            const char *v = arg + 4;
+            while (*v == ' ') v++;
+            hold = !strncmp(v, "remove", 6) ? VFS_OP_REMOVE : !strncmp(v, "rename", 6) ? VFS_OP_RENAME : !strncmp(v, "mkdir", 5) ? VFS_OP_MKDIR :
+                   !strncmp(v, "create", 6) ? VFS_OP_CREATE : 0;
+            vfs_fwd_set_test(hold, nofix);
+            uart_printf("fwd: hold %d(所有者で、この種類の転送された操作の答えを返さない。0 = 止める)\n", hold);
+            return;
+        } else if (!strncmp(arg, "nofix", 5)) {
+            nofix = atoi(arg + 5);
+            vfs_fwd_set_test(hold, nofix);
+            uart_printf("fwd: nofix %d(1 = 陰性対照: 確定済みの出し直しを直さない)\n", nofix);
+            return;
+        }
         vfs_fwd_show();
     } else if (!strcmp(line, "nicstat")) {
         nicstat_cmd(arg);
@@ -1003,6 +1213,8 @@ static void run_shell(void)
         if (s_stop_sig) app_shutdown(s_stop_sig == SIGINT ? "SIGINT" : s_stop_sig == SIGTERM ? "SIGTERM" : "SIGHUP", 0);
         if (r == 0 && !in_tty) app_shutdown("標準入力が閉じた", 0);
         job_scheduler_tick();
+        if (vfs_fwd_takeover_wanted() || s_ctl_req || (s_dc_peer_ip && !s_dc_ip_taken && vfs_fwd_peer_dead())) dc_takeover();   /* 段階 13.4 */
+        dc_garp_tick();
         /* tcp_poll(): 受信に加えて、時間で進む TCP の処理(待たずに閉じた接続の FIN の再送・FIN_WAIT_2 の
          * 時間切れ、TIME_WAIT の掃除など)も回す。net_poll_all_and_dispatch() だけでは進まない。 */
         if (s_nic) {

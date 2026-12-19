@@ -306,6 +306,7 @@ void arp_handle_frame(const uint8_t *payload, size_t len, const uint8_t *src_mac
      * うちに出していれば出さない(相手も守り続けると、互いに撒き合う嵐になる)。 */
     if (sender_ip != 0u && sender_ip == NET_SELF_IP && sender_ip != s_probe_target) {
         netif_t *ni = g_active_ctx;
+        if (ni->arp_quiet) return;   /* 相方がまだ名乗っている(返してもらうのを待つ。守らない)*/
         ni->arp_conflicts++;
         ni->ipv4_dup = NETIF_DAD_CONFLICT;
         for (int i = 0; i < ETH_ALEN; i++) ni->dup_mac4[i] = sender_mac[i];
@@ -352,6 +353,7 @@ void arp_handle_frame(const uint8_t *payload, size_t len, const uint8_t *src_mac
     if (oper != ARP_OP_REQUEST || target_ip != NET_SELF_IP) {
         return;
     }
+    if (g_active_ctx->arp_quiet) return;   /* ufs の段階 13.4: 相方から IP を返してもらうまで答えない */
 
     net_buf_t *nb = net_buf_alloc();
     if (!nb) {

@@ -365,8 +365,9 @@ static int op_exchange_id(n4c_t *c)
     if (how == 1u) return done_err(c, NFS4ERR_INVAL);   /* MACH_CRED は RPCSEC_GSS だけ(AUTH_SYS では受けない)*/
     const rpc_cred_t *rc = &c->call->ctx.cred;
     const uint32_t uid = rc->flavor == RPC_AUTH_SYS ? rc->uid : 65534u;
-    n4_client_t *conf = n4s_client_by_owner(own, olen, 1);
-    n4_client_t *unconf = n4s_client_by_owner(own, olen, 0);
+    const uint32_t vs = n4s_vsrv_of(&c->call->ctx.local);
+    n4_client_t *conf = n4s_client_by_owner(own, olen, 1, vs);
+    n4_client_t *unconf = n4s_client_by_owner(own, olen, 0, vs);
     n4_client_t *cl = NULL;
     if (flags & EXCHGID4_FLAG_UPD_CONFIRMED_REC_A) {
         if (conf == NULL) return done_err(c, NFS4ERR_NOENT);
@@ -382,7 +383,7 @@ static int op_exchange_id(n4c_t *c)
         cl = n4s_client_new();
         if (cl == NULL) return done_err(c, NFS4ERR_RESOURCE);
         kmemcpy(cl->verf, verf, NFS4_VERIFIER);
-        n4s_client_set_owner(cl, own, olen);   /* 持ち主の鎖と要約も(段階 10、PLAN.md 7.1 の区切り D)*/
+        n4s_client_set_owner(cl, own, olen, vs);   /* 持ち主の鎖と要約も(段階 10、PLAN.md 7.1 の区切り D)*/
         cl->uid = uid;
         cl->gid = rc->flavor == RPC_AUTH_SYS ? rc->gid : 65534u;
         cl->reclaim_ok = n4s_in_grace() && n4s_reclaimable(cl);
@@ -393,8 +394,13 @@ static int op_exchange_id(n4c_t *c)
     xdr_put_u32(e, EXCHGID4_FLAG_USE_NON_PNFS | (cl->confirmed ? EXCHGID4_FLAG_CONFIRMED_R : 0u));
     xdr_put_u32(e, 0);                         /* state_protect4_r: SP4_NONE */
     xdr_put_u64(e, 0);                         /* server_owner4.so_minor_id */
-    xdr_put_opaque(e, s_major, sizeof(s_major) - 1u);
-    xdr_put_opaque(e, s_major, sizeof(s_major) - 1u);   /* server_scope */
+    /* 段階 13.4: 仮想サーバ 0 でなければ番号を付ける(客が 2 つの IP をまとめない)*/
+    char maj[sizeof(s_major) + 4];
+    kmemcpy(maj, s_major, sizeof(s_major) - 1u);
+    uint32_t ml = sizeof(s_major) - 1u;
+    if (vs) { maj[ml++] = '-'; maj[ml++] = (char)('0' + vs % 10u); }
+    xdr_put_opaque(e, maj, ml);
+    xdr_put_opaque(e, maj, ml);   /* server_scope */
     xdr_put_u32(e, 0);                         /* eir_server_impl_id<1>: 無し */
     return done(c, NFS4_OK);
 }
@@ -511,7 +517,7 @@ static int op_create_session(n4c_t *c)
     if (s == NULL) return done_err(c, NFS4ERR_NOSPC);
     if (!cl->confirmed) {
         /* 同じ持ち主の前の確認済みの記録(客が起動し直した)は、ここで捨てる */
-        n4_client_t *old = n4s_client_by_owner(cl->owner, cl->ownerlen, 1);
+        n4_client_t *old = n4s_client_by_owner(cl->owner, cl->ownerlen, 1, cl->vsrv);
         if (old && old != cl) n4s_client_free(old);
         cl->confirmed = 1;
     }
@@ -2463,7 +2469,7 @@ static int op_backchannel_ctl(n4c_t *c)
 static uint32_t s_dd_on = 1u;
 static struct { uint32_t idx, gen; } s_dd_send[DD_QUEUE], s_dd_wait[DD_QUEUE];
 static uint32_t s_dd_nsend, s_dd_nwait;
-static struct { uint64_t asked, granted, unavail, recalls, revoked, inline_sent, hooks, gone; } s_dd;
+static struct { uint64_t asked, granted, unavail, recalls, revoked, inline_sent, hooks, gone, peer_asked, peer_denied, peer_recalls; } s_dd;
 
 static void dd_recall_now(n4_state_t *d)
 {
@@ -2550,6 +2556,7 @@ static void dd_tick(void)
             d->revoked = 1;
             g_n4_client[d->client].revoked++;
             s_dd.revoked++;
+            if (vfs_share_remote(&d->key)) vfs_share_send(&d->key, VFS_SOWN_NFS4DD | d->client, 0, 0);   /* 段階 13.3: 所有者の門を開ける */
             osal_log(OSAL_LOG_INFO, "nfs4: 返らないディレクトリの delegation を取り消した(client %llx)\n",
                      (unsigned long long)g_n4_client[d->client].clientid);
             drop = 1;
@@ -2559,6 +2566,7 @@ static void dd_tick(void)
     }
 }
 
+static int gdd_share_done(n4c_t *c);
 static int gdd_done(n4c_t *c)
 {
     if (c->op.status != VFS_OK) return done_err(c, err4(c->op.status));
@@ -2574,8 +2582,28 @@ static int gdd_done(n4c_t *c)
         if (t->recalled || t->revoked) busy = 1;
         else dl = t;   /* もう持っている: 同じものを返す */
     }
+    const int asked = c->o_share == 2u;
+    c->o_share = 0;
     if (dl == NULL && !busy && s_dd_on && g_n4_ndirdeleg < DD_MAX && c->cur.fh.ino != VFS_SNAPDIR_INO &&
         !vfs_dir_busy(c->cur.fh.fsid, c->cur.fh.ino) && n4cb_session_of(ci) != N4_SESSIONS) {
+        if (!asked && vfs_share_remote(&k)) {   /* 段階 13.3: 所有者でない FS: 所有者の表に置いてもらってから渡す */
+            op_reset(c);
+            c->op.fh = c->cur.fh;
+            c->op.lk_owner = VFS_SOWN_NFS4DD | ci;
+            c->op.lk_type = 1u;
+            c->op.type = VFS_OP_SHARE;
+            c->op.cred = &c->cred;
+            c->op.done = op_done;
+            c->op.ctx = c;
+            c->cont = gdd_share_done;
+            s_dd.peer_asked++;
+            if (vfs_share_submit(&c->op) == 0) return N4_ASYNC;
+            s_st.submit_fail++;
+            s_dd.unavail++;
+            xdr_put_u32(E(c), 1u);
+            xdr_put_bool(E(c), 0);
+            return done(c, NFS4_OK);
+        }
         dl = n4s_state_new(N4S_DELEG, ci, N4_OWNERS, &k, N4_STATES);
         if (dl) {
             dl->fh = c->cur.fh;
@@ -2585,6 +2613,7 @@ static int gdd_done(n4c_t *c)
             g_n4_ndirdeleg++;
         }
     }
+    if (asked && dl == NULL) vfs_share_send(&k, VFS_SOWN_NFS4DD | ci, 0, 0);   /* 所有者は認めたがこちらで渡さなかった */
     xdr_enc_t *e = E(c);
     if (dl == NULL) {
         s_dd.unavail++;
@@ -2604,6 +2633,28 @@ static int gdd_done(n4c_t *c)
     return done(c, NFS4_OK);
 }
 
+/* 段階 13.3: 所有者の答え。認めたら属性を読み直してもう一度(op を使ったので)*/
+static int gdd_share_done(n4c_t *c)
+{
+    if (c->op.status != VFS_OK) {
+        s_dd.peer_denied++;
+        s_dd.unavail++;
+        xdr_put_u32(E(c), 1u);
+        xdr_put_bool(E(c), 0);
+        return done(c, NFS4_OK);
+    }
+    c->o_share = 2u;
+    op_reset(c);
+    c->op.fh = c->cur.fh;
+    return submit(c, VFS_OP_GETATTR, gdd_done);
+}
+
+static void dd_peer_recall(const vfs_lkey_t *k)
+{
+    s_dd.peer_recalls++;
+    if (g_n4_ndirdeleg) (void)dd_scan(k->fsid, k->ino, 0);
+}
+
 static int op_get_dir_delegation(n4c_t *c)
 {
     xdr_dec_t *d = &c->d;
@@ -2617,6 +2668,7 @@ static int op_get_dir_delegation(n4c_t *c)
     if (d->err) return done_err(c, NFS4ERR_BADXDR);
     if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
     s_dd.asked++;
+    c->o_share = 0;
     if (c->cur.pseudo) {
         s_dd.unavail++;
         xdr_put_u32(E(c), 1u);
@@ -2875,6 +2927,7 @@ int nfs4_init(void)
     n4s_init();
     vfs_share_set_check(VFS_SOWN_NFS4, peer_open_check);   /* nfs4_state の差したもの(delegation を見ない)を置き換える */
     vfs_share_set_deleg(peer_deleg_allow, peer_recall);
+    vfs_share_set_dir(dd_peer_recall);
     n4cb_init();
     (void)vfs_set_dir_hook(dd_dir_changed);
     (void)vfs_set_dir_gate(dd_dir_gate);

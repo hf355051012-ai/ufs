@@ -38,6 +38,9 @@ int smb_svc_big_limit(uint32_t mib);   /* 試験用: 大きい I/O の共有の�
 void smb_svc_stat_clear(void);
 /* 接続を全部閉じる。戻り値 = 閉じた数 */
 uint32_t smb_svc_drop(void);
+/* 段階 13.4: 自分のアドレス ip(a.b.c.d を上位から詰めた値)で受けた接続を全部閉じ、そのセッションの開いたものは durable でも閉じる
+ * (引き取った IP を相手側へ返すとき。客は相手側へ繋ぎ直して開き直す)。閉じた接続の数を返す */
+uint32_t smb_svc_drop_ip(uint32_t ip);
 
 int  smb2_init(void);
 void smb2_show(void);

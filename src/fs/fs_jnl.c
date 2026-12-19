@@ -35,6 +35,7 @@ static inline uint64_t rjstart(fs_t *fs) { return fs->sbc.jnl[fs->replay_node].s
 static inline uint64_t rjblk(fs_t *fs, uint32_t pos) { return rjstart(fs) + 2u + pos; }
 static inline uint32_t rjlen(fs_t *fs) { return (uint32_t)fs->sbc.jnl[fs->replay_node].len - 2u; }
 
+uint32_t g_fs_test_no_jsbtag;   /* 試験(陰性対照、段階 13.4): jsb に転送された操作の番号を書かない(`fs jsbtag 0`)*/
 uint32_t g_fs_replay_verbose;   /* 試験: 再生した txn をログに出す(`fs rplog 1`、2 = 確定と答えも)*/
 
 /* ---- txn ---- */
@@ -101,6 +102,11 @@ void fs_txn_end(fs_t *fs, vfs_op_t *op)
     else if (fs->committing >= 0 && fs->tx[fs->committing].seq == op->p.txn) fs->tx[fs->committing].handles--;
     op->p.handle = 0;
     if (fs->dirty_gen != op->p.e) op->p.dirtied = 1;
+    /* 段階 13.4: 転送された操作が変えた: 番号を txn に残す(記述子に書き、引き継いだ側が再生で集める)*/
+    if (op->p.fwd_tag && op->p.dirtied && t->seq == op->p.txn && t->state == TX_RUNNING) {
+        if (t->ntags < FS_TXN_TAGS) t->tags[t->ntags++] = op->p.fwd_tag;
+        else fs->fwd_tag_drop++;
+    }
 }
 
 void fs_txn_free(fs_t *fs, uint64_t pblk, uint32_t len, int meta)
@@ -290,6 +296,14 @@ static void commit_close(fs_t *fs)
     d->ctrl = (uint32_t)fs->node;
     d->stamp = t->stamp;
     for (uint32_t i = 0; i < t->nblocks; i++) d->target[i] = fs->cbs[t->blk[i]].blkno;
+    _Static_assert(FS_TXN_MAX_BLOCKS + FS_TXN_TAGS < FS_JDESC_MAX, "記述子の空いた場所に入ること");
+    if (t->ntags) {   /* 段階 13.4 */
+        for (uint32_t i = 0; i < t->ntags; i++) {
+            d->target[FS_TXN_MAX_BLOCKS + i] = t->tags[i];
+            fs->rtags[fs->rtag_n++ % 256u] = t->tags[i];   /* checkpoint の jsb にも残す */
+        }
+        d->target[FS_JDESC_MAX - 1u] = ((uint64_t)FS_JDESC_TAGS_MAGIC << 32) | t->ntags;
+    }
     fs_hdr_seal(s_d, FS_MAGIC_JDESC, jblk(fs, t->jpos), t->seq, 0);
     kpi_copy_in(jslot(fs, 0), s_d, FS_BLOCK_LBAS, jblk(fs, t->jpos) * FS_BLOCK_LBAS);
     t->data_crc = osal_crc32c(0xFFFFFFFFu, s_d, FS_BLOCK);
@@ -350,6 +364,12 @@ static int write_jsb(fs_t *fs, int clean)
     /* 次にジャーナルへ書かれる txn = **今走っている txn**(閉じたときに次の番号を開くので txn_seq は 1 つ先)。
      * txn_seq を書いていたら、再生が最初の記録を番号違いとして読み飛ばした(2026-11-29、fscrash で見つけた)*/
     j->tail_txn = fs->tx[fs->run].seq;
+    _Static_assert(sizeof(fs_jsb_t) <= FS_BLOCK - 16u, "jsb が 1 ブロックに入ること");
+    {   /* 段階 13.4: 最近の転送された操作の番号 */
+        const uint32_t n = fs->rtag_n < 256u ? fs->rtag_n : 256u;
+        for (uint32_t i = 0; i < n; i++) j->tags[i] = fs->rtags[(fs->rtag_n - n + i) % 256u];
+        j->ntags = g_fs_test_no_jsbtag ? 0u : n;
+    }
     fs->jsb_seq++;
     fs->jsb_slot ^= 1;
     const uint64_t blk = fs->jstart + (uint64_t)fs->jsb_slot;
@@ -568,8 +588,18 @@ int fs_replay_step(fs_t *fs, vfs_op_t *op)
             const fs_jsb_t *j = (const fs_jsb_t *)(void *)s_tmp;
             if (j->fsid != fs->sbc.fsid) continue;
             if (j->stamp > fs->replay_stamp) fs->replay_stamp = j->stamp;
-            if (!found || j->h.gen > best_gen) { best_gen = j->h.gen; tail = j->tail_txn; slot = s; found = 1; }
+            if (!found || j->h.gen > best_gen) {
+                best_gen = j->h.gen; tail = j->tail_txn; slot = s; found = 1;
+                fs->rp_nftags = 0;   /* 段階 13.4: jsb に残した転送された操作の番号(下で集める)*/
+                const uint32_t nt = j->ntags < 256u ? j->ntags : 256u;   /* 新しいほうの FS_TXN_TAGS 個(並びは古い順)*/
+                for (uint32_t i = nt > FS_TXN_TAGS ? nt - FS_TXN_TAGS : 0u; i < nt; i++) fs->rp_ftags[fs->rp_nftags++] = j->tags[i];
+            }
         }
+        if (fs->rp_nftags && g_fs_replay_verbose)
+            osal_log(OSAL_LOG_INFO, "fs%d: ジャーナル %d のスーパーブロックから転送された操作の番号 %u 個(次の txn %llu)\n",
+                     fs->node, fs->replay_node, fs->rp_nftags, (unsigned long long)tail);
+        for (uint32_t i = 0; i < fs->rp_nftags; i++) fs->fwd_done[fs->fwd_done_n++ % FS_FWD_DONE] = fs->rp_ftags[i];
+        fs->rp_nftags = 0;
         if (!found) {
             osal_log(OSAL_LOG_ERR, "fs: ジャーナル %d のスーパーブロックが 2 枠とも読めない\n", fs->replay_node);
             return -VFS_EIO;
@@ -609,6 +639,11 @@ int fs_replay_step(fs_t *fs, vfs_op_t *op)
         if (d->stamp > fs->replay_stamp) fs->replay_stamp = d->stamp;
         uint64_t *s_targets = fs->rp_targets;
         for (uint32_t i = 0; i < d->count; i++) s_targets[i] = d->target[i];
+        fs->rp_nftags = 0;   /* 段階 13.4: 転送された操作の番号(確定を確かめてから集める)*/
+        if ((d->target[FS_JDESC_MAX - 1u] >> 32) == FS_JDESC_TAGS_MAGIC) {
+            const uint32_t nt = (uint32_t)d->target[FS_JDESC_MAX - 1u];
+            for (uint32_t i = 0; i < nt && i < FS_TXN_TAGS; i++) fs->rp_ftags[fs->rp_nftags++] = d->target[FS_TXN_MAX_BLOCKS + i];
+        }
         op->buf = s_targets;
         if (replay_read(fs, blk + 1u, 1, (uint32_t)p->c + 1u) != 0) { p->state = RP_END; return 0; }
         p->state = RP_BODY_READ;
@@ -648,6 +683,8 @@ int fs_replay_step(fs_t *fs, vfs_op_t *op)
             osal_log(OSAL_LOG_WARN, "fs: 読み出し専用で mount しようとした像に再生の要る txn %llu がある\n", (unsigned long long)p->a);
             return -VFS_EROFS;
         }
+        for (uint32_t i = 0; i < fs->rp_nftags; i++) fs->fwd_done[fs->fwd_done_n++ % FS_FWD_DONE] = fs->rp_ftags[i];   /* 段階 13.4 */
+        fs->rp_nftags = 0;
         p->d = 0;
         p->state = RP_HOME_READ;
         return 0;

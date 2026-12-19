@@ -112,6 +112,17 @@ void nfs4_restart(void);
 void nfs4_boot(int fresh);
 void nfs4_reboot(void);   /* 段階 12: コア 0 の停止の後(起動の印を新しくし、記録を読み直して grace へ)*/
 void nfs4_set_grace(uint32_t sec);
+/* 段階 13.4: 仮想サーバ。客が繋いだ自分の IP で client を分ける(同じ客が両方のコントローラの IP に繋いでも、別のサーバの別の client)。
+ * 番号はその IP を元から持つコントローラの番号。server_owner も番号ごとに変え、客が 2 つの IP をまとめない(trunking しない)。
+ * nfs4_set_node は起動の前に(clientid の上位の起動の値の下のビットを番号にして、2 台で重ならないようにする)*/
+void nfs4_set_node(uint32_t id);
+void nfs4_set_vsrv(uint32_t tag, uint32_t ip);
+/* 段階 13.4: 相方の IP を引き取った。相方の安定記憶の NFSv4 の区画(area, size)の client を取り戻せる記録に足し、grace に入る。
+ * どのコアからでも(プロトコルのコアの n4s_tick が拾う)*/
+void nfs4_takeover(const void *area, uint32_t size, uint32_t tag);   /* 記録のうち仮想サーバ tag の分だけ */
+/* 段階 13.4 の復帰: 仮想サーバ tag の client を全部捨てる(IP を元のコントローラへ返す前)。どのコアからでも。終わったら nfs4_release_done が 1 */
+void nfs4_release_vsrv(uint32_t tag);
+int  nfs4_release_done(void);
 /* 応答のキャッシュの置き場で使ってよい塊の数(陰性対照。NFS4_RCACHE を超える値は NFS4_RCACHE)*/
 void nfs4_set_rcache(uint32_t n);
 /* ディレクトリの delegation を渡すか(段階 10。既定 1。0 は比べるため)*/

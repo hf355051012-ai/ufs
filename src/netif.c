@@ -595,6 +595,25 @@ void netif_register(netif_t *ctx)
     smp_spin_unlock(&s_registered_lock);
 }
 
+volatile uint32_t g_netif_nalias;
+
+void netif_register_alias(netif_t *ctx)
+{
+    __atomic_store_n(&g_netif_nalias, 1u, __ATOMIC_RELEASE);   /* 照合で宛先を比べ始める(外しても戻さない。比べて困ることは無い)*/
+    smp_spin_lock(&s_registered_lock);
+    for (unsigned i = 0; i < s_registered_count; i++) {
+        if (s_registered[i] == ctx) { smp_spin_unlock(&s_registered_lock); return; }
+    }
+    if (s_registered_count < NETIF_MAX_TOTAL) {
+        ctx->is_poll_owner = 0;   /* 巡回しない(受信キューは元のインターフェースが見る)*/
+        for (unsigned i = 0; i < s_registered_count; i++)
+            if (s_registered[i]->nic_priv == ctx->nic_priv) { ctx->txq_index = s_registered[i]->txq_index; ctx->owner_core = s_registered[i]->owner_core; break; }
+        __atomic_store_n(&s_registered[s_registered_count], ctx, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_registered_count, s_registered_count + 1u, __ATOMIC_RELEASE);
+    }
+    smp_spin_unlock(&s_registered_lock);
+}
+
 /*=================================================================
  * インターフェースを登録一覧から外す。別サブネットの別名インターフェースを
  * 一時的に足して外す(`routetest`)ような用途のためのもので、常用の経路では
