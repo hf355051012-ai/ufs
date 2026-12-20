@@ -11,6 +11,7 @@
 #include "smb_int.h"
 #include "osal.h"
 #include "klib.h"
+#include "krb5.h"
 #include "tcpq.h"
 #include "vfs_stable.h"
 
@@ -258,6 +259,7 @@ static void hold_done(smb_slot_t *sl)
 
 static void slot_put(smb_slot_t *sl)
 {
+    if (sl->w.krb) { krb5_ap_end(sl->w.krb - 1); sl->w.krb = 0; }   /* 段階 14.2: 使わずに終わった Kerberos の検証の文脈 */
     hold_done(sl);
     big_all_done(sl);
     if (!sl->orphan) s_conns[sl->ci].nslots--;

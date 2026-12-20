@@ -861,3 +861,104 @@ AESFN int crypto_aesccm_open_final(crypto_aesccm_st_t *s, const crypto_aesgcm_t 
     crypto_wipe(want, sizeof(want));
     return ok ? 0 : -1;
 }
+
+/* ---- AES のブロックと CBC(Kerberos の AES-CTS、RFC 3962 / 8009。段階 14)----
+ * 復号は「等価な逆暗号」(FIPS 197 5.3.5): 暗号化の鍵を逆順に並べ、両端以外に InvMixColumns(aesimc)を掛けた鍵で
+ * aesdec を回す。CBC の復号はブロックどうしが独立なので 4 本を 1 ラウンドずつ交互に流す(CTR と同じ考え方)。
+ * 暗号化の向きは前のブロックの結果を待つので 1 本ずつ。 */
+AESFN int crypto_aes_init(crypto_aes_t *c, const uint8_t *key, size_t klen) {
+    __m128i rk[15];
+    const unsigned nr = aes_expand(rk, key, klen);
+    if (nr == 0u) { memset(c, 0, sizeof(*c)); return -1; }
+    for (unsigned i = 0; i <= nr; i++) {
+        _mm_storeu_si128((__m128i *)(c->erk + 16u * i), rk[i]);
+        const __m128i d = (i == 0u || i == nr) ? rk[nr - i] : _mm_aesimc_si128(rk[nr - i]);
+        _mm_storeu_si128((__m128i *)(c->drk + 16u * i), d);
+    }
+    c->nr = nr;
+    crypto_wipe(rk, sizeof(rk));
+    return 0;
+}
+
+AESINL static __m128i aes_dec(const uint8_t *drk, const unsigned nr, __m128i b) {
+    b = _mm_xor_si128(b, _mm_loadu_si128((const __m128i *)drk));
+    for (unsigned i = 1; i < nr; i++) b = _mm_aesdec_si128(b, _mm_loadu_si128((const __m128i *)(drk + 16u * i)));
+    return _mm_aesdeclast_si128(b, _mm_loadu_si128((const __m128i *)(drk + 16u * nr)));
+}
+
+AESINL static __m128i aes_enc_mem(const uint8_t *erk, const unsigned nr, __m128i b) {
+    b = _mm_xor_si128(b, _mm_loadu_si128((const __m128i *)erk));
+    for (unsigned i = 1; i < nr; i++) b = _mm_aesenc_si128(b, _mm_loadu_si128((const __m128i *)(erk + 16u * i)));
+    return _mm_aesenclast_si128(b, _mm_loadu_si128((const __m128i *)(erk + 16u * nr)));
+}
+
+AESFN void crypto_aes_enc_block(const crypto_aes_t *c, const uint8_t in[16], uint8_t out[16]) {
+    const __m128i b = _mm_loadu_si128((const __m128i *)in);
+    _mm_storeu_si128((__m128i *)out, c->nr == 14u ? aes_enc_mem(c->erk, 14u, b) : aes_enc_mem(c->erk, 10u, b));
+}
+
+AESFN void crypto_aes_dec_block(const crypto_aes_t *c, const uint8_t in[16], uint8_t out[16]) {
+    const __m128i b = _mm_loadu_si128((const __m128i *)in);
+    _mm_storeu_si128((__m128i *)out, c->nr == 14u ? aes_dec(c->drk, 14u, b) : aes_dec(c->drk, 10u, b));
+}
+
+AESINL static void cbc_enc_impl(const uint8_t *erk, const unsigned nr, uint8_t iv[16], const uint8_t *in, uint8_t *out,
+                                size_t nblk) {
+    __m128i rk[15];
+    for (unsigned i = 0; i <= nr; i++) rk[i] = _mm_loadu_si128((const __m128i *)(erk + 16u * i));
+    __m128i x = _mm_loadu_si128((const __m128i *)iv);
+    for (size_t b = 0; b < nblk; b++) {
+        x = aes_enc(rk, nr, _mm_xor_si128(x, _mm_loadu_si128((const __m128i *)(in + 16u * b))));
+        _mm_storeu_si128((__m128i *)(out + 16u * b), x);
+    }
+    _mm_storeu_si128((__m128i *)iv, x);
+    crypto_wipe(rk, sizeof(rk));
+}
+
+AESFN void crypto_aes_cbc_enc(const crypto_aes_t *c, uint8_t iv[16], const void *in, void *out, size_t nblk) {
+    if (c->nr == 14u) cbc_enc_impl(c->erk, 14u, iv, (const uint8_t *)in, (uint8_t *)out, nblk);
+    else cbc_enc_impl(c->erk, 10u, iv, (const uint8_t *)in, (uint8_t *)out, nblk);
+}
+
+AESINL static void cbc_dec_impl(const uint8_t *drk, const unsigned nr, uint8_t iv[16], const uint8_t *in, uint8_t *out,
+                                size_t nblk) {
+    __m128i rk[15];
+    for (unsigned i = 0; i <= nr; i++) rk[i] = _mm_loadu_si128((const __m128i *)(drk + 16u * i));
+    __m128i prev = _mm_loadu_si128((const __m128i *)iv);
+    size_t b = 0;
+    for (; b + 4u <= nblk; b += 4u) {
+        /* 先に 4 つの暗号文を読んでおく(in == out でも、書く前に前のブロックを持っている) */
+        const __m128i c0 = _mm_loadu_si128((const __m128i *)(in + 16u * b));
+        const __m128i c1 = _mm_loadu_si128((const __m128i *)(in + 16u * (b + 1u)));
+        const __m128i c2 = _mm_loadu_si128((const __m128i *)(in + 16u * (b + 2u)));
+        const __m128i c3 = _mm_loadu_si128((const __m128i *)(in + 16u * (b + 3u)));
+        __m128i p0 = _mm_xor_si128(c0, rk[0]), p1 = _mm_xor_si128(c1, rk[0]);
+        __m128i p2 = _mm_xor_si128(c2, rk[0]), p3 = _mm_xor_si128(c3, rk[0]);
+        for (unsigned i = 1; i < nr; i++) {
+            p0 = _mm_aesdec_si128(p0, rk[i]); p1 = _mm_aesdec_si128(p1, rk[i]);
+            p2 = _mm_aesdec_si128(p2, rk[i]); p3 = _mm_aesdec_si128(p3, rk[i]);
+        }
+        p0 = _mm_aesdeclast_si128(p0, rk[nr]); p1 = _mm_aesdeclast_si128(p1, rk[nr]);
+        p2 = _mm_aesdeclast_si128(p2, rk[nr]); p3 = _mm_aesdeclast_si128(p3, rk[nr]);
+        _mm_storeu_si128((__m128i *)(out + 16u * b), _mm_xor_si128(p0, prev));
+        _mm_storeu_si128((__m128i *)(out + 16u * (b + 1u)), _mm_xor_si128(p1, c0));
+        _mm_storeu_si128((__m128i *)(out + 16u * (b + 2u)), _mm_xor_si128(p2, c1));
+        _mm_storeu_si128((__m128i *)(out + 16u * (b + 3u)), _mm_xor_si128(p3, c2));
+        prev = c3;
+    }
+    for (; b < nblk; b++) {
+        const __m128i cb = _mm_loadu_si128((const __m128i *)(in + 16u * b));
+        __m128i p = _mm_xor_si128(cb, rk[0]);
+        for (unsigned i = 1; i < nr; i++) p = _mm_aesdec_si128(p, rk[i]);
+        p = _mm_aesdeclast_si128(p, rk[nr]);
+        _mm_storeu_si128((__m128i *)(out + 16u * b), _mm_xor_si128(p, prev));
+        prev = cb;
+    }
+    _mm_storeu_si128((__m128i *)iv, prev);
+    crypto_wipe(rk, sizeof(rk));
+}
+
+AESFN void crypto_aes_cbc_dec(const crypto_aes_t *c, uint8_t iv[16], const void *in, void *out, size_t nblk) {
+    if (c->nr == 14u) cbc_dec_impl(c->drk, 14u, iv, (const uint8_t *)in, (uint8_t *)out, nblk);
+    else cbc_dec_impl(c->drk, 10u, iv, (const uint8_t *)in, (uint8_t *)out, nblk);
+}

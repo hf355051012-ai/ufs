@@ -226,6 +226,20 @@ void crypto_aescmac_reset(crypto_aescmac_t *c);
 void crypto_aescmac_update(crypto_aescmac_t *c, const void *data, size_t n);
 void crypto_aescmac_final(crypto_aescmac_t *c, uint8_t out[16]);
 
+/* ---- AES のブロックと CBC(crypto_aes.c、AES-NI。Kerberos の AES-CTS 用、段階 14)----
+ * 復号の鍵は等価な逆暗号の形(aesimc)で init が作る。cbc_enc / cbc_dec は iv を最後の暗号文のブロックに進める。
+ * cbc_dec は in == out でもよい。 */
+typedef struct {
+    uint8_t erk[15 * 16];        /* 暗号化の鍵(AES-128 は先頭 11 個)*/
+    uint8_t drk[15 * 16];        /* 復号の鍵(等価な逆暗号の順)*/
+    uint32_t nr;                 /* 10 / 14 */
+} crypto_aes_t;
+int  crypto_aes_init(crypto_aes_t *c, const uint8_t *key, size_t klen);   /* klen は 16 / 32。それ以外は -1 */
+void crypto_aes_enc_block(const crypto_aes_t *c, const uint8_t in[16], uint8_t out[16]);
+void crypto_aes_dec_block(const crypto_aes_t *c, const uint8_t in[16], uint8_t out[16]);
+void crypto_aes_cbc_enc(const crypto_aes_t *c, uint8_t iv[16], const void *in, void *out, size_t nblk);
+void crypto_aes_cbc_dec(const crypto_aes_t *c, uint8_t iv[16], const void *in, void *out, size_t nblk);
+
 /* ---- SMB 3.1.1 のための部品(crypto_smb.c。ufs の段階 9)----
  * MD4 と RC4 は NTLMv2(MS-NLMP)が求めるのでだけ使う。 */
 void crypto_md4(const void *data, size_t len, uint8_t out[16]);

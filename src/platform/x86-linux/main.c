@@ -50,6 +50,7 @@
 #include "vfs_fwd.h"
 #include "tcp.h"
 #include "smb2.h"
+#include "krb5.h"
 #include "tcpq.h"
 
 #include <stdint.h>
@@ -158,6 +159,9 @@ static int selftest_all(void)
     const int sc = crypto_smb_selftest(err, sizeof(err));
     uart_printf("[selftest] SMB の暗号(MD4 / RC4 / AES-CMAC / SP800-108 KDF)-> %s%s\n", sc == 0 ? "OK" : "NG ", sc == 0 ? "" : err);
     rc |= sc;
+    const int kc = krb5_crypto_selftest(err, sizeof(err));
+    uart_printf("[selftest] Kerberos の暗号の型(RFC 3961 n-fold・RFC 3962 CTS / string-to-key・RFC 8009)-> %s%s\n", kc == 0 ? "OK" : "NG ", kc == 0 ? "" : err);
+    rc |= kc;
     const int t = tls13_selftest(err, sizeof(err));
     uart_printf("[selftest] TLS 1.3(RFC 8448)-> %s%s\n", t == 0 ? "OK" : "NG ", t == 0 ? "" : err);
     rc |= t;
@@ -636,6 +640,11 @@ static void smb_cmd(const char *arg)
             (void)smb2_init();
             s_smb_started = 1;
         }
+        /* 段階 14.2: 設定の置き場に keytab があれば読み、SPNEGO で Kerberos も受ける(無ければ NTLMv2 だけ)*/
+        if (krb5_keytab_count() == 0u) {
+            const int nk = krb5_keytab_load_conf("krb5.keytab", 0);
+            if (nk >= 0) uart_printf("smb: keytab krb5.keytab から %d 項目(Kerberos を受ける)\n", nk);
+        }
         if (s_smb_share < 0) s_smb_share = smb2_share_add("ufs", s_nfs_fs, &root);
         else smb2_share_set_root(s_smb_share, &root);
         uart_printf("smb: 共有 ufs(番号 %d)、TCP %u で待ち受け -> %d\n", s_smb_share, SMB_PORT,
@@ -876,7 +885,101 @@ static void cmd_help(void)
                 "  fs ...                   FS(fs help)。fsmodel <種> <回数> [間隔] / fscrash <種> <回数> [k の間隔] / fstorn <種> <回数>\n"
                 "  rpc [stat|clear|test|maxrec <n>|hold <n>|bigpool <MiB>|syncclose on|off|start]  ONC RPC(rpcbind 111 / NFS 2049)の統計・自己検査\n"
                 "  smb [start|hold <n>|iomax <n>|bigpool <MiB>|user <名前> <パスワード> [uid gid]|encrypt all|share on|off|sign on|off|drop|clear]  SMB 3.1.1(445)\n"
+                "  krb5 [keytab [名前]|apreq <名前>|rcclear|stat]  Kerberos(段階 14): keytab・AP-REQ の検証(設定の置き場のファイル)\n"
                 "  quit                     終わる(NIC を返す)\n");
+}
+
+/* 段階 14.1 の確かめ: keytab を読む、設定の置き場の AP-REQ を検証して中身を出し、AP-REP を <key>.rep に書く。 */
+static void cmd_krb5(char *arg)
+{
+    char sub[32] = "", a1[128] = "";
+    (void)sscanf(arg, "%31s %127s", sub, a1);
+    if (!strcmp(sub, "keytab")) {
+        if (a1[0]) {
+            const int n = krb5_keytab_load_conf(a1, 0);
+            uart_printf("krb5: keytab %s から %d 項目\n", a1, n);
+        }
+        char name[KRB5_NAME_MAX];
+        uint32_t kvno;
+        int32_t et;
+        for (uint32_t i = 0; krb5_keytab_entry(i, name, sizeof(name), &kvno, &et) == 0; i++)
+            uart_printf("  %s kvno %u 型 %d\n", name, kvno, et);
+    } else if (!strcmp(sub, "apreq") && a1[0]) {
+        static uint8_t req[16384], rep[1024];
+        size_t len = sizeof(req);
+        if (osal_conf_get(a1, req, &len) != 0) { uart_printf("krb5: %s を読めない\n", a1); return; }
+        /* GSS の包み([APPLICATION 0] { OID, 01 00, AP-REQ })なら外す */
+        const uint8_t *p = req;
+        uint32_t n = (uint32_t)len;
+        if (n > 2u && p[0] == 0x60u) {
+            kder_t d = { p, n }, b, oid;
+            uint8_t t;
+            if (kder_get(&d, &t, &b) == 0 && kder_want(&b, 0x06u, &oid) == 0 && b.n > 2u && b.p[0] == 1u && b.p[1] == 0u) {
+                p = b.p + 2; n = b.n - 2u;
+            }
+        }
+        static krb5_ap_t ap;
+        const int64_t now = (int64_t)(osal_wallclock_ns() / 1000000000ull);
+        const uint64_t t0 = timer_now();
+        const int r = krb5_ap_req_verify(p, n, now, &ap);
+        const uint64_t us = get_us_from(t0);
+        if (r != 0) { uart_printf("krb5: AP-REQ を断った(KRB-ERROR %d、%llu us、krb5_ap.c:%u)\n", -r, (unsigned long long)us, krb5_ap_last_error()); return; }
+        uart_printf("krb5: AP-REQ OK(%llu us)客 %s サービス %s セッション鍵の型 %d サブキー %s seq %s%u 相互 %s cksum 型 0x%x 長さ %u\n",
+                    (unsigned long long)us, ap.cname, ap.sname, ap.skey.et, ap.subkey.len ? "あり" : "なし",
+                    ap.has_seq ? "" : "なし ", ap.seq, (ap.ap_options & KRB5_AP_MUTUAL) ? "要" : "不要", (unsigned)ap.cksumtype, ap.cksumlen);
+        if (ap.pac.ok) {
+            char sid[160];
+            int o = snprintf(sid, sizeof(sid), "S-%u-%llu", ap.pac.dom_sid[0],
+                             (unsigned long long)((uint64_t)ap.pac.dom_sid[2] << 40 | (uint64_t)ap.pac.dom_sid[3] << 32 |
+                                                  (uint64_t)ap.pac.dom_sid[4] << 24 | (uint64_t)ap.pac.dom_sid[5] << 16 |
+                                                  (uint64_t)ap.pac.dom_sid[6] << 8 | ap.pac.dom_sid[7]));
+            for (uint32_t i = 0; i < ap.pac.dom_sid[1] && o > 0 && o < (int)sizeof(sid); i++)
+                o += snprintf(sid + o, sizeof(sid) - (size_t)o, "-%u", kld_le32(ap.pac.dom_sid + 8 + 4 * i));
+            uart_printf("krb5: PAC 利用者 %s(%s)ドメイン %s RID %u 主グループ %u グループ %u 個(先頭 %u)ExtraSids %u サーバの署名 %s\n",
+                        ap.pac.user, sid, ap.pac.domain, ap.pac.user_rid, ap.pac.group_rid, ap.pac.ngroups,
+                        ap.pac.ngroups ? ap.pac.groups[0] : 0u, ap.pac.nextra, ap.pac.server_sig_ok ? "OK" : "NG");
+        } else uart_printf("krb5: PAC なし / 読めない\n");
+        uint32_t rl;
+        const uint32_t seq = 0x12345678u;
+        if (krb5_ap_rep_build(&ap, NULL, &seq, rep, sizeof(rep), &rl) != 0) { uart_printf("krb5: AP-REP を作れない\n"); return; }
+        char key[160];
+        snprintf(key, sizeof(key), "%s.rep", a1);
+        uart_printf("krb5: AP-REP %u バイトを %s に書いた(%s)\n", rl, key, osal_conf_put(key, rep, rl) == 0 ? "OK" : "失敗");
+        crypto_wipe(&ap, sizeof(ap));
+    } else if (!strcmp(sub, "bench") && a1[0]) {
+        /* 同じ AP-REQ を n 回検証して時間の最小・中央・最大を出す(リプレイの表は毎回空にする。空にする時間は数えない) */
+        static uint8_t req[16384];
+        static uint64_t t[256];
+        size_t len = sizeof(req);
+        if (osal_conf_get(a1, req, &len) != 0) { uart_printf("krb5: %s を読めない\n", a1); return; }
+        const uint8_t *p = req;
+        uint32_t n = (uint32_t)len;
+        if (n > 2u && p[0] == 0x60u) {
+            kder_t d = { p, n }, b, oid;
+            uint8_t tg;
+            if (kder_get(&d, &tg, &b) == 0 && kder_want(&b, 0x06u, &oid) == 0 && b.n > 2u) { p = b.p + 2; n = b.n - 2u; }
+        }
+        static krb5_ap_t ap;
+        const int64_t now = (int64_t)(osal_wallclock_ns() / 1000000000ull);
+        uint32_t cnt = 100, bad = 0;
+        for (uint32_t i = 0; i < cnt; i++) {
+            krb5_replay_clear();
+            const uint64_t t0 = timer_now();
+            if (krb5_ap_req_verify(p, n, now, &ap) != 0) bad++;
+            t[i] = get_us_from(t0);
+        }
+        for (uint32_t i = 1; i < cnt; i++) for (uint32_t j = i; j > 0 && t[j - 1] > t[j]; j--) { const uint64_t x = t[j]; t[j] = t[j - 1]; t[j - 1] = x; }
+        uart_printf("krb5: bench %s %u 回(断った %u)最小 %llu 中央 %llu 最大 %llu us\n", a1, cnt, bad,
+                    (unsigned long long)t[0], (unsigned long long)t[cnt / 2], (unsigned long long)t[cnt - 1]);
+        crypto_wipe(&ap, sizeof(ap));
+    } else if (!strcmp(sub, "rcclear")) {
+        krb5_replay_clear();
+        uart_printf("krb5: リプレイの表を空にした\n");
+    } else if (!strcmp(sub, "stat")) {
+        uint32_t ok, fail, rep, ev;
+        krb5_ap_stats(&ok, &fail, &rep, &ev);
+        uart_printf("krb5: AP-REQ 通した %u 断った %u リプレイ %u 表から追い出した %u、keytab %u 項目\n", ok, fail, rep, ev, krb5_keytab_count());
+    } else uart_printf("krb5 keytab [設定の名前] | apreq <設定の名前> | rcclear | stat\n");
 }
 
 static void dispatch(char *line)
@@ -893,6 +996,7 @@ static void dispatch(char *line)
     else if (!strcmp(line, "selftest")) uart_printf("self-tests %s\n", selftest_all() == 0 ? "PASSED" : "had FAILURES");
     else if (!strcmp(line, "klib")) (void)klib_selftest();
     else if (!strcmp(line, "blkemul")) blk_emul_cmd(arg);
+    else if (!strcmp(line, "krb5")) cmd_krb5(arg);
     else if (!strcmp(line, "datawin")) {
         /* 段階 10 の区切り J: データの割り当てで、続きが取られていたら丸ごと空いた 256 ブロックの窓から取る(0 = 前の形)*/
         extern uint32_t g_fs_data_win;

@@ -14,6 +14,7 @@
 #include "smb_int.h"
 #include "osal.h"
 #include "klib.h"
+#include "krb5.h"
 
 /* ---- 定数(MS-SMB2 2.2)---- */
 enum {
@@ -87,9 +88,11 @@ typedef struct {
     uint8_t  has_keys;
     uint32_t uid, gid;
     char     user[64];
+    int64_t  expire_sec;       /* 段階 14.2: Kerberos のチケットの終わり(1970 年からの秒、0 = 期限なし。MS-SMB2 3.3.5.2.9)*/
     smb_ntlm_t ntlm;
     uint8_t  preauth[64];
-    uint8_t  reauth_key[16];   /* 認証のやり直しの間、元の ExportedSessionKey を持っておく */
+    uint8_t  reauth_key[32];   /* 認証のやり直しの間、元のセッション鍵を持っておく */
+    uint32_t reauth_keylen;
     signk_t  sk;               /* 最初のチャネル(セッションを作った接続)の署名の鍵 */
     crypto_aesgcm_t enc, dec;  /* enc = サーバ → 客、dec = 客 → サーバ(GCM と CCM の両方の鍵の展開)*/
     uint16_t cipher;           /* CIPHER_*(0 = 暗号なし)*/
@@ -191,6 +194,8 @@ static uint64_t s_boot_ft;
 static struct {
     uint64_t msgs, cmds[CMD_MAX_ + 1], errs[CMD_MAX_ + 1];
     uint64_t encrypted_in, decrypt_fail, sign_ok, sign_bad, unsigned_denied, enc_denied;
+    uint64_t krb_prep;          /* 準備で Kerberos の検証を始めた(段階 14.2)*/
+    uint64_t expired;           /* 期限の切れたセッションで断った */
     uint64_t sessions, logons_ok, logons_fail, trees;
     uint64_t not_smb2, bad_hdr, neg_again, before_neg;
 } s_st;
@@ -622,11 +627,14 @@ static void derive_keys(sess_t *s, uint16_t cipher)
     signk_init(&s->sk, s->sk.alg, k);
     s->cipher = cipher;
     if (cipher) {
-        /* AES-256 の暗号は L = 256 で 32 バイトの鍵(MS-SMB2 3.3.5.5.3)*/
-        const uint32_t kl = (cipher == CIPHER_AES256_GCM || cipher == CIPHER_AES256_CCM) ? 32u : 16u;
-        crypto_kdf_ctr_hmac256(s->ntlm.key, 16, L_S2C, sizeof(L_S2C), s->preauth, 64, k, kl);
+        /* AES-256 の暗号は L = 256 で 32 バイトの鍵、鍵の元はセッション鍵の全部(FullSessionKey。Kerberos の aes256 なら
+         * 32 バイト)。署名と AES-128 は頭の 16 バイト(MS-SMB2 3.3.5.5.3)*/
+        const int a256 = cipher == CIPHER_AES256_GCM || cipher == CIPHER_AES256_CCM;
+        const uint32_t kl = a256 ? 32u : 16u;
+        const uint32_t base = a256 && s->ntlm.keylen > 16u ? s->ntlm.keylen : 16u;
+        crypto_kdf_ctr_hmac256(s->ntlm.key, base, L_S2C, sizeof(L_S2C), s->preauth, 64, k, kl);
         crypto_aesgcm_init(&s->enc, k, kl);
-        crypto_kdf_ctr_hmac256(s->ntlm.key, 16, L_C2S, sizeof(L_C2S), s->preauth, 64, k, kl);
+        crypto_kdf_ctr_hmac256(s->ntlm.key, base, L_C2S, sizeof(L_C2S), s->preauth, 64, k, kl);
         crypto_aesgcm_init(&s->dec, k, kl);
         (void)osal_random(s->nonce_pfx, sizeof(s->nonce_pfx));
         s->nonce_ctr = 0;
@@ -763,6 +771,16 @@ static int do_negotiate(smb_slot_t *sl)
     return DONE;
 }
 
+/* 認証を 1 回進める。準備で Kerberos の検証を済ませていれば(w.krb)その結果を渡し、使い終えた文脈を返す */
+static int auth_step(smb_slot_t *sl, smb_ntlm_t *n, const uint8_t *in, uint32_t inlen, uint8_t *out, uint32_t cap, uint32_t *outlen)
+{
+    n->pre_krb = sl->w.krb;
+    sl->w.krb = 0;
+    const int rc = smb_ntlm_step(n, in, inlen, out, cap, outlen);
+    if (n->pre_krb) { krb5_ap_end(n->pre_krb - 1); n->pre_krb = 0; }
+    return rc;
+}
+
 /* BINDING の SESSION_SETUP(MS-SMB2 3.3.5.5.2): 元のセッションの鍵で署名された要求を確かめ、この接続のチャネルで
  * NTLM をやり直す。同じ利用者で通れば、チャネルの署名の鍵 = KDF(この認証の鍵, "SMBSigningKey", この交換の前認証のハッシュ)。
  * 暗号の鍵はセッションのものを使う。最後の応答はチャネルの鍵で署名する */
@@ -799,7 +817,7 @@ static int do_bind(smb_slot_t *sl, uint32_t bi)
     sha512_2(ch->preauth, qh(sl), sl->r.in_len);
     uint8_t *r = rb(sl);
     uint32_t outlen = 0;
-    const int rc = smb_ntlm_step(&ch->ntlm, qh(sl) + sec_off, sec_len, r + 8, rcap(sl) - 8u, &outlen);
+    const int rc = auth_step(sl, &ch->ntlm, qh(sl) + sec_off, sec_len, r + 8, rcap(sl) - 8u, &outlen);
     kst_le16(r, 9);
     kst_le16(r + 2, 0);
     kst_le16(r + 4, (uint16_t)(SMB_HDR + 8u));
@@ -870,7 +888,7 @@ static int chan_reauth(smb_slot_t *sl, uint32_t si)
     kst_le64(rh(sl) + 40, s->id);
     uint8_t *r = rb(sl);
     uint32_t outlen = 0;
-    const int rc = smb_ntlm_step(&ch->ntlm, qh(sl) + sec_off, sec_len, r + 8, rcap(sl) - 8u, &outlen);
+    const int rc = auth_step(sl, &ch->ntlm, qh(sl) + sec_off, sec_len, r + 8, rcap(sl) - 8u, &outlen);
     if (rc == 1) {
         kst_le16(r, 9);
         kst_le16(r + 2, 0);
@@ -963,7 +981,8 @@ static int do_session_setup(smb_slot_t *sl)
         if (s->st == SS_VALID && s->ntlm.state == 2) {
             /* 認証のやり直し: 鍵は変えない(MS-SMB2 3.3.5.5.3)。NTLM の状態は初めから */
             s->reauth = 1;
-            kmemcpy(s->reauth_key, s->ntlm.key, 16);
+            kmemcpy(s->reauth_key, s->ntlm.key, sizeof(s->reauth_key));
+            s->reauth_keylen = s->ntlm.keylen;
             kmemset(&s->ntlm, 0, sizeof(s->ntlm));
         }
     }
@@ -973,7 +992,7 @@ static int do_session_setup(smb_slot_t *sl)
     if (!s->reauth) sha512_2(s->preauth, qh(sl), sl->r.in_len);
     uint8_t *r = rb(sl);
     uint32_t outlen = 0;
-    const int rc = smb_ntlm_step(&s->ntlm, qh(sl) + sec_off, sec_len, r + 8, rcap(sl) - 8u, &outlen);
+    const int rc = auth_step(sl, &s->ntlm, qh(sl) + sec_off, sec_len, r + 8, rcap(sl) - 8u, &outlen);
     kst_le16(r, 9);
     kst_le16(r + 2, 0);
     kst_le16(r + 4, (uint16_t)(SMB_HDR + 8u));
@@ -994,9 +1013,11 @@ static int do_session_setup(smb_slot_t *sl)
         return err(sl, rc == -1 ? ST_LOGON_FAILURE : ST_INVALID_PARAMETER);
     }
     s_st.logons_ok++;
+    s->expire_sec = s->ntlm.endtime;   /* やり直しでも新しいチケットの終わりにする */
     if (s->reauth) {
-        kmemcpy(s->ntlm.key, s->reauth_key, 16);
-        crypto_wipe(s->reauth_key, 16);
+        kmemcpy(s->ntlm.key, s->reauth_key, sizeof(s->reauth_key));
+        s->ntlm.keylen = s->reauth_keylen;
+        crypto_wipe(s->reauth_key, sizeof(s->reauth_key));
         s->reauth = 0;
         ch->si = si;
         ch->sign = s->has_keys;
@@ -1114,6 +1135,17 @@ static int do_echo(smb_slot_t *sl)
 }
 
 /* 要求 1 つを捌く(ヘッダの検査・セッション / ツリー / 署名 / 暗号の検査の後に各コマンドへ)*/
+/* LOCK の要求の要素が全部 UNLOCK(0x4)か(期限の切れたセッションで外すことだけを許すため)*/
+static int lock_only_unlock(const uint8_t *h, uint32_t len)
+{
+    if (len < 64u + 24u) return 0;
+    const uint16_t n = kld_le16(h + 64 + 2);
+    if (n == 0u || 64u + 24u + (uint32_t)n * 24u > len) return 0;
+    for (uint32_t i = 0; i < n; i++)
+        if ((kld_le32(h + 64 + 24 + i * 24u + 16u) & 0x4u) == 0u) return 0;
+    return 1;
+}
+
 static int dispatch(smb_slot_t *sl)
 {
     smb_req_t *r = &sl->r;
@@ -1195,6 +1227,16 @@ static int dispatch(smb_slot_t *sl)
     }
     ch->si = r->sess_idx;
     r->last_sess = sid;
+    /* 段階 14.2: 期限の切れたセッション(Kerberos のチケットの終わり)は、LOGOFF・CLOSE・LOCK・ECHO と認証のやり直し
+     * (SESSION_SETUP。上で分けた)のほかは NETWORK_SESSION_EXPIRED(MS-SMB2 3.3.5.2.9。smbtorture session.expire*)。
+     * 関連する複合の中の CLOSE / LOCK は前の要求の FileId を使うので、前と同じく断る(session.expire2s の Open+Find+Close)。
+     * LOCK は外すだけのもの(要素が全部 UNLOCK)だけを通す(取る LOCK は断る。Samba と同じ)*/
+    if (s->expire_sec != 0 && cmd != CMD_LOGOFF && cmd != CMD_ECHO && ((cmd != CMD_CLOSE && !(cmd == CMD_LOCK && lock_only_unlock(h, r->in_len))) ||
+                                                    r->related) &&
+        (int64_t)(osal_wallclock_ns() / 1000000000ull) >= s->expire_sec) {
+        s_st.expired++;
+        return err(sl, ST_NETWORK_SESSION_EXPIRED);
+    }
     if (cmd == CMD_LOGOFF) return do_logoff(sl);
     if (cmd == CMD_TREE_CONNECT) return do_tree_connect(sl);
     if (cmd == CMD_ECHO) return do_echo(sl);
@@ -2274,6 +2316,7 @@ uint32_t smb2_process(smb_slot_t *sl)
 int smb2_prep_begin(smb_slot_t *sl)
 {
     smb_work_t *w = &sl->w;
+    if (w->krb) krb5_ap_end(w->krb - 1);   /* 前の要求で使わなかった文脈 */
     kmemset(w, 0, offsetof(smb_work_t, gst));
     sl->msg = sl->rqp;
     sl->plain_len = sl->msg_len;
@@ -2302,6 +2345,26 @@ int smb2_prep_begin(smb_slot_t *sl)
         s_st.not_smb2++;   /* SMB1 は受けない(SMB1 の NEGOTIATE からの格上げもしない)*/
         return -1;
     }
+    if (sl->plain_len >= SMB_HDR + 24u && kld_le16(m + 12) == CMD_SESSION_SETUP) {
+        /* 段階 14.2: Kerberos の AP-REQ の検証(チケットを解く・authenticator・PAC・AP-REP)を段に分けて準備で進める(phase 2)。
+         * 結果は dispatch の認証(auth_step)が使う */
+        const uint32_t next = kld_le32(m + 20);
+        const uint32_t lim = next && next <= sl->plain_len ? next : sl->plain_len;
+        const uint8_t *b = m + SMB_HDR;
+        const uint32_t so = kld_le16(b + 12), sn = kld_le16(b + 14);
+        const uint8_t *req;
+        uint32_t rl;
+        if (so >= SMB_HDR + 24u && sn > 0u && so <= lim && sn <= lim - so && smb_krb5_apreq(m + so, sn, &req, &rl) == 0) {
+            const int kh = krb5_ap_begin(req, rl, (int64_t)(osal_wallclock_ns() / 1000000000ull));
+            if (kh >= 0) {
+                w->krb = kh + 1;
+                w->kind = 1;
+                w->phase = 2;
+                s_st.krb_prep++;
+                return 1;
+            }
+        }
+    }
     uint32_t off = 0;
     uint64_t last = 0;
     for (uint32_t idx = 0; idx < 32u && off + SMB_HDR <= sl->plain_len; idx++) {
@@ -2325,6 +2388,19 @@ int smb2_prep_step(smb_slot_t *sl, uint64_t t0, uint32_t budget_us)
 {
     smb_work_t *w = &sl->w;
     const uint8_t *m = sl->rqp;
+    if (w->phase == 2) {
+        /* Kerberos の検証: 1 段は冷えていると 30 us 近く掛かるので、step の頭(始まって 10 us 以内)でだけ 1 段ずつ進める。
+         * 200 回続けて頭に来なければそのまま進める(止まらないように。w->off を数えに使う)*/
+        (void)budget_us;
+        for (;;) {
+            if (get_us_from(t0) > 10u && ++w->off < 200u) return 1;
+            w->off = 0;
+            const int more = krb5_ap_step(w->krb - 1);
+            if (!more) break;
+            if (get_us_from(t0) > 10u) return 1;
+        }
+        w->phase = 1;   /* 署名つき(結び付け)なら続けて確かめる */
+    }
     if (w->phase == 0) {
         sess_t *s = &s_sess[w->si];
         if (s->st == SS_FREE || s->id != w->sid) { s_st.decrypt_fail++; return -1; }
@@ -2422,6 +2498,8 @@ void smb2_show(void)
              (unsigned long long)s_st.sign_ok, (unsigned long long)s_st.sign_bad, (unsigned long long)s_st.unsigned_denied,
              (unsigned long long)s_st.enc_denied, (unsigned long long)s_st.not_smb2, (unsigned long long)s_st.bad_hdr,
              (unsigned long long)s_st.before_neg, (unsigned long long)s_st.neg_again);
+    osal_log(OSAL_LOG_INFO, "smb2: Kerberos の検証を準備で始めた %llu、期限の切れたセッションで断った %llu\n",
+             (unsigned long long)s_st.krb_prep, (unsigned long long)s_st.expired);
     static const char *const names[CMD_MAX_ + 1] = {
         "NEGOTIATE", "SESSION_SETUP", "LOGOFF", "TREE_CONNECT", "TREE_DISCONNECT", "CREATE", "CLOSE", "FLUSH", "READ",
         "WRITE", "LOCK", "IOCTL", "CANCEL", "ECHO", "QUERY_DIRECTORY", "CHANGE_NOTIFY", "QUERY_INFO", "SET_INFO",

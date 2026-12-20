@@ -132,6 +132,7 @@ typedef struct {
     uint64_t sid;              /* その ID(途中で消えたら諦める)*/
     uint32_t sigbad, sigdone;  /* PREP: 要求ごとの署名の結果(ビット = 生の複合の何番目)*/
     uint8_t  enc;              /* PREP で暗号を解いた(要求は暗号で来た)*/
+    int      krb;              /* PREP(phase 2): Kerberos の検証の文脈(krb5_ap_begin の番号 + 1。0 = 無い)*/
     uint8_t  sig[16];          /* PREP: 確かめている要求の署名(計算の間は 0 にしておく)*/
     /* ここから後は smb2_prep_begin で消さない(大きいので)*/
     crypto_aesgcm_st_t gst;
@@ -364,21 +365,26 @@ static inline int smb_err(smb_slot_t *sl, uint32_t st)
 #define ST_FS_DRIVER_REQUIRED          0xC000019Cu
 #define ST_IO_DEVICE_ERROR             0xC0000185u
 #define ST_USER_SESSION_DELETED        0xC0000203u
+#define ST_NETWORK_SESSION_EXPIRED     0xC000035Cu
 #define ST_TOO_MANY_LINKS              0xC0000265u
 #define ST_NOT_A_REPARSE_POINT         0xC0000275u
 #define ST_DEVICE_BUSY                 0x80000011u
 #define ST_NO_PREAUTH_OVERLAP          0xC05D0000u
 
-/* ---- NTLMSSP(smb2_ntlm.c)---- */
+/* ---- 認証: SPNEGO の中の NTLMSSP と Kerberos(smb2_ntlm.c)---- */
+enum { SMB_MECH_NONE = 0, SMB_MECH_NTLM = 1, SMB_MECH_KRB5 = 2, SMB_MECH_MSKRB5 = 3 };
 typedef struct {
     int      state;            /* 0 = NEGOTIATE を待つ、1 = AUTHENTICATE を待つ、2 = 済み */
+    uint8_t  mech;             /* 通った方式(SMB_MECH_*)*/
+    uint8_t  first_mech;       /* 客の mechTypes の先頭(SMB_MECH_*。知らないものは NONE)*/
     uint8_t  spnego;           /* SPNEGO で包まれて来た(同じ形で答える)*/
     uint8_t  mic_sent;         /* 客が mechListMIC を送った */
     uint8_t  anonymous;        /* 名前の無い客(null セッション)*/
     uint8_t  first_mech_ntlm;  /* 客の mechTypes の先頭が NTLMSSP */
     uint32_t flags;            /* 決めた NegotiateFlags */
     uint8_t  chal[8];
-    uint8_t  key[16];          /* ExportedSessionKey */
+    uint8_t  key[32];          /* セッション鍵: NTLM は ExportedSessionKey(16)、Kerberos はサブキーかチケットの鍵(16 / 32)*/
+    uint32_t keylen;
     uint32_t uid, gid;
     char     user[64];
     uint8_t  neg[256];         /* NEGOTIATE_MESSAGE(MIC の計算に使う)*/
@@ -387,13 +393,18 @@ typedef struct {
     uint32_t chm_len;
     uint8_t  mechs[128];       /* 客の mechTypes(DER。mechListMIC の計算に使う)*/
     uint32_t mechs_len;
+    int64_t  endtime;          /* Kerberos: チケットの終わり(1970 年からの秒)。セッションの期限にする。NTLM は 0(期限なし)*/
+    int      pre_krb;          /* 呼ぶ間だけ: 準備で検証を済ませた Kerberos の文脈(番号 + 1。0 = 無い)*/
 } smb_ntlm_t;
 
 /* 戻り値: 0 = 済み(成功)、1 = 続きがある(MORE_PROCESSING_REQUIRED)、負 = 失敗(-1 = LOGON_FAILURE、
  * -2 = INVALID_PARAMETER)。out に答えのセキュリティの塊 */
 int  smb_ntlm_step(smb_ntlm_t *n, const uint8_t *in, uint32_t inlen, uint8_t *out, uint32_t cap, uint32_t *outlen);
-/* NEGOTIATE の応答に入れる SPNEGO の NegTokenInit(mechTypes = NTLMSSP)*/
+/* NEGOTIATE の応答に入れる SPNEGO の NegTokenInit(mechTypes = keytab があれば MS の krb5・krb5・NTLMSSP、無ければ NTLMSSP)*/
 uint32_t smb_ntlm_neg_token(uint8_t *out, uint32_t cap);
+/* SESSION_SETUP のセキュリティの塊が、先頭の mech が krb5 の NegTokenInit で GSS の初めの塊を持つなら、その中の AP-REQ を返す(0)。
+ * keytab が無ければ -1(準備で検証を進めるため。smb2_prep_begin)*/
+int smb_krb5_apreq(const uint8_t *sec, uint32_t len, const uint8_t **req, uint32_t *rl);
 void smb_ntlm_show(void);
 
 /* ---- 小物 ---- */
