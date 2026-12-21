@@ -202,6 +202,12 @@ int krb5_keytab_load(const uint8_t *buf, uint32_t len, int append);
 /* 設定の置き場の key(例 "krb5.keytab")から読む。 */
 int krb5_keytab_load_conf(const char *key, int append);
 uint32_t krb5_keytab_count(void);
+/* 段階 14.4(2 台): first 番目から後の項目を相手側のコントローラの IP の名前とする(数を返す)。その項目は
+ * krb5_keytab_peer_enable(1) の間(相手側の IP を引き取っている間)だけチケットの検証に使う。それ以外では名前が無い(NOT_US)。
+ * 引き取る前から受けると、相手側へ送られた authenticator をこちらへ送り直されても、リプレイの表が別なので見分けられない。 */
+uint32_t krb5_keytab_mark_peer(uint32_t first);
+void krb5_keytab_peer_enable(int on);
+int krb5_keytab_peer_enabled(void);
 /* i 番目の項目の名前・kvno・型(表示用)。 */
 int krb5_keytab_entry(uint32_t i, char *name, uint32_t cap, uint32_t *kvno, int32_t *et);
 

@@ -38,6 +38,7 @@ typedef struct {
 
 static gss_cx_t s_cx[RPC_GSS_CTXS];
 static uint32_t s_gen = 1;
+static int s_gen_seeded;
 static volatile uint32_t s_lock;
 static uint64_t s_tick;
 
@@ -364,6 +365,14 @@ static void init_reply(rpc_call_t *c)
         x = cx_alloc();
         if (x) {
             idx = (uint32_t)(x - s_cx);
+            /* 段階 14.4: 世代は起動ごとの乱数で始める。1 から振ると、IP を引き取った側で相手側のコントローラが振った
+             * ハンドルが自分のクライアントのコンテキストに当たり、MIC が合わずに数えられる(SMB のセッション番号と同じ)*/
+            if (!s_gen_seeded) {
+                uint32_t r = 0;
+                (void)osal_random(&r, sizeof(r));
+                s_gen = r | 1u;
+                s_gen_seeded = 1;
+            }
             gen = s_gen++;
             if (s_gen == 0) s_gen = 1;
             x->gen = gen;

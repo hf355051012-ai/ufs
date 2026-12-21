@@ -305,6 +305,24 @@ static void snap_drop_all(void)
 {
     for (unsigned i = 0; i < SNAPS; i++) if (s_snaps[i].in_use) snap_cmd("del", s_snaps[i].name, NULL);
 }
+/* 段階 14.2〜14.4: 設定の置き場の keytab を 1 回だけ読む。krb5.keytab は自分の IP の名前(nfs/ cifs/ host/)、
+ * krb5.peer.keytab は相手側のコントローラの IP の名前(2 台のとき)。相手側の IP を引き取ったら、クライアントはその名前の
+ * チケットで繋ぎ直すので、生き残った側が両方の鍵を持っている必要がある(チケットはサービスの名前で鍵を選ぶので、
+ * 2 つの keytab を足し合わせる)。相手側の名前は、IP を引き取っている間だけ受ける(dc_take_ip / dc_release_ip)。 */
+static void krb_keytab_load_once(const char *who)
+{
+    if (krb5_keytab_count() != 0u) return;
+    const int nk = krb5_keytab_load_conf("krb5.keytab", 0);
+    if (nk < 0) return;
+    const int np = krb5_keytab_load_conf("krb5.peer.keytab", 1);
+    if (np >= 0) {
+        const uint32_t npeer = krb5_keytab_mark_peer((uint32_t)nk);
+        uart_printf("%s: keytab krb5.keytab から %d 項目、krb5.peer.keytab から %u 項目(相手側の IP を引き取っている間だけ受ける)\n",
+                    who, nk, npeer);
+    }
+    else uart_printf("%s: keytab krb5.keytab から %d 項目(Kerberos を受ける)\n", who, nk);
+}
+
 /* 段階 13.3: 所有者でない側として相方の FS を使う(nfs remote)。FS の番号は 0(自分が mount)か VFS_FWD_FS0(相方の FS)*/
 static vfs_fs_t s_nfs_fs;
 static volatile int s_fwd_done;
@@ -378,6 +396,7 @@ static void dc_take_ip(void)
     s_dc_alias.ip6_global_set = 0;
     s_dc_alias.ip6_extra_cnt = 0;
     s_dc_alias.arp_quiet = 0;
+    krb5_keytab_peer_enable(1);   /* 段階 14.4: 引き取った IP の名前のチケットも受ける(繋ぎ直しが届く前に)*/
     netif_register_alias(&s_dc_alias);
     s_dc_ip_taken = 1;
     dc_garp_start(&s_dc_alias, s_dc_peer_ip);
@@ -430,6 +449,7 @@ static void dc_release_ip(uint32_t tag)
         if (s_garp_if == &s_dc_alias) s_garp_if = NULL;
         netif_unregister(&s_dc_alias);
         s_dc_ip_taken = 0;
+        krb5_keytab_peer_enable(0);   /* 段階 14.4: 返した IP の名前のチケットはもう受けない */
     }
     vfs_fwd_ctl_send(DC_CTL_IPREL, tag);
     uart_printf("dc: 相方へ IP を返した(仮想サーバ %u、%llu ms)\n", tag, (unsigned long long)((timer_now() - t0) * 1000ull / timer_freq()));
@@ -521,10 +541,7 @@ static void nfs_cmd(const char *arg)
         else { nfs_export_mut((uint32_t)s_nfs_export)->root = root; nfs_export_mut((uint32_t)s_nfs_export)->fs = 0; }
         uart_printf("nfs: /ufs をエクスポート(番号 %d、fsid %llx)\n", s_nfs_export, (unsigned long long)root.fsid);
         /* 段階 14.3: 設定の置き場に keytab があれば読む(RPCSEC_GSS の nfs/名前@REALM)*/
-        if (krb5_keytab_count() == 0u) {
-            const int nk = krb5_keytab_load_conf("krb5.keytab", 0);
-            if (nk >= 0) uart_printf("nfs: keytab krb5.keytab から %d 項目(RPCSEC_GSS を受ける)\n", nk);
-        }
+        krb_keytab_load_once("nfs");
         /* noboot: 起動の処理(安定記憶を読んで grace、SM_NOTIFY)は後の `nfs boot` で。落ちて戻るでは、エクスポートの設定と
          * RPC の口を開けた後にする(先に SM_NOTIFY を送ると、客の取り戻しが設定の前に届いて断ってしまう)*/
         if (strstr(arg, "noboot") != NULL) { uart_printf("nfs: noboot(起動の処理は nfs boot で)\n"); return; }
@@ -546,6 +563,7 @@ static void nfs_cmd(const char *arg)
         vfs_fh_t root;
         (void)vfs_root(VFS_FWD_FS0, &root);
         s_nfs_fs = VFS_FWD_FS0;
+        krb_keytab_load_once("nfs");
         if (s_nfs_export < 0) s_nfs_export = nfs_export_add("/ufs", VFS_FWD_FS0, &root);
         else { nfs_export_mut((uint32_t)s_nfs_export)->root = root; nfs_export_mut((uint32_t)s_nfs_export)->fs = VFS_FWD_FS0; }
         uart_printf("nfs: 相方の FS を /ufs としてエクスポート(番号 %d、FS %u、fsid %llx)\n", s_nfs_export, VFS_FWD_FS0,
@@ -674,10 +692,7 @@ static void smb_cmd(const char *arg)
             s_smb_started = 1;
         }
         /* 段階 14.2: 設定の置き場に keytab があれば読み、SPNEGO で Kerberos も受ける(無ければ NTLMv2 だけ)*/
-        if (krb5_keytab_count() == 0u) {
-            const int nk = krb5_keytab_load_conf("krb5.keytab", 0);
-            if (nk >= 0) uart_printf("smb: keytab krb5.keytab から %d 項目(Kerberos を受ける)\n", nk);
-        }
+        krb_keytab_load_once("smb");
         if (s_smb_share < 0) s_smb_share = smb2_share_add("ufs", s_nfs_fs, &root);
         else smb2_share_set_root(s_smb_share, &root);
         uart_printf("smb: 共有 ufs(番号 %d)、TCP %u で待ち受け -> %d\n", s_smb_share, SMB_PORT,
@@ -1051,7 +1066,8 @@ static void cmd_krb5(char *arg)
     } else if (!strcmp(sub, "stat")) {
         uint32_t ok, fail, rep, ev;
         krb5_ap_stats(&ok, &fail, &rep, &ev);
-        uart_printf("krb5: AP-REQ 通した %u 断った %u リプレイ %u 表から追い出した %u、keytab %u 項目\n", ok, fail, rep, ev, krb5_keytab_count());
+        uart_printf("krb5: AP-REQ 通した %u 断った %u リプレイ %u 表から追い出した %u、keytab %u 項目(相手側の IP の名前は%s)\n", ok, fail, rep, ev,
+                    krb5_keytab_count(), krb5_keytab_peer_enabled() ? "受ける" : "受けない");
     } else uart_printf("krb5 keytab [設定の名前] | apreq <設定の名前> | rcclear | stat\n");
 }
 

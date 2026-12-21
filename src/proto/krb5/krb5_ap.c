@@ -27,10 +27,12 @@ typedef struct {
     char name[KRB5_NAME_MAX];
     uint32_t kvno;
     krb5_key_t key;
+    uint8_t peer;        /* 相手側のコントローラの IP の名前(段階 14.4)。s_peer_on の間だけ使う */
 } kt_ent_t;
 
 static kt_ent_t s_kt[KT_MAX];
 static uint32_t s_nkt;
+static volatile uint32_t s_peer_on;
 static uint32_t s_kt_lock;
 
 typedef struct {
@@ -157,6 +159,18 @@ int krb5_keytab_load_conf(const char *key, int append)
 
 uint32_t krb5_keytab_count(void) { return s_nkt; }
 
+uint32_t krb5_keytab_mark_peer(uint32_t first)
+{
+    uint32_t n = 0;
+    kr_lock(&s_kt_lock);
+    for (uint32_t i = first; i < s_nkt; i++) { s_kt[i].peer = 1u; n++; }
+    kr_unlock(&s_kt_lock);
+    return n;
+}
+
+void krb5_keytab_peer_enable(int on) { __atomic_store_n(&s_peer_on, on ? 1u : 0u, __ATOMIC_RELEASE); }
+int krb5_keytab_peer_enabled(void) { return (int)__atomic_load_n(&s_peer_on, __ATOMIC_ACQUIRE); }
+
 int krb5_keytab_entry(uint32_t i, char *name, uint32_t cap, uint32_t *kvno, int32_t *et)
 {
     int r = -1;
@@ -179,6 +193,7 @@ static int kt_find(const char *name, int32_t et, uint32_t kvno, krb5_key_t *out)
     kr_lock(&s_kt_lock);
     for (uint32_t i = 0; i < s_nkt; i++) {
         if (kstrcmp(s_kt[i].name, name) != 0) continue;
+        if (s_kt[i].peer && !__atomic_load_n(&s_peer_on, __ATOMIC_ACQUIRE)) continue;   /* 相手側の IP を名乗っていない間は無い名前 */
         if (r == -KRB5_AP_ERR_NOT_US) r = -KRB5_AP_ERR_NOKEY;
         if (s_kt[i].key.et != et) continue;
         if (kvno != 0u && s_kt[i].kvno != kvno) { if (r == -KRB5_AP_ERR_NOKEY) r = -KRB5_AP_ERR_BADKEYVER; continue; }
