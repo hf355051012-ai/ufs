@@ -24,6 +24,7 @@
 #include <stdint.h>
 #include "xdr.h"
 #include "netaddr.h"
+#include "rpc_gss.h"
 
 #define RPC_VERS 2u
 
@@ -51,7 +52,16 @@ typedef struct {
     uint32_t uid, gid;
     uint32_t ngids;
     uint32_t gids[RPC_AUTH_SYS_GIDS];
+    uint8_t  gss_svc;         /* RPCSEC_GSS(段階 14.3): 1 = krb5、2 = krb5i、3 = krb5p。uid / gid は身元の表から。machine に客の名前 */
 } rpc_cred_t;
+/* 資格の守りの強さを擬似の flavor で(SECINFO・エクスポートの sec=): AUTH_SYS = 1、krb5 = 390003、krb5i = 390004、krb5p = 390005 */
+#define RPC_PSEUDO_KRB5 390003u
+static inline uint32_t rpc_cred_pseudo(const rpc_cred_t *c)
+{
+    return c->flavor == RPC_AUTH_GSS ? RPC_PSEUDO_KRB5 + c->gss_svc - 1u : c->flavor;
+}
+/* uid / gid を持つ資格か(AUTH_SYS と RPCSEC_GSS)*/
+static inline int rpc_cred_ids(const rpc_cred_t *c) { return c->flavor == RPC_AUTH_SYS || c->flavor == RPC_AUTH_GSS; }
 
 enum { RPC_XPRT_TCP = 6, RPC_XPRT_UDP = 17 };
 
@@ -73,6 +83,7 @@ typedef struct {
     uint8_t    tls_capable;   /* トランスポートが TLS へ切り替えられる(TCP、証明書がある、まだ TLS でない)*/
     uint8_t    tls;           /* この呼び出しは TLS の上で来た */
     uint8_t    starttls;      /* rpc_process が STARTTLS を答えた(トランスポートはこの応答の後で TLS へ切り替える)*/
+    uint8_t    close_conn;    /* 答えずに捨てた: トランスポートは接続を閉じる(RPCSEC_GSS の窓。段階 14.3)*/
 } rpc_ctx_t;
 
 /* 手続きの戻り値: RPC_SUCCESS(res に結果を書いた)/ RPC_PROC_UNAVAIL / RPC_GARBAGE_ARGS / RPC_SYSTEM_ERR /
@@ -95,12 +106,22 @@ typedef struct rpc_call {
      * 書いた分(enc.len)を写し、enc / out / cap を向け直す。0 = できた、-1 = できない */
     int      (*grow)(struct rpc_call *c, uint32_t need);
     void      *owner;
+    /* RPCSEC_GSS(段階 14.3): 区切る仕事(本体の確かめ・解き・包み、INIT の検証)。queue_work はトランスポートが用意する
+     * (仕事を並べ、step で rpc_call_work を呼ぶ。NULL = その場で全部)。prog = 手続きへ回すプログラム */
+    rpc_gss_req_t gss;
+    const void *prog;
+    void     (*queue_work)(struct rpc_call *c);
     uint64_t   proc_align;
     uint8_t    proc[RPC_CALL_PROC_BYTES];   /* 手続き(NFS など)の状態 */
 } rpc_call_t;
 
 /* RPC_ASYNC で受けた呼び出しを答える。st = RPC_SUCCESS(c->enc に結果)/ RPC_SYSTEM_ERR など */
 void rpc_call_finish(rpc_call_t *c, int st);
+/* 並べた仕事を進める(トランスポートの step から。t0 からの時間が budget_us を超えたら戻る。budget_us 0 = 全部)。
+ * 1 = 続きがある(並べたまま)、0 = 抜けた(答えた / 手続きが後で答える)。 */
+int  rpc_call_work(rpc_call_t *c, uint64_t t0, uint32_t budget_us);
+/* 枠を返す前に(GSS の文脈の参照と検証の文脈を返す)*/
+void rpc_call_release(rpc_call_t *c);
 /* 応答の置き場を need バイトまで広げる(既に足りれば 0)。-1 = 広げられない(呼び出し側は短く答える)*/
 int  rpc_call_grow(rpc_call_t *c, uint32_t need);
 typedef int (*rpc_dispatch_fn)(rpc_ctx_t *ctx, xdr_dec_t *args, xdr_enc_t *res);
@@ -127,6 +148,15 @@ uint32_t rpc_process(const uint8_t *msg, uint32_t len, rpc_ctx_t *ctx, uint8_t *
 uint32_t rpc_process_split(const uint8_t *msg, uint32_t split, uint32_t len, const uint8_t *msg2, uint8_t *scr, uint32_t scr_cap,
                            rpc_ctx_t *ctx, uint8_t *out, uint32_t cap);
 
+/* RPCSEC_GSS(rpc_gss.c)と rpc.c の間の口 */
+#define RPC_GSS_GO_ON 0xFFFFFFFEu   /* rpc_gss_start: none の service。ふつうに手続きへ回す */
+void rpc_put_accepted(xdr_enc_t *e, uint32_t xid, uint32_t stat, const rpc_gss_req_t *g);
+int  rpc_gss_cred(rpc_ctx_t *ctx, const uint8_t *msg, uint32_t hdr_end, const uint8_t *cb, uint32_t cl,
+                  uint32_t vfl, const uint8_t *vb, uint32_t vl, uint32_t *why);
+void rpc_gss_put_verf(xdr_enc_t *e, const rpc_gss_req_t *g);
+uint32_t rpc_gss_start(rpc_ctx_t *ctx, const void *prog, xdr_dec_t *args, uint8_t *out, uint32_t cap);
+int  rpc_gss_finish(rpc_call_t *c, int st);
+
 /* 統計(`rpc stat`)。どれも「その形で答えた / 捨てた」回数。 */
 typedef struct {
     uint32_t calls, dropped_not_call, dropped_short;
@@ -134,6 +164,7 @@ typedef struct {
     uint32_t prog_unavail, prog_mismatch, proc_unavail, garbage_args, system_err, success;
     uint32_t reply_too_big;
     uint32_t starttls;        /* AUTH_TLS の問い合わせに STARTTLS で答えた(段階 8)*/
+    uint32_t gss_denied, gss_drop;   /* RPCSEC_GSS で断った / 窓で捨てた(段階 14.3)*/
 } rpc_stat_t;
 extern rpc_stat_t g_rpc_stat;
 

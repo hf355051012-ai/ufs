@@ -61,8 +61,7 @@ static void mnt_reply_ok(xdr_enc_t *r, uint32_t vers, const nfs_export_t *x, con
     xdr_put_u32(r, MNT3_OK);
     if (vers >= 3u) {
         xdr_put_opaque(r, b, NFS_FH_SIZE);
-        xdr_put_u32(r, 1);           /* auth_flavors<> */
-        xdr_put_u32(r, RPC_AUTH_SYS);
+        nfs_export_put_flavors(r, x);   /* auth_flavors<>(sec= の順。段階 14.3)*/
     } else {
         xdr_put_fixed(r, b, NFS_FH_SIZE);
     }

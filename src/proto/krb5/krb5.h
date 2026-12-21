@@ -63,6 +63,66 @@ int krb5_checksum(const krb5_key_t *base, uint32_t usage, const void *data, uint
 int krb5_checksum_verify(const krb5_key_t *base, uint32_t usage, const void *data, uint32_t len,
                          const uint8_t *ck, uint32_t cklen);
 
+/* 使い道 usage の Kc(鍵つきチェックサムの鍵)を導出する。0 = 成功。 */
+int krb5_derive_kc(const krb5_key_t *base, uint32_t usage, uint8_t *out, uint32_t *outlen);
+
+/* 区切って進める暗号化と復号(段階 14.3)。buf[0..n) をその場で:
+ *   暗号化: buf = confounder(16)| 平文。krb5_enc_step を 0 が返るまで呼ぶ(1 回に max バイトまで)。HMAC は buf + n に hlen バイト。
+ *           結果は krb5_encrypt と同じ。
+ *   復号:   buf = 暗号文(HMAC の前まで、n バイト)、HMAC は buf + n。krb5_dec_step が 0 = 合う、-1 = 合わない。
+ *           平文は buf + 16 から n - 16 バイト(confounder は buf の頭に残る)。 */
+typedef struct {
+    const krb5_ekey_t *k;
+    crypto_hmac_ctx_t h;
+    uint8_t iv[16];
+    uint8_t *buf;
+    uint32_t n, off, body;
+} krb5_stream_t;
+int krb5_enc_begin(krb5_stream_t *s, const krb5_ekey_t *k, uint8_t *buf, uint32_t n);
+int krb5_enc_step(krb5_stream_t *s, uint32_t max);
+int krb5_dec_begin(krb5_stream_t *s, const krb5_ekey_t *k, uint8_t *buf, uint32_t n);
+int krb5_dec_step(krb5_stream_t *s, uint32_t max);
+
+/* ---- GSS-API の krb5 の方式(RFC 4121 の CFX の形。krb5_gss.c)----
+ * 向き d: 0 = 客(initiator)が出したトークン、1 = サーバ(acceptor)が出したトークン。
+ *   MIC:  04 04 | flags | FF x5 | SND_SEQ(8)| HMAC(Kc, 中身 | 頭 16 バイト)。Kc の使い道は 25(客)/ 23(サーバ)
+ *   Wrap: 05 04 | flags | FF | EC(2)| RRC(2)| SND_SEQ(8)| 暗号化(confounder | 平文 | EC の詰め | 頭 16 バイト)。
+ *         使い道は 24(客)/ 22(サーバ)。暗号はいつも付ける(Sealed)。こちらが作るのは EC 0・RRC 0
+ *   flags: 0x01 = サーバが出した、0x02 = Sealed、0x04 = サーバのサブキー(こちらは出さないので 0)。 */
+#define KRB5_GSS_HDR        16u
+typedef struct {
+    int32_t et;
+    uint32_t hlen;
+    crypto_hash_id_t h;
+    uint32_t kclen;
+    uint8_t kc[2][KRB5_KEY_MAX];
+    krb5_ekey_t seal[2];
+    uint64_t snd_seq;
+} krb5_gss_t;
+/* 文脈の鍵(サブキーかチケットのセッション鍵)から MIC と Wrap の鍵を導出する。0 = 成功。 */
+int krb5_gss_init(krb5_gss_t *g, const krb5_key_t *key);
+void krb5_gss_wipe(krb5_gss_t *g);
+/* MIC を区切って計算する: start の後、h に中身を crypto_hmac_update で足し、check(確かめる。0 = 合う)か make(作る)で終える。
+ * make はトークン(16 + hlen バイト)を tok に書いて長さを返す。 */
+void krb5_gss_mic_start(const krb5_gss_t *g, int d, crypto_hmac_ctx_t *h);
+int krb5_gss_mic_check(const krb5_gss_t *g, int d, crypto_hmac_ctx_t *h, const uint8_t *tok, uint32_t toklen);
+uint32_t krb5_gss_mic_make(krb5_gss_t *g, int d, crypto_hmac_ctx_t *h, uint8_t *tok);
+/* 1 回で(短い中身)。 */
+int krb5_gss_verify_mic(const krb5_gss_t *g, int d, const void *msg, uint32_t len, const uint8_t *tok, uint32_t toklen);
+uint32_t krb5_gss_get_mic(krb5_gss_t *g, int d, const void *msg, uint32_t len, uint8_t *tok);
+/* Wrap を作る: tok + 32 に平文 ptlen を置いておく。頭・confounder・頭の写しを書いて s を始める(krb5_enc_step を 0 まで)。
+ * 全体の長さ(32 + ptlen + 16 + hlen)を返す。 */
+uint32_t krb5_gss_wrap_begin(krb5_gss_t *g, int d, krb5_stream_t *s, uint8_t *tok, uint32_t ptlen);
+/* Wrap を解く: 頭を確かめて s を始める(RRC があればここで回して戻す)。krb5_dec_step が 0 になったら unwrap_end で
+ * 頭の写しを比べ、平文の位置(tok の中)と長さを得る。0 = 成功、-1 = 壊れている / 合わない。 */
+int krb5_gss_unwrap_begin(const krb5_gss_t *g, int d, krb5_stream_t *s, uint8_t *tok, uint32_t toklen);
+int krb5_gss_unwrap_end(const krb5_gss_t *g, const uint8_t *tok, uint32_t toklen, uint8_t **pt, uint32_t *ptlen);
+/* 初めの塊 60 { 06 krb5(か MS の krb5), 01 00, AP-REQ } から AP-REQ を取り出す。0 = 成功。 */
+int krb5_gss_apreq(const uint8_t *tok, uint32_t len, const uint8_t **req, uint32_t *rl);
+/* AP-REP を 60 { 06 krb5, 02 00, AP-REP } で包む。長さを返す(0 = 入らない)。 */
+uint32_t krb5_gss_aprep(const uint8_t *rep, uint32_t replen, uint8_t *out, uint32_t cap);
+int krb5_gss_selftest(char *err, size_t errlen);
+
 /* 起動時の自己検査(RFC 3961 / 3962 / 8009 の値と陰性対照)。0 = 合格。 */
 int krb5_crypto_selftest(char *err, size_t errlen);
 

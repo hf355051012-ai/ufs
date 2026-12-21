@@ -299,6 +299,133 @@ static int s2k_sha2(int big, const uint8_t *pw, uint32_t pwlen, const uint8_t *s
     return rc;
 }
 
+/* ---- 区切って進める暗号化と復号(段階 14.3。krb5p の 1 MiB の本体を 1 step 50 us に収める)----
+ * CTS は「最後の 2 ブロックの手前までは素の CBC」なので、そこまでを max バイトずつ CBC で進め、最後に CTS の 2 ブロックを処理する。
+ * HMAC は aes-sha1 なら平文、aes-sha2 なら IV(0)と暗号文に、進めた分ずつ足す。 */
+int krb5_derive_kc(const krb5_key_t *base, uint32_t usage, uint8_t *out, uint32_t *outlen)
+{
+    return derive(base, usage, 0x99u, out, outlen);
+}
+
+/* CTS の最後の r バイト(16 か 17〜32)を、ここまでの CBC の iv から暗号化 / 復号する(cts_enc / cts_dec の後半と同じ)*/
+static void cts_tail_enc(const crypto_aes_t *a, uint8_t iv[16], uint8_t *p, uint32_t r)
+{
+    if (r == 16u) { crypto_aes_cbc_enc(a, iv, p, p, 1u); return; }
+    const uint32_t m = r - 16u;
+    uint8_t e[16], t[16];
+    for (uint32_t i = 0; i < 16u; i++) e[i] = (uint8_t)(p[i] ^ iv[i]);
+    crypto_aes_enc_block(a, e, e);
+    for (uint32_t i = 0; i < 16u; i++) t[i] = (uint8_t)((i < m ? p[16 + i] : 0u) ^ e[i]);
+    crypto_aes_enc_block(a, t, t);
+    kmemcpy(p, t, 16u);
+    kmemcpy(p + 16, e, m);
+    crypto_wipe(e, sizeof(e));
+    crypto_wipe(t, sizeof(t));
+}
+
+static void cts_tail_dec(const crypto_aes_t *a, uint8_t iv[16], uint8_t *p, uint32_t r)
+{
+    if (r == 16u) { crypto_aes_cbc_dec(a, iv, p, p, 1u); return; }
+    const uint32_t m = r - 16u;
+    uint8_t *c1 = p, *c2 = p + 16;
+    uint8_t d[16], e[16];
+    crypto_aes_dec_block(a, c1, d);
+    for (uint32_t i = 0; i < 16u; i++) e[i] = i < m ? c2[i] : d[i];
+    for (uint32_t i = 0; i < m; i++) c2[i] = (uint8_t)(d[i] ^ e[i]);
+    crypto_aes_dec_block(a, e, d);
+    for (uint32_t i = 0; i < 16u; i++) c1[i] = (uint8_t)(d[i] ^ iv[i]);
+    crypto_wipe(d, sizeof(d));
+    crypto_wipe(e, sizeof(e));
+}
+
+static void stream_begin(krb5_stream_t *s, const krb5_ekey_t *k, uint8_t *buf, uint32_t n)
+{
+    s->k = k;
+    s->buf = buf;
+    s->n = n;
+    s->off = 0;
+    kmemset(s->iv, 0, sizeof(s->iv));
+    const uint32_t nb = (n + 15u) / 16u;
+    s->body = n <= 16u ? 0u : 16u * (nb - 2u);
+    (void)crypto_hmac_init(&s->h, k->h, k->ki, k->kilen);
+    if (et_is_sha2(k->et)) {
+        static const uint8_t zero_iv[16];
+        crypto_hmac_update(&s->h, zero_iv, 16u);
+    }
+}
+
+static uint32_t stream_chunk(const krb5_stream_t *s, uint32_t max)
+{
+    uint32_t c = max & ~15u;
+    if (c < 16u) c = 16u;
+    if (c > s->body - s->off) c = s->body - s->off;
+    return c;
+}
+
+int krb5_enc_begin(krb5_stream_t *s, const krb5_ekey_t *k, uint8_t *buf, uint32_t n)
+{
+    if (k->hlen == 0u || n < KRB5_CONF_LEN) return -1;
+    stream_begin(s, k, buf, n);
+    return 0;
+}
+
+int krb5_enc_step(krb5_stream_t *s, uint32_t max)
+{
+    const int sha2 = et_is_sha2(s->k->et);
+    if (s->off < s->body) {
+        const uint32_t c = stream_chunk(s, max);
+        uint8_t *p = s->buf + s->off;
+        if (!sha2) crypto_hmac_update(&s->h, p, c);
+        crypto_aes_cbc_enc(&s->k->ke, s->iv, p, p, c / 16u);
+        if (sha2) crypto_hmac_update(&s->h, p, c);
+        s->off += c;
+        return 1;
+    }
+    uint8_t *p = s->buf + s->body;
+    const uint32_t r = s->n - s->body;
+    uint8_t t[CRYPTO_HASH_MAX];
+    if (!sha2) crypto_hmac_update(&s->h, p, r);
+    cts_tail_enc(&s->k->ke, s->iv, p, r);
+    if (sha2) crypto_hmac_update(&s->h, p, r);
+    crypto_hmac_final(&s->h, t);
+    kmemcpy(s->buf + s->n, t, s->k->hlen);
+    crypto_wipe(t, sizeof(t));
+    crypto_wipe(&s->h, sizeof(s->h));
+    return 0;
+}
+
+int krb5_dec_begin(krb5_stream_t *s, const krb5_ekey_t *k, uint8_t *buf, uint32_t n)
+{
+    if (k->hlen == 0u || n < KRB5_CONF_LEN) return -1;
+    stream_begin(s, k, buf, n);
+    return 0;
+}
+
+int krb5_dec_step(krb5_stream_t *s, uint32_t max)
+{
+    const int sha2 = et_is_sha2(s->k->et);
+    if (s->off < s->body) {
+        const uint32_t c = stream_chunk(s, max);
+        uint8_t *p = s->buf + s->off;
+        if (sha2) crypto_hmac_update(&s->h, p, c);
+        crypto_aes_cbc_dec(&s->k->ke, s->iv, p, p, c / 16u);
+        if (!sha2) crypto_hmac_update(&s->h, p, c);
+        s->off += c;
+        return 1;
+    }
+    uint8_t *p = s->buf + s->body;
+    const uint32_t r = s->n - s->body;
+    uint8_t t[CRYPTO_HASH_MAX];
+    if (sha2) crypto_hmac_update(&s->h, p, r);
+    cts_tail_dec(&s->k->ke, s->iv, p, r);
+    if (!sha2) crypto_hmac_update(&s->h, p, r);
+    crypto_hmac_final(&s->h, t);
+    const int ok = crypto_equal(t, s->buf + s->n, s->k->hlen);
+    crypto_wipe(t, sizeof(t));
+    crypto_wipe(&s->h, sizeof(s->h));
+    return ok ? 0 : -1;
+}
+
 /* ---- 自己検査 ---- */
 static int fail(char *err, size_t errlen, const char *what, uint32_t i)
 {
@@ -393,6 +520,41 @@ int krb5_crypto_selftest(char *err, size_t errlen)
             if (krb5_encrypt(&ek, NULL, buf + 128, len, buf, &n) != 0) return fail(err, errlen, "sha1 enc2", len);
             buf[n - 1u] ^= 0x80u;
             if (krb5_decrypt(&ek, buf, n, buf, &pl) == 0) return fail(err, errlen, "sha1 改ざんを通した", len);
+        }
+    }
+    /* 区切って進める形(段階 14.3): 4 つの型で、1 回の形と同じ暗号文になり、区切って解けること。陰性対照は 1 ビットを壊す */
+    {
+        static uint8_t big[5200], ref[5200];
+        static krb5_stream_t st;
+        static const uint32_t lens[] = { 16u, 17u, 31u, 32u, 33u, 48u, 100u, 4096u, 5000u };
+        static const uint32_t steps[] = { 16u, 48u, 1000u, 65536u };
+        for (uint32_t i = 0; i < 4u; i++) {
+            const int32_t et = i == 0 ? KRB5_ET_AES128_SHA1 : i == 1 ? KRB5_ET_AES256_SHA1 : i == 2 ? KRB5_ET_AES128_SHA256 : KRB5_ET_AES256_SHA384;
+            krb5_key_t b = { .et = et, .len = (et == KRB5_ET_AES256_SHA1 || et == KRB5_ET_AES256_SHA384) ? 32u : 16u };
+            for (uint32_t j = 0; j < b.len; j++) b.key[j] = (uint8_t)(j * 5u + i + 1u);
+            if (krb5_derive_ekey(&b, 22u, &ek) != 0) return fail(err, errlen, "stream derive", i);
+            for (uint32_t li = 0; li < sizeof(lens) / sizeof(lens[0]); li++) {
+                const uint32_t n0 = lens[li];
+                for (uint32_t si = 0; si < sizeof(steps) / sizeof(steps[0]); si++) {
+                    for (uint32_t j = 0; j < n0; j++) big[j] = (uint8_t)(j * 13u + li + si);
+                    /* 1 回の形: conf = big[0..16)、平文 = big[16..n0) */
+                    if (krb5_encrypt(&ek, big, big + 16, n0 - 16u, ref, &n) != 0 || n != n0 + ek.hlen) return fail(err, errlen, "stream ref", n0);
+                    if (krb5_enc_begin(&st, &ek, big, n0) != 0) return fail(err, errlen, "stream enc begin", n0);
+                    uint32_t guard = 0;
+                    while (krb5_enc_step(&st, steps[si]) == 1) if (++guard > 10000u) return fail(err, errlen, "stream enc loop", n0);
+                    if (kmemcmp(big, ref, n) != 0) return fail(err, errlen, "stream enc", n0 * 10u + i);
+                    if (krb5_dec_begin(&st, &ek, big, n0) != 0) return fail(err, errlen, "stream dec begin", n0);
+                    int r;
+                    while ((r = krb5_dec_step(&st, steps[si])) == 1) {}
+                    if (r != 0) return fail(err, errlen, "stream dec", n0 * 10u + i);
+                    for (uint32_t j = 0; j < n0; j++) if (big[j] != (uint8_t)(j * 13u + li + si)) return fail(err, errlen, "stream dec data", n0);
+                    kmemcpy(big, ref, n);
+                    big[n0 / 3u] ^= 0x04u;
+                    (void)krb5_dec_begin(&st, &ek, big, n0);
+                    while ((r = krb5_dec_step(&st, steps[si])) == 1) {}
+                    if (r == 0) return fail(err, errlen, "stream 改ざんを通した", n0);
+                }
+            }
         }
     }
     crypto_wipe(&ek, sizeof(ek));

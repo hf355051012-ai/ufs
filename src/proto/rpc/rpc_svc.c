@@ -23,7 +23,7 @@
 /* TCP の接続は tcpq(網のコアとの間の受信 / 送信のリング、SMP)を通す。閉じるのは網のコアなので、
  * 閉じた接続の枠はすぐ使い回せる(閉じかけの TCP の状態は tcpq の側が持つ)。 */
 enum { SC_FREE = 0, SC_ACTIVE = 2 };
-enum { SL_FREE = 0, SL_RECV = 1, SL_PROC = 2, SL_READY = 3, SL_ACK = 4 };   /* ACK = 写さずに送った応答の ACK を待つ(段階 10)*/
+enum { SL_FREE = 0, SL_RECV = 1, SL_PROC = 2, SL_READY = 3, SL_ACK = 4, SL_WORK = 5 };   /* WORK = RPCSEC_GSS の区切る仕事の並び(段階 14.3)*/   /* ACK = 写さずに送った応答の ACK を待つ(段階 10)*/
 
 struct svc_conn;
 
@@ -34,6 +34,7 @@ typedef struct svc_slot {
     uint32_t         reply_len;  /* レコードマーク 4 バイトを含む */
     uint8_t          starttls;   /* STARTTLS の応答: 送り終えたら、この接続の送信を TLS にする(段階 8)*/
     struct svc_slot *qnext;
+    struct svc_slot *wnext;      /* 仕事の並び(SL_WORK)*/
     /* 要求の場所(区切り I、写しを 1 回に): ふつうは req。大きい記録を受信のリングに留めたときはリングの中を指し、
      * hq = その接続(要求を使い終えたら hold_done() で留めを外す)、hidx = 接続の留めの並びの番号 */
     uint8_t         *rq;
@@ -82,6 +83,7 @@ typedef struct svc_conn {
     svc_slot_t *rx_slot;      /* 組み立て中の記録の枠 */
     uint32_t    rx_len, rx_off;
     svc_slot_t *txq_head, *txq_tail;
+    svc_slot_t *wq_head, *wq_tail;   /* RPCSEC_GSS の区切る仕事を待つ枠(段階 14.3)*/
     uint32_t    tx_off;       /* 先頭の応答の送った量 */
     uint32_t    nslots;       /* この接続が持っている枠 */
     uint32_t    records, replies;
@@ -105,14 +107,14 @@ struct svc_tcp {
     int         listener;
     job_t      *job;
     /* 統計 */
-    uint32_t accepted, closed_fin, closed_rst, closed_too_big, closed_frags, closed_err;
+    uint32_t accepted, closed_fin, closed_rst, closed_too_big, closed_frags, closed_err, closed_gss;
     uint32_t tx_wait, steps, steps_over50;
     uint32_t slot_wait, conn_slot_wait, orphaned;
     /* 仕事をしなかった step(accept の確認だけ)も含めた数。**50 us の判定はこちらを見る** */
     uint64_t all_steps, all_over50, all_max_us;
     uint64_t step_max_us;
     /* step の中の部分ごとの最大(どこで延びたかを見る)*/
-    uint64_t max_accept_us, max_recv_us, max_proc_us, max_send_us, max_close_us;
+    uint64_t max_accept_us, max_recv_us, max_proc_us, max_send_us, max_close_us, max_work_us, work_calls;
     uint32_t close_begun, close_done;
     uint32_t tls_nomem;
     /* 1,024 本(段階 10): 印の立った接続だけを回る(smb_svc.c と同じ形)。rd = 網のコアが立てる(読める)、
@@ -267,6 +269,7 @@ static void big_req_done(svc_slot_t *s)
 
 static void slot_put(svc_slot_t *s)
 {
+    rpc_call_release(&s->call);
     hold_done(s);
     big_req_done(s);
     if (s->big_rep) { kbig_free(&s_big, s->big_rep, s->big_rep_len); s->big_rep = NULL; }
@@ -309,6 +312,22 @@ static void slot_reply(svc_slot_t *s, uint32_t n)
 }
 
 static void slot_on_done(rpc_call_t *call, uint32_t n) { slot_reply((svc_slot_t *)call->owner, n); }
+
+/* RPCSEC_GSS の区切る仕事を並べる(段階 14.3)。手続きの完了(FS のジョブの中)からも呼ばれる: 並べて印を立てるだけ。
+ * 接続がもう無ければ答えずに枠を返す */
+static void slot_queue_work(rpc_call_t *call)
+{
+    svc_slot_t *sl = (svc_slot_t *)call->owner;
+    svc_conn_t *c = sl->conn;
+    if (c == NULL || c->st != SC_ACTIVE) { slot_reply(sl, 0); return; }
+    sl->st = SL_WORK;
+    sl->wnext = NULL;
+    if (c->wq_tail) c->wq_tail->wnext = sl; else c->wq_head = sl;
+    c->wq_tail = sl;
+    svc_tcp_t *sv = c->srv;
+    const uint32_t ci = (uint32_t)(c - sv->conns);
+    sv->act[ci >> 6] |= 1ull << (ci & 63u);
+}
 
 /* 応答の置き場を広げる(rpc_call_grow。段階 10、大きい READ)。空きが無ければ -1(手続きは短く答える)*/
 static int slot_grow(rpc_call_t *call, uint32_t need)
@@ -357,6 +376,13 @@ static void conn_close(svc_tcp_t *s, svc_conn_t *c, uint32_t *why)
     s->close_begun++;
     s->close_done++;
     c->st = SC_FREE;
+    /* 区切る仕事を待つ枠は返す(手続きの外にいる)*/
+    while (c->wq_head) {
+        svc_slot_t *w = c->wq_head;
+        c->wq_head = w->wnext;
+        slot_put(w);
+    }
+    c->wq_tail = NULL;
     /* 枠を返す。手続きの中の枠は持ち主を外す(完了で捨てる)*/
     for (unsigned i = 0; i < RPC_SVC_SLOTS; i++) {
         svc_slot_t *sl = &s_slots[i];
@@ -660,6 +686,8 @@ static int try_hold(svc_tcp_t *s, svc_conn_t *c, svc_slot_t *sl)
     const uint8_t *p = tcpq_rx_ptr(q);
     const uint32_t h = kld_be32(p), len = h & RPC_RM_LEN_MASK;
     if (!(h & RPC_RM_LAST) || len < s_hold_min || len > c->rm.max_record) return 0;
+    /* RPCSEC_GSS の記録は留めない(krb5p はその場で解く。段階 14.3)。資格の種類は記録の頭から 28 バイト目 */
+    if (contig >= 32u && kld_be32(p + 28) == RPC_AUTH_GSS) return 0;
     /* 端で折り返す記録(区切り O): 頭(記録の印と RPC の頭)が端の前に続いて収まり、リングに入り切るなら 2 片のまま留める */
     const int wrap = len + 4u > contig;
     if (wrap && (!s_hold_wrap || contig < 512u || len + 4u > tcpq_rx_size(q))) return 0;
@@ -710,6 +738,20 @@ static int conn_step(svc_tcp_t *s, svc_conn_t *c, uint64_t t0)
     /* TLS が失敗した / close_notify: alert を送り終えたら閉じる */
     if (c->tls_end && (c->x == NULL || c->x->hs_off >= c->x->hs_len)) { conn_close(s, c, &s->closed_err); return -1; }
     if (tcpq_dead(c->q)) { conn_close(s, c, &s->closed_rst); return -1; }
+    /* RPCSEC_GSS の区切る仕事(INIT の検証、krb5i / krb5p の本体の確かめ・解き・包み。段階 14.3)*/
+    while (c->wq_head && get_us_from(t0) < RPC_SVC_STEP_US) {
+        svc_slot_t *sl = c->wq_head;
+        sl->st = SL_PROC;
+        const uint64_t tw = timer_now();
+        const int r = rpc_call_work(&sl->call, t0, RPC_SVC_STEP_US);
+        const uint64_t uw = get_us_from(tw);
+        if (uw > s->max_work_us) s->max_work_us = uw;
+        s->work_calls++;
+        worked = 1;
+        if (r == 1) { sl->st = SL_WORK; break; }
+        c->wq_head = sl->wnext;   /* 答えた(送りの並びへ)/ 手続きが後で答える */
+        if (c->wq_head == NULL) c->wq_tail = NULL;
+    }
     if (c->x && tls13_busy(&c->x->t)) return worked;   /* 署名の途中: 受けるものは無い(客はこちらの Finished を待つ)*/
     if (get_us_from(t0) >= RPC_SVC_STEP_US) return worked;
     int done = 0;
@@ -841,6 +883,7 @@ static int conn_step(svc_tcp_t *s, svc_conn_t *c, uint64_t t0)
         call->scratch = sl->scratch;
         call->scratch_cap = RPC_SVC_SCRATCH;
         call->on_done = slot_on_done;
+        call->queue_work = slot_queue_work;
         call->grow = slot_grow;
         call->owner = sl;
         call->ctx.tls_capable = s_tls_cert != NULL && !c->tls_rx;
@@ -860,6 +903,12 @@ static int conn_step(svc_tcp_t *s, svc_conn_t *c, uint64_t t0)
             tls_begin(s, c);
             break;
         }
+        if (call->ctx.close_conn) {
+            /* RPCSEC_GSS の窓で捨てた(段階 14.3): 接続を閉じて客に送り直させる */
+            slot_reply(sl, 0);
+            conn_close(s, c, &s->closed_gss);
+            return -1;
+        }
         if (n != RPC_REPLY_PENDING) slot_reply(sl, n);
     }
     return worked + done;
@@ -868,7 +917,7 @@ static int conn_step(svc_tcp_t *s, svc_conn_t *c, uint64_t t0)
 /* 次の step でも見る要るか */
 static int conn_busy(const svc_conn_t *c)
 {
-    if (c->txq_head || c->rx_off < c->rx_len || c->tls_end) return 1;
+    if (c->txq_head || c->wq_head || c->rx_off < c->rx_len || c->tls_end) return 1;
     if (c->x != NULL && (tls13_busy(&c->x->t) || c->x->hs_off < c->x->hs_len)) return 1;
     return tcpq_rx_pending(c->q);
 }
@@ -916,6 +965,7 @@ static job_result_t svc_tcp_step(job_t *self)
         c->rx_len = c->rx_off = 0;
         c->rx_slot = NULL;
         c->txq_head = c->txq_tail = NULL;
+        c->wq_head = c->wq_tail = NULL;
         c->tx_off = 0;
         c->nslots = 0;
         c->records = c->replies = 0;
@@ -1094,6 +1144,9 @@ void rpc_svc_show(void)
                  s->steps, (unsigned)s->step_max_us, s->steps_over50, (unsigned long long)s->all_steps,
                  (unsigned long long)s->all_max_us, (unsigned long long)s->all_over50, (unsigned)s->max_accept_us,
                  (unsigned)s->max_recv_us, (unsigned)s->max_proc_us, (unsigned)s->max_send_us, (unsigned)s->max_close_us);
+        if (s->work_calls || s->closed_gss)   /* 長い行は記録で切れるので分ける */
+            osal_log(OSAL_LOG_INFO, "rpc: TCP %u: RPCSEC_GSS の区切る仕事 %llu 回、1 回の最大 %u us、窓で捨てて閉じた %u\n", s->port,
+                     (unsigned long long)s->work_calls, (unsigned)s->max_work_us, s->closed_gss);
     }
     osal_log(OSAL_LOG_INFO, "rpc: TCP の待たない close: 始め %u / 終わり %u、FIN の再送 %u、FIN_WAIT_2 の時間切れ %u、"
              "再送の上限で RST %u、TIME_WAIT へ %u\n", g_tcp_close_async_begun, g_tcp_close_async_done, g_tcp_close_fin_retx,
@@ -1107,6 +1160,7 @@ void rpc_svc_show(void)
 void rpc_svc_stat_clear(void)
 {
     kmemset(&g_rpc_stat, 0, sizeof(g_rpc_stat));
+    rpc_gss_stat_clear();   /* RPCSEC_GSS の数も(段階 14.3)*/
     s_lat_sum_us = s_lat_n = s_lat_max_us = 0;
     s_ref_sent = s_ref_bytes = s_ref_full = 0;
     s_tls_ref = s_tls_ref_bytes = s_tls_ref_nobuf = 0;
@@ -1114,11 +1168,11 @@ void rpc_svc_stat_clear(void)
     s_tls_peek_whole = s_tls_peek_part = s_tls_peek_wait = 0;
     for (unsigned i = 0; i < RPC_SVC_MAX_TCP; i++) {
         svc_tcp_t *s = &s_tcp[i];
-        s->accepted = s->closed_fin = s->closed_rst = s->closed_too_big = s->closed_frags = s->closed_err = 0;
+        s->accepted = s->closed_fin = s->closed_rst = s->closed_too_big = s->closed_frags = s->closed_err = s->closed_gss = 0;
         s->tx_wait = s->steps = s->steps_over50 = 0;
         s->slot_wait = s->conn_slot_wait = s->orphaned = 0;
         s->step_max_us = 0;
-        s->max_accept_us = s->max_recv_us = s->max_proc_us = s->max_send_us = s->max_close_us = 0;
+        s->max_accept_us = s->max_recv_us = s->max_proc_us = s->max_send_us = s->max_close_us = s->max_work_us = s->work_calls = 0;
         s->close_begun = s->close_done = 0;
         s->all_steps = s->all_over50 = s->all_max_us = 0;
     }

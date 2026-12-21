@@ -129,7 +129,7 @@ static void make_cred(n4c_t *c, const nfs_export_t *x)
     vfs_cred_t *v = &c->cred;
     kmemset(v, 0, sizeof(*v));
     const uint32_t au = x ? x->anon_uid : 65534u, ag = x ? x->anon_gid : 65534u;
-    if (rc->flavor == RPC_AUTH_SYS) {
+    if (rpc_cred_ids(rc)) {
         v->uid = rc->uid;
         v->gid = rc->gid;
         v->ngids = rc->ngids > VFS_CRED_GIDS ? VFS_CRED_GIDS : rc->ngids;
@@ -209,7 +209,7 @@ static uint32_t fh_parse(n4c_t *c, const uint8_t *p, uint32_t n, n4fh_t *f)
     if (!nfs_export_client_ok(x, &c->call->ctx.remote)) return NFS4ERR_ACCESS;
     /* xprtsec=tls のエクスポートのハンドルを TLS でない接続から: NFS4ERR_WRONGSEC(段階 8)。
      * RFC 8881 2.6.3.1.1 の「PUTFH の次が SECINFO なら PUTFH では断らない」はまだ見ていない(記録の残り)*/
-    if (!nfs_export_tls_ok(x, c->call->ctx.tls)) return NFS4ERR_WRONGSEC;
+    if (!nfs_export_sec_ok(x, &c->call->ctx)) return NFS4ERR_WRONGSEC;
     f->valid = 1;
     f->pseudo = 0;
     f->exp_id = x->id;
@@ -364,7 +364,7 @@ static int op_exchange_id(n4c_t *c)
     if (flags & ~EXCHGID4_FLAG_MASK_A) return done_err(c, NFS4ERR_INVAL);
     if (how == 1u) return done_err(c, NFS4ERR_INVAL);   /* MACH_CRED は RPCSEC_GSS だけ(AUTH_SYS では受けない)*/
     const rpc_cred_t *rc = &c->call->ctx.cred;
-    const uint32_t uid = rc->flavor == RPC_AUTH_SYS ? rc->uid : 65534u;
+    const uint32_t uid = rpc_cred_ids(rc) ? rc->uid : 65534u;
     const uint32_t vs = n4s_vsrv_of(&c->call->ctx.local);
     n4_client_t *conf = n4s_client_by_owner(own, olen, 1, vs);
     n4_client_t *unconf = n4s_client_by_owner(own, olen, 0, vs);
@@ -385,7 +385,7 @@ static int op_exchange_id(n4c_t *c)
         kmemcpy(cl->verf, verf, NFS4_VERIFIER);
         n4s_client_set_owner(cl, own, olen, vs);   /* 持ち主の鎖と要約も(段階 10、PLAN.md 7.1 の区切り D)*/
         cl->uid = uid;
-        cl->gid = rc->flavor == RPC_AUTH_SYS ? rc->gid : 65534u;
+        cl->gid = rpc_cred_ids(rc) ? rc->gid : 65534u;
         cl->reclaim_ok = n4s_in_grace() && n4s_reclaimable(cl);
     }
     xdr_enc_t *e = E(c);
@@ -497,7 +497,7 @@ static int op_create_session(n4c_t *c)
     n4_client_t *cl = n4s_client_by_id(clid);
     if (cl == NULL) return done_err(c, NFS4ERR_STALE_CLIENTID);
     const rpc_cred_t *rc = &c->call->ctx.cred;
-    const uint32_t uid = rc->flavor == RPC_AUTH_SYS ? rc->uid : 65534u;
+    const uint32_t uid = rpc_cred_ids(rc) ? rc->uid : 65534u;
     if (!cl->confirmed && cl->uid != uid) return done_err(c, NFS4ERR_CLID_INUSE);   /* 確認の後は principal が変わってよい */
     xdr_enc_t *e = E(c);
     if (seq + 1u == cl->seq && cl->cs_len) {   /* 再送: 前の応答を返す */
@@ -794,9 +794,9 @@ static int lookup_done(n4c_t *c)
     }
     c->cur.fh = c->op.out_fh;
     if (c->opnum == OP_SECINFO) {
+        const nfs_export_t *sx = exp_of(&c->cur);
         kmemset(&c->cur, 0, sizeof(c->cur));   /* SECINFO はいまのハンドルを使い切る */
-        xdr_put_u32(E(c), 1);
-        xdr_put_u32(E(c), RPC_AUTH_SYS);
+        nfs_export_put_secinfo(E(c), sx);
     }
     return done(c, NFS4_OK);
 }
@@ -816,14 +816,13 @@ static int op_lookup(n4c_t *c)
             if (!nfs_export_client_ok(x, &c->call->ctx.remote)) continue;
             /* 擬似の根から xprtsec=tls のエクスポートへ、TLS でない接続から入る: knfsd と同じく NFS4ERR_WRONGSEC。
              * SECINFO はふつうに答える(客は答えを見て、それでも入れないので EPERM で mount を諦める)。段階 8 */
-            if (c->opnum != OP_SECINFO && !nfs_export_tls_ok(x, c->call->ctx.tls)) return done_err(c, NFS4ERR_WRONGSEC);
+            if (c->opnum != OP_SECINFO && !nfs_export_sec_ok(x, &c->call->ctx)) return done_err(c, NFS4ERR_WRONGSEC);
             c->cur.pseudo = 0;
             c->cur.exp_id = x->id;
             c->cur.fh = x->root;
             if (c->opnum == OP_SECINFO) {
                 kmemset(&c->cur, 0, sizeof(c->cur));
-                xdr_put_u32(E(c), 1);
-                xdr_put_u32(E(c), RPC_AUTH_SYS);
+                nfs_export_put_secinfo(E(c), x);
             }
             return done(c, NFS4_OK);
         }
@@ -865,9 +864,11 @@ static int op_secinfo(n4c_t *c)
         if (c->d.err || style > 1u) return done_err(c, NFS4ERR_BADXDR);
         if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
         if (style == 1u && c->cur.pseudo) return done_err(c, NFS4ERR_NOENT);   /* 親: 擬似の根に親は無い */
+        /* style 0 = いまのハンドル(擬似の根なら全部の和)、style 1 = 親(エクスポートの根の親は擬似の根)*/
+        const nfs_export_t *sx = c->cur.pseudo ? NULL : exp_of(&c->cur);
+        if (style == 1u && sx != NULL && c->cur.fh.ino == sx->root.ino && c->cur.fh.fsid == sx->root.fsid) sx = NULL;
         kmemset(&c->cur, 0, sizeof(c->cur));
-        xdr_put_u32(E(c), 1);
-        xdr_put_u32(E(c), RPC_AUTH_SYS);
+        nfs_export_put_secinfo(E(c), sx);
         return done(c, NFS4_OK);
     }
     return op_lookup(c);

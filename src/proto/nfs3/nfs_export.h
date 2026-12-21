@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include "vfs.h"
 #include "netaddr.h"
+#include "rpc.h"
 
 #define NFS_FH_SIZE    32u
 #define NFS_FH_MAGIC   0x55464833u
@@ -51,6 +52,11 @@ typedef struct {
      * 断り方は knfsd と同じ: v3 は MOUNT は通し、NFS の手続きで NFS3ERR_ACCES。v4 は擬似の根からエクスポートへ
      * 入るところ(LOOKUP)と PUTFH で NFS4ERR_WRONGSEC(SECINFO はふつうに答える)*/
     uint8_t   xprtsec_tls;
+    /* 段階 14.3: 受ける資格の強さ(knfsd の sec=)。擬似の flavor(1 = sys、390003 / 4 / 5 = krb5 / krb5i / krb5p)を
+     * 好む順に。既定は sys だけ。断り方は xprtsec と同じ(v3 = NFS3ERR_ACCES、v4 = NFS4ERR_WRONGSEC)。
+     * SECINFO と MOUNT の flavor の並びはこの順で答える。AUTH_NONE は sys を許すときだけ受ける */
+    uint32_t  nsec;
+    uint32_t  sec[4];
 } nfs_export_t;
 
 /* 登録(起動時 / シェル)。戻り値 = 番号(負 = 失敗)。clients が 0 個のエクスポートは誰にも見せない */
@@ -64,6 +70,15 @@ int  nfs_export_client_ok(const nfs_export_t *e, const netaddr_t *remote);
 /* 運び手の守りが足りているか(xprtsec)。tls = 要求が TLS の上で来た(rpc_ctx_t の tls)。1 = 許す。断った数を数える */
 int  nfs_export_tls_ok(const nfs_export_t *e, int tls);
 extern uint32_t g_nfs_xprtsec_denied;
+/* 運び手(xprtsec)と資格の強さ(sec=)の両方が足りているか。1 = 許す(段階 14.3)*/
+int  nfs_export_sec_ok(const nfs_export_t *e, const rpc_ctx_t *ctx);
+extern uint32_t g_nfs_wrongsec_denied;
+/* sec= の並び("krb5p:krb5i:krb5:sys")を置く。0 = 成功 */
+int  nfs_export_set_sec(nfs_export_t *e, const char *spec);
+/* NFSv4 の SECINFO の答え(secinfo4<>)。e = NULL は擬似の根(全部のエクスポートの和)*/
+void nfs_export_put_secinfo(xdr_enc_t *x, const nfs_export_t *e);
+/* MOUNT v3 の auth_flavors<> */
+void nfs_export_put_flavors(xdr_enc_t *x, const nfs_export_t *e);
 nfs_export_t *nfs_export_mut(uint32_t id);
 
 /* ハンドル */

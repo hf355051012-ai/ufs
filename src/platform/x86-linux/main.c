@@ -61,6 +61,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <ucontext.h>
 #include <ctype.h>
 
 #define SHELL_LINE_MAX 512u
@@ -162,6 +163,10 @@ static int selftest_all(void)
     const int kc = krb5_crypto_selftest(err, sizeof(err));
     uart_printf("[selftest] Kerberos の暗号の型(RFC 3961 n-fold・RFC 3962 CTS / string-to-key・RFC 8009)-> %s%s\n", kc == 0 ? "OK" : "NG ", kc == 0 ? "" : err);
     rc |= kc;
+    const int gc = krb5_gss_selftest(err, sizeof(err));
+    uart_printf("[selftest] Kerberos の GSS(RFC 4121 の MIC / Wrap の往復・向き違い・改ざん・RRC、区切った暗号化と復号)-> %s%s\n",
+                gc == 0 ? "OK" : "NG ", gc == 0 ? "" : err);
+    rc |= gc;
     const int t = tls13_selftest(err, sizeof(err));
     uart_printf("[selftest] TLS 1.3(RFC 8448)-> %s%s\n", t == 0 ? "OK" : "NG ", t == 0 ? "" : err);
     rc |= t;
@@ -515,6 +520,11 @@ static void nfs_cmd(const char *arg)
         if (s_nfs_export < 0) s_nfs_export = nfs_export_add("/ufs", 0, &root);
         else { nfs_export_mut((uint32_t)s_nfs_export)->root = root; nfs_export_mut((uint32_t)s_nfs_export)->fs = 0; }
         uart_printf("nfs: /ufs をエクスポート(番号 %d、fsid %llx)\n", s_nfs_export, (unsigned long long)root.fsid);
+        /* 段階 14.3: 設定の置き場に keytab があれば読む(RPCSEC_GSS の nfs/名前@REALM)*/
+        if (krb5_keytab_count() == 0u) {
+            const int nk = krb5_keytab_load_conf("krb5.keytab", 0);
+            if (nk >= 0) uart_printf("nfs: keytab krb5.keytab から %d 項目(RPCSEC_GSS を受ける)\n", nk);
+        }
         /* noboot: 起動の処理(安定記憶を読んで grace、SM_NOTIFY)は後の `nfs boot` で。落ちて戻るでは、エクスポートの設定と
          * RPC の口を開けた後にする(先に SM_NOTIFY を送ると、客の取り戻しが設定の前に届いて断ってしまう)*/
         if (strstr(arg, "noboot") != NULL) { uart_printf("nfs: noboot(起動の処理は nfs boot で)\n"); return; }
@@ -573,6 +583,29 @@ static void nfs_cmd(const char *arg)
         nfs3_stat_clear();
     } else if (!strcmp(a1, "tls")) {
         tls_nfs_cmd(a2, a3);   /* 段階 8: RPC-with-TLS(tls_test.c)*/
+    } else if (!strcmp(a1, "sec")) {
+        /* nfs sec krb5p:krb5i:krb5:sys(段階 14.3: 受ける資格の強さ。knfsd の sec=)*/
+        nfs_export_t *x = s_nfs_export > 0 ? nfs_export_mut((uint32_t)s_nfs_export) : NULL;
+        if (x == NULL) { uart_printf("nfs: 先に nfs start\n"); return; }
+        if (nfs_export_set_sec(x, a2) != 0) { uart_printf("nfs: sec sys|krb5|krb5i|krb5p を : で並べる(4 つまで)\n"); return; }
+        nfs_export_show();
+    } else if (!strcmp(a1, "gssuser") || !strcmp(a1, "gssgroup")) {
+        /* nfs gssuser <名前> <uid> <gid> [補助 gid,…] / nfs gssgroup <名前> <gid>(段階 14.3: krb5 の客の名前を uid / gid に)*/
+        char a4[128] = "";
+        (void)sscanf(arg, "%*s %*s %*s %*s %127s", a4);
+        if (!strcmp(a1, "gssgroup")) {
+            uart_printf("nfs: gssgroup %s -> %d\n", a2, rpc_gss_group_add(a2, (uint32_t)strtoul(a3, NULL, 0)));
+            return;
+        }
+        char a5[64] = "";
+        (void)sscanf(arg, "%*s %*s %*s %63s", a5);
+        uint32_t g[RPC_AUTH_SYS_GIDS], ng = 0;
+        for (char *p = a4; *p && ng < RPC_AUTH_SYS_GIDS;) {
+            g[ng++] = (uint32_t)strtoul(p, &p, 0);
+            if (*p == ',') p++; else break;
+        }
+        uart_printf("nfs: gssuser %s -> %d\n", a2,
+                    rpc_gss_user_add(a2, (uint32_t)strtoul(a3, NULL, 0), (uint32_t)strtoul(a5, NULL, 0), ng, g));
     } else if (!strcmp(a1, "xprtsec")) {
         /* nfs xprtsec tls|none(段階 8: TLS でない要求を断る。knfsd の xprtsec=tls)*/
         nfs_export_t *x = s_nfs_export > 0 ? nfs_export_mut((uint32_t)s_nfs_export) : NULL;
@@ -835,11 +868,25 @@ static void on_stop_signal(int sig)
 }
 
 /* 致命的なシグナル: 片付けはできないが NIC の DMA だけは止めてから死ぬ(async-signal-safe な関数だけ) */
-static void on_fatal_signal(int sig)
+static void put_hex(char *p, uint64_t v)
+{
+    for (int i = 15; i >= 0; i--) { p[i] = "0123456789abcdef"[v & 15u]; v >>= 4; }
+}
+
+static void on_fatal_signal(int sig, siginfo_t *si, void *uc_)
 {
     static const char msg[] = "\n[シグナル] 致命的なシグナル。NIC の DMA を止めて終わる\n";
     uart_flush_unlocked();   /* 溜めたログを先に出す */
     (void)!write(2, msg, sizeof(msg) - 1);
+    /* 落ちた場所(addr2line で引く: rip - base + on_fatal_signal の nm の値)*/
+    char b[] = "[シグナル] sig=00 addr=0000000000000000 rip=0000000000000000 base=0000000000000000\n";
+    const ucontext_t *uc = (const ucontext_t *)uc_;
+    char *q = b + sizeof("[シグナル] sig=") - 1;
+    q[0] = (char)('0' + sig / 10); q[1] = (char)('0' + sig % 10);
+    put_hex(q + 8, (uint64_t)(uintptr_t)(si ? si->si_addr : 0));
+    put_hex(q + 8 + 16 + 5, uc ? (uint64_t)uc->uc_mcontext.gregs[REG_RIP] : 0u);
+    put_hex(q + 8 + 16 + 5 + 16 + 6, (uint64_t)(uintptr_t)&on_fatal_signal);
+    (void)!write(2, b, sizeof(b) - 1);
     vfio_emergency_stop_dma();
     signal(sig, SIG_DFL);
     raise(sig);
@@ -857,8 +904,8 @@ static void signals_setup(void)
     const int fatal[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT };
     for (unsigned i = 0; i < sizeof(fatal) / sizeof(fatal[0]); i++) {
         memset(&sa, 0, sizeof(sa));
-        sa.sa_handler = on_fatal_signal;
-        sa.sa_flags = SA_RESETHAND | SA_NODEFER;
+        sa.sa_sigaction = on_fatal_signal;
+        sa.sa_flags = SA_RESETHAND | SA_NODEFER | SA_SIGINFO;
         sigemptyset(&sa.sa_mask);
         sigaction(fatal[i], &sa, NULL);
     }
@@ -972,6 +1019,32 @@ static void cmd_krb5(char *arg)
         uart_printf("krb5: bench %s %u 回(断った %u)最小 %llu 中央 %llu 最大 %llu us\n", a1, cnt, bad,
                     (unsigned long long)t[0], (unsigned long long)t[cnt / 2], (unsigned long long)t[cnt - 1]);
         crypto_wipe(&ap, sizeof(ap));
+    } else if (!strcmp(sub, "cbench")) {
+        /* 暗号の部品の速さ(1 MiB を 8 回。RPCSEC_GSS の krb5i / krb5p の重さを見る)*/
+        static uint8_t buf[1u << 20];
+        static const uint8_t key[32] = { 1, 2, 3 };
+        uint8_t iv[16] = { 0 }, out[64];
+        crypto_hmac_ctx_t h;
+        crypto_aes_t a;
+        (void)crypto_aes_init(&a, key, 32);
+        const char *nm[4] = { "HMAC-SHA1", "HMAC-SHA256", "AES-256-CBC 暗号化", "AES-256-CBC 復号" };
+        for (int k = 0; k < 4; k++) {
+            uint64_t best = ~0ull;
+            for (int r = 0; r < 8; r++) {
+                const uint64_t t0 = timer_now();
+                if (k < 2) {
+                    crypto_hmac_init(&h, k == 0 ? CRYPTO_SHA1 : CRYPTO_SHA256, key, 32);
+                    crypto_hmac_update(&h, buf, sizeof(buf));
+                    crypto_hmac_final(&h, out);
+                } else if (k == 2) crypto_aes_cbc_enc(&a, iv, buf, buf, sizeof(buf) / 16u);
+                else crypto_aes_cbc_dec(&a, iv, buf, buf, sizeof(buf) / 16u);
+                const uint64_t us = get_us_from(t0);
+                if (us < best) best = us;
+            }
+            uart_printf("krb5: cbench %s: 1 MiB に %llu us(%llu MB/s)\n", nm[k], (unsigned long long)best,
+                        (unsigned long long)(best ? (1048576ull / best) : 0));
+        }
+        crypto_wipe(&a, sizeof(a));
     } else if (!strcmp(sub, "rcclear")) {
         krb5_replay_clear();
         uart_printf("krb5: リプレイの表を空にした\n");
@@ -1271,6 +1344,8 @@ static void dispatch(char *line)
             rpc_svc_set_max_record((uint32_t)v);
             uart_printf("rpc: 記録の上限 %lu(0 = 既定 %u。次に受ける接続から)\n", v, RPC_SVC_MAX_RECORD);
         } else if (!strncmp(arg, "start", 5)) (void)rpc_services_start();
+        else if (!strncmp(arg, "gssdrop", 7)) uart_printf("rpc: RPCSEC_GSS の文脈 %u を消した\n", rpc_gss_drop_all());
+        else if (!strncmp(arg, "gss", 3)) rpc_gss_show();
         else rpc_svc_show();
     } else uart_printf("知らないコマンド: %s(help)\n", line);
 }

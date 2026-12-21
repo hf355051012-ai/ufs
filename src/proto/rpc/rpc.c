@@ -68,14 +68,14 @@ static uint32_t reply_denied_auth(xdr_enc_t *e, uint32_t xid, uint32_t why)
     return e->err ? 0 : e->len;
 }
 
-/* MSG_ACCEPTED の頭(verf = AUTH_NONE)と accept_stat */
-static void put_accepted(xdr_enc_t *e, uint32_t xid, uint32_t stat)
+/* MSG_ACCEPTED の頭(verf = AUTH_NONE か RPCSEC_GSS の seq の MIC)と accept_stat */
+void rpc_put_accepted(xdr_enc_t *e, uint32_t xid, uint32_t stat, const rpc_gss_req_t *g)
 {
     put_reply_head(e, xid, RPC_MSG_ACCEPTED);
-    xdr_put_u32(e, RPC_AUTH_NONE);
-    xdr_put_u32(e, 0);
+    rpc_gss_put_verf(e, g);
     xdr_put_u32(e, stat);
 }
+static void put_accepted(xdr_enc_t *e, uint32_t xid, uint32_t stat) { rpc_put_accepted(e, xid, stat, NULL); }
 
 uint32_t rpc_process(const uint8_t *msg, uint32_t len, rpc_ctx_t *ctx, uint8_t *out, uint32_t cap)
 {
@@ -96,6 +96,14 @@ uint32_t rpc_process_split(const uint8_t *msg, uint32_t split, uint32_t len, con
     if (mtype != RPC_CALL) { g_rpc_stat.dropped_not_call++; return 0; }
     g_rpc_stat.calls++;
     ctx->xid = xid;
+    rpc_gss_req_t *g = NULL;
+    if (ctx->call) {
+        g = &ctx->call->gss;
+        g->svc = 0;
+        g->phase = 0;
+        g->verf_len = 0;
+        g->cx = ~0u;
+    }
 
     const uint32_t rpcvers = xdr_get_u32(&d);
     if (d.err) { g_rpc_stat.dropped_short++; return 0; }
@@ -153,36 +161,62 @@ uint32_t rpc_process_split(const uint8_t *msg, uint32_t split, uint32_t len, con
         xdr_put_u32(&e, RPC_SUCCESS);
         g_rpc_stat.success++;
         return e.err ? 0 : e.len;
+    } else if (cfl == RPC_AUTH_GSS) {
+        /* RPCSEC_GSS(段階 14.3)。後で答えられる呼び出し(TCP)で、記録が 1 片のときだけ */
+        if (g == NULL || (msg2 != NULL && split < len)) { g_rpc_stat.auth_badcred++; return reply_denied_auth(&e, xid, RPC_AUTH_BADCRED); }
+        const uint32_t hdr_end = d.off;
+        const uint32_t gvfl = xdr_get_u32(&d);
+        const uint8_t *gvb;
+        const uint32_t gvl = xdr_get_opaque(&d, &gvb, RPC_AUTH_BODY_MAX);
+        if (d.err) { g_rpc_stat.auth_badverf++; return reply_denied_auth(&e, xid, RPC_AUTH_BADVERF); }
+        uint32_t why = RPC_AUTH_BADCRED;
+        const int r = rpc_gss_cred(ctx, msg, hdr_end, cbody, clen, gvfl, gvb, gvl, &why);
+        if (r == -2) {
+            /* 窓より古い / 見た通番: 答えない(RFC 2203 5.3.3.1)。NFSv4 の客は接続が切れるまで送り直さないので、
+             * 捨てたら接続を閉じる。客はつなぎ直し、新しい通番で送り直す(nconnect で接続ごとの遅れが窓を越えたとき)*/
+            g_rpc_stat.gss_drop++;
+            ctx->close_conn = 1;
+            return 0;
+        }
+        if (r < 0) { g->svc = 0; g_rpc_stat.gss_denied++; return reply_denied_auth(&e, xid, why); }
     } else {
         g_rpc_stat.auth_badcred++;
         return reply_denied_auth(&e, xid, RPC_AUTH_BADCRED);
     }
-    /* 検証子(AUTH_NONE / AUTH_SYS の呼び出しでは AUTH_NONE だけ) */
-    const uint32_t vfl = xdr_get_u32(&d);
-    const uint8_t *vbody;
-    (void)xdr_get_opaque(&d, &vbody, RPC_AUTH_BODY_MAX);
-    if (d.err || vfl != RPC_AUTH_NONE) { g_rpc_stat.auth_badverf++; return reply_denied_auth(&e, xid, RPC_AUTH_BADVERF); }
+    if (cfl != RPC_AUTH_GSS) {
+        /* 検証子(AUTH_NONE / AUTH_SYS の呼び出しでは AUTH_NONE だけ) */
+        const uint32_t vfl = xdr_get_u32(&d);
+        const uint8_t *vbody;
+        (void)xdr_get_opaque(&d, &vbody, RPC_AUTH_BODY_MAX);
+        if (d.err || vfl != RPC_AUTH_NONE) { g_rpc_stat.auth_badverf++; return reply_denied_auth(&e, xid, RPC_AUTH_BADVERF); }
+    }
 
+    const rpc_gss_req_t *gv = (g != NULL && g->svc) ? g : NULL;   /* 応答の検証子 */
     const rpc_program_t *p = rpc_find_program(ctx->prog);
     if (p == NULL) {
         g_rpc_stat.prog_unavail++;
-        put_accepted(&e, xid, RPC_PROG_UNAVAIL);
+        rpc_put_accepted(&e, xid, RPC_PROG_UNAVAIL, gv);
         return e.err ? 0 : e.len;
     }
     if (ctx->vers < p->vers_lo || ctx->vers > p->vers_hi || (ctx->vers < 32u && (p->vers_skip & (1u << ctx->vers)))) {
         g_rpc_stat.prog_mismatch++;
-        put_accepted(&e, xid, RPC_PROG_MISMATCH);
+        rpc_put_accepted(&e, xid, RPC_PROG_MISMATCH, gv);
         xdr_put_u32(&e, p->vers_lo);
         xdr_put_u32(&e, p->vers_hi);
         return e.err ? 0 : e.len;
     }
 
-    /* 手続き: 結果は SUCCESS の頭の後ろへ書かせる。失敗なら頭から書き直す */
-    put_accepted(&e, xid, RPC_SUCCESS);
-    const uint32_t head = e.len;
-    if (e.err) return 0;
     xdr_dec_t args;
     xdr_dec_rest(&args, &d);
+    if (gv != NULL || (g != NULL && g->gproc == RPC_GSS_INIT && ctx->cred.flavor == RPC_AUTH_GSS)) {
+        /* INIT / DESTROY / integrity / privacy は rpc_gss.c が答える(区切る仕事に並べる)*/
+        const uint32_t r = rpc_gss_start(ctx, p, &args, out, cap);
+        if (r != RPC_GSS_GO_ON) return r;
+    }
+    /* 手続き: 結果は SUCCESS の頭の後ろへ書かせる。失敗なら頭から書き直す */
+    rpc_put_accepted(&e, xid, RPC_SUCCESS, gv);
+    const uint32_t head = e.len;
+    if (e.err) return 0;
     if (ctx->call) {
         rpc_call_t *c = ctx->call;
         c->enc = e;
@@ -207,7 +241,7 @@ uint32_t rpc_process_split(const uint8_t *msg, uint32_t split, uint32_t len, con
     else { g_rpc_stat.system_err++; why = RPC_SYSTEM_ERR; }
     (void)head;
     xdr_enc_init(&e, out, cap);
-    put_accepted(&e, xid, (uint32_t)why);
+    rpc_put_accepted(&e, xid, (uint32_t)why, gv);
     return e.err ? 0 : e.len;
 }
 
@@ -216,11 +250,17 @@ int rpc_call_grow(rpc_call_t *c, uint32_t need)
     if (c == NULL) return -1;
     if (need <= c->enc.cap) return 0;
     if (c->grow == NULL) return -1;
-    return c->grow(c, need);
+    /* RPCSEC_GSS の integrity / privacy: 結果の後ろに MIC / Wrap の尻尾を空けておく */
+    const uint32_t tail = c->gss.svc >= RPC_GSS_SVC_INTEG ? RPC_GSS_TAIL : 0u;
+    c->enc.cap += tail;   /* 置き場の本当の大きさで比べさせる */
+    const int r = c->grow(c, need + tail);
+    c->enc.cap -= tail;
+    return r;
 }
 
 void rpc_call_finish(rpc_call_t *c, int st)
 {
+    if (rpc_gss_finish(c, st)) return;   /* integrity / privacy: 結果を包む仕事に並べた */
     xdr_enc_t e = c->enc;
     uint32_t n;
     if (st == RPC_SUCCESS && !e.err) {
@@ -233,7 +273,7 @@ void rpc_call_finish(rpc_call_t *c, int st)
         else if (why == RPC_GARBAGE_ARGS) g_rpc_stat.garbage_args++;
         else { g_rpc_stat.system_err++; why = RPC_SYSTEM_ERR; }
         xdr_enc_init(&e, c->out, c->cap);
-        put_accepted(&e, c->ctx.xid, (uint32_t)why);
+        rpc_put_accepted(&e, c->ctx.xid, (uint32_t)why, c->gss.svc ? &c->gss : NULL);
         n = e.err ? 0 : e.len;
     }
     if (c->on_done) c->on_done(c, n);

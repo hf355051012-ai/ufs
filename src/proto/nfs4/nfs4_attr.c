@@ -3,7 +3,8 @@
  *
  * 返す属性(supported_attrs)は knfsd が NFSv4.1 で返すものに合わせた(acl / aclsupport は段階 5 の D7 で足した)。
  * owner / owner_group は数字の文字列("1000")。AUTH_SYS の客には knfsd も既定で数字を返す(nfs4_disable_idmapping)。
- * 受けるのは数字の文字列だけ(名前@ドメインの対応表は持たない)。それ以外は BADOWNER。
+ * 数字の文字列のほか、名前("名前@ドメイン")は RPCSEC_GSS の身元の表(rpc_gss_user_add / group_add)から引く(段階 14.3)。
+ * 表に無ければ BADOWNER。
  * SETATTR で受ける属性: size / mode / owner / owner_group / time_access_set / time_modify_set / acl。ほかの supported の
  * 属性は読み出し専用なので INVAL、supported でないものは ATTRNOTSUPP(RFC 8881 18.30.3、knfsd と同じ順で調べる)。
  * ===============================================================*/
@@ -233,11 +234,14 @@ void n4a_encode(xdr_enc_t *e, const uint32_t req_in[FATTR4_WORDS], const n4_attr
 
 uint32_t n4a_name_to_id(const uint8_t *s, uint32_t n, int group, uint32_t *id)
 {
-    (void)group;
-    if (n == 0 || n > 10u) return NFS4ERR_BADOWNER;
+    if (n == 0) return NFS4ERR_BADOWNER;
     uint64_t v = 0;
     for (uint32_t i = 0; i < n; i++) {
-        if (s[i] < '0' || s[i] > '9') return NFS4ERR_BADOWNER;
+        if (s[i] < '0' || s[i] > '9' || n > 10u) {
+            /* 名前("名前@ドメイン"):RPCSEC_GSS の身元の表から(段階 14.3。krb5 の客は名前で送る。ドメインは見ない)*/
+            const int r = group ? rpc_gss_name_to_gid((const char *)s, n, id) : rpc_gss_name_to_uid((const char *)s, n, id);
+            return r == 0 ? 0u : (uint32_t)NFS4ERR_BADOWNER;
+        }
         v = v * 10u + (uint32_t)(s[i] - '0');
     }
     if (v > 0xFFFFFFFFull) return NFS4ERR_BADOWNER;

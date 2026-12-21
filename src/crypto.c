@@ -158,23 +158,54 @@ static void md5_block(uint32_t h[4], const uint8_t *p) {
     h[0] += a; h[1] += b; h[2] += c; h[3] += d;
 }
 
-/* ---- SHA-1(FIPS 180-4)。iSCSI の CHAP_A=6 のためだけ。---- */
+/* ---- SHA-1(FIPS 180-4)。iSCSI の CHAP_A=6 と Kerberos の aes*-cts-hmac-sha1-96(RPCSEC_GSS の krb5i / krb5p)。
+ * 80 ラウンドを展開し、メッセージの並びは 16 語の輪で持つ(ラウンドごとの分岐と w[80] を無くした。
+ * W-2245 で 245 MB/s → 書き直し後は make の後の krb5 cbench で見る)。---- */
+#define SHA1_W(i) (w[(i) & 15] = ror32(w[((i) + 13) & 15] ^ w[((i) + 8) & 15] ^ w[((i) + 2) & 15] ^ w[(i) & 15], 31))
+#define SHA1_R(a, b, c, d, e, f, k, x) do { e += ror32(a, 27) + (f) + (k) + (x); b = ror32(b, 2); } while (0)
+#define SHA1_F0(b, c, d) ((d) ^ ((b) & ((c) ^ (d))))
+#define SHA1_F1(b, c, d) ((b) ^ (c) ^ (d))
+#define SHA1_F2(b, c, d) (((b) & (c)) | ((d) & ((b) | (c))))
 static void sha1_block(uint32_t h[5], const uint8_t *p) {
-    uint32_t w[80];
+    uint32_t w[16];
     for (unsigned i = 0; i < 16; i++) w[i] = ld32be(p + 4u * i);
-    for (unsigned i = 16; i < 80; i++) w[i] = ror32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 31);
     uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
-    for (unsigned i = 0; i < 80; i++) {
-        uint32_t f, k;
-        if (i < 20)      { f = (b & c) | (~b & d);          k = 0x5a827999; }
-        else if (i < 40) { f = b ^ c ^ d;                   k = 0x6ed9eba1; }
-        else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc; }
-        else             { f = b ^ c ^ d;                   k = 0xca62c1d6; }
-        const uint32_t t = ror32(a, 27) + f + e + k + w[i];
-        e = d; d = c; c = ror32(b, 2); b = a; a = t;
-    }
+#define SHA1_5(i, F, K, X)                        \
+    SHA1_R(a, b, c, d, e, F(b, c, d), K, X(i));       \
+    SHA1_R(e, a, b, c, d, F(a, b, c), K, X((i) + 1)); \
+    SHA1_R(d, e, a, b, c, F(e, a, b), K, X((i) + 2)); \
+    SHA1_R(c, d, e, a, b, F(d, e, a), K, X((i) + 3)); \
+    SHA1_R(b, c, d, e, a, F(c, d, e), K, X((i) + 4))
+#define SHA1_X0(i) w[(i)]
+    SHA1_5(0, SHA1_F0, 0x5a827999u, SHA1_X0);
+    SHA1_5(5, SHA1_F0, 0x5a827999u, SHA1_X0);
+    SHA1_5(10, SHA1_F0, 0x5a827999u, SHA1_X0);
+    SHA1_R(a, b, c, d, e, SHA1_F0(b, c, d), 0x5a827999u, w[15]);
+    SHA1_R(e, a, b, c, d, SHA1_F0(a, b, c), 0x5a827999u, SHA1_W(16));
+    SHA1_R(d, e, a, b, c, SHA1_F0(e, a, b), 0x5a827999u, SHA1_W(17));
+    SHA1_R(c, d, e, a, b, SHA1_F0(d, e, a), 0x5a827999u, SHA1_W(18));
+    SHA1_R(b, c, d, e, a, SHA1_F0(c, d, e), 0x5a827999u, SHA1_W(19));
+    SHA1_5(20, SHA1_F1, 0x6ed9eba1u, SHA1_W);
+    SHA1_5(25, SHA1_F1, 0x6ed9eba1u, SHA1_W);
+    SHA1_5(30, SHA1_F1, 0x6ed9eba1u, SHA1_W);
+    SHA1_5(35, SHA1_F1, 0x6ed9eba1u, SHA1_W);
+    SHA1_5(40, SHA1_F2, 0x8f1bbcdcu, SHA1_W);
+    SHA1_5(45, SHA1_F2, 0x8f1bbcdcu, SHA1_W);
+    SHA1_5(50, SHA1_F2, 0x8f1bbcdcu, SHA1_W);
+    SHA1_5(55, SHA1_F2, 0x8f1bbcdcu, SHA1_W);
+    SHA1_5(60, SHA1_F1, 0xca62c1d6u, SHA1_W);
+    SHA1_5(65, SHA1_F1, 0xca62c1d6u, SHA1_W);
+    SHA1_5(70, SHA1_F1, 0xca62c1d6u, SHA1_W);
+    SHA1_5(75, SHA1_F1, 0xca62c1d6u, SHA1_W);
+#undef SHA1_X0
+#undef SHA1_5
     h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
 }
+#undef SHA1_W
+#undef SHA1_R
+#undef SHA1_F0
+#undef SHA1_F1
+#undef SHA1_F2
 
 /* ---- SHA-3 と SHAKE(FIPS 202)。Keccak-f[1600]。
  * SHA3-256(rate 136)は iSCSI の CHAP_A=8、SHA3-512(rate 72)と SHAKE128 / 256(rate 168 / 136)は
