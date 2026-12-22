@@ -692,43 +692,67 @@ try { var w0 = localStorage.getItem('spec-width2');
 
 <h4 id="k2-1">2.1 ファイル・ディレクトリ・inode</h4>
 
-<p>ファイルやディレクトリ 1 つにつき、<strong>inode</strong> という決まったサイズの記録が 1 つあります(ufs は 512 バイト)。inode には種類(普通のファイル・ディレクトリ・シンボリックリンクなど)・サイズ・所有者・
-権限・時刻と、データがどのブロックにあるか(extent)が入ります。<strong>ファイル名は inode に入っていません</strong>。名前は<strong>ディレクトリ</strong>という
-「名前 → inode の番号」の表に入っています。パス名 <code>/home/a.txt</code> を開くとは、ルートディレクトリから表を順にたどることです(LOOKUP)。</p>
+<p>ファイルにもディレクトリにも、1 つにつき 1 つ、<strong>inode</strong> という決まったサイズの記録があります(ufs は 512 バイト)。inode に入るのは、種類
+(普通のファイル・ディレクトリ・シンボリックリンクなど)・サイズ・所有者・権限・時刻と、<strong>中身がどのブロックにあるか</strong>です。中身そのものは、inode とは別のブロックにあります。</p>
 
-<p><strong>ディレクトリも inode を持ちます</strong>。FS から見ると、ディレクトリは「中身が名前の表になっている、特別な種類のファイル」です。所有者・権限・時刻はディレクトリの inode に入り、名前の表は inode が指す別のブロックに入ります。図 2-1 の <code>home</code> は inode 25 で、ルートディレクトリの表には <code>home → inode 25</code> と書かれています。</p>
+<div class="tablewrap"><table><thead><tr><th></th><th>inode(管理の情報)</th><th>中身(別のブロック)</th></tr></thead><tbody>
+<tr><td>普通のファイル</td><td>種類 = 普通のファイル、所有者・権限・時刻など</td><td>ファイルのデータ</td></tr>
+<tr><td>ディレクトリ</td><td>種類 = ディレクトリ、所有者・権限・時刻など</td><td><strong>名前の表</strong>(そのディレクトリに入っているものの「名前 → inode の番号」)</td></tr>
+</tbody></table></div>
 
-<figure class="fig"><svg viewBox="0 0 860 250" role="img" aria-label="パス名から inode をたどる">
-  <rect x="20" y="40" width="170" height="110" rx="6" class="f-acc"/>
-  <text x="105" y="60" class="f-tb c">ルートディレクトリ</text>
-  <text x="34" y="84" class="f-s">bin  → inode 12</text>
-  <text x="34" y="104" class="f-acct">home → inode 25</text>
-  <text x="34" y="124" class="f-s">etc  → inode 31</text>
-  <line x1="190" y1="100" x2="248" y2="100" class="f-accl" marker-end="url(#ara)"/>
-  <rect x="250" y="40" width="170" height="110" rx="6" class="f-acc"/>
-  <text x="335" y="60" class="f-tb c">home(inode 25)</text>
-  <text x="264" y="84" class="f-acct">a.txt → inode 40</text>
-  <text x="264" y="104" class="f-s">b.txt → inode 41</text>
-  <text x="264" y="124" class="f-s">c     → inode 40</text>
-  <text x="335" y="168" class="f-xs c">a.txt と c は同じ inode = ハードリンク</text>
-  <line x1="420" y1="80" x2="478" y2="80" class="f-accl" marker-end="url(#ara)"/>
-  <rect x="476" y="30" width="206" height="160" rx="6" class="f-box"/>
-  <text x="579" y="50" class="f-tb c">inode 40</text>
-  <text x="494" y="74" class="f-s">種類: 普通のファイル</text>
-  <text x="494" y="92" class="f-s">サイズ: 20 KiB</text>
-  <text x="494" y="110" class="f-s">所有者: uid 1000 / gid 1000</text>
-  <text x="494" y="128" class="f-s">権限: rw-r--r--</text>
-  <text x="494" y="146" class="f-s">時刻: atime / mtime / ctime</text>
-  <text x="494" y="164" class="f-s">リンクの数(nlink): 2</text>
-  <text x="494" y="182" class="f-acct">extent: (0, 5 個 → ブロック 900)</text>
-  <line x1="682" y1="178" x2="708" y2="178" class="f-line" marker-end="url(#ar)"/>
-  <g>
-    <rect x="710" y="160" width="26" height="36" class="f-ok"/><rect x="736" y="160" width="26" height="36" class="f-ok"/>
-    <rect x="762" y="160" width="26" height="36" class="f-ok"/><rect x="788" y="160" width="26" height="36" class="f-ok"/>
-    <rect x="814" y="160" width="26" height="36" class="f-ok"/>
-    <text x="775" y="214" class="f-s c">データのブロック 900〜904</text>
-  </g>
-</svg><figcaption>図 2-1 名前はディレクトリに、管理の情報は inode に、中身はデータのブロックにある</figcaption></figure>
+<p>つまり<strong>ディレクトリは、inode と名前の表の 2 つで 1 組</strong>です。ファイルやディレクトリの名前は、それ自身の inode には入っておらず、<strong>それが置かれている親のディレクトリの名前の表</strong>に入っています。
+図 2-1 は、パス名 <code>/home/a.txt</code> を開くときにたどる順です(LOOKUP)。上の段が inode、下の段が中身で、inode → 名前の表 → 次の inode と交互に進みます。</p>
+
+<figure class="fig"><svg viewBox="0 0 860 385" role="img" aria-label="パス名から inode と名前の表を交互にたどる">
+  <text x="8" y="50" class="f-tb">inode</text>
+  <text x="8" y="68" class="f-xs">管理の情報</text>
+  <text x="8" y="270" class="f-tb">中身</text>
+  <text x="8" y="288" class="f-xs">別のブロック</text>
+  <rect x="100" y="30" width="220" height="150" rx="6" class="f-box"/>
+  <text x="210" y="52" class="f-tb c">inode 2(/)</text>
+  <text x="116" y="78" class="f-s">種類: ディレクトリ</text>
+  <text x="116" y="98" class="f-s">所有者: root</text>
+  <text x="116" y="118" class="f-s">権限: rwxr-xr-x</text>
+  <text x="116" y="138" class="f-s">時刻・サイズ・nlink</text>
+  <text x="116" y="164" class="f-acct">中身の場所: 名前の表</text>
+  <line x1="210" y1="180" x2="210" y2="246" class="f-accl" marker-end="url(#ara)"/>
+  <rect x="360" y="30" width="220" height="150" rx="6" class="f-box"/>
+  <text x="470" y="52" class="f-tb c">inode 25(/home)</text>
+  <text x="376" y="78" class="f-s">種類: ディレクトリ</text>
+  <text x="376" y="98" class="f-s">所有者: root</text>
+  <text x="376" y="118" class="f-s">権限: rwxr-xr-x</text>
+  <text x="376" y="138" class="f-s">時刻・サイズ・nlink</text>
+  <text x="376" y="164" class="f-acct">中身の場所: 名前の表</text>
+  <line x1="470" y1="180" x2="470" y2="246" class="f-accl" marker-end="url(#ara)"/>
+  <rect x="620" y="30" width="220" height="150" rx="6" class="f-box"/>
+  <text x="730" y="52" class="f-tb c">inode 40(/home/a.txt)</text>
+  <text x="636" y="78" class="f-s">種類: 普通のファイル</text>
+  <text x="636" y="98" class="f-s">所有者: uid 1000</text>
+  <text x="636" y="118" class="f-s">権限: rw-r--r--</text>
+  <text x="636" y="138" class="f-s">時刻・サイズ・nlink = 2</text>
+  <text x="636" y="164" class="f-acct">中身の場所: extent</text>
+  <line x1="730" y1="180" x2="730" y2="246" class="f-accl" marker-end="url(#ara)"/>
+  <rect x="100" y="248" width="220" height="100" rx="6" class="f-acc"/>
+  <text x="210" y="270" class="f-tb c">/ の名前の表</text>
+  <text x="116" y="294" class="f-s">bin → inode 12</text>
+  <text x="116" y="314" class="f-acct">home → inode 25</text>
+  <text x="116" y="334" class="f-s">etc → inode 31</text>
+  <rect x="360" y="248" width="220" height="100" rx="6" class="f-acc"/>
+  <text x="470" y="270" class="f-tb c">/home の名前の表</text>
+  <text x="376" y="294" class="f-acct">a.txt → inode 40</text>
+  <text x="376" y="314" class="f-s">b.txt → inode 41</text>
+  <text x="376" y="334" class="f-s">c → inode 40</text>
+  <line x1="320" y1="310" x2="358" y2="120" class="f-accl" marker-end="url(#ara)"/>
+  <line x1="580" y1="290" x2="618" y2="120" class="f-accl" marker-end="url(#ara)"/>
+  <rect x="660" y="248" width="28" height="40" rx="0" class="f-ok"/>
+  <rect x="688" y="248" width="28" height="40" rx="0" class="f-ok"/>
+  <rect x="716" y="248" width="28" height="40" rx="0" class="f-ok"/>
+  <rect x="744" y="248" width="28" height="40" rx="0" class="f-ok"/>
+  <rect x="772" y="248" width="28" height="40" rx="0" class="f-ok"/>
+  <text x="730" y="310" class="f-tb c">ファイルのデータ</text>
+  <text x="730" y="330" class="f-s c">ブロック 900〜904</text>
+  <text x="470" y="372" class="f-xs c">a.txt と c は同じ inode 40 を指す = ハードリンク</text>
+</svg><figcaption>図 2-1 <code>/home/a.txt</code> をたどる。上の段の枠が inode、下の段が inode の指す中身(青 = ディレクトリの名前の表、緑 = ファイルのデータ)</figcaption></figure>
 
 <ul>
 <li><strong>ハードリンク</strong>: 1 つの inode を複数の名前から指すこと。inode の<strong>リンクの数(nlink)</strong>が 0 になり、開いている人もいなくなったら消える。</li>
