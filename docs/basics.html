@@ -1260,7 +1260,7 @@ NIC を直接動かす)。</p>
   C-&gt;&gt;S: データ(順序番号 1〜1448)
   C-&gt;&gt;S: データ(1449〜2896、PSH)
   S--&gt;&gt;C: ACK 2897(ここまで受けた)
-  Note over C,S: 受信ウィンドウ = ACK を待たずに送ってよい量
+  Note over C,S: 受信ウィンドウ =&lt;br/&gt;ACK を待たずに送ってよい量
   C-&gt;&gt;S: FIN(もう送らない)
   S--&gt;&gt;C: ACK / FIN
   Note over C: TIME_WAIT(遅れたセグメントに備えてしばらく覚える)
@@ -1362,13 +1362,13 @@ ufs は書き込みの完了を待ってから答えるので、いつも <stron
   participant C as クライアント
   participant S as サーバ
   C-&gt;&gt;S: WRITE(UNSTABLE, 位置 0)
-  S--&gt;&gt;C: OK, FILE_SYNC(書き込みは確定済み), verifier = A
+  S--&gt;&gt;C: OK, UNSTABLE(まだ確定していない), verifier = A
   C-&gt;&gt;S: WRITE(UNSTABLE, 位置 1 MiB)
-  S--&gt;&gt;C: OK, verifier = A
+  S--&gt;&gt;C: OK, UNSTABLE(まだ確定していない), verifier = A
   C-&gt;&gt;S: COMMIT
   S--&gt;&gt;C: OK, verifier = A(同じなので書き直し不要)
-  Note over C,S: verifier が B に変わっていたら、サーバが再起動して&lt;br/&gt;確定していない書き込みを失ったことを示すので、クライアントは書き直す
-</pre><figcaption>図 6-3 UNSTABLE・COMMIT・write verifier</figcaption></figure>
+  Note over C,S: verifier が B に変わっていたら、サーバが再起動して、&lt;br/&gt;確定していない書き込みを失ったことを示す。&lt;br/&gt;クライアントは書き直す
+</pre><figcaption>図 6-3 UNSTABLE・COMMIT・write verifier(一般のサーバの例。ufs は FILE_SYNC と応答するので、COMMIT は要らない)</figcaption></figure>
 
 <div class="tablewrap"><table><thead><tr><th>用語</th><th>意味</th></tr></thead><tbody>
 <tr><td>wcc(weak cache consistency)</td><td>変える操作の応答に付ける「操作の前と後の属性」。クライアントは自分のキャッシュが古くないかを確かめられる</td></tr>
