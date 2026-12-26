@@ -122,6 +122,7 @@ static tcpq_bits_t     s_own[SMP_MAX_CORES];      /* ファイル側が立て(LI
 static tcpq_bits_t     s_kick[SMP_MAX_CORES];     /* ファイル側が立て、網のコアが取る */
 static tcpq_bits_t     s_pend[SMP_MAX_CORES];     /* 網のコアだけ */
 static tcpq_bits_t     s_free;                    /* 網のコアが立て、ファイル側が取る(1 = FREE)*/
+static uint32_t        s_rr[SMP_MAX_CORES];       /* 頼まれた接続を次に見始める位置(時間切れで打ち切った続き。段階 15.2)*/
 static uint32_t        s_sweep[SMP_MAX_CORES];    /* s_own を順に見る位置 */
 static int             s_inited;
 static tcpq_listener_t s_lis[TCPQ_LISTEN];
@@ -320,16 +321,21 @@ static job_result_t tcpq_step(job_t *self)
     const uint64_t t0 = timer_now();
     tcpq_bits_t *pend = &s_pend[core], *kick = &s_kick[core], *own = &s_own[core];
     int over = 0;
-    /* 1. 頼まれた接続と見残しの接続 */
-    for (unsigned wi = 0; wi < TCPQ_W && !over; wi++) {
+    /* 1. 頼まれた接続と見残しの接続。時間切れで打ち切ったら、次の step はその続きから(始めの語は 2 回に分けて見る)*/
+    const unsigned w0 = s_rr[core] >> 6;
+    const uint64_t from = ~0ull << (s_rr[core] & 63u);
+    for (unsigned k = 0; k <= TCPQ_W && !over; k++) {
+        const unsigned wi = (w0 + k) % TCPQ_W;
+        const uint64_t part = k == 0 ? from : k == TCPQ_W ? ~from : ~0ull;
         uint64_t m = pend->w[wi];
         if (__atomic_load_n(&kick->w[wi], __ATOMIC_RELAXED) != 0u) m |= __atomic_exchange_n(&kick->w[wi], 0u, __ATOMIC_ACQUIRE);
-        uint64_t keep = 0;
+        uint64_t keep = m & ~part;
+        m &= part;
         while (m != 0u) {
             const unsigned b = (unsigned)__builtin_ctzll(m);
             m &= m - 1u;
             if (q_visit(&s_q[wi * 64u + b], core, cs, t0)) keep |= 1ull << b;
-            if (get_us_from(t0) >= TCPQ_STEP_US) { keep |= m; over = 1; break; }
+            if (get_us_from(t0) >= TCPQ_STEP_US) { keep |= m; s_rr[core] = (wi * 64u + b + 1u) % (TCPQ_W * 64u); over = 1; break; }
         }
         pend->w[wi] = keep;
     }

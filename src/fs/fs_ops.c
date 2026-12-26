@@ -2562,17 +2562,29 @@ static void list_remove(fs_t *fs, vfs_op_t *op)
 {
     if (op->p.gate && !op->p.routed) { busy_mark(op, 0); op->p.gate = 0; }   /* 送った操作は送り手が外す */
     if (op->p.prev) op->p.prev->p.next = op->p.next; else fs->ops_head = op->p.next;
-    if (op->p.next) op->p.next->p.prev = op->p.prev;
+    if (op->p.next) op->p.next->p.prev = op->p.prev; else fs->ops_tail = op->p.prev;
     op->p.in_list = 0;
     fs->nops--;
 }
 
+/* 並べ方。0 = 来た順(末尾に足す)。1 = 新しい順(先頭に足す。段階 15.2 より前の形、`fsoporder lifo`)。
+ * step は毎回一覧の頭から回り、FS_STEP_US で打ち切る。新しい順だと、混んでいる間は後から来た操作が先に時間を使い切り、
+ * 古い操作に番が来ない(NFS の krb5 の 1 MiB の書きで、負荷が止むまで数秒置き去りになった)*/
+uint32_t g_fs_op_lifo;
+
 static void list_add(fs_t *fs, vfs_op_t *op)
 {
-    op->p.prev = NULL;
-    op->p.next = fs->ops_head;
-    if (fs->ops_head) fs->ops_head->p.prev = op;
-    fs->ops_head = op;
+    if (g_fs_op_lifo) {
+        op->p.prev = NULL;
+        op->p.next = fs->ops_head;
+        if (fs->ops_head) fs->ops_head->p.prev = op; else fs->ops_tail = op;
+        fs->ops_head = op;
+    } else {
+        op->p.next = NULL;
+        op->p.prev = fs->ops_tail;
+        if (fs->ops_tail) fs->ops_tail->p.next = op; else fs->ops_head = op;
+        fs->ops_tail = op;
+    }
     op->p.in_list = 1;
     fs->nops++;
 }
@@ -2756,7 +2768,7 @@ static job_result_t fs_job_step(job_t *self)
             if (u > fs->st.op_max_us[type]) fs->st.op_max_us[type] = u;
             if (u > part_max) { part_max = u; part_name = vfs_op_name(type); }
             worked = 1;
-            if (get_us_from(t0) >= FS_STEP_US) break;
+            if (get_us_from(t0) >= FS_STEP_US) { if (next != NULL) fs->st.steps_cut++; break; }
         }
         op = next;
     }

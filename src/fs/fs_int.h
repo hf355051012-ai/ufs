@@ -123,7 +123,7 @@ typedef struct fs_io {
 
 /* ---- 統計(fsstat)---- */
 typedef struct {
-    uint64_t steps, steps_over50, step_max_us;
+    uint64_t steps, steps_over50, step_max_us, steps_cut;
     uint64_t step_hist[6];
     char     slow_name[24];  /* 一番遅かった step の中で一番時間を使った部分(操作の名前 / "jnl") */
     uint64_t op_max_us[VFS_OP_MAX_];   /* 操作の 1 回の呼び出しの最大 */
@@ -298,7 +298,7 @@ typedef struct fs {
     uint32_t        nbusy;
     /* 錠・操作 */
     fs_lock_t       locks[FS_LOCKS];
-    vfs_op_t       *ops_head;
+    vfs_op_t       *ops_head, *ops_tail;
     uint32_t        nops;
     uint64_t        event_gen;
     job_t          *job;
@@ -468,6 +468,7 @@ int      fs_alloc(fs_t *fs, uint64_t goal, uint32_t want, uint64_t *pblk, uint32
 /* データ: goal が取られていたら丸ごと空いている揃った窓の頭から(区切り J)*/
 int      fs_lock_range(fs_t *fs, vfs_op_t *op, uint64_t ino, uint64_t lo, uint64_t hi, int wr);
 extern uint32_t g_fs_range_lock;
+extern uint32_t g_fs_op_lifo;
 int      fs_alloc_data(fs_t *fs, uint64_t goal, uint32_t want, uint64_t *pblk, uint32_t *got);
 extern uint32_t g_fs_data_win;
 /* 解放する(txn の中。確定 / checkpoint まで再利用しない。確定の後に UNMAP)*/

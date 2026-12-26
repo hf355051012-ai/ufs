@@ -1098,6 +1098,11 @@ static void dispatch(char *line)
         if (*arg) g_fs_lazy_mtime = (uint32_t)atoi(arg);
         uart_printf("lazymtime: %u(1 = 上書きは時刻の確定を待たない、0 = 待つ)\n", g_fs_lazy_mtime);
     }
+    else if (!strcmp(line, "fsoporder")) {
+        extern uint32_t g_fs_op_lifo;
+        if (*arg) g_fs_op_lifo = !strcmp(arg, "lifo");
+        uart_printf("fsoporder: %s(fifo = 来た順、lifo = 新しい順 = 段階 15.2 より前の形)\n", g_fs_op_lifo ? "lifo" : "fifo");
+    }
     else if (!strcmp(line, "rangelock")) {
         /* 段階 10 の区切り J: READ / WRITE はブロックの範囲だけを錠に(0 = inode 全体、前の形)*/
         extern uint32_t g_fs_range_lock;

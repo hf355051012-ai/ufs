@@ -596,9 +596,9 @@ static void stat_show(void)
                 (unsigned long long)s->step_hist[2], (unsigned long long)s->step_hist[3], (unsigned long long)s->step_hist[4],
                 (unsigned long long)s->step_hist[5]);
     uart_printf("          50 us 超えの内訳: 1 回の操作で %llu、ジャーナルで %llu、積み重ねで %llu(最後の操作の前まで最大 %llu us)。"
-                "詰めを時間で区切った %llu。WRITE の状態ごとの 1 回の最大 / 50 us 超え: 始め %llu/%llu 区間 %llu/%llu 混ぜ %llu/%llu 詰め %llu/%llu 詰め待ち %llu/%llu 書き待ち %llu/%llu 終わり %llu/%llu\n",
+                "詰めを時間で区切った %llu、一覧の途中で打ち切った step %llu。WRITE の状態ごとの 1 回の最大 / 50 us 超え: 始め %llu/%llu 区間 %llu/%llu 混ぜ %llu/%llu 詰め %llu/%llu 詰め待ち %llu/%llu 書き待ち %llu/%llu 終わり %llu/%llu\n",
                 (unsigned long long)s->over50_single, (unsigned long long)s->over50_jnl, (unsigned long long)s->over50_accum,
-                (unsigned long long)s->over50_pre_max_us, (unsigned long long)s->wr_slices,
+                (unsigned long long)s->over50_pre_max_us, (unsigned long long)s->wr_slices, (unsigned long long)s->steps_cut,
                 (unsigned long long)s->wst_max_us[0], (unsigned long long)s->wst_over50[0], (unsigned long long)s->wst_max_us[1], (unsigned long long)s->wst_over50[1],
                 (unsigned long long)s->wst_max_us[2], (unsigned long long)s->wst_over50[2], (unsigned long long)s->wst_max_us[3], (unsigned long long)s->wst_over50[3],
                 (unsigned long long)s->wst_max_us[4], (unsigned long long)s->wst_over50[4], (unsigned long long)s->wst_max_us[5], (unsigned long long)s->wst_over50[5],

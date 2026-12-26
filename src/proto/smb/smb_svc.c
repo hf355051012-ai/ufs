@@ -806,22 +806,26 @@ static job_result_t smb_step(job_t *self)
     if (s_bigw_head) big_wait_step();
     smb2_async_tick();
     part_add(PT_TICK, get_us_from(tk));
-    /* 印の立った接続だけを回る。始める語を step ごとにずらす(番号の小さい接続だけが時間を使わないように)*/
-    static unsigned rr;
-    rr++;
+    /* 印の立った接続だけを回る。時間切れで打ち切ったら、次の step はその続きの接続から始める
+     * (語の中も。段階 15.2、rpc_svc.c と同じ)。始めの語は 2 回に分けて見る */
+    static uint32_t s_rr;
+    const unsigned w0 = s_rr >> 6;
+    const uint64_t from = ~0ull << (s_rr & 63u);
     int over = 0;
-    for (unsigned k = 0; k < SMB_W && !over; k++) {
-        const unsigned wi = (k + rr) % SMB_W;
+    for (unsigned k = 0; k <= SMB_W && !over; k++) {
+        const unsigned wi = (w0 + k) % SMB_W;
+        const uint64_t part = k == 0 ? from : k == SMB_W ? ~from : ~0ull;
         uint64_t m = s_act[wi];
         if (__atomic_load_n(&s_rd.w[wi], __ATOMIC_RELAXED) != 0u) m |= __atomic_exchange_n(&s_rd.w[wi], 0u, __ATOMIC_ACQUIRE);
-        s_act[wi] = 0;
+        s_act[wi] = m & ~part;
+        m &= part;
         while (m != 0u) {
             const unsigned b = (unsigned)__builtin_ctzll(m);
             m &= m - 1u;
             smb_conn_t *cc = &s_conns[wi * 64u + b];
             if (cc->st != SC_ACTIVE) continue;
             if (conn_step(cc, t0) >= 0 && cc->st == SC_ACTIVE && conn_busy(cc)) s_act[wi] |= 1ull << b;
-            if (get_us_from(t0) >= SMB_STEP_US) { s_act[wi] |= m; over = 1; break; }
+            if (get_us_from(t0) >= SMB_STEP_US) { s_act[wi] |= m; s_rr = (wi * 64u + b + 1u) % (SMB_W * 64u); over = 1; break; }
         }
     }
     /* 印の漏れの保険: 生きている接続を少しずつ順に見る。**空きの印の表で生きている接続だけを辿る**(接続の構造体を

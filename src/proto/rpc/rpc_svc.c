@@ -123,6 +123,7 @@ struct svc_tcp {
     uint64_t act[(RPC_SVC_CONNS + 63u) / 64u];
     uint64_t cfree[(RPC_SVC_CONNS + 63u) / 64u];
     uint32_t sweep;
+    uint32_t rr;   /* 次の step で見始める接続(時間切れで打ち切った続き。段階 15.2)*/
     svc_conn_t conns[RPC_SVC_CONNS];
 };
 #define RPC_W ((RPC_SVC_CONNS + 63u) / 64u)
@@ -977,15 +978,18 @@ static job_result_t svc_tcp_step(job_t *self)
         s->accepted++;
         worked = 1;
     }
-    /* 印の立った接続だけを回る。始める語を step ごとにずらす(先頭の接続だけが時間を使わないように)*/
-    static unsigned rr;
-    rr++;
+    /* 印の立った接続だけを回る。**時間切れで打ち切ったら、次の step はその続きの接続から始める**(段階 15.2)。前は始める語だけを
+     * ずらしていて、語の中はいつも番号の若い接続からだったので、混んでいる間は後ろの接続だけが遅れた。始めの語は 2 回に分けて見る */
+    const unsigned w0 = s->rr >> 6;
+    const uint64_t from = ~0ull << (s->rr & 63u);
     int over = 0;
-    for (unsigned k = 0; k < RPC_W && !over; k++) {
-        const unsigned wi = (k + rr) % RPC_W;
+    for (unsigned k = 0; k <= RPC_W && !over; k++) {
+        const unsigned wi = (w0 + k) % RPC_W;
+        const uint64_t part = k == 0 ? from : k == RPC_W ? ~from : ~0ull;
         uint64_t m = s->act[wi];
         if (__atomic_load_n(&s->rd.w[wi], __ATOMIC_RELAXED) != 0u) m |= __atomic_exchange_n(&s->rd.w[wi], 0u, __ATOMIC_ACQUIRE);
-        s->act[wi] = 0;
+        s->act[wi] = m & ~part;
+        m &= part;
         while (m != 0u) {
             const unsigned b = (unsigned)__builtin_ctzll(m);
             m &= m - 1u;
@@ -994,7 +998,7 @@ static job_result_t svc_tcp_step(job_t *self)
             const int r = conn_step(s, c, t0);
             if (r != 0) worked = 1;
             if (r >= 0 && c->st == SC_ACTIVE && conn_busy(c)) s->act[wi] |= 1ull << b;
-            if (get_us_from(t0) >= RPC_SVC_STEP_US) { s->act[wi] |= m; over = 1; break; }
+            if (get_us_from(t0) >= RPC_SVC_STEP_US) { s->act[wi] |= m; s->rr = (wi * 64u + b + 1u) % (RPC_W * 64u); over = 1; break; }
         }
     }
     /* 印の漏れの保険: 生きている接続を少しずつ順に見る(空きの印の表で生きている接続だけを辿る。smb_svc.c と同じ)*/
