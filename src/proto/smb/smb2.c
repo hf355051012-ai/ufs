@@ -699,15 +699,15 @@ static int do_negotiate(smb_slot_t *sl)
             got_sign = 1;
             const uint32_t ns = kld_le16(d);
             if (ns == 0 || 2u + ns * 2u > dl) return err(sl, ST_INVALID_PARAMETER);
-            int cm = 0, hm = 0, gm = 0;
+            int cm = 0, hm = 0;
             for (uint32_t k = 0; k < ns; k++) {
                 const uint32_t a = kld_le16(d + 2 + 2 * k);
                 cm |= a == SIGN_AES_CMAC;
                 hm |= a == SIGN_HMAC_SHA256;
-                gm |= a == SIGN_AES_GMAC;
             }
-            /* AES-GMAC > AES-CMAC > HMAC-SHA256 の順に選ぶ(Samba と同じ順)*/
-            salg = gm ? SIGN_AES_GMAC : cm ? SIGN_AES_CMAC : hm ? SIGN_HMAC_SHA256 : SIGN_AES_CMAC;
+            /* AES-CMAC > HMAC-SHA256 の順に選ぶ。AES-GMAC は客が出しても選ばない(nonce が MessageId だけで決まり、
+             * 使い回しを防げない。CVE-2026-126983 で Samba も外した)。合うものが無ければ AES-CMAC */
+            salg = !cm && hm ? SIGN_HMAC_SHA256 : SIGN_AES_CMAC;
         }
         off += 8u + dl;
     }
@@ -1003,6 +1003,7 @@ static int do_session_setup(smb_slot_t *sl)
     if (rc == 1) {
         sl->r.status = ST_MORE_PROCESSING_REQUIRED;
         if (!s->reauth) { ch->preauth = PA_SESS; ch->si = si; }   /* 署名はしない(sign = 0)が、前認証に足す */
+        else if (kld_le32(qh(sl) + 16) & FL_SIGNED) { ch->si = si; ch->sign = s->has_keys; }   /* やり直しは元の鍵で(session.reauth7)*/
         return DONE;
     }
     if (rc < 0) {
@@ -1011,6 +1012,18 @@ static int do_session_setup(smb_slot_t *sl)
         sess_free(si);   /* やり直しに失敗したときも消す */
         sl->r.sess_idx = ~0u;
         return err(sl, rc == -1 ? ST_LOGON_FAILURE : ST_INVALID_PARAMETER);
+    }
+    if (s->reauth && (s->ntlm.anonymous != s->anonymous || s->ntlm.uid != s->uid || !ascii_ieq(s->ntlm.user, s->user))) {
+        /* やり直しで身元は変えられない(利用者 → 名前なし、その逆、別の利用者。CVE-2026-120972 の Samba と同じ)。
+         * 認証の失敗と同じくセッションを消し、控えた元の鍵で署名して断る */
+        const uint64_t sid = s->id;
+        s_st.logons_fail++;
+        tomb_sess(si);
+        sess_free(si);
+        sl->r.sess_idx = ~0u;
+        const uint32_t ti = tomb_find(sl, sid);
+        if (ti != ~0u) { ch->tomb = (uint8_t)(ti + 1u); ch->sign = 1; }
+        return err(sl, ST_ACCESS_DENIED);
     }
     s_st.logons_ok++;
     s->expire_sec = s->ntlm.endtime;   /* やり直しでも新しいチケットの終わりにする */
