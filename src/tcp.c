@@ -917,6 +917,9 @@ static int tcp_timewait_find(const netaddr_t *remote_ip, uint16_t remote_port, u
 /*=================================================================
  * 相手の FIN の再送が来た TIME_WAIT の期限を測り直す(RFC 9293 3.10.7.4: TIME-WAIT で FIN を
  * 受けたら ACK を返し、2MSL を測り直す)。
+ *
+ * local_ip は tcp_timewait_find() が返した写しの値を渡す(NULL 不可)。受信の宛先 dst を渡してはいけない: IPv4 で別名の
+ * インターフェースが無いときの dst は NULL で、段階 13.4 からそのまま比べていたので、FIN の再送 1 個で落ちた(段階 15.1)。
  * ===============================================================*/
 static void tcp_timewait_restart(const netaddr_t *remote_ip, uint16_t remote_port, uint16_t local_port,
                                  const netaddr_t *local_ip)
@@ -1035,6 +1038,7 @@ typedef struct {
     netif_t  *bound_ctx;    /* NULL = インターフェースを問わず受け付ける */
     tcp_conn_t *accept_conn;  /* tcp_accept_begin()が渡してきたconn */
     volatile int accept_ready; /* ESTABLISHEDになった = 1(backlog 無効時の直接受理) */
+    uint64_t    accept_since;  /* 受け皿へ直接受理した SYN を受けた時刻(ns)。段階 15.1 */
 
     /* listen backlog。SYN を受けた時点でこの中の 1 本を使って SYN_RCVD へ
      * 進み、tcp_accept_ready_poll() が呼び出し側の tcp_conn_t へ引き渡す。 */
@@ -1136,19 +1140,35 @@ static void tcp_backlog_release(tcp_listener_slot_t *l, unsigned p)
  * 確立済みで引き渡し待ちのものは時間では回収しない(呼び出し側が
  * tcp_accept_begin() を遅らせているだけかもしれない)。
  *
+ * ufs(段階 15.1):
+ *   - 受け皿へ直接受理して確立しないものも同じ時間で回収する。前は回収が無く、握手の途中で途切れた SYN が 1 個あると受け皿が
+ *     SYN_RCVD のまま残り、待ち行列で確立した接続も渡されず、そのポートの受け付けが永久に止まった。
+ *   - 持ち主のコアだけが回収する。接続の表とハッシュの鎖は持ち主のコアがロック無しで使うので、ほかのコアが外すと壊れうる
+ *     (止まったコアの分は tcp_core_abandon() が回収する)。
+ *
  * コール元:
  *   tcp_poll_once_ex()
  * ===============================================================*/
+static void tcp_conn_unregister(tcp_conn_t *conn);
 static void tcp_backlog_reap(void)
 {
     /* 冷たい経路は各コアが回すので、同じエントリを 2 つのコアが同時に回収しないようロックを取る
      * (引き渡し tcp_backlog_handoff() と tcp_unlisten() も同じロックの中で触る)。 */
+    const unsigned me = smp_core_index();
     smp_spin_lock(&s_listener_lock);
     for (unsigned li = 0; li < TCP_LISTENER_TOTAL; li++) {
         tcp_listener_slot_t *l = &s_listeners[li];
         if (!l->in_use) continue;
+        tcp_conn_t *a = l->accept_conn;
+        if (a != NULL && a->state == TCP_SYN_RCVD && a->owner_core == me && !l->accept_ready &&
+            timeout_ms(l->accept_since, TCP_BACKLOG_SYN_TIMEOUT_MS)) {
+            uart_printf("[TCP] accept: 確立しないまま %ums 経過した受け皿を空ける (local_port=%u remote_port=%u)\n",
+                        (unsigned)TCP_BACKLOG_SYN_TIMEOUT_MS, (unsigned)l->port, (unsigned)a->remote_port);
+            tcp_conn_unregister(a);
+            a->state = TCP_CLOSED;
+        }
         for (unsigned p = 0; p < TCP_BACKLOG; p++) {
-            if (!l->pending_used[p]) continue;
+            if (!l->pending_used[p] || l->pending[p].owner_core != me) continue;
             if (l->pending[p].state == TCP_CLOSED) {
                 tcp_backlog_release(l, p);
                 continue;
@@ -7619,15 +7639,13 @@ static int tcp_input_listen(unsigned core, const volatile uint8_t *in, uint16_t 
         smp_spin_unlock(&s_listener_lock);
         return 0;
     }
-    /* 受け皿が用意されているなら従来どおりそこへ直接受理する
-     * (複製が要らないぶん素直で、既存の経路がそのまま残る)。
-     * 用意されていない隙間に届いたぶんだけ待ち行列へ積む。 */
+    /* ufs(段階 15.1): **SYN はまず待ち行列に入れ、確立したものだけを受け皿へ渡す。** 前は受け皿が空いていればそこへ直接
+     * 受理していたので、握手が途切れた SYN 1 個が受け皿を塞ぎ、確立済みの接続が待たされた。受け皿へ直接受理するのは、
+     * 待ち行列が一杯か無効(`backlog 0`)のときだけ。 */
     tcp_listener_slot_t *l = &s_listeners[matched_listener];
-    if (l->accept_conn != NULL && l->accept_conn->state == TCP_CLOSED) {
-        backlog_index = -1;
-    } else {
-        backlog_index = tcp_backlog_find_free(l);
-        if (backlog_index < 0) {
+    backlog_index = tcp_backlog_find_free(l);
+    if (backlog_index < 0) {
+        if (l->accept_conn == NULL || l->accept_conn->state != TCP_CLOSED || l->accept_ready) {
             /* 待ち行列が無効/満杯。Linux が accept キュー溢れでそう
              * するのと同じく黙って捨てる(RST を返すと相手の接続が
              * 即死する -- 段階 1 の教訓)。 */
@@ -7676,6 +7694,8 @@ static int tcp_input_listen(unsigned core, const volatile uint8_t *in, uint16_t 
         l->pending_since[backlog_index] = timer_now();
         l->pending_estab[backlog_index] = 0;
         l->pending_used[backlog_index]  = 1;
+    } else {
+        l->accept_since = timer_now();
     }
     /* ここまでで受け皿(state=SYN_RCVD)と待ち行列の枠を確保し終えた。
      * 以降は自分が掴んだ tcp_conn_t しか触らないので排他を外す
@@ -7735,7 +7755,7 @@ static void tcp_input_noconn(unsigned core, const volatile uint8_t *in, uint16_t
             if (tw.ts_ok) (void)tcp_find_tsval(in, hdr_len, &tsecr);
             tcp_send_bare_ack(&tw.local_ip, tw.local_port, &tw.remote_ip, tw.remote_port,
                               tw.local_seq, fin_seq + fin_payload_len + 1u, tw.ts_ok, tsecr);
-            tcp_timewait_restart(src, src_port, dst_port, dst);
+            tcp_timewait_restart(src, src_port, dst_port, &tw.local_ip);
         }
         return;
     }

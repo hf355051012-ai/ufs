@@ -27,15 +27,22 @@ int  fs_alloc_mount(fs_t *fs, const uint32_t *bmap_cb, uint32_t n);
 void fs_jnl_reset(fs_t *fs);
 int  fs_jsb_write_now(fs_t *fs, int clean);
 
+/* 操作の名前。**種類で引く形で書く**: 前は並びの順だけに頼っていて、段階 13 で足した SHARE が抜け、後ろの名前が 1 つずつずれて
+ * 最後の MKINO が NULL になり、その操作がいちばん長い step になると名前を写す所で落ちた(段階 15.1)。書き忘れは "?" になる。 */
+#define N(x)  [VFS_OP_##x] = #x
+#define N_(x) [VFS_OP_##x##_] = #x
 static const char *const s_opname[VFS_OP_MAX_] = {
-    "?", "LOOKUP", "GETATTR", "SETATTR", "CREATE", "MKDIR", "SYMLINK", "LINK", "REMOVE", "RMDIR", "RENAME",
-    "READ", "WRITE", "READDIR", "FSSTAT", "READLINK", "ALLOCATE", "MKNOD", "ACCESS", "GETXATTR", "SETXATTR",
-    "LISTXATTR", "REMOVEXATTR", "PUNCH", "SEEK", "GETACL", "SETACL", "STREAMDIR", "LOCK", "LOCKT", "LOCKU", "MOUNT", "UNMOUNT", "REAP", "FREEZE", "THAW",
-    "FI", "MKINO",
+    N(LOOKUP), N(GETATTR), N(SETATTR), N(CREATE), N(MKDIR), N(SYMLINK), N(LINK), N(REMOVE), N(RMDIR),
+    N(RENAME), N(READ), N(WRITE), N(READDIR), N(FSSTAT), N(READLINK), N(ALLOCATE), N(MKNOD), N(ACCESS),
+    N(GETXATTR), N(SETXATTR), N(LISTXATTR), N(REMOVEXATTR), N(PUNCH), N(SEEK), N(GETACL), N(SETACL),
+    N(STREAMDIR), N(LOCK), N(LOCKT), N(LOCKU), N(SHARE),
+    N_(MOUNT), N_(UNMOUNT), N_(REAP), N_(FREEZE), N_(THAW), N_(FI), N_(MKINO),
 };
+#undef N
+#undef N_
 #define POLL(op) do { (op)->p.wait = W_NONE; return 0; } while (0)   /* ほかのノードを待つ(次の step でまた見る。段階 12)*/
 static void ctl_done(vfs_op_t *op);
-const char *vfs_op_name(int t) { return (t > 0 && t < VFS_OP_MAX_) ? s_opname[t] : "?"; }
+const char *vfs_op_name(int t) { return (t > 0 && t < VFS_OP_MAX_ && s_opname[t] != 0) ? s_opname[t] : "?"; }
 
 #define WAIT_EVENT(fs, op) do { (op)->p.wait = W_EVENT; (op)->p.wait_gen = (fs)->event_gen; (op)->p.why = __LINE__; return 0; } while (0)
 /* 揃える段: MISS なら待つ、誤りなら終わる */

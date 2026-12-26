@@ -945,7 +945,7 @@ static void cmd_help(void)
                 "  tcpq [clear]             網のコアとファイル側のコアの受け渡し(TCP のリング / UDP の待ち行列)の統計\n"
                 "  txdrop <N>               試験: データを持つ送信のセグメントを N 個に 1 個捨てる(0 = 止める)\n"
                 "  fs ...                   FS(fs help)。fsmodel <種> <回数> [間隔] / fscrash <種> <回数> [k の間隔] / fstorn <種> <回数>\n"
-                "  rpc [stat|clear|test|maxrec <n>|hold <n>|bigpool <MiB>|syncclose on|off|start]  ONC RPC(rpcbind 111 / NFS 2049)の統計・自己検査\n"
+                "  rpc [stat|clear|test|maxrec <n>|hold <n>|bigpool <MiB>|syncclose on|off|gsswin <n>|start]  ONC RPC(rpcbind 111 / NFS 2049)の統計・自己検査\n"
                 "  smb [start|hold <n>|iomax <n>|bigpool <MiB>|user <名前> <パスワード> [uid gid]|encrypt all|share on|off|sign on|off|drop|clear]  SMB 3.1.1(445)\n"
                 "  krb5 [keytab [名前]|apreq <名前>|rcclear|stat]  Kerberos(段階 14): keytab・AP-REQ の検証(設定の置き場のファイル)\n"
                 "  quit                     終わる(NIC を返す)\n");
@@ -1360,6 +1360,7 @@ static void dispatch(char *line)
             rpc_svc_set_max_record((uint32_t)v);
             uart_printf("rpc: 記録の上限 %lu(0 = 既定 %u。次に受ける接続から)\n", v, RPC_SVC_MAX_RECORD);
         } else if (!strncmp(arg, "start", 5)) (void)rpc_services_start();
+        else if (!strncmp(arg, "gsswin", 6)) uart_printf("rpc: RPCSEC_GSS の通番の窓 = %u\n", rpc_gss_set_window((uint32_t)strtoul(arg + 6, NULL, 0)));
         else if (!strncmp(arg, "gssdrop", 7)) uart_printf("rpc: RPCSEC_GSS の文脈 %u を消した\n", rpc_gss_drop_all());
         else if (!strncmp(arg, "gss", 3)) rpc_gss_show();
         else rpc_svc_show();

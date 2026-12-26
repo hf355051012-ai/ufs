@@ -41,6 +41,8 @@ static uint32_t s_gen = 1;
 static int s_gen_seeded;
 static volatile uint32_t s_lock;
 static uint64_t s_tick;
+/* 通番の窓(`rpc gsswin <N>` で狭める。段階 15.1: 窓の外の要求で閉じては繋ぐことを起こす試験用)。印の輪の大きさは変えない */
+static uint32_t s_window = RPC_GSS_WINDOW;
 
 typedef struct {
     uint32_t in_use;
@@ -186,6 +188,12 @@ static void cx_unref(uint32_t idx)
     unlock();
 }
 
+uint32_t rpc_gss_set_window(uint32_t n)
+{
+    s_window = (n == 0u || n > RPC_GSS_WINDOW) ? RPC_GSS_WINDOW : n;
+    return s_window;
+}
+
 uint32_t rpc_gss_drop_all(void)
 {
     uint32_t n = 0;
@@ -233,7 +241,7 @@ static int window_ok(gss_cx_t *x, uint32_t seq)
         return 1;
     }
     const uint32_t diff = x->seq_hi - seq;
-    if (diff >= RPC_GSS_WINDOW) {
+    if (diff >= s_window) {
         s_st.seq_old++;
         if (s_st.diff_drop_min == 0 || diff < s_st.diff_drop_min) s_st.diff_drop_min = diff;
         if (diff > s_st.diff_drop_max) s_st.diff_drop_max = diff;
@@ -393,7 +401,7 @@ static void init_reply(rpc_call_t *c)
     g->verf_len = 0;
     if (ok) {
         uint8_t w[4];
-        kst_be32(w, RPC_GSS_WINDOW);
+        kst_be32(w, s_window);
         g->verf_len = (uint8_t)krb5_gss_get_mic(&x->k, 1, w, 4u, g->verf);
     }
     reply_head(c, &e, RPC_SUCCESS);
@@ -404,7 +412,7 @@ static void init_reply(rpc_call_t *c)
         xdr_put_opaque(&e, h, 8u);
         xdr_put_u32(&e, GSS_S_COMPLETE);
         xdr_put_u32(&e, 0);
-        xdr_put_u32(&e, RPC_GSS_WINDOW);
+        xdr_put_u32(&e, s_window);
         static uint8_t tok[1024];   /* 運び手のジョブだけが使う */
         const uint32_t tl = repl ? krb5_gss_aprep(rep, repl, tok, sizeof(tok)) : 0u;
         xdr_put_opaque(&e, tok, tl);

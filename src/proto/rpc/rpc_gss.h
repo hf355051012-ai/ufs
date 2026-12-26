@@ -69,5 +69,7 @@ void rpc_gss_show(void);
 void rpc_gss_stat_clear(void);
 /* 文脈を全部捨てる(試験用・ufs の再起動の模擬)。戻り値 = 捨てた数 */
 uint32_t rpc_gss_drop_all(void);
+/* 試験用(段階 15.1): 通番の窓を n に狭める(0 = 既定に戻す)。後から作る文脈の客に知らせる値も変わる。戻り値 = 今の窓 */
+uint32_t rpc_gss_set_window(uint32_t n);
 
 #endif /* RPC_GSS_H */
