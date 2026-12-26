@@ -42,7 +42,7 @@ enum { SHAREF_ENCRYPT_DATA = 0x8000u };
 _Static_assert(0x1000u + SMB_SESSIONS <= 0x10000u, "SessionId の下 16 ビットに入る数");
 _Static_assert(SMB_TREES < 0xFFFu, "TreeId の下 12 ビットに入る数");
 #define SMB_SHARES   4u
-#define SMB_CREDITS_MAX 8192u   /* Samba の既定(smb2 max credits)と同じ。メッセージ番号の窓は持たないので、上げても表は要らない */
+#define SMB_CREDITS_MAX 8192u   /* Samba の既定(smb2 max credits)と同じ。通番の窓(s_midw)の幅でもある。64 の倍数 */
 #define SMB_COMPOUND_MAX 32u
 #define SMB_HOLD_MAX 8u       /* 中間応答なしで待つときに抱える前の答えの数 */
 #define DONE  0
@@ -59,7 +59,10 @@ typedef struct {
     uint32_t cli_caps;
     uint8_t  client_guid[16];
     uint8_t  preauth[64];
-    uint32_t credits;          /* 客が持っているクレジット */
+    /* 通番の窓(MS-SMB2 3.3.1.1 の CommandSequenceWindow): 使ってよい MessageId は [mid_low, mid_low + mid_n)のうち
+     * s_midw に印の無いもの。クレジットを渡すと上へ広がり、下から続けて使われた分だけ下が進む */
+    uint64_t mid_low;
+    uint32_t mid_n;
     uint8_t  authed;           /* 名前のある認証が通った(MS-SMB2 の ConstrainedConnection が FALSE)*/
     uint32_t ip;
     /* この接続へ送るもの(ブレークの知らせと、起きた待つ要求)の数。smb2_async_ready が接続ごと・step ごとに何度も
@@ -119,6 +122,8 @@ typedef struct {
 } share_t;
 
 static conn_t  s_conn[SMB_CONNS];
+_Static_assert(SMB_CREDITS_MAX % 64u == 0u, "通番の印は 64 個ずつ");
+static uint64_t s_midw[SMB_CONNS][SMB_CREDITS_MAX / 64u];   /* 使った通番の印(番号 % SMB_CREDITS_MAX。窓の外は必ず 0)*/
 /* 接続の ClientGuid の要約(16 バイトを 4 バイトに畳んだもの)。smb2_guid_sess が全部のセッションを見るとき、
  * 合わない接続の conn_t を触らずに飛ばすため(段階 10、PLAN.md 7.1 の区切り D)。client_guid を書くところで一緒に書く */
 static uint32_t s_cguid_h[SMB_CONNS];
@@ -197,7 +202,7 @@ static struct {
     uint64_t krb_prep;          /* 準備で Kerberos の検証を始めた(段階 14.2)*/
     uint64_t expired;           /* 期限の切れたセッションで断った */
     uint64_t sessions, logons_ok, logons_fail, trees;
-    uint64_t not_smb2, bad_hdr, neg_again, before_neg;
+    uint64_t not_smb2, bad_hdr, neg_again, before_neg, bad_mid;
 } s_st;
 
 /* 応答 1 つの後始末の情報(finish で使う)*/
@@ -514,7 +519,9 @@ void smb2_conn_open(uint32_t ci, uint32_t gen)
     kmemset(c, 0, sizeof(*c));
     c->in_use = 1;
     c->gen = gen;
-    c->credits = 1;
+    c->mid_low = 0;
+    c->mid_n = 1;   /* 最初は 0 番だけ */
+    kmemset(s_midw[ci], 0, sizeof(s_midw[ci]));
     s_cguid_h[ci] = guid_h(c->client_guid);
     smb_svc_remote(ci, &c->ip);
 }
@@ -1303,14 +1310,73 @@ static int chunk_needs_sign(smb_slot_t *sl, const chunk_t *ch)
     return ch->si != ~0u && s_sess[ch->si].has_keys;
 }
 
-/* クレジット: 使った分は引いてある。求められた分(少なくとも 1)を渡す。上限 SMB_CREDITS_MAX */
-static void tf_nonce(sess_t *s, uint8_t *tf);
-static uint32_t credit_grant(conn_t *c, uint32_t req)
+/* 番号 mid の入る語で、mid から続けて使える数 k(n まで)と、その印 */
+static inline uint32_t mid_span(uint64_t mid, uint32_t n, uint32_t *word, uint64_t *mask)
 {
+    const uint32_t b = (uint32_t)(mid % SMB_CREDITS_MAX), o = b & 63u;
+    const uint32_t k = n < 64u - o ? n : 64u - o;
+    *word = b / 64u;
+    *mask = (k == 64u ? ~0ull : (1ull << k) - 1u) << o;
+    return k;
+}
+
+/* 通番 mid から n 個を使う。-1 = 窓の外か、使った番号を含む(何も変えない)*/
+static int mid_use(uint32_t ci, uint64_t mid, uint32_t n)
+{
+    conn_t *c = &s_conn[ci];
+    uint64_t *w = s_midw[ci], mask;
+    uint32_t i, k;
+    if (mid < c->mid_low || mid - c->mid_low >= c->mid_n || n > c->mid_n - (uint32_t)(mid - c->mid_low)) return -1;
+    for (uint32_t d = 0; d < n; d += k) { k = mid_span(mid + d, n - d, &i, &mask); if (w[i] & mask) return -1; }
+    for (uint32_t d = 0; d < n; d += k) { k = mid_span(mid + d, n - d, &i, &mask); w[i] |= mask; }
+    /* 下を進める(語ごと。過ぎた番号の印は消す)*/
+    while (c->mid_n) {
+        k = mid_span(c->mid_low, c->mid_n, &i, &mask);
+        const uint64_t un = ~w[i] & mask;
+        if (un) {
+            k = (uint32_t)__builtin_ctzll(un) - (uint32_t)(c->mid_low % 64u);
+            mask &= (un & -un) - 1u;
+        }
+        w[i] &= ~mask;
+        c->mid_low += k;
+        c->mid_n -= k;
+        if (un) break;
+    }
+    return 0;
+}
+
+/* 受けたメッセージの全部の要求の通番を使う(MS-SMB2 3.3.5.2.3)。処理の前に一度だけ。CANCEL は番号を使わない。
+ * 頭の崩れた所で止める(run が断る)。-1 = 接続を切る */
+static int mid_check(smb_slot_t *sl)
+{
+    uint32_t off = 0;
+    for (uint32_t i = 0; i < SMB_COMPOUND_MAX && sl->plain_len - off >= SMB_HDR; i++) {
+        const uint8_t *h = sl->msg + off;
+        if (kmemcmp(h, "\xFESMB", 4) != 0) break;
+        const uint32_t next = kld_le32(h + 20), charge = kld_le16(h + 6);
+        if (kld_le16(h + 12) != CMD_CANCEL && mid_use(sl->ci, kld_le64(h + 24), charge ? charge : 1u) != 0) {
+            const conn_t *c = &s_conn[sl->ci];
+            if (s_st.bad_mid++ < 8u)
+                osal_log(OSAL_LOG_INFO, "smb2: 通番が使えないので接続を切る(MessageId %llu + %u、窓 %llu + %u、コマンド %u、接続 %u)\n",
+                         (unsigned long long)kld_le64(h + 24), charge, (unsigned long long)c->mid_low, c->mid_n, kld_le16(h + 12), sl->ci);
+            return -1;
+        }
+        if (next == 0 || (next & 7u) || next < SMB_HDR || next >= sl->plain_len - off) break;
+        off += next;
+    }
+    return 0;
+}
+
+/* クレジット: 求められた分(少なくとも 1)を渡し、通番の窓を上へ広げる。窓の幅(使われずに残る古い番号を含む)の上限
+ * SMB_CREDITS_MAX。窓が空なら必ず 1 は渡せる */
+static void tf_nonce(sess_t *s, uint8_t *tf);
+static uint32_t credit_grant(const smb_slot_t *sl, uint32_t req)
+{
+    conn_t *c = &s_conn[sl->ci];
+    if (c->gen != sl->gen) return 0;   /* 閉じた接続の遅れた答え。同じ席の新しい接続の窓を広げない */
     uint32_t g = req ? req : 1u;
-    if (c->credits + g > SMB_CREDITS_MAX) g = SMB_CREDITS_MAX > c->credits ? SMB_CREDITS_MAX - c->credits : 0u;
-    if (g == 0 && c->credits == 0) g = 1;
-    c->credits += g;
+    if (g > SMB_CREDITS_MAX - c->mid_n) g = SMB_CREDITS_MAX - c->mid_n;
+    c->mid_n += g;
     return g;
 }
 
@@ -1327,8 +1393,8 @@ static uint32_t finish(smb_slot_t *sl)
         chunk_t *ch = &s_fin[k].ch[i];
         const uint32_t end = (i + 1u < s_fin[k].n) ? s_fin[k].ch[i + 1].off : r->out_len;
         uint8_t *h = bd + ch->off;
-        /* クレジット: 使った分を引き、求められた分(少なくとも 1)を渡す。上限 SMB_CREDITS_MAX */
-        kst_le16(h + 14, ch->nocredit ? 0 : (uint16_t)credit_grant(c, ch->credit_req));
+        /* クレジット: 求められた分(少なくとも 1)を渡す(使った分は mid_check で引いた)*/
+        kst_le16(h + 14, ch->nocredit ? 0 : (uint16_t)credit_grant(sl, ch->credit_req));
         if (ch->preauth == PA_CONN) sha512_2(c->preauth, h, end - ch->off);
         if (ch->preauth == PA_SESS && ch->si != ~0u) sha512_2(s_sess[ch->si].preauth, h, end - ch->off);
         if (ch->preauth == PA_CHAN && !chunk_needs_sign(sl, ch)) sha512_2(s_chan[ch->chan].preauth, h, end - ch->off);
@@ -2040,7 +2106,7 @@ static uint32_t park(smb_slot_t *sl)
     s_as.parked++;
     r->in_off = sl->plain_len;
     if (quiet) {
-        /* 前の答えを抱える(クレジットはやり直しの答えで渡す。使った分は run で引いた)*/
+        /* 前の答えを抱える(クレジットはやり直しの答えで渡す。使った分は mid_check で引いた)*/
         a->quiet = 1;
         a->hold_len = r->out_before;
         a->hold_prev = r->prev_out;
@@ -2052,8 +2118,8 @@ static uint32_t park(smb_slot_t *sl)
         s_as.quiet++;
         return finish(sl);
     }
-    /* 中間応答のクレジット(使った分は run で引いた)*/
-    interim_put(sl, h, a, credit_grant(&s_conn[sl->ci], kld_le16(h + 14)));
+    /* 中間応答のクレジット(使った分は mid_check で引いた)*/
+    interim_put(sl, h, a, credit_grant(sl, kld_le16(h + 14)));
     return finish(sl);
 }
 
@@ -2263,8 +2329,6 @@ static uint32_t run(smb_slot_t *sl)
         ch->si = ~0u;
         ch->credit_req = kld_le16(h + 14);
         ch->charge = kld_le16(h + 6);
-        const uint32_t charge = ch->charge ? ch->charge : 1u;
-        c->credits = c->credits > charge ? c->credits - charge : 0u;
         r->status = ST_SUCCESS;
         r->sess_idx = r->tree_idx = ~0u;
         set_blen(sl, 0);
@@ -2322,6 +2386,7 @@ uint32_t smb2_process(smb_slot_t *sl)
         r->encrypted = 1;
         r->enc_sess = sl->w.si;
     }
+    if (mid_check(sl) != 0) return SMB_CLOSE;
     return run(sl);
 }
 
@@ -2506,11 +2571,12 @@ void smb2_show(void)
              (unsigned long long)s_st.logons_fail, nt, (unsigned long long)s_st.trees, s_encrypt_all ? "全部" : "求められたら",
              s_sign_required ? "あり" : "なし");
     osal_log(OSAL_LOG_INFO, "smb2: 要求 %llu、暗号で来た %llu(開けない %llu)、署名 合った %llu / 違う %llu、署名なしで断った %llu、"
-             "暗号なしで断った %llu、SMB1 %llu、頭が違う %llu、NEGOTIATE の前 %llu / 二度目 %llu\n",
+             "暗号なしで断った %llu、SMB1 %llu、頭が違う %llu、NEGOTIATE の前 %llu / 二度目 %llu、通番が使えない %llu\n",
              (unsigned long long)s_st.msgs, (unsigned long long)s_st.encrypted_in, (unsigned long long)s_st.decrypt_fail,
              (unsigned long long)s_st.sign_ok, (unsigned long long)s_st.sign_bad, (unsigned long long)s_st.unsigned_denied,
              (unsigned long long)s_st.enc_denied, (unsigned long long)s_st.not_smb2, (unsigned long long)s_st.bad_hdr,
-             (unsigned long long)s_st.before_neg, (unsigned long long)s_st.neg_again);
+             (unsigned long long)s_st.before_neg, (unsigned long long)s_st.neg_again,
+             (unsigned long long)s_st.bad_mid);
     osal_log(OSAL_LOG_INFO, "smb2: Kerberos の検証を準備で始めた %llu、期限の切れたセッションで断った %llu\n",
              (unsigned long long)s_st.krb_prep, (unsigned long long)s_st.expired);
     static const char *const names[CMD_MAX_ + 1] = {
