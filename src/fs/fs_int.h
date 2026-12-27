@@ -65,7 +65,13 @@ typedef struct {
 
 /* ---- txn ---- */
 enum { TX_IDLE = 0, TX_RUNNING, TX_COPYING, TX_WRITING };
-typedef struct { uint64_t blk; uint32_t len; uint8_t meta; uint8_t unmap; } fs_range_t;   /* unmap = UNMAP の完了待ち */
+typedef struct { uint64_t blk; uint32_t len; uint8_t meta; uint8_t unmap; } fs_range_t;   /* unmap = UM_* */
+/* 解放したブロックの UNMAP(段階 16.5): 0 = まだ使い回せない、UM_DATA = 確定の後に出したデータ、UM_READY = 出すのを待つ、
+ * UM_SLOT + i = um[i] で出した。隣り合う範囲を 1 つの枠にまとめ、完了まで使い回さない */
+enum { UM_DATA = 1, UM_READY = 2, UM_SLOT = 16 };
+#define FS_UMS     8u        /* 同時に出す UNMAP(まとめたもの)*/
+#define FS_UM_LEN  32768u    /* 1 つにまとめる上限(ブロック)*/
+enum { UMS_FREE = 0, UMS_BUILT, UMS_SENT, UMS_DONE };
 typedef struct {
     int      state;
     uint64_t seq;
@@ -144,7 +150,7 @@ typedef struct {
     uint64_t commits, commit_blocks, commit_max_blocks, commits_grouped_ops;
     uint64_t ckpts, ckpt_blocks;
     uint64_t meta_reads, meta_read_err, crc_err, pi_err, self_err;
-    uint64_t data_read_blocks, data_write_blocks, unmaps;
+    uint64_t data_read_blocks, data_write_blocks, unmaps, bt_merges;
     uint64_t data_read_ios, data_write_ios;
     uint64_t wr_seg[4];
     uint64_t lat_sum_us[2], lat_n[2], lat_max_us[2];   /* READ / WRITE の受けてから答えるまで(区切り J の調べ)*/
@@ -224,6 +230,7 @@ extern volatile int g_fs_test_nojournal;       /* 1 = ジャーナルを使わ�
 extern volatile int g_fs_test_commit_nowait;   /* 1 = ジャーナルの書き込みの完了を待たずに確定とする */
 extern volatile int g_fs_test_unordered;       /* 1 = データの書き込みの完了を待たずに handle を返す(ordered を破る)*/
 extern volatile int g_fs_test_noseed;          /* 1 = mkfs が crc_seed を 0 にする(版 3 までと同じ。U11 の陰性対照)*/
+extern volatile int g_fs_test_nometaunmap;     /* 1 = 解放したメタデータを UNMAP しない(16.5 の前の形)*/
 extern volatile int g_fs_test_nounmap;         /* 1 = 解放したデータを UNMAP しない(古い中身が残る。見えたら分かる)*/
 extern volatile int g_fs_test_freeze_nostop;   /* 1 = freeze が新しい変更を止めない(段階 7 の陰性対照)*/
 extern volatile int g_fs_test_busy_nowake;     /* 1 = ブロック側に断られた待ちを起こさない(段階 7 で踏んだ止まりの陰性対照)*/
@@ -331,6 +338,10 @@ typedef struct fs {
     fs_range_t      busy[FS_BUSY_MAX];
     uint64_t        busy_txn[FS_BUSY_MAX];   /* この txn が確定したら使える。UINT64_MAX = 次の checkpoint まで */
     uint32_t        nbusy;
+    struct { uint64_t blk; uint32_t len; uint32_t st; } um[FS_UMS];   /* まとめて出す UNMAP(段階 16.5)*/
+    uint32_t        um_rdy;          /* busy のうち UM_READY の数 */
+    uint32_t        um_nb;           /* 前に見たときの nbusy */
+    uint64_t        um_t;            /* それが変わった時刻(暇なときに checkpoint を求める)*/
     /* 錠・操作 */
     fs_lock_t       locks[FS_LOCKS];
     vfs_op_t       *ops_head, *ops_tail;
@@ -485,7 +496,8 @@ enum { IO_META_READ = 1, IO_HOME_WRITE, IO_JNL_WRITE, IO_JSB_WRITE, IO_DATA_READ
        IO_REPLAY_HOME, IO_YIELD_HOME, IO_RESIZE };   /* 段階 12: 再生で本来の場所の頭を読む / トークンを返す前に本来の場所へ書く */
 int      fs_io_submit_read(fs_t *fs, fs_io_t *io, uint64_t blkno, uint32_t nblocks);
 int      fs_io_submit_write(fs_t *fs, fs_io_t *io, uint64_t blkno, uint32_t nblocks);
-int      fs_io_unmap(fs_t *fs, uint64_t blkno, uint32_t nblocks);   /* 完了で fs_busy_unmap_done() */
+#define FS_UM_NONE 0xFFFFFFFFu
+int      fs_io_unmap(fs_t *fs, uint64_t blkno, uint32_t nblocks, uint32_t slot);   /* 完了で fs_busy_unmap_done()。slot = um の枠。戻り値 BLK_* */
 void     fs_wake(fs_t *fs);
 
 /* ---- fs_bt.c: B+ 木 ---- */
@@ -503,6 +515,9 @@ void    *fs_bt_val(fs_bt_t *bt, const fs_cur_t *c);
 uint32_t fs_bt_val_cb(const fs_cur_t *c);
 /* 揃える: key を入れる / 消すのに要る道を揃える。0 / FS_MISS */
 int      fs_bt_prepare(fs_bt_t *bt, fs_key_t key, vfs_op_t *op);
+/* 消す前に: 道に加えて、合わせられそうな隣の節も揃える(段階 16.5)*/
+int      fs_bt_prepare_del(fs_bt_t *bt, fs_key_t key, vfs_op_t *op);
+extern uint32_t g_fs_bt_merge;       /* 0 = 隣と合わせない(16.5 の前の形)*/
 /* 変える(道は揃っていること)。0 / -VFS_ENOSPC / -VFS_EEXIST */
 int      fs_bt_insert(fs_bt_t *bt, fs_key_t key, const void *val, vfs_op_t *op);
 int      fs_bt_delete(fs_bt_t *bt, fs_key_t key, vfs_op_t *op);
@@ -537,7 +552,8 @@ uint64_t fs_free_blocks(fs_t *fs);
 uint64_t fs_reserved_blocks(fs_t *fs);
 int      fs_busy_room(fs_t *fs);
 void     fs_busy_release(fs_t *fs, uint64_t committed_seq, int ckpt_done);
-void     fs_busy_mark_unmap(fs_t *fs, uint64_t seq, uint64_t blk, uint32_t len);
+void     fs_busy_mark_unmap(fs_t *fs, uint64_t seq, uint64_t blk, uint32_t len, int sent);
+void     fs_busy_unmap_step(fs_t *fs);
 void     fs_busy_unmap_done(fs_t *fs, uint64_t blk, uint32_t len);
 void     fs_alloc_reset(fs_t *fs);
 int      fs_agt_load(fs_t *fs, vfs_op_t *op);
@@ -688,6 +704,7 @@ int      fs_tok_blk_needed(fs_t *fs, uint64_t blk);
 int      fs_tok_get(fs_t *fs, uint32_t slot, int mode, vfs_op_t *op);   /* 0 / FS_MISS(求めて待つ)*/
 int      fs_tok_try(fs_t *fs, uint32_t slot, int mode);                 /* 1 = 持っている・取れた */
 int      fs_tok_held(fs_t *fs, uint32_t slot, int mode);
+int      fs_tok_steady(fs_t *fs, uint64_t blk);
 void     fs_tok_check_dirty(fs_t *fs, uint32_t cb);
 int      fs_pool_ready(fs_t *fs, uint32_t est);
 int      fs_pool_take(fs_t *fs, uint64_t *blk);

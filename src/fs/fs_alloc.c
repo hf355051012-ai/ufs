@@ -56,24 +56,25 @@ static uint32_t prev_set_end(const uint8_t *m, uint32_t from, uint32_t floor)
     return floor;
 }
 
-/* 一番長い空き(0 の並び)*/
+/* 一番長い空き(0 の並び)。64 ビットずつ見る: 並びを 1 つずつたどると、1 ブロックおきの空き(1 枚に 16,000 個)で
+ * 1 枚 120 us かかり、組に読み込む step が 148 us になった(段階 16.5)*/
 uint32_t fs_bm_lrun(const uint8_t *m, uint32_t nbits)
 {
-    uint32_t best = 0, i = 0;
-    while (i < nbits) {
-        const uint32_t e = next_set(m, i, nbits);
-        if (e - i > best) best = e - i;
-        /* 立っている並びを飛ばす */
-        i = e;
-        while (i < nbits) {
-            const uint64_t v = ~(wd(m, i >> 6) >> (i & 63u));
-            const uint32_t left = 64u - (i & 63u);
-            const uint32_t z = v ? (uint32_t)__builtin_ctzll(v) : 64u;
-            if (z < left) { i += z; break; }
-            i += left;
-        }
+    uint32_t best = 0, cur = 0;   /* cur = いま見ている語の手前で終わる空きの長さ */
+    for (uint32_t i = 0; i < nbits; i += 64u) {
+        uint64_t w = wd(m, i >> 6);
+        if (nbits - i < 64u) w |= ~0ull << (nbits - i);
+        if (w == 0) { cur += 64u; continue; }
+        cur += (uint32_t)__builtin_ctzll(w);
+        if (cur > best) best = cur;
+        cur = (uint32_t)__builtin_clzll(w);
+        if (best >= 62u) continue;   /* 語の中だけの空きは 62 まで */
+        /* 語の中に best より長い空きがあるか: best 個ずらして重ね、残ったときだけ数える */
+        uint64_t f = ~w;
+        for (uint32_t k = best; k && f; ) { const uint32_t h = (k + 1u) / 2u; f &= f >> h; k -= h; }
+        for (; f; f &= f >> 1) best++;
     }
-    return best;
+    return cur > best ? cur : best;
 }
 
 /* ---- 解放待ちの枠 ---- */
@@ -737,16 +738,21 @@ void fs_free(fs_t *fs, uint64_t pblk, uint32_t len, int meta)
 
 /* 確定した txn(committed_seq まで)のデータの範囲と、checkpoint が済んだらメタデータの範囲を戻す */
 void fs_busy_release(fs_t *fs, uint64_t committed_seq, int ckpt_done)
-{
+{   /* ckpt_done = 2: unmount の最後(もう割り当てないので、ほかのノードの周回を待たない)*/
     uint32_t w = 0;
     for (uint32_t i = 0; i < fs->nbusy; i++) {
         const int meta = fs->busy[i].meta;
         /* UNMAP を出した範囲は、その完了まで使わない(完了の順が入れ替わると、UNMAP が使い回した後の書き込みを
          * 追い越して 0 にする)*/
         const int rel = fs->busy[i].unmap ? 0
-                      : meta ? (fs->multi ? fs_node_round() >= fs->busy_txn[i] + 2u : ckpt_done)
+                      : meta ? (fs->multi && ckpt_done != 2 ? fs_node_round() >= fs->busy_txn[i] + 2u : ckpt_done)
                       : fs->busy_txn[i] <= committed_seq;
-        if (rel) {
+        if (rel && meta && !g_fs_test_nounmap && !g_fs_test_nometaunmap) {
+            /* メタデータも、使い回せるようになってから UNMAP する(段階 16.5)。早く出すと、このノードの checkpoint が
+             * 古い中身を書き戻す */
+            fs->busy[i].unmap = UM_READY;
+            fs->um_rdy++;
+        } else if (rel) {
             busy_clear(fs, fs->busy[i].blk, fs->busy[i].len);
             continue;
         }
@@ -757,12 +763,68 @@ void fs_busy_release(fs_t *fs, uint64_t committed_seq, int ckpt_done)
     fs->nbusy = w;
 }
 
-/* 確定した txn seq のデータの範囲 [blk, blk+len) に UNMAP を出す: 完了まで待ちに残す */
-void fs_busy_mark_unmap(fs_t *fs, uint64_t seq, uint64_t blk, uint32_t len)
+#define UM_LOOK 256u   /* 1 回に枠へ割り振る範囲の数 */
+#define UM_IDLE_US 500000u
+/* 待っている UNMAP を、隣り合う範囲をまとめて出す。終わったものを使えるように戻す(step ごと)*/
+void fs_busy_unmap_step(fs_t *fs)
+{
+    if (fs->failed) return;
+    unsigned done = 0, room = 0;
+    for (uint32_t s = 0; s < FS_UMS; s++) { done += fs->um[s].st == UMS_DONE; room += fs->um[s].st == UMS_FREE; }
+    if (done || (fs->um_rdy && room)) {
+        uint32_t w = 0, look = 0;
+        for (uint32_t i = 0; i < fs->nbusy; i++) {
+            fs_range_t *r = &fs->busy[i];
+            if (r->unmap >= UM_SLOT && fs->um[r->unmap - UM_SLOT].st == UMS_DONE) { busy_clear(fs, r->blk, r->len); continue; }
+            if (r->unmap == UM_READY && look < UM_LOOK) {
+                uint32_t s, fr = FS_UMS;
+                look++;
+                for (s = 0; s < FS_UMS; s++) {
+                    if (fs->um[s].st == UMS_FREE && fr == FS_UMS) fr = s;
+                    if (fs->um[s].st != UMS_BUILT || fs->um[s].len + r->len > FS_UM_LEN) continue;
+                    if (fs->um[s].blk + fs->um[s].len == r->blk) { fs->um[s].len += r->len; break; }
+                    if (r->blk + r->len == fs->um[s].blk) { fs->um[s].blk = r->blk; fs->um[s].len += r->len; break; }
+                }
+                if (s == FS_UMS && fr < FS_UMS) {
+                    s = fr;
+                    fs->um[s].blk = r->blk;
+                    fs->um[s].len = r->len;
+                    fs->um[s].st = UMS_BUILT;
+                }
+                if (s < FS_UMS) { r->unmap = (uint8_t)(UM_SLOT + s); fs->um_rdy--; }
+            }
+            fs->busy[w] = fs->busy[i];
+            fs->busy_txn[w] = fs->busy_txn[i];
+            w++;
+        }
+        fs->nbusy = w;
+        for (uint32_t s = 0; s < FS_UMS; s++) if (fs->um[s].st == UMS_DONE) fs->um[s].st = UMS_FREE;
+        if (done) fs_wake(fs);
+    }
+    for (uint32_t s = 0; s < FS_UMS; s++) {
+        if (fs->um[s].st != UMS_BUILT) continue;
+        const int rc = fs_io_unmap(fs, fs->um[s].blk, fs->um[s].len, s);
+        if (rc == BLK_EBUSY) break;   /* 次の step で出し直す */
+        fs->um[s].st = rc == BLK_OK ? UMS_SENT : UMS_DONE;   /* 受けられない範囲は、出さずに使えるようにする */
+    }
+    /* 暇になっても、解放したメタデータが checkpoint(複数コアは周回)を待ったまま残らないように求める */
+    if (fs->nbusy != fs->um_nb) { fs->um_nb = fs->nbusy; fs->um_t = timer_now(); }
+    else if (fs->mounted && !fs->frozen && !fs->um_rdy && timeout_us(fs->um_t, UM_IDLE_US)) {
+        fs->um_t = timer_now();
+        fs_busy_release(fs, fs->committed_seq, 0);
+        if (fs->multi) fs_node_round_want(fs_node_round() + 2u); else if (!fs->ckpt_state) fs->ckpt_req = 1;
+    }
+}
+
+/* 確定した txn seq のデータの範囲 [blk, blk+len) に UNMAP を出した(sent = 0: 断られたので後で出す)。完了まで待ちに残す */
+void fs_busy_mark_unmap(fs_t *fs, uint64_t seq, uint64_t blk, uint32_t len, int sent)
 {
     for (uint32_t i = 0; i < fs->nbusy; i++) {
         fs_range_t *r = &fs->busy[i];
-        if (!r->meta && fs->busy_txn[i] == seq && r->blk >= blk && r->blk + r->len <= blk + len) r->unmap = 1;
+        if (!r->meta && fs->busy_txn[i] == seq && r->unmap == 0 && r->blk >= blk && r->blk + r->len <= blk + len) {
+            r->unmap = sent ? UM_DATA : UM_READY;
+            fs->um_rdy += !sent;
+        }
     }
 }
 
@@ -771,7 +833,7 @@ void fs_busy_unmap_done(fs_t *fs, uint64_t blk, uint32_t len)
     uint32_t w = 0;
     for (uint32_t i = 0; i < fs->nbusy; i++) {
         fs_range_t *r = &fs->busy[i];
-        if (r->unmap && r->blk >= blk && r->blk + r->len <= blk + len) {
+        if (r->unmap == UM_DATA && r->blk >= blk && r->blk + r->len <= blk + len) {
             busy_clear(fs, r->blk, r->len);
             continue;
         }
@@ -830,6 +892,8 @@ void fs_alloc_reset(fs_t *fs)
     fs->nhot = 0;
     fs->hot_use = 0;
     fs->nbusy = 0;
+    fs->um_rdy = 0;
+    kmemset(fs->um, 0, sizeof(fs->um));
     fs->rf_ag = rf_first(fs);
     fs->rf_j = fs->rf_seen = 0;
     fs->rf_dry = fs->rf_part = fs->rf_win = fs->rf_nowin = 0;

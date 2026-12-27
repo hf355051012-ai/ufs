@@ -719,7 +719,7 @@ static int do_truncate(fs_t *fs, vfs_op_t *op)
         const fs_key_t ek = fs_bt_key(&bt, &c);
         const fs_ext_t *e = (const fs_ext_t *)fs_bt_val(&bt, &c);
         if (ek + e->len <= nb) { p->state = TR_META; return 0; }
-        TRY(fs, op, fs_bt_prepare(&bt, ek, op));
+        TRY(fs, op, fs_bt_prepare_del(&bt, ek, op));
         TRY(fs, op, fs_txn_begin(fs, op, 24));
         (void)fs_tok_acquire(fs, TOK_INODE, ip->ino, TOK_WRITE, op);
         const uint32_t leaf = c.cb[0];
@@ -897,7 +897,7 @@ static int do_punch(fs_t *fs, vfs_op_t *op)
         if (ek + e.len <= b0) { p->state = PH_META; return 0; }   /* もう範囲に重ならない */
         const fs_key_t rk = b1;
         const int right = ek + e.len > b1;
-        TRY(fs, op, fs_bt_prepare(&bt, ek, op));
+        TRY(fs, op, fs_bt_prepare_del(&bt, ek, op));
         if (right) TRY(fs, op, fs_bt_prepare(&bt, rk, op));
         TRY(fs, op, fs_txn_begin(fs, op, 24));
         (void)fs_tok_acquire(fs, TOK_INODE, ip->ino, TOK_WRITE, op);
@@ -1113,7 +1113,7 @@ int fs_reap_step(fs_t *fs, vfs_op_t *op)
             TRY(fs, op, fs_iget(fs, tino, &tp, &tcb, op));
             TRY(fs, op, fs_iget(fs, ino, &ip, &icb, op));
             fs_extent_bt(fs, &dbt, ip, icb);
-            TRY(fs, op, fs_bt_prepare(&dbt, dk, op));
+            TRY(fs, op, fs_bt_prepare_del(&dbt, dk, op));
             TRY(fs, op, fs_orph_prep(fs, tino, op));
             TRY(fs, op, fs_txn_begin(fs, op, 28));
             if (fs_iget(fs, ino, &ip, &icb, op) < 0) { FS_SET_RO(fs); FAIL(op, VFS_EIO); }
@@ -1179,7 +1179,7 @@ int fs_reap_step(fs_t *fs, vfs_op_t *op)
         WAIT_EVENT(fs, op);   /* 次の周回で次の葉(一気にやらない)*/
     }
     const fs_key_t ik = ino;
-    TRY(fs, op, fs_bt_prepare(fs_itree(fs, ik), ik, op));
+    TRY(fs, op, fs_bt_prepare_del(fs_itree(fs, ik), ik, op));
     TRY(fs, op, fs_orph_prep(fs, ino, op));
     TRY(fs, op, fs_txn_begin(fs, op, 20));
     if (fs_orph_del(fs, ino, op) < 0 || fs_bt_delete(fs_itree(fs, ik), ik, op) < 0) { FS_SET_RO(fs); FAIL(op, VFS_EIO); }

@@ -1293,6 +1293,15 @@ static void dispatch(char *line)
         else (void)fs_resize_test(agb ? agb : 2048u, p);
     } else if (!strcmp(line, "fsmkfs")) {
         (void)fs_mkfs_test(!strcmp(arg, "noclear"));
+    } else if (!strcmp(line, "fsbal") && !strncmp(arg, "crash", 5)) {
+        char *e1, *e2;
+        const unsigned long sd = strtoul(arg + 5, &e1, 0);
+        const long no = strtol(e1, &e2, 0), st = strtol(e2, NULL, 0);
+        (void)fs_crash_bal_test((uint32_t)sd, no > 0 ? (int)no : 200, st > 0 ? (int)st : 1);
+    } else if (!strcmp(line, "fsbal")) {
+        char *e1;
+        const unsigned long nf = strtoul(arg, &e1, 0);
+        (void)fs_bal_test(nf ? (uint32_t)nf : 20000u, strstr(e1, "nomerge") ? 1 : strstr(e1, "nounmap") ? 2 : 0);
     } else if (!strcmp(line, "fsmany")) {
         (void)fs_many_test(arg[0] ? (uint32_t)strtoul(arg, NULL, 0) : 20000u);
     } else if (!strcmp(line, "fsfrag")) {

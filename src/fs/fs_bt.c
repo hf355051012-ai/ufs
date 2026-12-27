@@ -6,7 +6,9 @@
  *         ファイルの extent は 10 個まで inode の中に同じ並びで置き(根が 0 の間)、超えたら葉のブロックへ移す(版 4)。
  *   内側: key(8)+ 子の番地(8)。key[i] は子 i の部分木の key の下限(分けたときの値。消しても直さない)。
  *         探すときは「key[i] <= 探す key の最大の i」(無ければ 0)の子へ降りる。
- * 消すときは釣り合わせない(葉が空になったら親から外して解放し、根の子が 1 つになったら根を縮める)。
+ * 消したとき: 空になった葉は親から外して解放し、根の子が 1 つになったら根を縮める。節が半分以下になり、隣の節と合わせて
+ * 1 つに収まるなら、右を左へ合わせて右を解放する(段階 16.5)。隣が揃っていない・トークンが無いときは合わせない
+ * (次に消すときにまた見る)。詰まり具合だけの処理なので、合わせなくても木は正しい。
  * 変える関数は、道が揃っていること(fs_bt_prepare)を前提にする(途中で読みを待たない)。
  * ===============================================================*/
 #include "fs_int.h"
@@ -526,23 +528,10 @@ static void free_node(fs_bt_t *bt, uint32_t cb)
     fs_bforget(bt->fs, blk);
 }
 
-/* 葉(段 0)が空になった後の始末: 空の節を親から外して解放し、根の子が 1 つなら根を縮める */
-static void shrink_after(fs_bt_t *bt, fs_cur_t *c)
+/* 根(内側)の子が 1 つになったら縮める */
+static void root_shrink(fs_bt_t *bt, fs_cur_t *c)
 {
     fs_t *fs = bt->fs;
-    int lv = 0;
-    while (lv < c->height && nhdr(fs, c->cb[lv])->nkeys == 0) {
-        if (lv == c->height - 1) {   /* 根が空 */
-            if (lv == 0 && bt->tree == FS_TREE_ORPH) return;   /* 根の葉は残す */
-            free_node(bt, c->cb[lv]);
-            set_root(bt, 0);
-            return;
-        }
-        free_node(bt, c->cb[lv]);
-        node_remove(bt, c->cb[lv + 1], lv + 1, c->slot[lv + 1]);
-        lv++;
-    }
-    /* 根(内側)の子が 1 つになったら縮める */
     int top = c->height - 1;
     while (top > 0 && nhdr(fs, c->cb[top])->nkeys == 1) {
         const uint64_t child = echild(nent(fs, c->cb[top]));
@@ -550,6 +539,142 @@ static void shrink_after(fs_bt_t *bt, fs_cur_t *c)
         set_root(bt, child);
         top--;
     }
+}
+
+/* 葉(段 0)が空になった後の始末: 空の節を親から外して解放する。戻り値 = 残った一番下の段(-1 = 根まで空になった・根を残した)*/
+static int shrink_after(fs_bt_t *bt, fs_cur_t *c)
+{
+    fs_t *fs = bt->fs;
+    int lv = 0;
+    while (lv < c->height && nhdr(fs, c->cb[lv])->nkeys == 0) {
+        if (lv == c->height - 1) {   /* 根が空 */
+            if (lv == 0 && bt->tree == FS_TREE_ORPH) return -1;   /* 根の葉は残す */
+            free_node(bt, c->cb[lv]);
+            set_root(bt, 0);
+            return -1;
+        }
+        free_node(bt, c->cb[lv]);
+        node_remove(bt, c->cb[lv + 1], lv + 1, c->slot[lv + 1]);
+        lv++;
+    }
+    return lv;
+}
+
+/* ---- 隣と合わせる(段階 16.5)---- */
+uint32_t g_fs_bt_merge = 1;
+
+/* 節の詰まり具合: 使っている量と、合わせた後の上限。ディレクトリの葉はバイト、ほかは項目の数。上限を満杯より下げるのは、
+ * 合わせた直後の 1 つの追加でまた分かれないように。inode の番号は使い回さず、間に入ることが無いので満杯まで */
+static uint32_t nload(const fs_bt_t *bt, const fs_btn_t *n)
+{
+    return n->level == 0 && bt->tree == FS_TREE_DIR ? n->nkeys * DSZ + (FS_BLOCK - n->heap) : n->nkeys;
+}
+static uint32_t nroom(const fs_bt_t *bt, int lv)
+{
+    if (lv == 0 && bt->tree == FS_TREE_DIR) return FS_BLOCK - FS_BT_HDR;
+    return ncap(bt, lv);
+}
+static int sparse(const fs_bt_t *bt, int lv, uint32_t load) { return load <= (nroom(bt, lv) + 1u) / 2u; }
+static int fits(const fs_bt_t *bt, int lv, uint32_t a, uint32_t b)
+{
+    const uint32_t m = nroom(bt, lv);
+    return a + b <= (lv == 0 && bt->tree == FS_TREE_INODE ? m : m - m / 8u);
+}
+/* 親(段 lv + 1)での隣(dir = -1 左 / +1 右)の番地。0 = 無い */
+static uint64_t sib_blk(fs_bt_t *bt, const fs_cur_t *c, int lv, int dir)
+{
+    const int s = c->slot[lv + 1] + dir;
+    if (s < 0 || s >= nhdr(bt->fs, c->cb[lv + 1])->nkeys) return 0;
+    return echild(nent(bt->fs, c->cb[lv + 1]) + (uint32_t)s * 16u);
+}
+/* 待たずに変えてよい隣の節(キャッシュにあり、書きのトークンがある)。-1 = 使えない */
+static int sib_ready(fs_bt_t *bt, uint64_t blk, int lv)
+{
+    fs_t *fs = bt->fs;
+    const int i = fs_cb_find(fs, blk);
+    if (i < 0 || fs->cbs[i].state != CB_VALID || !fs_tok_steady(fs, blk)) return -1;
+    return get_node(bt, blk, lv, NULL);
+}
+
+/* 段 lv の節が疎になっていれば隣と合わせ、親も疎になれば上へ続ける */
+static void merge_up(fs_bt_t *bt, fs_cur_t *c, int lv)
+{
+    fs_t *fs = bt->fs;
+    for (; lv + 1 < c->height; lv++) {
+        const uint32_t cb = c->cb[lv], pcb = c->cb[lv + 1];
+        const uint32_t load = nload(bt, nhdr(fs, cb));
+        /* 親が変わる。txn に余地が無いときは見送る(見積もりに入れていない)*/
+        if (!sparse(bt, lv, load) || nhdr(fs, pcb)->nkeys < 2u || fs->tx[fs->run].nblocks + 48u > FS_TXN_MAX_BLOCKS ||
+            fs_busy_room(fs) < 32 || !fs_tok_steady(fs, nhdr(fs, pcb)->h.blkno)) break;
+        int sb = -1, dir = -1;
+        for (;; dir = 1) {
+            const uint64_t b = sib_blk(bt, c, lv, dir);
+            sb = b ? sib_ready(bt, b, lv) : -1;
+            if (sb >= 0 && fits(bt, lv, load, nload(bt, nhdr(fs, (uint32_t)sb)))) break;
+            sb = -1;
+            if (dir > 0) break;
+        }
+        if (sb < 0) break;
+        const uint32_t l = dir < 0 ? (uint32_t)sb : cb, r = dir < 0 ? cb : (uint32_t)sb;
+        const int rs = dir < 0 ? c->slot[lv + 1] : c->slot[lv + 1] + 1;   /* 親の中の右の位置 */
+        fs_btn_t *ln = nhdr(fs, l);
+        const fs_btn_t *rn = nhdr(fs, r);
+        const uint32_t sz = esz(bt, lv);
+        fs_dirty(fs, l);
+        if (lv == 0 && bt->tree == FS_TREE_DIR) {
+            uint8_t *rb = fs_bdata(fs, r);
+            for (int i = 0; i < rn->nkeys; i++) {
+                const fs_dslot_t *d = dslot(rb, i);
+                dput(fs_bdata(fs, l), ln->nkeys, ekey(rb + FS_BT_HDR + (uint32_t)i * DSZ), d->ino, d->type, rb + d->off, d->namelen);
+            }
+        } else {
+            uint8_t *e = nent(fs, l) + ln->nkeys * sz;
+            kmemcpy(e, nent(fs, r), rn->nkeys * sz);
+            /* 内側の子 0 の鍵は目安で、本当の下限より大きいことがある。間に入るので、親が持つ区切りにする */
+            if (lv > 0) kmemcpy(e, nent(fs, pcb) + (uint32_t)rs * 16u, FS_BT_KEY);
+            ln->nkeys = (uint16_t)(ln->nkeys + rn->nkeys);
+        }
+        free_node(bt, r);
+        node_remove(bt, pcb, lv + 1, rs);
+        c->cb[lv] = l;
+        if (dir < 0) c->slot[lv + 1]--;
+        fs->st.bt_merges++;
+    }
+}
+
+/* 消す前に揃える: 道(fs_bt_prepare)に加えて、消した後に疎になる節の隣と、合わせるときに変える親。どれも待ってよい段で読む */
+int fs_bt_prepare_del(fs_bt_t *bt, fs_key_t key, vfs_op_t *op)
+{
+    fs_t *fs = bt->fs;
+    fs_cur_t c;
+    int r = descend(bt, key, &c, op);
+    if (r < 0) return r;
+    if (!g_fs_bt_merge || c.inl) return 0;
+    const int part = fs->multi && (bt->tree == FS_TREE_INODE || bt->tree == FS_TREE_ORPH) && fs->tok_intent == TK_W;
+    for (int lv = 0; lv + 1 < c.height; lv++) {
+        const fs_btn_t *n = nhdr(fs, c.cb[lv]);
+        uint32_t load = nload(bt, n);
+        if (lv == 0 && c.slot[0] < n->nkeys)
+            load -= bt->tree == FS_TREE_DIR ? DSZ + dslot(fs_bdata(fs, c.cb[0]), c.slot[0])->namelen : 1u;
+        else if (load) load--;   /* 下の段が 1 つ減る */
+        if (load == 0) continue;   /* 空になって外れる: 親はもう 1 つ減る */
+        if (!sparse(bt, lv, load) || nhdr(fs, c.cb[lv + 1])->nkeys < 2u) return 0;
+        int ok = 0;
+        for (int dir = -1; dir <= 1 && !ok; dir += 2) {
+            const uint64_t b = sib_blk(bt, &c, lv, dir);
+            if (b == 0) continue;
+            const int s = get_node(bt, b, lv, op);
+            if (s < 0) return s;
+            ok = fits(bt, lv, load, nload(bt, nhdr(fs, (uint32_t)s)));
+        }
+        if (!ok) return 0;
+        if (part) {   /* 内側は読みのトークンで降りている: 親を書きで取り直す */
+            r = descend1(bt, key, &c, op, lv + 1);
+            if (r < 0) return r;
+            if (c.height <= lv + 1) return 0;
+        }
+    }
+    return 0;
 }
 
 int fs_bt_delete(fs_bt_t *bt, fs_key_t key, vfs_op_t *op)
@@ -568,7 +693,10 @@ int fs_bt_delete(fs_bt_t *bt, fs_key_t key, vfs_op_t *op)
         return 0;
     }
     node_remove(bt, c.cb[0], 0, c.slot[0]);
-    if (nhdr(bt->fs, c.cb[0])->nkeys == 0 || (c.height > 1 && nhdr(bt->fs, c.cb[c.height - 1])->nkeys == 1)) shrink_after(bt, &c);
+    const int lv = shrink_after(bt, &c);
+    if (lv < 0) return 0;
+    if (g_fs_bt_merge) merge_up(bt, &c, lv);
+    root_shrink(bt, &c);
     return 0;
 }
 
@@ -587,6 +715,6 @@ int fs_bt_pop_leftmost(fs_bt_t *bt, vfs_op_t *op, int (*leaf_fn)(fs_bt_t *, uint
     fs_dirty(bt->fs, c.cb[0]);
     *lcnt(bt, &c) = (uint16_t)left;
     if (c.inl) return left > 0;
-    if (left == 0) shrink_after(bt, &c);
+    if (left == 0 && shrink_after(bt, &c) >= 0) root_shrink(bt, &c);
     return *bt->rootp ? 1 : 0;
 }

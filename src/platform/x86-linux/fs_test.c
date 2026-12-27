@@ -770,6 +770,38 @@ static int rz_check(uint64_t k)
     return 1;
 }
 
+static uint64_t fs_merges(void);
+/* 節の合わせを起こす(段階 16.5): 記録を始める前に BAL_PRE 個を作り、記録の間は 6 割を、ある名前の REMOVE にする */
+enum { BAL_PRE = 140 };
+static int s_crash_bal;
+static int bal_prefill(void)
+{
+    if (do_mount(s_T) != 0) return -1;
+    for (int i = 0; i < BAL_PRE; i++) {
+        mop_t *o = &s_ops[s_nops++];
+        memset(o, 0, sizeof(*o));
+        o->kind = MK_CREATE;
+        o->mode = 0644u;
+        snprintf(o->n1, M_NAME, "bal_a_rather_long_name_%04d", (i * 37) % BAL_PRE);
+        fs_apply(&s_m, o);
+        (void)model_apply(&s_m, o);
+        o->w_before = o->w_ack = 0;   /* 記録の前: どの像でも済んでいる */
+    }
+    return do_unmount();
+}
+static void bal_gen(const model_t *m, mop_t *o)
+{
+    gen_op(m, o);
+    if (rnd() % 10u >= 6u) return;
+    int c[M_ENTS], n = 0;
+    for (int i = 0; i < M_ENTS; i++) if (m->e[i].used && m->n[m->e[i].node].type != VFS_DIR) c[n++] = i;
+    if (n == 0) return;
+    const ment_t *e = &m->e[c[rnd() % (uint32_t)n]];
+    memset(o, 0, sizeof(*o));
+    o->kind = MK_REMOVE;
+    o->a = e->dir;
+    snprintf(o->n1, M_NAME, "%s", e->name);
+}
 int fs_crash_test(uint32_t seed, int nops, int stride)
 {
     if (stride < 1) stride = 1;
@@ -780,11 +812,13 @@ int fs_crash_test(uint32_t seed, int nops, int stride)
     if (s_crash_rsz && (blk_emul_vol_grow(s_T, RZ_BASE * FS_BLOCK_LBAS) != 0 || blk_emul_vol_grow(s_R, s_rzp[2].vol * FS_BLOCK_LBAS) != 0)) return -1;
     if (s_crash_reuse && vol_make_used(seed + 1000u, nops * 8) != 0) { uart_printf("[fscrash] !! 前の FS を作れない\n"); return -1; }
     if (fs_mkfs(blk_emul_ops(), s_T, &s_mkopt) != 0) return -1;
-    if (blk_emul_wl_start(s_T) != 0) { uart_printf("[fscrash] !! write log\n"); return -1; }
-    if (do_mount(s_T) != 0) { uart_printf("[fscrash] !! mount\n"); return -1; }
     model_reset(&s_m);
     s_rng = seed ? seed : 1u;
     s_nops = 0;
+    if (s_crash_bal && bal_prefill() != 0) { uart_printf("[fscrash] !! 先に作る\n"); return -1; }
+    if (s_crash_bal && nops > M_OPS - BAL_PRE) nops = M_OPS - BAL_PRE;
+    if (blk_emul_wl_start(s_T) != 0) { uart_printf("[fscrash] !! write log\n"); return -1; }
+    if (do_mount(s_T) != 0) { uart_printf("[fscrash] !! mount\n"); return -1; }
     for (int i = 0; i < nops; i++) {
         mop_t *o = &s_ops[s_nops];
         for (int j = 0; s_crash_rsz && j < 3; j++) {
@@ -793,7 +827,7 @@ int fs_crash_test(uint32_t seed, int nops, int stride)
             const int r = rz_start(j);
             if (r != 0) { uart_printf("  NG 大きさの変更 %d を始められない(%d)\n", j + 1, r); return -1; }
         }
-        gen_op(&s_m, o);
+        if (s_crash_bal) bal_gen(&s_m, o); else gen_op(&s_m, o);
         fs_apply(&s_m, o);
         (void)model_apply(&s_m, o);
         s_nops++;
@@ -805,9 +839,12 @@ int fs_crash_test(uint32_t seed, int nops, int stride)
             if (s_rz[j].st) return -1;
         }
     }
+    const uint64_t mgs = fs_merges();
     (void)do_unmount();
     blk_emul_wl_stop();
     const uint64_t N = blk_emul_wl_count();
+    uart_printf("  節を合わせた %llu 回\n", (unsigned long long)mgs);
+    if (s_crash_bal && mgs < 5u) { uart_printf("  NG 節の合わせがほとんど起きていない\n"); return -1; }
     uart_printf("  書き込み %llu 回を記録した(操作 %d 回)\n", (unsigned long long)N, s_nops);
     if (s_verbose) {   /* 調べる: 操作と書きの順 */
         for (int i = 0; i < s_nops && i < 12; i++)
@@ -2793,6 +2830,149 @@ int fs_many_test(uint32_t nfiles)
                     (unsigned long long)fr.ino_leaves, (unsigned long long)((uint64_t)fr.inodes * 100u / (fr.ino_leaves * icap)),
                     (unsigned long long)blk_emul_touched(s_T));
     uart_printf("[fsmany] %s\n", bad == 0 ? "合格" : "不合格");
+    return bad ? 1 : 0;
+}
+
+int fs_crash_bal_test(uint32_t seed, int nops, int stride)
+{
+    s_crash_bal = 1;
+    const int r = fs_crash_test(seed, nops, stride);
+    s_crash_bal = 0;
+    return r;
+}
+/* ---- fsbal(段階 16.5)---- 多数のファイル(名前 24 文字)と、extent の多い 1 つのファイルを作り、乱順に 3/4 を消して葉の詰まり具合、
+ * 全部を消してブロック側の使用量が空の FS に戻るかを見る。途中で残りの全部を引いて確かめる。
+ * nomerge(隣と合わせない)・nounmap(メタデータを UNMAP しない)は陰性対照 */
+/* ブロック側の使用量。戻らないのが正しい固定の領域は分ける: ジャーナル(書いた所から埋まる。ノードごとに最大 jnl[k].len)と、
+ * AG の先頭(初めて使った AG のビットマップと要約が書かれる)*/
+static uint64_t bal_used(uint64_t *jnl)
+{
+    fs_sb_t sb;
+    uint64_t j = 0;
+    if (sb_get(s_T, &sb) != 0) return 0;
+    for (uint32_t k = 0; k < FS_NODES_MAX; k++) j += blk_emul_used(s_T, sb.jnl[k].start, sb.jnl[k].start + sb.jnl[k].len);
+    for (uint32_t a = 0; a < sb.ag_count; a++) j += blk_emul_used(s_T, fs_agd_blk(&sb, a), (uint64_t)a * sb.ag_blocks + fs_ag_head(&sb, a));
+    *jnl = j;
+    return blk_emul_used(s_T, 0, ~0ull) - j;
+}
+static uint64_t fs_merges(void)
+{
+    uint64_t c = g_fs[0].st.bt_merges;
+    for (uint32_t k = 1; k < fs_node_count(); k++) c += g_fs_node[k].st.bt_merges;
+    return c;
+}
+int fs_bal_test(uint32_t nfiles, int mode)
+{
+    enum { ND = 4 };
+    extern uint32_t g_fs_bt_merge;
+    static uint8_t b4[4096];
+    vfs_fh_t root, dir[ND], fh, big;
+    fs_fsck_t fr;
+    vfs_op_t op;
+    char nm[32];
+    int bad = 0;
+    uint64_t used[4] = { 0 }, jn[4] = { 0 }, mg = 0;
+    const uint32_t nx = nfiles * 2u;   /* extent の数 */
+    uint32_t *ord = (uint32_t *)malloc((size_t)(nx + 1u) * 4u);
+    if (ord == NULL || nfiles < 100u) { free(ord); return -1; }
+    uart_printf("[fsbal] ファイル %u 個、extent %u 個%s\n", nfiles, nx, mode == 1 ? "(陰性対照: 合わせない)" : mode == 2 ? "(陰性対照: メタデータを UNMAP しない)" : "");
+    s_rng = 7u;
+    if (vols_fresh(1024) != 0 || fs_mkfs(blk_emul_ops(), s_T, &s_mkopt) != 0 || do_mount(s_T) != 0) { free(ord); return -1; }
+    g_fs_bt_merge = mode != 1;
+    g_fs_test_nometaunmap = mode == 2;
+    (void)vfs_root(0, &root);
+    for (int d = 0; d < ND; d++) { snprintf(nm, sizeof(nm), "d%d", d); if (lane_create(&root, nm, 1, &dir[d]) != VFS_OK) bad++; }
+    if (lane_create(&root, "big", 0, &big) != VFS_OK) bad++;
+    if (do_unmount() != 0) bad++;
+    used[0] = bal_used(&jn[0]);
+    if (do_mount(s_T) != 0) { free(ord); return -1; }
+    uint64_t t0 = timer_now();
+    for (uint32_t i = 0; i < nfiles && !bad; i++) {
+        snprintf(nm, sizeof(nm), "file-%08u-%010u", i, i * 2654435761u);
+        if (lane_create(&dir[i % ND], nm, 0, &fh) != VFS_OK) { uart_printf("  NG 作成 %u\n", i); bad++; }
+    }
+    for (uint32_t i = 0; i < nx && !bad; i++) {   /* 1 ブロックおき */
+        memset(&op, 0, sizeof(op));
+        memcpy(b4, &i, 4);
+        op.type = VFS_OP_WRITE; op.fh = big; op.off = (uint64_t)i * 8192u; op.len = 4096; op.buf = b4;
+        if (run_op(&op) != VFS_OK) { uart_printf("  NG WRITE %u: %d\n", i, op.status); bad++; }
+    }
+    const uint64_t t_c = get_us_from(t0);
+    if (do_unmount() != 0) bad++;
+    used[1] = bal_used(&jn[1]);
+    for (int ph = 0; ph < 2 && !bad; ph++) {
+        if (do_mount(s_T) != 0) { bad++; break; }
+        t0 = timer_now();
+        const uint64_t m0 = fs_merges();
+        for (int w = 0; w < 2 && !bad; w++) {   /* w 0 = ファイル、1 = extent。乱順の前から 3/4、次に残り */
+            const uint32_t n = w ? nx : nfiles, cut = n / 4u * 3u;
+            s_rng = 11u + (uint32_t)w;
+            for (uint32_t i = 0; i < n; i++) ord[i] = i;
+            for (uint32_t i = n - 1u; i > 0; i--) { const uint32_t j = rnd() % (i + 1u), x = ord[i]; ord[i] = ord[j]; ord[j] = x; }
+            for (uint32_t i = ph ? cut : 0; i < (ph ? n : cut) && !bad; i++) {
+                const uint32_t x = ord[i];
+                memset(&op, 0, sizeof(op));
+                if (w) { op.type = VFS_OP_PUNCH; op.fh = big; op.off = (uint64_t)x * 8192u; op.len = 4096; }
+                else { snprintf(nm, sizeof(nm), "file-%08u-%010u", x, x * 2654435761u); op.type = VFS_OP_REMOVE; op.fh = dir[x % ND]; op.name = nm; }
+                if (run_op(&op) != VFS_OK) { uart_printf("  NG 消す %d %u: %d\n", w, x, op.status); bad++; }
+            }
+            for (uint32_t i = 0; i < n && !bad && !ph; i++) {   /* 残したものは引ける、消したものは引けない */
+                const uint32_t x = ord[i];
+                memset(&op, 0, sizeof(op));
+                int ok;
+                if (w) {
+                    uint32_t v;
+                    op.type = VFS_OP_READ; op.fh = big; op.off = (uint64_t)x * 8192u; op.len = 4096; op.buf = b4;
+                    ok = run_op(&op) == VFS_OK;
+                    memcpy(&v, b4, 4);
+                    ok = ok && (x == nx - 1u || op.count == 4096u) && (i < cut ? v == 0u : v == x);
+                } else {
+                    snprintf(nm, sizeof(nm), "file-%08u-%010u", x, x * 2654435761u);
+                    op.type = VFS_OP_LOOKUP; op.fh = dir[x % ND]; op.name = nm;
+                    ok = run_op(&op) == (i < cut ? VFS_ENOENT : VFS_OK);
+                }
+                if (!ok) { uart_printf("  NG 確かめ %d %u(%s): %d\n", w, x, i < cut ? "消した" : "残した", op.status); bad++; }
+            }
+        }
+        const uint64_t t_d = get_us_from(t0);
+        mg = fs_merges() - m0;
+        if (ph && !bad) {   /* unmount しなくても、暇になれば解放したものが全部使えるように戻る */
+            const uint64_t ti = timer_now();
+            uint32_t nb = 1;
+            while (nb && !timeout_us(ti, 6000000u)) {
+                nb = g_fs[0].nbusy + g_fs[0].norphan + (uint32_t)g_fs[0].orphan_ovf;
+                for (uint32_t k = 1; k < fs_node_count(); k++) nb += g_fs_node[k].nbusy + g_fs_node[k].norphan + (uint32_t)g_fs_node[k].orphan_ovf;
+                tick_us(1000);
+            }
+            uart_printf("  暇になってから %llu ms で、UNMAP 待ちが %u 個\n", (unsigned long long)(get_us_from(ti) / 1000u), nb);
+            if (nb) { uart_printf("  NG 暇になっても UNMAP が終わらない\n"); bad++; }
+        }
+        const uint64_t smax = g_fs[0].st.step_max_us, sov = g_fs[0].st.steps_over50;
+        char slow[24];
+        snprintf(slow, sizeof(slow), "%s", g_fs[0].st.slow_name);
+        if (do_unmount() != 0) bad++;
+        used[2 + ph] = bal_used(&jn[2 + ph]);
+        if (fsck_vol(s_T, 0, &fr) != 0) { uart_printf("  NG fsck\n"); bad++; }
+        const uint32_t dcap = (FS_BLOCK - FS_BT_HDR) / (FS_BT_KEY + (uint32_t)sizeof(fs_dslot_t) + 24u), icap = fs_bt_leaf_cap(sizeof(fs_inode_t));
+        uart_printf("  %s: 作成 %llu ms・消す %llu ms(step の最大 %llu us = %s、50 us 超 %llu 回)、合わせた %llu 回、使用 %llu -> %llu(空の FS は %llu。ほかに固定の領域 %llu -> %llu)\n",
+                    ph ? "全部消した" : "3/4 消した", (unsigned long long)(t_c / 1000u), (unsigned long long)(t_d / 1000u), (unsigned long long)smax, slow, (unsigned long long)sov,
+                    (unsigned long long)mg, (unsigned long long)used[1], (unsigned long long)used[2 + ph], (unsigned long long)used[0],
+                    (unsigned long long)jn[0], (unsigned long long)jn[2 + ph]);
+        if (!ph) {
+            const uint32_t left = nfiles - nfiles / 4u * 3u;
+            const uint32_t fd = (uint32_t)((uint64_t)left * 100u / (fr.dir_leaves * dcap + 1u)), fi = (uint32_t)((uint64_t)fr.inodes * 100u / (fr.ino_leaves * icap + 1u));
+            /* extent の葉は管理のブロックの残りから: 全部のメタデータ - ディレクトリ - inode */
+            const uint64_t xl = fr.meta_blocks - fr.dir_leaves - fr.ino_leaves;
+            uart_printf("  葉の詰まり: ディレクトリ %u %%(%llu 枚)、inode %u %%(%llu 枚)、ほかのメタデータ %llu 枚(extent は 1 枚に %u 個まで、%u 個)\n", fd,
+                        (unsigned long long)fr.dir_leaves, fi, (unsigned long long)fr.ino_leaves, (unsigned long long)xl, fs_bt_leaf_cap(sizeof(fs_ext_t)), nx - nx / 4u * 3u);
+            if (fd < 45u || fi < 45u) { uart_printf("  NG 葉が疎なまま\n"); bad++; }
+        } else if (used[3] > used[0] + 32u) { uart_printf("  NG 使用量が戻らない\n"); bad++; }
+    }
+    g_fs_bt_merge = 1;
+    g_fs_test_nometaunmap = 0;
+    free(ord);
+    if (mode) uart_printf("[fsbal] %s\n", bad ? "不合格 -- 陰性対照どおり" : "壊れない -- 陰性対照にならない");
+    else uart_printf("[fsbal] %s\n", bad == 0 ? "合格" : "不合格");
     return bad ? 1 : 0;
 }
 

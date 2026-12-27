@@ -25,6 +25,8 @@ int  fs_gate_test(int nogate);   /* 段階 10。ディレクトリの門と口(n
 int  fs_order_test(uint32_t seed0, int count, int nops, uint32_t reorder_us);
 int  fs_fsckbad_test(void);              /* 段階 16.3。壊した像を fsck が見つけるか */
 int  fs_mkfs_test(int noclear);          /* 段階 16.3。mkfs の途中で落ちた像・書きの失敗(noclear = 陰性対照)*/
+int  fs_crash_bal_test(uint32_t seed, int nops, int stride);   /* 段階 16.5。多く作ってから、消す操作を多くした fscrash */
+int  fs_bal_test(uint32_t nfiles, int mode);   /* 段階 16.5。消した後の葉の詰まりとブロック側の使用量。mode 1 = 合わせない、2 = メタデータを UNMAP しない */
 int  fs_many_test(uint32_t nfiles);      /* 段階 16.3。多数のファイル(葉の詰まり・読みの回数)*/
 int  fs_resize_test(uint32_t agb, int point);   /* 段階 16.4。拡張と縮小(I/O を流したまま。point = 最後の AG の所有者を止める点)*/
 int  fs_resize_crash(uint32_t seed, int nops, int stride, int nodesc);   /* 拡張と縮小の途中で落ちた像(nodesc = 陰性対照)*/

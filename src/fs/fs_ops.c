@@ -1716,7 +1716,7 @@ static int op_remove(fs_t *fs, vfs_op_t *op)
         TRY(fs, op, lock_check(fs, op, me1, 1, 0));
         fs_wcc_of(dp, &op->pre);
         const fs_key_t dk = cookie;
-        TRY(fs, op, fs_bt_prepare(&dbt, dk, op));
+        TRY(fs, op, fs_bt_prepare_del(&dbt, dk, op));
         if (fs_fi_room(fs, 1u) != 0) WAIT_EVENT(fs, op);
         TRY(fs, op, fs_txn_begin(fs, op, 24));
         (void)fs_tok_acquire(fs, TOK_DIR, dp->ino, TOK_WRITE, op);
@@ -1743,7 +1743,7 @@ static int op_remove(fs_t *fs, vfs_op_t *op)
     fs_wcc_of(dp, &op->pre);
     fs_extent_bt(fs, &dbt, dp, dcb);
     const fs_key_t dk = cookie;
-    TRY(fs, op, fs_bt_prepare(&dbt, dk, op));
+    TRY(fs, op, fs_bt_prepare_del(&dbt, dk, op));
     TRY(fs, op, fs_orph_prep(fs, tino, op));
     TRY(fs, op, fs_txn_begin(fs, op, 28));
     (void)fs_tok_acquire(fs, TOK_DIR, dp->ino, TOK_WRITE, op);
@@ -1830,7 +1830,7 @@ static int op_rename(fs_t *fs, vfs_op_t *op)
     fs_wcc_of(sd, &op->pre);
     fs_extent_bt(fs, &sbt, sd, sdcb);
     const fs_key_t sk = scookie, dk = dcookie;
-    TRY(fs, op, fs_bt_prepare(&sbt, sk, op));
+    TRY(fs, op, fs_bt_prepare_del(&sbt, sk, op));
     TRY(fs, op, iget_fh(fs, &op->fh2, &dd, &ddcb, op));
     fs_wcc_of(dd, &op->pre2);
     fs_extent_bt(fs, &dbt, dd, ddcb);
@@ -2532,6 +2532,10 @@ static int op_unmount(fs_t *fs, vfs_op_t *op)
         WAIT_EVENT(fs, op);
     case 2:
         if (fs->ckpt_req || fs->ckpt_state || fs->io_inflight) WAIT_EVENT(fs, op);
+        if (fs->nbusy && !fs->failed) {   /* 解放したメタデータの UNMAP を出し終える(段階 16.5)*/
+            fs_busy_release(fs, fs->committed_seq, 2);
+            if (fs->nbusy) POLL(op);
+        }
         fs->mounted = 0;
         FAIL(op, fs->failed ? VFS_EIO : VFS_OK);
     default:

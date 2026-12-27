@@ -245,6 +245,14 @@ int fs_tok_held(fs_t *fs, uint32_t slot, int mode)
     return mode == TK_W ? (TW(w) & me) != 0 : ((TR(w) | TW(w)) & me) != 0;
 }
 
+/* いま変えてよいか: 書きのトークンを持っていて、返している途中でもない(待たない・求めない。段階 16.5)*/
+int fs_tok_steady(fs_t *fs, uint64_t blk)
+{
+    if (!fs->multi || !fs_tok_blk_needed(fs, blk)) return 1;
+    const uint32_t slot = fs_tok_slot_blk(blk);
+    return fs_tok_held(fs, slot, TK_W) && !(fs->nyld && yielding(fs, slot));
+}
+
 static void send_tokreq(fs_t *fs, uint32_t holders, uint32_t slot)
 {
     for (uint32_t k = 0; k < s_nn; k++) {

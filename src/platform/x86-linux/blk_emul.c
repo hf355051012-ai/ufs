@@ -2066,6 +2066,24 @@ int blk_emul_copy_vol(blk_vol_t src, blk_vol_t dst)
     return a == NULL || b == NULL ? -1 : ev_vol_copy(b, a);
 }
 uint64_t blk_emul_touched_at(blk_vol_t id, uint64_t i) { const ev_vol_t *v = ev_vol(id); return v && i < v->ntl ? v->tl[i] : 0; }
+/* 使用量: 0 でない中身のブロックの数(UNMAP した所は 0 に戻る。段階 16.5)*/
+uint64_t blk_emul_used(blk_vol_t id, uint64_t from, uint64_t to)
+{
+    const ev_vol_t *v = ev_vol(id);
+    uint64_t n = 0;
+    if (v == NULL) return 0;
+    for (uint64_t i = 0; i < (v->sparse ? v->ntl : v->nblk / 8u); i++) {
+        const uint64_t lba = (v->sparse ? v->tl[i] : i) << 3;
+        int used = 0;
+        if ((lba >> 3) < from || (lba >> 3) >= to) continue;
+        for (uint32_t k = 0; k < 8u && !used; k++) {
+            const uint64_t *p = (const uint64_t *)(const void *)ev_blk(v, lba + k);
+            for (uint32_t j = 0; j < BLK_LBA_DATA / 8u && !used; j++) used = p[j] != 0;
+        }
+        n += (uint64_t)used;
+    }
+    return n;
+}
 uint64_t blk_emul_touched(blk_vol_t id) { const ev_vol_t *v = ev_vol(id); return v ? v->ntl : 0; }
 void blk_emul_set_reorder(uint32_t max_us, uint32_t seed)
 {

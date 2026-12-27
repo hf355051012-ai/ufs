@@ -371,7 +371,8 @@ static void io_done(void *arg, int status)
         return;
     }
     case IO_UNMAP:
-        fs_busy_unmap_done(fs, io->blkno, io->nslots ? 0u : (uint32_t)io->file_off);
+        if (io->cb < FS_UMS) { fs->um[io->cb].st = UMS_DONE; fs_wake(fs); }   /* 段階 16.5: 次の step でまとめて外す */
+        else fs_busy_unmap_done(fs, io->blkno, io->nslots ? 0u : (uint32_t)io->file_off);
         fs_io_free(fs, io);
         return;
     case IO_RESIZE:
@@ -422,15 +423,16 @@ int fs_io_submit_write(fs_t *fs, fs_io_t *io, uint64_t blkno, uint32_t nblocks)
     return io_submit(fs, io, blkno, nblocks, 1, io->nslots ? NULL : io->dst);
 }
 
-int fs_io_unmap(fs_t *fs, uint64_t blkno, uint32_t nblocks)
+int fs_io_unmap(fs_t *fs, uint64_t blkno, uint32_t nblocks, uint32_t slot)
 {
     fs_io_t *io = fs_io_alloc(fs, 0);
-    if (io == NULL) return -1;
+    if (io == NULL) return BLK_EBUSY;
     io->kind = IO_UNMAP;
+    io->cb = slot;
     io->blkno = blkno;
     io->file_off = nblocks;   /* 完了で待ちを外す範囲 */
     const int rc = fs->ops->unmap(fs->vol, blkno * FS_BLOCK_LBAS, (uint64_t)nblocks * FS_BLOCK_LBAS, io_done, io);
-    if (rc != BLK_OK) { fs_io_free(fs, io); return -1; }
+    if (rc != BLK_OK) { fs_io_free(fs, io); return rc; }
     fs->io_inflight++;
     fs->st.unmaps++;
     return 0;

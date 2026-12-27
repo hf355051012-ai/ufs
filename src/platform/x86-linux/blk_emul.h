@@ -45,6 +45,7 @@ int      blk_emul_vol_create(blk_vol_t v, uint64_t mib);
 int      blk_emul_vol_create_sparse(blk_vol_t v, uint64_t mib);   /* 触った所だけメモリを使う(大きいボリュームの試験)*/
 /* ボリュームを大きくする(nblk = 新しい LBA の数。まばらでなければ、作ったときの大きさ + 4 GiB まで。段階 16.4)*/
 int      blk_emul_vol_grow(blk_vol_t v, uint64_t nblk);
+uint64_t blk_emul_used(blk_vol_t v, uint64_t from, uint64_t to);   /* [from, to) のうち中身のある(UNMAP されていない)4 KiB の数。止めているときに呼ぶ */
 uint64_t blk_emul_touched(blk_vol_t v);   /* まばらなボリュームで、書いたことのある 4 KiB の数 */
 uint64_t blk_emul_touched_at(blk_vol_t v, uint64_t i);   /* その i 番目のブロック番号(触った順)*/
 /* /dev/shm/ufs_vol<v> に置く(プロセスが落ちても残る。段階 6)。同じ大きさのものが残っていればそのまま使って 1、

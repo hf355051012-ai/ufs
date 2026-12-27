@@ -24,6 +24,7 @@ volatile int g_fs_test_commit_nowait;
 volatile int g_fs_test_unordered;
 volatile int g_fs_test_noseed;
 volatile int g_fs_test_nounmap;
+volatile int g_fs_test_nometaunmap;
 volatile int g_fs_test_freeze_nostop;
 
 /* fs_dirty の回数は fs->dirty_gen(段階 12 でコアごとに)*/
@@ -172,8 +173,9 @@ static void commit_done(fs_t *fs, int ok)
         if (!g_fs_test_nojournal) fs->jhead += t->nblocks + 2u;
         if (!g_fs_test_nounmap) {
             for (uint32_t i = 0; i < t->nfree; i++) {
-                if (fs_io_unmap(fs, t->frees[i].blk, t->frees[i].len) == 0)
-                    fs_busy_mark_unmap(fs, t->seq, t->frees[i].blk, t->frees[i].len);
+                const int rc = fs_io_unmap(fs, t->frees[i].blk, t->frees[i].len, FS_UM_NONE);
+                if (rc == BLK_OK || rc == BLK_EBUSY)   /* 断られたら後で出し直す(段階 16.5。前は出さずに終えていた)*/
+                    fs_busy_mark_unmap(fs, t->seq, t->frees[i].blk, t->frees[i].len, rc == BLK_OK);
             }
         }
         fs_busy_release(fs, fs->committed_seq, 0);
@@ -468,6 +470,7 @@ static void ckpt_poll(fs_t *fs)
 /* 1 回に 1 つだけ進める(写す / 閉じる / checkpoint)。step の始めと終わりの 2 回呼ばれる */
 void fs_jnl_poll(fs_t *fs)
 {
+    if (fs->nbusy) fs_busy_unmap_step(fs);
     if (fs->committing >= 0 && fs->tx[fs->committing].state == TX_COPYING) { commit_copy(fs); return; }
     fs_txn_t *t = &fs->tx[fs->run];
     if (fs->committing < 0 && t->handles == 0 && (t->nblocks || t->nfree) && !fs->failed) { commit_close(fs); return; }
