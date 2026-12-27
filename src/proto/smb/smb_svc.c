@@ -56,6 +56,7 @@ static inline void rx_done(smb_conn_t *c)
     if (c->rx_off >= c->rx_len) c->rx_len = c->rx_off = 0;
 }
 
+enum { PT_RECV, PT_PROC, PT_SEND, PT_WORK, PT_HEAD, PT_COPY, PT_PREP, PT_ACC, PT_TICK, PT_REAP, PT_CLOSE, PT_N };
 static struct {
     int        in_use;
     uint16_t   port;
@@ -67,15 +68,14 @@ static struct {
     uint64_t   max_recv_us, max_proc_us, max_send_us, max_work_us, work_calls, async_runs;
     /* 50 us を超えた step の内訳: その step で一番長かった部分(受信 / 処理 / 送信 / 暗号の仕事)、
      * どの部分も step の半分に届かなければ「外」(測っている部分の外で時間が消えた: 追い出しなど)*/
-    uint32_t   cur_us[9];
-    uint64_t   ov_part[10];
+    uint32_t   cur_us[PT_N];
+    uint64_t   ov_part[PT_N + 1];
     /* 処理が 30 us 以上かかった回数と最大を、最初のコマンドごとに(19 = 待ちのやり直し)。どの処理が step を延ばすかの切り分け */
     uint32_t   pslow[20], pmax[20];
     uint32_t   stuck, idle_runs;   /* 止まった接続(受信が溜まって 5 秒進まない)、送るものがあると数えたのに何も作れなかった回数 */
     uint32_t   slot_old;           /* 10 秒を超えて返らない枠(区切り F の見張り。1 回の使いにつき 1 回だけ数える)*/
     uint32_t   slw;                /* その見張りが次に見る枠 */
 } s;
-enum { PT_RECV, PT_PROC, PT_SEND, PT_WORK, PT_HEAD, PT_COPY, PT_PREP, PT_ACC, PT_TICK, PT_N };
 static void part_add(unsigned k, uint64_t us) { s.cur_us[k] += (uint32_t)us; }
 static void proc_note(unsigned cmd, uint64_t us)
 {
@@ -280,6 +280,7 @@ static void conn_rec(uint32_t slot, const tcpq_conn_t *q)
 }
 static void conn_close(smb_conn_t *c, uint32_t *why)
 {
+    const uint64_t tq = timer_now();
     vfs_conn_clear(VFS_CONN_SMB0 + (uint32_t)(c - s_conns));
     (*why)++;
     tcpq_close(c->q, 0);   /* 閉じ終えるのは網のコア。この接続の枠はすぐ使い回せる */
@@ -299,6 +300,7 @@ static void conn_close(smb_conn_t *c, uint32_t *why)
     c->wq_head = c->wq_tail = NULL;
     c->tx_off = 0;
     smb2_conn_gone(ci, c->gen);
+    part_add(PT_CLOSE, get_us_from(tq));
 }
 
 int smb_svc_conn_alive(uint32_t ci, uint32_t gen)
@@ -372,6 +374,7 @@ uint32_t smb_svc_drop_ip(uint32_t ip)
         n++;
     }
     g_smb2_nodurable = 0;
+    smb2_file_reap_all();   /* 相方へ「返した」と知らせる前に閉じ終える */
     return n;
 }
 
@@ -491,7 +494,7 @@ static int async_step(smb_conn_t *c, uint64_t t0)
 {
     const uint32_t ci = (uint32_t)(c - s_conns);
     int n = 0;
-    while (get_us_from(t0) < SMB_STEP_US && smb2_async_ready(ci, c->gen)) {
+    while (get_us_from(t0) < SMB_STEP_US && !smb2_file_reaping() && smb2_async_ready(ci, c->gen)) {
         if (c->nslots + 1u >= SMB_SLOTS_PER_CONN) { s.conn_slot_wait++; break; }   /* 受ける枠を 1 つ残す */
         smb_slot_t *sl = slot_get(c);
         if (sl == NULL) { s.slot_wait++; break; }
@@ -532,7 +535,7 @@ static int conn_step(smb_conn_t *c, uint64_t t0)
     }
     if (tcpq_dead(c->q)) { conn_close(c, &s.closed_rst); return -1; }
     int done = 0;
-    while (done < 4 && get_us_from(t0) < SMB_STEP_US) {
+    while (done < 4 && get_us_from(t0) < SMB_STEP_US && !smb2_file_reaping()) {
         /* 前の要求の処理で生まれた知らせ(ブレーク)とやり直しを、次の要求の応答より先に送る。ブレークを起こした
          * 要求の後ろの要求の応答が知らせを追い越すと、客は知らせを受ける前に次へ進む(smb2.lease.rename_wait。
          * 網を複数のコアにすると RENAME と次の CREATE が 1 回の受信で揃って届く)。作れなければ(枠が無い)受けるのを止める */
@@ -771,6 +774,11 @@ static job_result_t smb_step(job_t *self)
     if (s_ack_n != 0u) ack_poll();
     kmemset(s.cur_us, 0, sizeof(s.cur_us));
     part_add(PT_HEAD, get_us_from(t0));
+    {
+        const uint64_t tz = timer_now();
+        smb2_file_reap(t0);
+        part_add(PT_REAP, get_us_from(tz));
+    }
     const uint64_t ta = timer_now();
     smb_conn_t *c = NULL;
     for (unsigned wi = 0; wi < SMB_W && c == NULL; wi++)
@@ -803,7 +811,7 @@ static job_result_t smb_step(job_t *self)
     rej_step();
     part_add(PT_ACC, get_us_from(ta));
     const uint64_t tk = timer_now();
-    if (s_bigw_head) big_wait_step();
+    if (s_bigw_head && !smb2_file_reaping()) big_wait_step();
     smb2_async_tick();
     part_add(PT_TICK, get_us_from(tk));
     /* 印の立った接続だけを回る。時間切れで打ち切ったら、次の step はその続きの接続から始める
@@ -811,7 +819,7 @@ static job_result_t smb_step(job_t *self)
     static uint32_t s_rr;
     const unsigned w0 = s_rr >> 6;
     const uint64_t from = ~0ull << (s_rr & 63u);
-    int over = 0;
+    int over = smb2_file_reaping() != 0u;   /* 片付けの途中: 終わるまで要求を進めない(段階 15.3)*/
     for (unsigned k = 0; k <= SMB_W && !over; k++) {
         const unsigned wi = (w0 + k) % SMB_W;
         const uint64_t part = k == 0 ? from : k == SMB_W ? ~from : ~0ull;
@@ -825,7 +833,7 @@ static job_result_t smb_step(job_t *self)
             smb_conn_t *cc = &s_conns[wi * 64u + b];
             if (cc->st != SC_ACTIVE) continue;
             if (conn_step(cc, t0) >= 0 && cc->st == SC_ACTIVE && conn_busy(cc)) s_act[wi] |= 1ull << b;
-            if (get_us_from(t0) >= SMB_STEP_US) { s_act[wi] |= m; s_rr = (wi * 64u + b + 1u) % (SMB_W * 64u); over = 1; break; }
+            if (get_us_from(t0) >= SMB_STEP_US || smb2_file_reaping()) { s_act[wi] |= m; s_rr = (wi * 64u + b + 1u) % (SMB_W * 64u); over = 1; break; }
         }
     }
     /* 印の漏れの保険: 生きている接続を少しずつ順に見る。**空きの印の表で生きている接続だけを辿る**(接続の構造体を
@@ -931,11 +939,11 @@ void smb_svc_show(void)
              "いま ACK を待つ枠 %u\n", s_ref_min, (unsigned long long)s_ref_sent, (unsigned long long)s_ref_bytes,
              (unsigned long long)s_ref_full, s_ack_n);
     osal_log(OSAL_LOG_INFO, "smb: 50 us 超えの step で一番長かった部分: 受信 %llu / 処理 %llu / 送信 %llu / 暗号の仕事 %llu / "
-             "閉じる確認 %llu / 要求の写し %llu / 準備の始め %llu / 受け付け %llu / 待ちの見回り %llu / 部分の外 %llu\n",
+             "閉じる確認 %llu / 要求の写し %llu / 準備の始め %llu / 受け付け %llu / 待ちの見回り %llu / 片付け %llu / 接続を閉じる %llu / 部分の外 %llu\n",
              (unsigned long long)s.ov_part[0], (unsigned long long)s.ov_part[1], (unsigned long long)s.ov_part[2],
              (unsigned long long)s.ov_part[3], (unsigned long long)s.ov_part[4], (unsigned long long)s.ov_part[5],
              (unsigned long long)s.ov_part[6], (unsigned long long)s.ov_part[7], (unsigned long long)s.ov_part[8],
-             (unsigned long long)s.ov_part[9]);
+             (unsigned long long)s.ov_part[PT_REAP], (unsigned long long)s.ov_part[PT_CLOSE], (unsigned long long)s.ov_part[PT_N]);
     char line[512];
     uint32_t n = 0;
     line[0] = 0;

@@ -21,6 +21,7 @@
 #define SMB_REP_MAX          (SMB_IO_MAX + 8192u)     /* 応答(複合を含む)の上限 */
 #define SMB_RX               (16u * 1024u)
 #define SMB_STEP_US          30u
+#define SMB_REAP_US          20u          /* 片付け(smb2_file_reap)の 1 step の時間 */
 #define SMB_HDR              64u
 /* 大きい READ / WRITE(段階 10、READ / WRITE の上限を上げる。利用者の判断 2026-12-09「8 MiB・借りる形」): 枠の置き場は 64 KiB の
  * まま、それを超える要求(WRITE)と応答(READ)だけ共有の置き場(SMB_BIG_POOL、kbig)から借りる。MaxRead / MaxWriteSize は
@@ -278,8 +279,12 @@ uint32_t smb_sd_norm(const uint8_t *sd, uint32_t len, uint32_t parts, uint8_t *o
 uint64_t smb_sd_hash(const vfs_attr_t *a, const vfs_ace_t *acl, uint32_t n);
 /* セッション / ツリーが消える: その上の開いたものを閉じる(ti = ~0 ならセッションの全部)*/
 void smb2_file_drop(uint32_t si, uint32_t ti);
-/* 接続の切れ: セッションの durable な開いたものを切れた形で残す(smb2_file_drop の前に呼ぶ)*/
+/* 接続の切れ: セッションの durable な開いたものを切れた形で残す(すぐ後に smb2_file_drop(si, ~0u) を呼ぶ)*/
 void smb2_file_detach(uint32_t si);
+/* 多くの開いたものの片付けを step に分けて進める(段階 15.3)。reaping が 0 でない間は、ほかの要求を進めないこと */
+void smb2_file_reap(uint64_t t0);
+uint32_t smb2_file_reaping(void);
+void smb2_file_reap_all(void);   /* 印の付いたものをその場で全部閉じる(IP を返すとき)*/
 /* 切れた durable の期限を見る(運び手が step ごとに)*/
 void smb2_file_tick(void);
 void smb2_file_show(void);

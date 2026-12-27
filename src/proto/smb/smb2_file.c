@@ -155,6 +155,20 @@ static uint16_t s_ofh_head[FB_N], s_obs_head[FB_N];
 static uint32_t s_oph[OPH_LV][SMB_OPENS];   /* パスの 1〜8 段目までの頭のハッシュ(段ごとに並べる。1 段を見るのは 16 KiB)*/
 static uint16_t s_odep[SMB_OPENS];          /* パスの段の数(0 = 共有の根か、使っていない)*/
 
+/* 片付け(段階 15.3): 多くの開いたものを一度に閉じるとき、印だけ付けて step ごとに少しずつ閉じる(smb2_file_reap)。
+ * die = これから閉じる(セッションはもう無い)、det = その中で durable なら切れた形で残すかを見る、
+ * del = ロックや oplock は外し終え、消す枠(s_dop)が空くのを待つ(その間に開く客には DELETE_PENDING)*/
+static uint64_t s_odie[SMB_OPENS / 64u], s_odet[SMB_OPENS / 64u], s_odel[SMB_OPENS / 64u];
+static uint32_t s_odie_n, s_odel_n;
+static uint64_t s_die_many;                 /* 分けて閉じた数(表示)*/
+static int bit_has(const uint64_t *b, uint32_t i) { return (int)(b[i >> 6] >> (i & 63u)) & 1; }
+static void bit_off(uint64_t *b, uint32_t i, uint32_t *n) { if (bit_has(b, i)) { b[i >> 6] &= ~(1ull << (i & 63u)); (*n)--; } }
+static uint32_t bit_first(const uint64_t *b)
+{
+    for (unsigned w = 0; w < SMB_OPENS / 64u; w++) if (b[w]) return w * 64u + (unsigned)__builtin_ctzll(b[w]);
+    return SMB_OPENS;
+}
+
 static inline uint32_t oix(const open_t *o) { return (uint32_t)(o - s_open); }
 #define O_SI(o) s_o_si[oix(o)]
 #define O_TI(o) s_o_ti[oix(o)]
@@ -331,6 +345,9 @@ static void open_free(open_t *o)
 {
     const uint32_t i = oix(o);
     if (s_o_dl[i]) { s_o_dl[i] = 0; s_disc_n--; }
+    bit_off(s_odie, i, &s_odie_n);
+    bit_off(s_odel, i, &s_odel_n);
+    s_odet[i >> 6] &= ~(1ull << (i & 63u));
     lk_drop_open(i, o->gen);
     ol_release(o);
     nt_release(o);
@@ -1364,11 +1381,12 @@ static void doc_target(const open_t *o, vfs_fh_t *dir, const char **name, int *r
     else { *dir = o->parent; *name = o->leaf; *rmdir = o->is_dir; }
 }
 
-static void drop_doc(open_t *o)
+/* 戻り値 0 = 済んだ、-1 = 消す枠が無い(後でもう一度呼ぶ)*/
+static int drop_doc(open_t *o)
 {
-    if (!(o->doc || o->bdoc) || o->root) return;
+    if (!(o->doc || o->bdoc) || o->root) return 0;
     open_t *x = doc_heir(o);
-    if (x) { doc_pass(o, x); return; }   /* 消す役を渡す */
+    if (x) { doc_pass(o, x); return 0; }   /* 消す役を渡す */
     vfs_fh_t dir;
     const char *nm;
     int rmdir;
@@ -1388,20 +1406,90 @@ static void drop_doc(open_t *o)
         s_dop[k].busy = 1;
         if (vfs_submit(o->fs, op) != 0) s_dop[k].busy = 0;
         else { s_st.deletes++; if (doc_base(o)) nt_name(o, o->path, NA_REMOVED); }
-        return;
+        return 0;
     }
     s_dop_full++;
+    return -1;
 }
+
+/* セッションの無くなった開いたものを閉じる。消す枠が無ければ、ロック・oplock・見張りだけ外して枠を待たせる
+ * (前は消すのを諦めていて、一度に SMB_DROPOPS 個を超えて切れると delete-on-close のファイルが残った。段階 15.3)*/
+static void open_drop(open_t *o)
+{
+    const uint32_t i = oix(o);
+    s_st.closed++;
+    if (drop_doc(o) == 0) { open_free(o); return; }
+    if (s_o_dl[i]) { s_o_dl[i] = 0; s_disc_n--; }
+    bit_off(s_odie, i, &s_odie_n);
+    s_o_si[i] = s_o_ti[i] = ~0u;
+    lk_drop_open(i, o->gen);
+    ol_release(o);
+    nt_release(o);
+    if (o->doc) o->dpend = 1;   /* 開く客には DELETE_PENDING */
+    s_odel[i >> 6] |= 1ull << (i & 63u);
+    s_odel_n++;
+}
+
+static void die_mark(uint32_t i, int det)
+{
+    if (bit_has(s_odie, i)) return;
+    s_odie[i >> 6] |= 1ull << (i & 63u);
+    s_odie_n++;
+    if (det) s_odet[i >> 6] |= 1ull << (i & 63u);
+    s_o_si[i] = s_o_ti[i] = ~0u;   /* もうどのセッションのものでもない(要求からは引けない)*/
+}
+
+static int dur_keep(uint32_t i, uint64_t now);
+#define SMB_DIE_INLINE 64u   /* これ以下ならその場で全部閉じる(約 5 us)*/
+
+/* 印の付いたものを閉じる。all = 時間を見ずに全部。先に durable を残すかを全部決める(消す役を渡す先が変わらないように)*/
+static void die_run(uint64_t t0, int all)
+{
+    const uint64_t now = osal_wallclock_ns();
+    for (unsigned w = 0; w < SMB_OPENS / 64u; w++) while (s_odet[w]) {
+        const uint32_t i = w * 64u + (unsigned)__builtin_ctzll(s_odet[w]);
+        s_odet[w] &= s_odet[w] - 1u;
+        if (dur_keep(i, now)) bit_off(s_odie, i, &s_odie_n);
+        if (!all && get_us_from(t0) >= SMB_REAP_US) return;
+    }
+    for (unsigned w = 0; w < SMB_OPENS / 64u && s_odie_n; w++) while (s_odie[w]) {
+        open_drop(&s_open[w * 64u + (unsigned)__builtin_ctzll(s_odie[w])]);
+        if (!all) s_die_many++;
+        if (!all && get_us_from(t0) >= SMB_REAP_US) return;
+    }
+}
+
+uint32_t smb2_file_reaping(void) { return s_odie_n; }
+void smb2_file_reap_all(void) { if (s_odie_n) die_run(0, 1); }
+
+/* 片付けの続き(運び手が step の頭で呼ぶ)。閉じ残しがある間、運び手はほかの要求を進めない(閉じ終える前の形を客に見せない)。
+ * 消す枠を待つものは、ほかの要求を止めずに進める */
+void smb2_file_reap(uint64_t t0)
+{
+    if (s_odie_n) die_run(t0, 0);
+    while (s_odel_n && get_us_from(t0) < SMB_REAP_US) {
+        open_t *o = &s_open[bit_first(s_odel)];
+        unsigned k = 0;
+        while (k < SMB_DROPOPS && s_dop[k].busy) k++;
+        if (k == SMB_DROPOPS) break;
+        if (drop_doc(o) != 0) break;
+        open_free(o);
+    }
+}
+
+static uint32_t s_det_si = ~0u;   /* smb2_file_detach で頼まれたセッション(すぐ後の smb2_file_drop が使う)*/
+void smb2_file_detach(uint32_t si) { s_det_si = si; }
 
 void smb2_file_drop(uint32_t si, uint32_t ti)
 {
+    const int det = ti == ~0u && s_det_si == si;
+    s_det_si = ~0u;
     /* 使っている番号を小さい順に、影(s_o_si / s_o_ti)で見る(段階 10、PLAN.md 7.1 の区切り D)*/
     for (unsigned w = 0; w < SMB_OPENS / 64u; w++) for (uint64_t m = s_oused[w]; m; m &= m - 1u) {
         const unsigned i = w * 64u + (unsigned)__builtin_ctzll(m);
-        if (s_o_si[i] != si || (ti != ~0u && s_o_ti[i] != ti)) continue;
-        open_t *o = &s_open[i];
-        if (o->in_use) { drop_doc(o); open_free(o); s_st.closed++; }
+        if (s_o_si[i] == si && (ti == ~0u || s_o_ti[i] == ti)) die_mark(i, det);
     }
+    if (s_odie_n <= SMB_DIE_INLINE) die_run(0, 1);
 }
 
 /* ---- パス ----
@@ -1558,14 +1646,10 @@ static int create_fail_at(smb_slot_t *sl, uint32_t st, int line);
 #define DH_V2_MAX_MS  300000u
 static struct { uint64_t granted, disconnected, reconnected, expired, purged, replays; } s_dh;
 
-/* 開いたものが切れた durable か */
-static int open_disc(const open_t *o) { return o->in_use && o_disc(o); }
-
 /* 期限を過ぎた切れた開いたものを閉じる(運び手が step ごとに呼ぶ)。
  * いちばん早い期限 s_disc_min より前は表を見ない。見るときは期限の配列(4,096 × 8 バイト)だけを順に見て、過ぎたものだけ
  * open_t を触り、残りのいちばん早い期限を求め直す(段階 10、PLAN.md 7.1 の区切り D)。s_disc_min は本当のいちばん早い期限
  * 以下に保つ(繋ぎ直しなどで外れたものは残してよい。早めに見て何も無いだけ)ので、閉じる時刻は前と同じ */
-static void drop_doc(open_t *o);
 static uint64_t s_disc_min;
 void smb2_file_tick(void)
 {
@@ -1577,51 +1661,45 @@ void smb2_file_tick(void)
         const uint64_t dl = s_o_dl[i];
         if (dl == 0) continue;
         if (now < dl) { if (dl < mn) mn = dl; continue; }
-        open_t *o = &s_open[i];
-        if (!open_disc(o)) continue;
+        if (bit_has(s_odie, i)) continue;
         s_dh.expired++;
-        drop_doc(o);
-        open_free(o);
-        s_st.closed++;
+        s_o_dl[i] = 0;   /* もう繋ぎ直せない */
+        s_disc_n--;
+        die_mark(i, 0);
     }
     s_disc_min = mn;
+    if (s_odie_n <= SMB_DIE_INLINE) die_run(0, 1);
 }
 
-/* セッションが接続の切れで消える: durable な開いたものを切れた形で残す(残りは smb2_file_drop が閉じる)*/
-void smb2_file_detach(uint32_t si)
+/* セッションが接続の切れ・LOGOFF・繋ぎ直しで消える: durable な開いたものなら切れた形で残して 1(残りは open_drop が閉じる)*/
+static int dur_keep(uint32_t i, uint64_t now)
 {
-    const uint64_t now = osal_wallclock_ns();
-    /* 使っている番号を小さい順に、影(s_o_si)で見る(段階 10、PLAN.md 7.1 の区切り D)*/
-    for (unsigned w = 0; w < SMB_OPENS / 64u; w++) for (uint64_t m = s_oused[w]; m; m &= m - 1u) {
-        const unsigned i = w * 64u + (unsigned)__builtin_ctzll(m);
-        if (s_o_si[i] != si) continue;
-        open_t *o = &s_open[i];
-        if (!o->in_use || !o->dur || s_o_dl[i] || o->doc) continue;   /* delete-on-close は残さない(durable-open.delete_on_close1)*/
-        {
-            /* 範囲ロックを持つものは、W(書く)を手元に持つときだけ残す(durable-open.lock-noW-lease)*/
-            const holder_t *h = hold_of(o);
-            if (lk_of_open(i, o->gen) && !(h && (h->state & LS_W))) continue;
-        }
-        /* 待っている要求はその接続ごと消える。開いたものは残す */
-        s_o_si[i] = ~0u;
-        s_o_ti[i] = ~0u;
-        s_o_dl[i] = now + (uint64_t)o->dur_ms * 1000000ull;   /* 切れた印を兼ねる(0 にはならない)*/
-        if (s_o_dl[i] < s_disc_min) s_disc_min = s_o_dl[i];
-        s_disc_n++;
-        s_dh.disconnected++;
-    }
+    open_t *o = &s_open[i];
+    if (!o->in_use || !o->dur || s_o_dl[i] || o->doc) return 0;   /* delete-on-close は残さない(durable-open.delete_on_close1)*/
+    /* 範囲ロックを持つものは、W(書く)を手元に持つときだけ残す(durable-open.lock-noW-lease)*/
+    const holder_t *h = hold_of(o);
+    if (lk_of_open(i, o->gen) && !(h && (h->state & LS_W))) return 0;
+    /* 待っている要求はその接続ごと消える。開いたものは残す */
+    s_o_dl[i] = now + (uint64_t)o->dur_ms * 1000000ull;   /* 切れた印を兼ねる(0 にはならない)*/
+    if (s_o_dl[i] < s_disc_min) s_disc_min = s_o_dl[i];
+    s_disc_n++;
+    s_dh.disconnected++;
+    return 1;
 }
+
+/* 切れているか、片付けを待っている(客はもう居ない)*/
+static int open_gone(const open_t *o) { return o->in_use && (o_disc(o) || bit_has(s_odie, oix(o))); }
 
 /* 持ち主の開いたものが全部切れている(ブレークを送る相手がいない)*/
 static int hold_all_disc(const holder_t *h)
 {
-    if (!h->is_lease) return open_disc(&s_open[h->oi]) && s_open[h->oi].gen == h->ogen;
+    if (!h->is_lease) return open_gone(&s_open[h->oi]) && s_open[h->oi].gen == h->ogen;
     const uint32_t hi = (uint32_t)(h - s_hold) + 1u;
     int any = 0;
     for (uint32_t c = s_ho_head[hi - 1u]; c; c = s_o_hl[c - 1u].next) {   /* 持ち主の鎖(段階 10、PLAN.md 7.1 の区切り D)*/
         const open_t *o = &s_open[c - 1u];
         if (!o->in_use || ohi(o) != hi) continue;
-        if (!o_disc(o)) return 0;
+        if (!open_gone(o)) return 0;
         any = 1;
     }
     return any;
@@ -1634,11 +1712,9 @@ static void hold_purge(holder_t *h)
     /* 持ち主の鎖を番号の小さい順に。閉じると鎖から外れるので次を先に取る(段階 10、PLAN.md 7.1 の区切り D)*/
     for (uint32_t c = s_ho_head[hi - 1u], nx; c && ((nx = s_o_hl[c - 1u].next), 1); c = nx) {
         open_t *o = &s_open[c - 1u];
-        if (!open_disc(o) || ohi(o) != hi) continue;
+        if (!open_gone(o) || ohi(o) != hi) continue;
         s_dh.purged++;
-        drop_doc(o);
-        open_free(o);
-        s_st.closed++;
+        open_drop(o);
     }
 }
 
@@ -5233,6 +5309,8 @@ void smb2_file_show(void)
              (unsigned long long)s_dh.granted, (unsigned long long)s_dh.disconnected, s_disc_n,
              (unsigned long long)s_dh.reconnected, (unsigned long long)s_dh.expired, (unsigned long long)s_dh.purged,
              (unsigned long long)s_dh.replays);
+    osal_log(OSAL_LOG_INFO, "smb2: 片付け(段階 15.3): step に分けて閉じた %llu、いま待つもの %u、消す枠を待つもの %u(枠が無かった %llu 回)\n",
+             (unsigned long long)s_die_many, s_odie_n, s_odel_n, (unsigned long long)s_dop_full);
     osal_log(OSAL_LOG_INFO, "smb2: 所有者でない FS(段階 13.3): 所有者に照らした %llu(置けた %llu / 違反 %llu / 待たせた %llu)。"
              "所有者として: 相方の持ち主を落とすよう頼んだ %llu、開く要求をやり直して待った %llu、頼まれた %llu、相方の書き込みを見た %llu\n",
              (unsigned long long)s_sh.asks, (unsigned long long)s_sh.granted, (unsigned long long)s_sh.denied,
