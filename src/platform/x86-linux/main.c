@@ -1282,6 +1282,15 @@ static void dispatch(char *line)
         (void)fs_big_test(gb > 0 ? (uint32_t)gb : 64u, (uint32_t)strtoul(e1, NULL, 0));
     } else if (!strcmp(line, "fsckbad")) {
         (void)fs_fsckbad_test();
+    } else if (!strcmp(line, "fsresize")) {   /* fsresize [AG のブロック数] [止める点 | crash [nodesc]](段階 16.4)*/
+        char *e1;
+        const uint32_t agb = (uint32_t)strtoul(arg, &e1, 0);
+        while (*e1 == ' ') e1++;
+        static const struct { const char *n; int p; } pts[] = { { "step", 1 }, { "dirty", 2 }, { "copy", 3 }, { "home", 4 }, { "yield", 5 }, { "size", 9 } };
+        int p = 0;
+        for (unsigned i = 0; i < sizeof(pts) / sizeof(pts[0]); i++) if (!strcmp(e1, pts[i].n)) p = pts[i].p;
+        if (!strncmp(e1, "crash", 5)) (void)fs_resize_crash(1, 80, 4, strstr(e1, "nodesc") != NULL);
+        else (void)fs_resize_test(agb ? agb : 2048u, p);
     } else if (!strcmp(line, "fsmkfs")) {
         (void)fs_mkfs_test(!strcmp(arg, "noclear"));
     } else if (!strcmp(line, "fsmany")) {

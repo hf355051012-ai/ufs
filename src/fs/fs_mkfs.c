@@ -385,8 +385,7 @@ static int mk_plan(const blk_ops_t *ops, blk_vol_t vol, const fs_mkfs_opts_t *o)
     if (maxb < nblocks) return -VFS_EINVAL;
     const uint32_t nbm = (agb + FS_BMAP_BITS - 1u) / FS_BMAP_BITS, nsum = (nbm + (uint32_t)FS_SUM_PER_BLOCK - 1u) / (uint32_t)FS_SUM_PER_BLOCK;
     const uint32_t head = 1u + nsum + nbm;
-    uint64_t agc = nblocks / agb;
-    if (nblocks % agb >= 2u * head) agc++;   /* 残りが先頭の 2 倍に満たなければ AG を作らない */
+    const uint64_t agc = fs_ag_calc(nblocks, agb, head);
     if (agc == 0 || agc > FS_MAX_AGS) return -VFS_EINVAL;
     const uint32_t ag_count = (uint32_t)agc;
 
@@ -402,6 +401,7 @@ static int mk_plan(const blk_ops_t *ops, blk_vol_t vol, const fs_mkfs_opts_t *o)
     if (osal_random(&sb.fsid, sizeof(sb.fsid)) != 0) return -VFS_EIO;
     sb.fsid |= 1u;
     sb.nblocks = nblocks;
+    sb.cap_blocks = nblocks;
     sb.ag_count = ag_count;
     sb.ag_blocks = agb;
     sb.ag_nbm = nbm;

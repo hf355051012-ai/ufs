@@ -179,6 +179,7 @@ enum {
     VFS_OP_MOUNT_, VFS_OP_UNMOUNT_, VFS_OP_REAP_, VFS_OP_FREEZE_, VFS_OP_THAW_,
     VFS_OP_FI_,              /* 複数コア: ほかのノードの解放の記録を当てる(段階 12)*/
     VFS_OP_MKINO_,           /* 複数コア: ほかのノードに頼まれて inode を作る(段階 12 の区切り 3。ctx = fs_mkslot_t)*/
+    VFS_OP_RESIZE_, VFS_OP_RSZTX_,   /* 拡張と縮小(段階 16.4、fs_resize.c)*/
     VFS_OP_MAX_
 };
 

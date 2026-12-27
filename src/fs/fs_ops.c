@@ -35,7 +35,7 @@ static const char *const s_opname[VFS_OP_MAX_] = {
     N(RENAME), N(READ), N(WRITE), N(READDIR), N(FSSTAT), N(READLINK), N(ALLOCATE), N(MKNOD), N(ACCESS),
     N(GETXATTR), N(SETXATTR), N(LISTXATTR), N(REMOVEXATTR), N(PUNCH), N(SEEK), N(GETACL), N(SETACL),
     N(STREAMDIR), N(LOCK), N(LOCKT), N(LOCKU), N(SHARE),
-    N_(MOUNT), N_(UNMOUNT), N_(REAP), N_(FREEZE), N_(THAW), N_(FI), N_(MKINO),
+    N_(MOUNT), N_(UNMOUNT), N_(REAP), N_(FREEZE), N_(THAW), N_(FI), N_(MKINO), N_(RESIZE), N_(RSZTX),
 };
 #undef N
 #undef N_
@@ -740,8 +740,11 @@ static int op_readlink(fs_t *fs, vfs_op_t *op)
 static int op_fsstat(fs_t *fs, vfs_op_t *op)
 {
     op->st.block_size = FS_BLOCK;
-    op->st.total_bytes = (fs->nblocks - fs->sbc.fixed_blocks) * FS_BLOCK;
-    const uint64_t fr = fs_free_blocks_total(fs), rs = fs_reserved_blocks(fs);
+    const uint64_t tot = fs_size_total(fs), hid = fs_size_hidden(fs), rs = fs_reserved_blocks(fs);
+    uint64_t fr = fs_free_blocks_total(fs);
+    fr = fr > hid ? fr - hid : 0u;   /* 上限を下げて隠した分(段階 16.4)*/
+    if (fr > tot) fr = tot;          /* 拡張を取り込む途中 */
+    op->st.total_bytes = tot * FS_BLOCK;
     op->st.free_bytes = fr * FS_BLOCK;
     op->st.avail_bytes = (fr > rs ? fr - rs : 0) * FS_BLOCK;
     op->st.total_files = 0xFFFFFFFFull;
@@ -2135,7 +2138,7 @@ static int op_mount(fs_t *fs, vfs_op_t *op)
         const int sbr = fs_sb_check(&fs->sbc, fs->rdonly);
         if (sbr != 0) FAIL(op, -sbr);
         const fs_sb_t *g = &fs->sbc;
-        if (g->nblocks != fs->nblocks || g->ag_count == 0 || g->ag_count > FS_MAX_AGS || g->ag_blocks < FS_AG_MIN_BLOCKS ||
+        if (g->nblocks > fs->nblocks || g->cap_blocks > g->nblocks || g->fixed_blocks >= g->cap_blocks || g->ag_count == 0 || g->ag_count > FS_MAX_AGS || g->ag_blocks < FS_AG_MIN_BLOCKS ||
             g->ag_nbm != (g->ag_blocks + FS_BMAP_BITS - 1u) / FS_BMAP_BITS || g->ag_nsum > 8u ||
             g->ag_nsum != (g->ag_nbm + FS_SUM_PER_BLOCK - 1u) / FS_SUM_PER_BLOCK ||
             (uint64_t)(g->ag_count - 1u) * g->ag_blocks >= g->nblocks || g->fixed_blocks >= g->nblocks) {
@@ -2208,6 +2211,7 @@ static int op_mount(fs_t *fs, vfs_op_t *op)
                 if (b < 0) FAIL(op, -b);
             }
         }
+        if (!fs->rdonly) fs_size_mounted(fs);
         fs->ag_ready = 1;
         /* 確定済み = 走らせる txn の 1 つ前(前は fs_jnl_reset の後に txn_seq - 1 としていて、走っている txn そのものを確定済みと
          * 見ていた。1 つのときは mount 自身の txn が最初に入るので表に出なかったが、参加・引き継ぎのノードでは利用者の操作が
@@ -2663,6 +2667,8 @@ static int op_run(fs_t *fs, vfs_op_t *op)
     case VFS_OP_THAW_:    return op_thaw(fs, op);
     case VFS_OP_FI_:      return fs_fi_apply_step(fs, op);
     case VFS_OP_MKINO_:   return op_mkino(fs, op);
+    case VFS_OP_RESIZE_:  return fs_resize_step(fs, op);
+    case VFS_OP_RSZTX_:   return fs_rsztx_step(fs, op);
     default:
         op->status = VFS_ENOTSUP;
         return 1;
@@ -2746,6 +2752,7 @@ static int op_mutates(const fs_t *fs, const vfs_op_t *op)
     case VFS_OP_REMOVE: case VFS_OP_RMDIR: case VFS_OP_RENAME: case VFS_OP_WRITE: case VFS_OP_ALLOCATE:
     case VFS_OP_MKNOD: case VFS_OP_SETXATTR: case VFS_OP_REMOVEXATTR: case VFS_OP_PUNCH: case VFS_OP_SETACL:
     case VFS_OP_REAP_: case VFS_OP_FREEZE_: case VFS_OP_THAW_: case VFS_OP_UNMOUNT_: case VFS_OP_FI_: case VFS_OP_MKINO_:
+    case VFS_OP_RESIZE_: case VFS_OP_RSZTX_:
         return 1;
     case VFS_OP_STREAMDIR: return (op->flags & (VFS_SD_CREATE | VFS_SD_DROP)) != 0;
     case VFS_OP_MOUNT_: return fs->node == 0;
@@ -2844,7 +2851,7 @@ static job_result_t fs_job_step(job_t *self)
         if (un > fs->ns.nstep_max_us) fs->ns.nstep_max_us = un;
     }
     else if (fs->fi_loaded && fs->mounted) fs_fi_self_step(fs);
-    if (fs == &g_fs[0]) join_poll();
+    if (fs == &g_fs[0]) { join_poll(); fs_size_event_poll(fs); }
     const uint64_t t0 = timer_now();
     int worked = 0;
     uint64_t part_max = 0;
@@ -3279,14 +3286,29 @@ int ufs_thaw_ex(ufs_fs_t id, blk_done_fn cb, void *arg)
 
 int ufs_thaw(ufs_fs_t id) { return ufs_thaw_ex(id, NULL, NULL); }
 
+/* 容量を変える(段階 16.4)。nblk = 新しい容量(512 バイトの LBA の数。0 = ボリュームの今の大きさ)。拡張は、ブロック側がボリュームを
+ * 大きくした後に呼ぶ。cb の状態: 0、-VFS_ENOSPC = 使用量より小さい、-VFS_EINVAL = ボリュームより大きい、-VFS_EFBIG = FS の上限を
+ * 超える、-VFS_EBUSY = freeze の間・引き継ぎの途中 */
+int ufs_resize(ufs_fs_t id, uint64_t nblk, blk_done_fn cb, void *arg)
+{
+    if (id != 0 || !g_fs[0].mounted || g_fs[0].rdonly) return -VFS_EINVAL;
+    if (g_fs[0].ctl_op.p.in_list) return -VFS_EBUSY;
+    g_fs[0].rsz_arg = nblk;
+    return ctl_submit(&g_fs[0], VFS_OP_RESIZE_, cb, arg);
+}
+
 int ufs_frozen(ufs_fs_t id) { return id < FS_MAX_MOUNTS && g_fs[id].frozen; }
 /* ブロック側からの知らせ(段階 13: 相方の死 / 復帰)。引き継ぎは 13.4 で。今は記録するだけ */
 void ufs_event(const ufs_event_t *ev)
 {
     if (ev == NULL) return;
     osal_log(OSAL_LOG_WARN, "ufs: ブロック側の知らせ %u(%s、引数 %llu)\n", (unsigned)ev->type,
-             ev->type == UFS_EV_PEER_DOWN ? "相方の死" : ev->type == UFS_EV_PEER_UP ? "相方の復帰" : "その他",
+             ev->type == UFS_EV_PEER_DOWN ? "相方の死" : ev->type == UFS_EV_PEER_UP ? "相方の復帰" : ev->type == UFS_EV_VOL_RESIZE ? "容量の変更" : "その他",
              (unsigned long long)ev->arg);
+    if (ev->type == UFS_EV_VOL_RESIZE) {   /* 段階 16.4: この FS のボリュームなら、ノード 0 の step が拡張・縮小を始める */
+        if (g_fs[0].mounted && g_fs[0].vol == ev->vol) fs_size_event(ev->arg);
+        return;
+    }
     vfs_fwd_event(ev->type, ev->arg);
 }
 void ufs_ic_recv(const void *msg, uint32_t len) { vfs_fwd_recv(msg, len); }   /* 段階 13.3: 所有者への転送 */

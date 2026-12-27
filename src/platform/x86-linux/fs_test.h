@@ -26,6 +26,8 @@ int  fs_order_test(uint32_t seed0, int count, int nops, uint32_t reorder_us);
 int  fs_fsckbad_test(void);              /* 段階 16.3。壊した像を fsck が見つけるか */
 int  fs_mkfs_test(int noclear);          /* 段階 16.3。mkfs の途中で落ちた像・書きの失敗(noclear = 陰性対照)*/
 int  fs_many_test(uint32_t nfiles);      /* 段階 16.3。多数のファイル(葉の詰まり・読みの回数)*/
+int  fs_resize_test(uint32_t agb, int point);   /* 段階 16.4。拡張と縮小(I/O を流したまま。point = 最後の AG の所有者を止める点)*/
+int  fs_resize_crash(uint32_t seed, int nops, int stride, int nodesc);   /* 拡張と縮小の途中で落ちた像(nodesc = 陰性対照)*/
 void fs_cmd(const char *args);
 /* NFS の試験用(main の nfs コマンド): ボリューム v を mkfs / mount / unmount する。0 = 成功 */
 int  fs_test_mkfs(uint32_t vol, int casefold);   /* casefold: 名前を大小文字を区別せずに引く(D6)*/

@@ -374,6 +374,9 @@ static void io_done(void *arg, int status)
         fs_busy_unmap_done(fs, io->blkno, io->nslots ? 0u : (uint32_t)io->file_off);
         fs_io_free(fs, io);
         return;
+    case IO_RESIZE:
+        fs_resize_io_done(fs, io, status);
+        return;
     case IO_DATA_READ:
     case IO_DATA_WRITE:
         fs_file_io_done(fs, io, status);
@@ -462,7 +465,7 @@ int fs_bget(fs_t *fs, uint64_t blkno, vfs_op_t *op)
         fs->st.misses++;
         return FS_MISS;
     }
-    if (blkno >= fs->nblocks) return -VFS_EIO;
+    if (blkno >= fs->nblocks && !fs_size_covers(fs, blkno)) return -VFS_EIO;   /* 拡張した大きさをまだ取り込んでいないことがある */
     const int f = hfind(fs, blkno);
     if (f >= 0) {
         fs_cb_t *c = &fs->cbs[f];

@@ -336,8 +336,10 @@ int fs_fsck(const blk_ops_t *ops, blk_vol_t vol, fs_fsck_t *r)
     }
     kmemcpy(&s_sb, b, sizeof(s_sb));
     if (fs_sb_check(&s_sb, 0) != 0) return -1;   /* 知らない形は点検できない(誤りと取り違えない)*/
-    if (s_sb.nblocks != s_nblocks || s_sb.ag_count == 0 || s_sb.ag_count > FS_MAX_AGS || s_sb.ag_nbm == 0 || s_sb.ag_blocks < FS_AG_MIN_BLOCKS ||
-        (uint64_t)(s_sb.ag_count - 1u) * s_sb.ag_blocks >= s_nblocks) { err("fsck: SB の大きさが合わない\n"); return 1; }
+    if (s_sb.nblocks > s_nblocks || s_sb.cap_blocks > s_sb.nblocks || s_sb.fixed_blocks >= s_sb.cap_blocks || s_sb.ag_count == 0 || s_sb.ag_count > FS_MAX_AGS || s_sb.ag_nbm == 0 || s_sb.ag_blocks < FS_AG_MIN_BLOCKS ||
+        (uint64_t)(s_sb.ag_count - 1u) * s_sb.ag_blocks >= s_sb.nblocks ||
+        s_sb.ag_count != fs_ag_calc(s_sb.nblocks, s_sb.ag_blocks, 1u + s_sb.ag_nsum + s_sb.ag_nbm)) { err("fsck: SB の大きさが合わない\n"); return 1; }
+    s_nblocks = s_sb.nblocks;   /* ボリュームのほうが大きいのはよい(拡張する前。段階 16.4)*/
     /* 固定の領域(SB・AG の先頭・ノードの記録・解放の記録・レーンの記録と根・ジャーナル)。mkfs が置いた木の根の葉は木として数える */
     for (uint32_t ag = 0; ag < s_sb.ag_count; ag++) r->used_blocks += fs_ag_head(&s_sb, ag);
     (void)mark(FS_SB2_BLK, "SB の控え");   /* SB(主)と AG の先頭は、表を作るときに使用中になる */

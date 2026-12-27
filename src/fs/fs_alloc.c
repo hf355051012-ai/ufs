@@ -212,7 +212,7 @@ uint64_t fs_free_blocks(fs_t *fs)
     const uint64_t n = own_get((uint32_t)fs->node), g = (fs->giving >= 0 ? g_agt[fs->giving].free : 0u) + (uint64_t)fs->npool;
     return n > g ? n - g : 0u;
 }
-uint64_t fs_reserved_blocks(fs_t *fs) { return (fs->nblocks - fs->sbc.fixed_blocks) / 20u; }
+uint64_t fs_reserved_blocks(fs_t *fs) { return fs_size_total(fs) / 20u; }
 int fs_busy_room(fs_t *fs) { return (int)(FS_BUSY_MAX - fs->nbusy); }
 
 /* ---- 要約・ビットマップ・記述子をメモリに揃える ---- */
@@ -995,6 +995,8 @@ static int space_wait(fs_t *fs, uint64_t need, int busy)
 
 int fs_space(fs_t *fs, uint64_t need)
 {
+    const uint64_t hid = fs_size_hidden(fs);
+    if (hid && fs_free_blocks_total(fs) < hid + need) return !fs->multi && (fs->nfiq_out || fs->nfiq_in) ? 1 : -1;   /* 容量の上限(段階 16.4)*/
     if (fs_free_blocks(fs) >= need) return 0;
     /* 自分宛ての解放の記録がまだ当たっていない: 当たれば空きが増える */
     if (!fs->multi) return fs->nfiq_out || fs->nfiq_in ? 1 : -1;
@@ -1023,6 +1025,7 @@ int fs_alloc_pick_gift(fs_t *fs)
     if (fs->gp_pos == 0) { fs->gp_best = -1; fs->gp_free = 0; }
     for (uint32_t k = 0; k < 4096u && fs->gp_pos < nag; k++, fs->gp_pos++) {
         const uint32_t f = g_agt[fs->gp_pos].free;
+        if (fs->gp_pos == nag - 1u && fs_size_pending()) continue;   /* 長さを変える途中 */
         if (f >= 256u && f > fs->gp_free && ag_alloc_ok(fs, fs->gp_pos)) { fs->gp_free = f; fs->gp_best = (int32_t)fs->gp_pos; }
     }
     if (fs->gp_pos < nag) return -1;
@@ -1031,6 +1034,104 @@ int fs_alloc_pick_gift(fs_t *fs)
     const uint64_t mine = fs_free_blocks(fs), bf = g_agt[fs->gp_best].free;
     if (mine < bf || mine - bf < mine / 4u) return -1;
     return fs->gp_best;
+}
+
+/* ---- 拡張(段階 16.4、fs_resize.c)---- */
+int fs_alloc_can_grow(const fs_t *fs, uint32_t ag) { return ag_alloc_ok(fs, ag); }
+void fs_alloc_clear_ag(uint32_t ag) { g_agt[ag].free = 0; g_agt[ag].flags = 0; __atomic_store_n(&g_agt[ag].cnt, 0u, __ATOMIC_RELEASE); }
+/* 足した AG を、所有していれば自分の空きに数える。先に取り込んだノードから譲られたもの(cnt が立っている)は、受け取る側で数える */
+void fs_alloc_new_ag(fs_t *fs, uint32_t ag, uint64_t nblocks)
+{
+    if (fs_node_ag_own(ag) != (uint32_t)fs->node || __atomic_load_n(&g_agt[ag].cnt, __ATOMIC_ACQUIRE) != 0u) return;
+    const uint64_t left = nblocks - (uint64_t)ag * fs->sbc.ag_blocks;
+    const uint32_t len = left < fs->sbc.ag_blocks ? (uint32_t)left : fs->sbc.ag_blocks, f = len - fs_ag_head(&fs->sbc, ag);
+    g_agt[ag].free = f;
+    g_agt[ag].flags = (1u << fs->sbc.ag_nsum) - 1u;
+    __atomic_store_n(&g_agt[ag].cnt, (uint32_t)fs->node + 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&s_own[fs->node].v, f, __ATOMIC_RELAXED);
+}
+void fs_alloc_grown(fs_t *fs)
+{
+    fs->rf_dry = fs->rf_part = fs->rf_nowin = 0;
+    fs->rf_seen = 0;
+    fs->gp_pos = 0;
+    fs->space_t0 = 0;
+}
+/* 最後の AG を伸ばす前に、変えるブロックを揃える(txn の外)。伸ばす所にかかるもので書いてあるのは、要約 1 枚とビットマップ 1 枚まで
+ * (それより後ろは一度も使えていないので、初期化していないまま)*/
+int fs_alloc_grow_prep(fs_t *fs, uint32_t ag, uint64_t nblocks, vfs_op_t *op)
+{
+    const uint32_t l0 = fs_ag_len(&fs->sbc, ag), j0 = l0 / FS_BMAP_BITS;
+    (void)nblocks;
+    if (l0 == fs->sbc.ag_blocks) return 0;
+    const int d = agd_res(fs, ag);
+    if (d < 0) return d;
+    const int s = sum_res(fs, ag, j0 / (uint32_t)FS_SUM_PER_BLOCK, op);
+    if (s < 0) return s;
+    if (l0 % FS_BMAP_BITS && !(ent_of(fs, (uint32_t)s, j0)->free & FS_SUM_UNINIT)) {
+        const int b = bm_res(fs, ag, j0, (uint32_t)s, op);
+        if (b < 0) return b;
+    }
+    return 0;
+}
+/* 最後の AG を伸ばし、手元の FS の大きさを nblocks にする(txn の中。待たない)*/
+void fs_alloc_grow(fs_t *fs, uint32_t ag, uint64_t nblocks)
+{
+    const uint32_t l0 = fs_ag_len(&fs->sbc, ag);
+    fs->sbc.nblocks = nblocks;
+    const uint32_t l1 = fs_ag_len(&fs->sbc, ag);
+    if (l1 == l0) return;
+    const uint32_t j0 = l0 / FS_BMAP_BITS, part = l0 % FS_BMAP_BITS, si0 = j0 / (uint32_t)FS_SUM_PER_BLOCK, nbm = fs->sbc.ag_nbm;
+    const uint32_t add0 = part == 0u ? 0u : l1 - l0 < FS_BMAP_BITS - part ? l1 - l0 : FS_BMAP_BITS - part;
+    const int scb = cb_valid(fs, fs_sum_blk(&fs->sbc, ag, si0)), dcb = cb_valid(fs, fs_agd_blk(&fs->sbc, ag));
+    if (scb < 0 || dcb < 0) { osal_log(OSAL_LOG_ERR, "fs: 拡張: AG %u の表が揃っていない\n", ag); FS_SET_RO(fs); return; }
+    fs_hot_t *h = part ? hot_find(fs, ag * nbm + j0) : NULL;
+    if (h) fs->hot_use -= hot_usable(fs, h);
+    if (part) {
+        const int uninit = (ent_of(fs, (uint32_t)scb, j0)->free & FS_SUM_UNINIT) != 0;
+        const int bcb = cb_valid(fs, fs_bmap_blk(&fs->sbc, ag, j0));
+        if (bcb < 0 && !uninit) { osal_log(OSAL_LOG_ERR, "fs: 拡張: AG %u のビットマップが揃っていない\n", ag); FS_SET_RO(fs); return; }
+        if (bcb >= 0) {   /* 初期化していなくても、メモリに作ってあれば直す(書かない)*/
+            if (!uninit) fs_dirty(fs, (uint32_t)bcb);
+            uint8_t *m = fs_bdata(fs, (uint32_t)bcb) + sizeof(fs_hdr_t);
+            for (uint32_t i = part, left = add0; left;) {
+                const uint32_t sh = i & 63u, n = 64u - sh < left ? 64u - sh : left;
+                wd_put(m, i >> 6, wd(m, i >> 6) & ~span(sh, n));
+                i += n;
+                left -= n;
+            }
+        }
+    }
+    if (!((g_agt[ag].flags >> si0) & 1u)) {   /* 書いてある要約: 伸びた分の項目を直す */
+        fs_dirty(fs, (uint32_t)scb);
+        for (uint32_t j = j0; j < nbm && j / (uint32_t)FS_SUM_PER_BLOCK == si0; j++) {
+            fs_sument_t *e = ent_of(fs, (uint32_t)scb, j);
+            const uint32_t base = j * FS_BMAP_BITS;
+            if (j == j0 && part) {
+                const uint32_t f = (e->free & FS_SUM_FREE) + add0, un = e->free & FS_SUM_UNINIT, lr = un ? f : e->lrun + add0;
+                e->free = (uint16_t)(f | un);
+                e->lrun = (uint16_t)(lr < f ? lr : f);
+            } else {
+                const uint32_t f = l1 <= base ? 0u : l1 - base < FS_BMAP_BITS ? l1 - base : FS_BMAP_BITS;
+                e->free = (uint16_t)(f | FS_SUM_UNINIT);
+                e->lrun = (uint16_t)f;
+            }
+        }
+    }
+    for (uint32_t si = si0; si < fs->sbc.ag_nsum; si++) {   /* 書いていない要約: メモリに作ってあれば作り直す */
+        const int c = (g_agt[ag].flags >> si) & 1u ? cb_valid(fs, fs_sum_blk(&fs->sbc, ag, si)) : -1;
+        if (c >= 0) fs_sum_init(&fs->sbc, ag, si, (fs_sument_t *)(void *)(fs_bdata(fs, (uint32_t)c) + sizeof(fs_hdr_t)));
+    }
+    if (h) {
+        h->lrun = h->lrun + add0 < FS_BMAP_BITS ? h->lrun + add0 : FS_BMAP_BITS;
+        h->nowin = 0;
+        fs->hot_use += hot_usable(fs, h);
+    }
+    g_agt[ag].free += l1 - l0;
+    __atomic_store_n(&s_own[fs->node].v, s_own[fs->node].v + (l1 - l0), __ATOMIC_RELAXED);
+    fs_dirty(fs, (uint32_t)dcb);
+    agd_fill(fs, ag, (uint32_t)dcb);
+    fs_alloc_grown(fs);
 }
 
 /* 譲る(1 回の呼び出しで少しずつ)。fs->giving を立てた時点で、その AG からの割り当ては止まり、解放は自分宛ての記録に回る。

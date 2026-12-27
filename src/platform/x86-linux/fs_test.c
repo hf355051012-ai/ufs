@@ -729,13 +729,55 @@ int fs_crash_reuse_test(uint32_t seed, int nops, int stride)
     return r;
 }
 
+/* 拡張と縮小を挟む(段階 16.4): 操作の並びの途中で大きさを変える操作を出し、終わるのを待たずに次の操作を続ける。
+ * 落ちた像の大きさは、終わっていれば新しいもの、途中なら前か後のどちらか */
+#define RZ_BASE (67ull * 256u + 100u)
+static const struct { uint64_t vol, cap; } s_rzp[3] = { { 90u * 256u + 700u, 90u * 256u + 700u }, { 90u * 256u + 700u, 80u * 256u }, { 100u * 256u, 100u * 256u } };
+static struct { uint64_t w0, w1; int st; volatile int done; } s_rz[3];
+static int s_crash_rsz;
+static int wait_flag(volatile int *f, uint32_t ms);
+static void rz_cb(void *arg, int status)
+{
+    const int j = (int)(intptr_t)arg;
+    s_rz[j].st = status;
+    s_rz[j].w1 = blk_emul_wl_count();
+    s_rz[j].done = 1;
+}
+static int rz_start(int j)
+{
+    s_rz[j].done = 0;
+    s_rz[j].w1 = ~0ull;
+    s_rz[j].w0 = blk_emul_wl_count();
+    if (blk_emul_vol_grow(s_T, s_rzp[j].vol * FS_BLOCK_LBAS) != 0) return -1;
+    return ufs_resize(0, s_rzp[j].cap * FS_BLOCK_LBAS, rz_cb, (void *)(intptr_t)j);
+}
+static int rz_near(uint64_t k)
+{
+    for (int j = 0; s_crash_rsz && j < 3; j++) if (k + 2u >= s_rz[j].w0 && k <= s_rz[j].w1 + 2u) return 1;
+    return 0;
+}
+/* 像の大きさが k までの書きと合うか */
+static int rz_check(uint64_t k)
+{
+    int j = 0;
+    while (j < 3 && s_rz[j].w1 <= k) j++;
+    const uint64_t nb = g_fs[0].sbc.nblocks, cap = g_fs[0].sbc.cap_blocks;
+    const uint64_t n0 = j ? s_rzp[j - 1].vol : RZ_BASE, c0 = j ? s_rzp[j - 1].cap : RZ_BASE;
+    if (nb == n0 && cap == c0) return 0;
+    if (j < 3 && s_rz[j].w0 < k && nb == s_rzp[j].vol && cap == s_rzp[j].cap) return 0;
+    uart_printf("  NG k=%llu: 大きさ %llu / 上限 %llu ブロックが、変更 %d 回目の前とも後とも違う\n", (unsigned long long)k,
+                (unsigned long long)nb, (unsigned long long)cap, j + 1);
+    return 1;
+}
+
 int fs_crash_test(uint32_t seed, int nops, int stride)
 {
     if (stride < 1) stride = 1;
     uart_printf("[fscrash] 種 %u、操作 %d 回、k は %d ごと%s%s\n", seed, nops, stride,
                 g_fs_test_nojournal ? "(陰性対照: ジャーナルを切る)" : "", g_fs_test_commit_nowait ? "(陰性対照: 完了を待たずに確定)" : "");
     if (nops > M_OPS) nops = M_OPS;
-    if (vols_fresh(64) != 0) return -1;
+    if (vols_fresh(s_crash_rsz ? 67 : 64) != 0) return -1;
+    if (s_crash_rsz && (blk_emul_vol_grow(s_T, RZ_BASE * FS_BLOCK_LBAS) != 0 || blk_emul_vol_grow(s_R, s_rzp[2].vol * FS_BLOCK_LBAS) != 0)) return -1;
     if (s_crash_reuse && vol_make_used(seed + 1000u, nops * 8) != 0) { uart_printf("[fscrash] !! 前の FS を作れない\n"); return -1; }
     if (fs_mkfs(blk_emul_ops(), s_T, &s_mkopt) != 0) return -1;
     if (blk_emul_wl_start(s_T) != 0) { uart_printf("[fscrash] !! write log\n"); return -1; }
@@ -745,10 +787,23 @@ int fs_crash_test(uint32_t seed, int nops, int stride)
     s_nops = 0;
     for (int i = 0; i < nops; i++) {
         mop_t *o = &s_ops[s_nops];
+        for (int j = 0; s_crash_rsz && j < 3; j++) {
+            if (i != (j + 1) * nops / 4) continue;
+            if (j && wait_flag(&s_rz[j - 1].done, 20000) != 0) { uart_printf("  NG 大きさの変更が終わらない\n"); return -1; }
+            const int r = rz_start(j);
+            if (r != 0) { uart_printf("  NG 大きさの変更 %d を始められない(%d)\n", j + 1, r); return -1; }
+        }
         gen_op(&s_m, o);
         fs_apply(&s_m, o);
         (void)model_apply(&s_m, o);
         s_nops++;
+    }
+    if (s_crash_rsz) {
+        if (wait_flag(&s_rz[2].done, 20000) != 0) { uart_printf("  NG 大きさの変更が終わらない\n"); return -1; }
+        for (int j = 0; j < 3; j++) {
+            uart_printf("  変更 %d: 書き %llu〜%llu、状態 %d\n", j + 1, (unsigned long long)s_rz[j].w0, (unsigned long long)s_rz[j].w1, s_rz[j].st);
+            if (s_rz[j].st) return -1;
+        }
     }
     (void)do_unmount();
     blk_emul_wl_stop();
@@ -773,7 +828,7 @@ int fs_crash_test(uint32_t seed, int nops, int stride)
     uint64_t stale_imgs = 0;
     uint64_t first_bad = (uint64_t)-1;
     for (uint64_t k = 0; k <= N; k++) {
-        if (k % (uint64_t)stride != 0 && k != N) continue;
+        if (k % (uint64_t)stride != 0 && k != N && !rz_near(k)) continue;
         checked++;
         if (blk_emul_wl_replay(k, s_R) != 0) { uart_printf("  !! replay %llu\n", (unsigned long long)k); break; }
         int idef = 0;
@@ -787,6 +842,7 @@ int fs_crash_test(uint32_t seed, int nops, int stride)
             ufs_abandon(0);
             continue;
         }
+        if (s_crash_rsz && rz_check(k)) { fsck_fail++; if (first_bad == (uint64_t)-1) first_bad = k; }
         model_rebuild(&s_ma, idef);
         const uint64_t st_before = s_stale_blocks;
         int e = compare_fs(&s_ma, NULL, -1, 1);
@@ -2429,6 +2485,176 @@ int fs_frag_test(void)
     if (do_unmount() != 0) bad++;
     if (fsck_vol(s_T, 0, &fr) != 0) bad++;
     uart_printf("[fsfrag] %s\n", bad == 0 ? "合格" : "不合格");
+    return bad ? 1 : 0;
+}
+
+/* ---- 拡張と縮小(段階 16.4)---- */
+int fs_resize_crash(uint32_t seed, int nops, int stride, int nodesc)
+{
+    uart_printf("[fsresize] 途中で落ちた像%s\n", nodesc ? "(陰性対照: 足す AG の記述子を書かない)" : "");
+    s_crash_rsz = 1;
+    g_fs_test_rsz_nodesc = nodesc;
+    const int r = fs_crash_test(seed, nops, stride);
+    g_fs_test_rsz_nodesc = 0;
+    s_crash_rsz = 0;
+    if (nodesc) uart_printf("[fsresize] %s\n", r ? "落ちた像が壊れた -- 陰性対照どおり" : "壊れない -- 陰性対照にならない");
+    else uart_printf("[fsresize] 落ちた像: %s\n", r ? "不合格" : "合格");
+    return r;
+}
+
+enum { RZ_NF = 12 };
+extern uint32_t g_fs_test_tail;
+static vfs_fh_t s_rf[RZ_NF];
+static uint32_t s_rn;                 /* 書いた 64 KiB の数 */
+static int rz_put(void)
+{
+    const int r = big_io(&s_rf[s_rn % RZ_NF], (uint64_t)(s_rn / RZ_NF) * 65536u, s_rn, 1);
+    if (r == 0) s_rn++;
+    return r;
+}
+static uint32_t rz_verify(void)
+{
+    uint32_t bad = 0;
+    for (uint32_t i = 0; i < s_rn; i++) bad += big_io(&s_rf[i % RZ_NF], (uint64_t)(i / RZ_NF) * 65536u, i, 0) != 0;
+    return bad;
+}
+static int rz_stat(uint64_t *total, uint64_t *freeb)
+{
+    vfs_op_t op;
+    memset(&op, 0, sizeof(op));
+    op.type = VFS_OP_FSSTAT;
+    (void)vfs_root(0, &op.fh);
+    if (run_op(&op) != VFS_OK) return -1;
+    *total = op.st.total_bytes / FS_BLOCK;
+    *freeb = op.st.free_bytes / FS_BLOCK;
+    return 0;
+}
+static volatile int s_rdone;
+static int s_rst;
+static void rz_done(void *arg, int status) { (void)arg; s_rst = status; s_rdone = 1; }
+/* 大きさを変えながら書く。戻り値 = 状態、*puts = その間に成功した書き */
+static int rz_change(uint64_t cap, int by_event, uint32_t *puts, uint64_t *us)
+{
+    const uint64_t t0 = timer_now();
+    s_rdone = 0;
+    if (by_event) {
+        const ufs_event_t ev = { UFS_EV_VOL_RESIZE, s_T, cap * FS_BLOCK_LBAS };
+        ufs_event(&ev);
+    } else {
+        const int r = ufs_resize(0, cap * FS_BLOCK_LBAS, rz_done, NULL);
+        if (r) return r;
+    }
+    *puts = 0;
+    while (by_event ? fs_size_total(&g_fs[0]) + g_fs[0].sbc.fixed_blocks != cap || g_fs[0].ctl_op.p.in_list : !s_rdone) {
+        if (rz_put() == 0) (*puts)++; else job_scheduler_tick();
+        if (get_us_from(t0) > 20000000u) return -999;
+    }
+    *us = get_us_from(t0);
+    return by_event ? 0 : s_rst;
+}
+
+int fs_resize_test(uint32_t agb, int point)
+{
+    const uint32_t save_ag = s_mkopt.ag_blocks, save_tail = g_fs_test_tail;
+    const int small = agb < FS_BMAP_BITS;
+    const uint32_t nag0 = small ? 9u : 5u;
+    fs_fsck_t fr;
+    int bad = 0, stopped = 0;
+    uint64_t tot = 0, fre = 0, us = 0, vol = (uint64_t)nag0 * agb + 700u;
+    uint32_t puts;
+    char nm[16];
+    vfs_fh_t root;
+    uart_printf("[fsresize] ノード %u 個、AG %u ブロック%s\n", fs_node_cfg_count(), agb, point ? "、最後の AG の所有者を止める" : "");
+    blk_emul_vol_delete(s_T);
+    blk_emul_vol_delete(s_R);
+    s_mkopt.ag_blocks = agb;
+    g_fs_test_tail = 1;   /* 最後の AG から取り始める(伸ばす AG のビットマップを使っておく)*/
+    int r = blk_emul_vol_create_sparse(s_T, 64);
+    if (r == 0) r = blk_emul_vol_grow(s_T, vol * FS_BLOCK_LBAS);
+    if (r == 0) r = fs_mkfs(blk_emul_ops(), s_T, &s_mkopt);
+    if (r == 0) r = do_mount(s_T);
+    if (r != 0) { uart_printf("  NG 始められない(%d)\n", r); bad++; goto out; }
+    s_rn = 0;
+    (void)vfs_root(0, &root);
+    for (int i = 0; i < RZ_NF; i++) { snprintf(nm, sizeof(nm), "r%d", i); if (lane_create(&root, nm, 0, &s_rf[i]) != VFS_OK) bad++; }
+    if (small) while (rz_put() == 0) { } else for (int i = 0; i < 300; i++) bad += rz_put() != 0;
+    uart_printf("  始め: %llu ブロック、AG %u 個、64 KiB を %u 個書いた%s\n", (unsigned long long)vol, g_fs[0].sbc.ag_count, s_rn, small ? "(空き無しまで)" : "");
+    /* 足す量: 最後の AG だけが少し / AG の先頭が入らない端数 / 端数を捨てて何個も / ちょうど AG の境 / 初めの数倍 */
+    const uint64_t add[] = { 64, 700, agb / 2u, (uint64_t)agb * 2u - 1u, 3, (uint64_t)agb * 11u, small ? 40u * agb : 3000ull * agb };
+    for (unsigned i = 0; i < sizeof(add) / sizeof(add[0]) && !bad; i++) {
+        const uint64_t before = fs_free_blocks_total(&g_fs[0]) + 16u * s_rn;
+        vol += add[i];
+        if (i == 5u) vol -= vol % agb;
+        if (blk_emul_vol_grow(s_T, vol * FS_BLOCK_LBAS) != 0) { uart_printf("  NG ボリューム\n"); bad++; break; }
+        const uint32_t own = fs_node_ag_own(g_fs[0].sbc.ag_count - 1u);
+        const int stop = point && !stopped && own != 0u && i >= 1u;
+        if (stop) { stopped = 1; bad += fs_node_stop(own, point) != 0; }
+        r = rz_change(vol, !stop && (i & 1u), &puts, &us);
+        if (r != 0) { uart_printf("  NG 拡張 %u: %d\n", i, r); fs_node_dump(uart_printf); bad++; break; }
+        if (rz_stat(&tot, &fre) != 0) bad++;
+        uart_printf("  拡張 %u: %llu ブロック、AG %u 個、%llu us(その間の書き %u 個%s)、見せる容量 %llu・空き %llu\n", i, (unsigned long long)vol,
+                    g_fs[0].sbc.ag_count, (unsigned long long)us, puts, stop ? "、ノードを止めた" : "", (unsigned long long)tot, (unsigned long long)fre);
+        if (tot != vol - g_fs[0].sbc.fixed_blocks || g_fs[0].sbc.nblocks != vol) { uart_printf("  NG 容量\n"); bad++; }
+        const uint64_t after = fs_free_blocks_total(&g_fs[0]) + 16u * s_rn;
+        const uint64_t head = 1u + g_fs[0].sbc.ag_nsum + g_fs[0].sbc.ag_nbm;
+        if (after + 64u < before || after > before + add[i] + agb || (i >= 5u && after + 64u < before + add[i] - agb - (add[i] / agb + 2u) * head)) {
+            uart_printf("  NG 空きの増え方(前 %llu 後 %llu)\n", (unsigned long long)before, (unsigned long long)after); bad++;
+        }
+        /* 複数ノードで AG が少ないと、譲り手に 1/4 残す決まりで、全体に空きがあっても空き無しになる: 十分あるときだけ求める */
+        const uint64_t slack = fs_node_count() > 1u && small ? 3u * (uint64_t)fs_node_count() * agb : 2000u;
+        for (int k = 0; k < 40 && !bad && fre > slack + tot / 20u; k++) if (rz_put() != 0) { uart_printf("  NG 拡張の後の書き\n"); bad++; }
+    }
+    if (point && !stopped) { uart_printf("  NG 止めていない\n"); bad++; }
+    if (!bad) {   /* 縮小 */
+        (void)rz_stat(&tot, &fre);
+        const uint64_t fixed = g_fs[0].sbc.fixed_blocks, used = tot - fre;
+        const uint64_t t0 = tot;
+        r = rz_change(fixed + used - 100u, 0, &puts, &us);
+        if (r != -VFS_ENOSPC) { uart_printf("  NG 使用量より小さい縮小が %d\n", r); bad++; }
+        (void)rz_stat(&tot, &fre);
+        if (tot != t0) { uart_printf("  NG 断った後の容量\n"); bad++; }
+        r = rz_change(vol + 1000u, 0, &puts, &us);
+        if (r != -VFS_EINVAL) { uart_printf("  NG ボリュームより大きい容量が %d\n", r); bad++; }
+        const uint64_t cap = fixed + (tot - fre) + 4096u;
+        r = rz_change(cap, 1, &puts, &us);
+        if (r != 0) { uart_printf("  NG 縮小 %d\n", r); bad++; }
+        const uint64_t tw = timer_now();
+        uint32_t n = 0;
+        while (n < 2000u && rz_put() == 0) n++;
+        (void)rz_stat(&tot, &fre);
+        const uint64_t u2 = g_fs[0].sbc.nblocks - fixed - fs_free_blocks_total(&g_fs[0]);
+        uart_printf("  縮小: 上限 %llu(%llu us)、その後 %u 個書いて空き無し(%llu ms)、使用 %llu / 見せる容量 %llu、空き %llu\n", (unsigned long long)cap,
+                    (unsigned long long)us, n, (unsigned long long)(get_us_from(tw) / 1000u), (unsigned long long)u2, (unsigned long long)tot, (unsigned long long)fre);
+        if (n >= 2000u || tot != cap - fixed || u2 > tot + 64u) { uart_printf("  NG 上限を超えて書けた\n"); bad++; }
+        if (g_fs[0].sbc.nblocks != vol) { uart_printf("  NG 縮小で形が変わった\n"); bad++; }
+        /* mount し直しても上限が残り、広げ直せる */
+        if (point) goto widen;   /* 止めたコアは戻らないので、mount し直せない */
+        if (do_unmount() != 0 || fsck_vol(s_T, 0, &fr) != 0 || do_mount(s_T) != 0) { uart_printf("  NG mount し直し\n"); bad++; goto out; }
+        (void)rz_stat(&tot, &fre);
+        if (tot != cap - fixed || rz_put() == 0) { uart_printf("  NG mount し直した後の上限\n"); bad++; }
+widen:
+        r = rz_change(vol, 0, &puts, &us);
+        for (int k = 0; k < 20; k++) bad += rz_put() != 0;
+        if (r != 0) { uart_printf("  NG 上限を戻す %d\n", r); bad++; }
+    }
+    const uint32_t bv = rz_verify();
+    if (bv) { uart_printf("  NG 中身の違う 64 KiB %u 個\n", bv); bad++; }
+    uint32_t lost = 0;
+    for (uint32_t k = 0; k < g_fs[0].sbc.ag_count; k++) lost += g_agt[k].cnt != fs_node_ag_own(k) + 1u;
+    if (lost) { uart_printf("  NG 所有者が数えていない AG %u 個\n", lost); bad++; }
+    uint64_t sm = g_fs[0].st.step_max_us, nm_ = g_fs[0].ns.nstep_max_us;
+    for (uint32_t k = 1; k < fs_node_count(); k++) {
+        if (g_fs_node[k].st.step_max_us > sm) sm = g_fs_node[k].st.step_max_us;
+        if (g_fs_node[k].ns.nstep_max_us > nm_) nm_ = g_fs_node[k].ns.nstep_max_us;
+    }
+    uart_printf("  step の最大 %llu us、ノードの処理の最大 %llu us\n", (unsigned long long)sm, (unsigned long long)nm_);
+    if (fs_node_violations()) { uart_printf("  NG トークンの破れ\n"); bad++; }
+    if (do_unmount() != 0) { uart_printf("  NG unmount\n"); bad++; }
+    if (fsck_vol(s_T, 0, &fr) != 0) bad++;
+out:
+    s_mkopt.ag_blocks = save_ag;
+    g_fs_test_tail = save_tail;
+    uart_printf("[fsresize] %s\n", bad == 0 ? "合格" : "不合格");
     return bad ? 1 : 0;
 }
 

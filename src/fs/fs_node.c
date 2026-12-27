@@ -924,7 +924,7 @@ void fs_node_stop_point(fs_t *fs, int point)
 int fs_node_stop(uint32_t node, int point)
 {
     if (node == 0 || node >= s_nn || s_state[node] != NS_UP) return -VFS_EINVAL;
-    if (point < 0 || point > FS_SP_GIFT) return -VFS_EINVAL;
+    if (point < 0 || point > FS_SP_SIZE) return -VFS_EINVAL;
     __atomic_store_n(&s_stop[node], point == 0 ? 0u : (uint32_t)point + 1u, __ATOMIC_RELEASE);   /* 0 = 仕掛けを外す */
     return 0;
 }
@@ -1018,6 +1018,7 @@ void fs_node_step(fs_t *fs)
         fi_send_step(fs);
         fi_ack_step(fs);
         fi_apply_kick(fs);
+        fs_size_step(fs);
         ag_step(fs);
         freeze_step(fs);
         /* 周回を進める: 求められていて、自分がまだ印を付けていない */
@@ -1479,7 +1480,9 @@ static void ag_step(fs_t *fs)
     const uint64_t now = timer_now();
     /* 受ける */
     const uint32_t gift = __atomic_load_n(&s_ag_gift[me], __ATOMIC_ACQUIRE);
-    if (gift) {
+    if (gift && !fs_size_current(fs)) {
+        /* 拡張で足した AG かもしれない: 新しい大きさを取り込んでから受ける(段階 16.4)*/
+    } else if (gift) {
         const uint32_t ag = gift - 1u;
         fs_alloc_adopt_ag(fs, ag);   /* 引き継ぎの mount が既に数えたものは数え直さない */
         {
@@ -1634,6 +1637,12 @@ void fs_node_release_all(fs_t *fs)
     fs->nwant = 0;
     fs->nyld = 0;
     s_prio[fs->node] = 0;
+}
+
+int fs_node_all_up(void)
+{
+    for (uint32_t k = 0; k < s_nn; k++) if (s_state[k] != NS_UP) return 0;
+    return !s_unmounting;
 }
 
 int fs_node_idle(void)

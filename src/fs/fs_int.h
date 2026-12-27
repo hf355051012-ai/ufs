@@ -216,7 +216,7 @@ typedef struct {
 } fs_mkslot_t;
 #define FS_SUBQ 512u
 /* 試験で止める点(fsnode stop)*/
-enum { FS_SP_STEP = 1, FS_SP_DIRTY, FS_SP_COPY, FS_SP_HOME, FS_SP_YIELD, FS_SP_ANY, FS_SP_GIVE, FS_SP_GIFT };   /* GIVE: AG を譲る途中(求めを取った後)。GIFT: 表を書き換えた後、知らせる前 */
+enum { FS_SP_STEP = 1, FS_SP_DIRTY, FS_SP_COPY, FS_SP_HOME, FS_SP_YIELD, FS_SP_ANY, FS_SP_GIVE, FS_SP_GIFT, FS_SP_SIZE };   /* GIVE: AG を譲る途中(求めを取った後)。GIFT: 表を書き換えた後、知らせる前 */
 #define FS_OP_ST_FINAL 1000   /* fs_ops.c の ST_FINAL(確定を待っている)*/
 
 /* ---- 試験用の陰性対照(PLAN.md 7 章の段階 2 の (d))---- */
@@ -263,7 +263,7 @@ typedef struct fs {
     uint64_t        snapdir_change, snapdir_mtime;
     const blk_ops_t *ops;
     blk_vol_t       vol;
-    uint64_t        nblocks;
+    uint64_t        nblocks;         /* 読み書きしてよい範囲(mount したときのボリュームの大きさ。拡張で増える)。FS の大きさは sbc.nblocks */
     int             self;            /* コントローラ */
     fs_sb_t         sbc;             /* SB の写し(読み出し専用の部分を引くため)*/
     uint32_t        sb_cb;           /* SB のキャッシュの番号 */
@@ -343,6 +343,13 @@ typedef struct fs {
     int             orphan_ovf;          /* 一覧に載らなかったものがある: 空いたら消しかけの木から拾う */
     vfs_op_t        reap_op;
     int             reap_busy;
+    /* 拡張と縮小(段階 16.4、fs_resize.c)*/
+    uint64_t        sz_seq;              /* 取り込んだ大きさの通番 */
+    uint32_t        sz_pos;              /* 取り込みの途中の AG */
+    uint32_t        rsz_pos;             /* 記述子を書く途中の AG */
+    uint64_t        rsz_arg, rsz_hid, rsz_t0;
+    vfs_op_t        rsz_op;              /* 拡張の txn(最後の AG の所有者)*/
+    int             rsz_busy;
     /* mount / unmount / freeze / thaw の操作と完了の知らせ(段階 7 で FS ごとに)*/
     vfs_op_t       *mount_op;
     vfs_op_t        ctl_op;
@@ -475,7 +482,7 @@ fs_io_t *fs_io_alloc(fs_t *fs, uint32_t nblocks);
 void     fs_io_free(fs_t *fs, fs_io_t *io);
 uint8_t *fs_io_buf(fs_t *fs, fs_io_t *io);
 enum { IO_META_READ = 1, IO_HOME_WRITE, IO_JNL_WRITE, IO_JSB_WRITE, IO_DATA_READ, IO_DATA_WRITE, IO_UNMAP, IO_REPLAY_READ, IO_REPLAY_WRITE,
-       IO_REPLAY_HOME, IO_YIELD_HOME };   /* 段階 12: 再生で本来の場所の頭を読む / トークンを返す前に本来の場所へ書く */
+       IO_REPLAY_HOME, IO_YIELD_HOME, IO_RESIZE };   /* 段階 12: 再生で本来の場所の頭を読む / トークンを返す前に本来の場所へ書く */
 int      fs_io_submit_read(fs_t *fs, fs_io_t *io, uint64_t blkno, uint32_t nblocks);
 int      fs_io_submit_write(fs_t *fs, fs_io_t *io, uint64_t blkno, uint32_t nblocks);
 int      fs_io_unmap(fs_t *fs, uint64_t blkno, uint32_t nblocks);   /* 完了で fs_busy_unmap_done() */
@@ -606,6 +613,29 @@ void     fs_ops_priv_reset(vfs_op_t *op);            /* 出し直す前に内側
 void     fs_ops_gate_reset(void);                    /* コア 0 の停止: 門の印を全部外す */
 int      fs_mount_node(fs_t *fs, uint32_t node, unsigned core, int recover, blk_done_fn cb, void *arg);
 uint64_t fs_free_blocks_total(fs_t *fs);
+
+/* ---- fs_resize.c(段階 16.4)---- */
+extern int g_fs_test_rsz_nodesc;
+uint64_t fs_size_total(const fs_t *fs);              /* 見せる容量(ブロック数。固定の分を除く)*/
+uint64_t fs_size_hidden(const fs_t *fs);             /* 上限を下げて隠した空き */
+int      fs_size_current(const fs_t *fs);            /* 公開された大きさを取り込んである */
+int      fs_size_covers(const fs_t *fs, uint64_t blk);
+int      fs_size_pending(void);
+void     fs_size_mounted(fs_t *fs);
+void     fs_size_step(fs_t *fs);
+void     fs_size_event(uint64_t nblk);
+void     fs_size_event_poll(fs_t *fs);
+int      fs_resize_step(fs_t *fs, vfs_op_t *op);
+int      fs_rsztx_step(fs_t *fs, vfs_op_t *op);
+void     fs_resize_io_done(fs_t *fs, fs_io_t *io, int status);
+int      fs_node_all_up(void);
+/* fs_alloc.c の側 */
+int      fs_alloc_can_grow(const fs_t *fs, uint32_t ag);
+int      fs_alloc_grow_prep(fs_t *fs, uint32_t ag, uint64_t nblocks, vfs_op_t *op);
+void     fs_alloc_grow(fs_t *fs, uint32_t ag, uint64_t nblocks);
+void     fs_alloc_clear_ag(uint32_t ag);
+void     fs_alloc_new_ag(fs_t *fs, uint32_t ag, uint64_t nblocks);
+void     fs_alloc_grown(fs_t *fs);
 
 /* ---- fs_jnl.c(段階 12)---- */
 int      fs_home_write(fs_t *fs, uint32_t cbi, int kind);

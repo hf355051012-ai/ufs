@@ -170,7 +170,8 @@ enum {
     UFS_EV_PEER_DOWN     = 1,  /* 相方の死(ブロック側が判定する。D24) */
     UFS_EV_PEER_UP       = 2,  /* 相方の復帰 */
     UFS_EV_CACHE_DEGRADE = 3,  /* キャッシュの二重化が切れた */
-    UFS_EV_VOL_RESIZE    = 4,  /* ボリュームの容量が変わった */
+    UFS_EV_VOL_RESIZE    = 4,  /* ボリュームの容量が変わった。arg = 新しい容量(512 バイトの LBA の数、0 = vol_info の大きさ)。
+                                * 大きくするときはボリュームを大きくした後に、小さくするときはそのまま知らせる(段階 16.4)*/
 };
 typedef struct {
     uint32_t  type;
@@ -184,6 +185,7 @@ int  ufs_mount(blk_vol_t v, ufs_fs_t *out, blk_done_fn cb, void *arg);   /* ジ�
 int  ufs_unmount(ufs_fs_t fs);
 int  ufs_freeze(ufs_fs_t fs, blk_done_fn cb, void *arg);   /* スナップショット / リモートコピーの整合点 */
 int  ufs_thaw(ufs_fs_t fs);
+int  ufs_resize(ufs_fs_t fs, uint64_t nblk, blk_done_fn cb, void *arg);   /* 容量を変える(UFS_EV_VOL_RESIZE と同じ。結果を cb で受ける)*/
 void ufs_event(const ufs_event_t *ev);
 void ufs_ic_recv(const void *msg, uint32_t len);            /* 相方のファイル側からのメッセージ */
 

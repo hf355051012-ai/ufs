@@ -33,8 +33,9 @@
  *   下書き 3: 消しかけの木(レーンごと)
  *   下書き 4: ディレクトリの項目を可変長に。extent 10 個までを inode に置く。inode の欄を 3 つ足す
  *   下書き 5: AG を 32,512 x 2^k ブロックに広げ、記述子・要約・ビットマップを AG の先頭に置く。当てた番号はノードの記録へ。
- *             スーパーブロックの控えをブロック 4,095 へ */
-#define FS_DRAFT        5u
+ *             スーパーブロックの控えをブロック 4,095 へ
+ *   下書き 6: 容量の上限(cap_blocks)と、大きさを変えた回数(resize_seq)を足す(拡張と縮小、段階 16.4)*/
+#define FS_DRAFT        6u
 #define FS_SB2_BLK      4095u
 #define FS_LANES        64u       /* inode のレーンの数(固定)。レーン l はノード l * ノードの数 / 64 が受け持つ */
 /* 版 3(段階 12、2026-12-12): inode の木の鍵を番号のハッシュの順にした(版 4 でレーンごとの木に替えた)*/
@@ -118,6 +119,8 @@ typedef struct {
                                * 外へ見せない(log にも出さない)*/
     uint32_t  casefold_ver;   /* FS_CASEFOLD_VER(CASEFOLD のときだけ)*/
     uint64_t  lroot_start;
+    uint64_t  cap_blocks;     /* 見せる容量の上限(ブロック数、nblocks 以下)。縮小はこれを下げるだけ(D31、段階 16.4)*/
+    uint64_t  resize_seq;     /* 拡張した回数。複数ノードで、どの大きさまで取り込んだかを比べる */
 } fs_sb_t;
 
 /* ---- 割り当て群(AG)の先頭: 記述子・要約・ビットマップ(PLAN.md 3.6 の (2)(3))---- */
@@ -150,6 +153,12 @@ static inline uint32_t fs_ag_len(const fs_sb_t *sb, uint32_t ag)
 {
     const uint64_t left = sb->nblocks - (uint64_t)ag * sb->ag_blocks;
     return left < sb->ag_blocks ? (uint32_t)left : sb->ag_blocks;
+}
+
+/* nblocks のボリュームに置く AG の数(残りが先頭の 2 倍に満たなければ作らない。mkfs と拡張で同じ規則)*/
+static inline uint64_t fs_ag_calc(uint64_t nblocks, uint32_t agb, uint32_t head)
+{
+    return nblocks / agb + (nblocks % agb >= 2u * head ? 1u : 0u);
 }
 
 /* ノードの記録(1 ノード 1 ブロック。そのノードだけが書く): 解放の記録をどこまで当てたか(段階 12)。
