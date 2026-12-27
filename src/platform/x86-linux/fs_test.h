@@ -5,6 +5,15 @@
 /* FS の試験(PLAN.md 7 章の段階 2)。0 = 合格 */
 int  fs_model_test(uint32_t seed, int nops, int check_every);
 int  fs_crash_test(uint32_t seed, int nops, int stride);
+int  fs_lane_test(int nfiles, int phase);   /* レーン(段階 16.2)*/
+int  fs_orph_test(int nfiles);
+int  fs_name_test(uint32_t seed, int rounds);
+int  fs_ext_test(uint32_t seed, int rounds);
+int  fs_big_test(uint32_t gib, uint32_t ag);     /* 大きいボリューム(版 4)*/
+int  fs_give_test(int node, int point);           /* AG の譲り渡し(版 4)*/
+int  fs_frag_test(void);                         /* 断片化した空きを使い切れるか(版 4)*/
+int  fs_feat_test(void);   /* 版と機能の旗(段階 16.2)*/
+int  fs_crash_reuse_test(uint32_t seed, int nops, int stride);   /* 前の FS が残ったボリュームで(U11)*/
 int  fs_torn_test(uint32_t seed, int nops);
 int  fs_conc_test(uint32_t seed, int nfiles, int rounds);
 int  fs_dir_test(uint32_t seed, int n);

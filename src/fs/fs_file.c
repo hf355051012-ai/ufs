@@ -112,28 +112,28 @@ static int seg_find(fs_t *fs, fs_bt_t *bt, uint64_t fb, uint64_t maxn, seg_t *s,
     (void)fs;
     kmemset(s, 0, sizeof(*s));
     s->fb = fb;
-    const fs_key_t k = { fb, 0 };
+    const fs_key_t k = fb;
     int r = fs_bt_floor(bt, k, &c, op);
     if (r < 0) return r;
     if (r == 1) {
         const fs_key_t ek = fs_bt_key(bt, &c);
         const fs_ext_t *e = (const fs_ext_t *)fs_bt_val(bt, &c);
-        if (fb < ek.a + e->len) {
+        if (fb < ek + e->len) {
             s->kind = (e->flags & FS_EXT_UNWRITTEN) ? SEG_UNWRITTEN : SEG_WRITTEN;
             s->ekey = ek;
             s->ext = *e;
-            s->pblk = e->pblk + (fb - ek.a);
-            const uint64_t left = ek.a + e->len - fb;
+            s->pblk = e->pblk + (fb - ek);
+            const uint64_t left = ek + e->len - fb;
             s->n = left < maxn ? left : maxn;
             /* 区切り J: 書いてある extent の後ろに、論理でも置き場でも続いた書いてある extent があれば 1 つの区間にまとめる
              * (未書き込みの extent に 4 KiB ずつ書くと extent が細かく割れ、大きい READ / WRITE が 1〜2 ブロックずつの I/O に
              * なっていた)。続きの節を読む必要があるときはまとめない(待たない)*/
             if (s->kind == SEG_WRITTEN && g_fs_seg_merge) {
-                uint64_t lend = ek.a + e->len, pend = e->pblk + e->len;
+                uint64_t lend = ek + e->len, pend = e->pblk + e->len;
                 while (s->n < maxn && fs_bt_next(bt, &c, op) == 1) {
                     const fs_key_t nk = fs_bt_key(bt, &c);
                     const fs_ext_t *ne = (const fs_ext_t *)fs_bt_val(bt, &c);
-                    if (nk.a != lend || ne->pblk != pend || (ne->flags & FS_EXT_UNWRITTEN)) break;
+                    if (nk != lend || ne->pblk != pend || (ne->flags & FS_EXT_UNWRITTEN)) break;
                     lend += ne->len;
                     pend += ne->len;
                     s->n = lend - fb < maxn ? lend - fb : maxn;
@@ -154,7 +154,7 @@ static int seg_find(fs_t *fs, fs_bt_t *bt, uint64_t fb, uint64_t maxn, seg_t *s,
     uint64_t n = maxn;
     if (r == 1) {
         const fs_key_t nk = fs_bt_key(bt, &c);
-        if (nk.a - fb < n) n = nk.a - fb;
+        if (nk - fb < n) n = nk - fb;
     }
     s->n = n;
     return 0;
@@ -163,7 +163,7 @@ static int seg_find(fs_t *fs, fs_bt_t *bt, uint64_t fb, uint64_t maxn, seg_t *s,
 /* 未書き込みの extent の [a, a+n) を書いてあるに変える(左・真ん中・右に分ける)*/
 static int ext_convert(fs_t *fs, fs_bt_t *bt, const seg_t *s, vfs_op_t *op)
 {
-    const uint64_t k = s->ekey.a, L = s->ext.len, a = s->fb, n = s->n;
+    const uint64_t k = s->ekey, L = s->ext.len, a = s->fb, n = s->n;
     fs_cur_t c;
     if (fs_bt_lookup(bt, s->ekey, &c, op) != 1) return -VFS_EIO;
     fs_dirty(fs, fs_bt_val_cb(&c));
@@ -173,13 +173,13 @@ static int ext_convert(fs_t *fs, fs_bt_t *bt, const seg_t *s, vfs_op_t *op)
     int r = 0;
     if (a > k) {
         e->len = (uint32_t)(a - k);   /* 左はそのまま未書き込み */
-        const fs_key_t mk = { a, 0 };
+        const fs_key_t mk = a;
         r = fs_bt_insert(bt, mk, &mid, op);
     } else {
         *e = mid;
     }
     if (r == 0 && a + n < k + L) {
-        const fs_key_t rk = { a + n, 0 };
+        const fs_key_t rk = a + n;
         r = fs_bt_insert(bt, rk, &right, op);
     }
     return r;
@@ -189,12 +189,12 @@ static int ext_convert(fs_t *fs, fs_bt_t *bt, const seg_t *s, vfs_op_t *op)
 static int ext_fill_hole(fs_t *fs, fs_bt_t *bt, fs_inode_t *ip, uint32_t icb, const seg_t *s, uint32_t flags,
                          uint64_t *pblk, uint32_t *got, vfs_op_t *op)
 {
-    const uint64_t goal = s->have_prev ? s->pext.pblk + s->pext.len + (s->fb - (s->pkey.a + s->pext.len)) : 0;
+    const uint64_t goal = s->have_prev ? s->pext.pblk + s->pext.len + (s->fb - (s->pkey + s->pext.len)) : 0;
     if (fs_alloc_data(fs, goal, (uint32_t)s->n, pblk, got) != 0) return -VFS_ENOSPC;
     fs_dirty(fs, icb);
     ip->blocks += *got;
     if (s->have_prev && !(s->pext.flags & FS_EXT_UNWRITTEN) == !(flags & FS_EXT_UNWRITTEN) &&
-        s->pkey.a + s->pext.len == s->fb && s->pext.pblk + s->pext.len == *pblk &&
+        s->pkey + s->pext.len == s->fb && s->pext.pblk + s->pext.len == *pblk &&
         s->pext.len + *got <= FS_EXT_MAXLEN) {
         fs_cur_t c;
         if (fs_bt_lookup(bt, s->pkey, &c, op) != 1) return -VFS_EIO;
@@ -203,7 +203,7 @@ static int ext_fill_hole(fs_t *fs, fs_bt_t *bt, fs_inode_t *ip, uint32_t icb, co
         return 0;
     }
     const fs_ext_t ne = { *pblk, *got, flags };
-    const fs_key_t nk = { s->fb, 0 };
+    const fs_key_t nk = s->fb;
     return fs_bt_insert(bt, nk, &ne, op);
 }
 
@@ -403,7 +403,7 @@ static int do_write(fs_t *fs, vfs_op_t *op)
             p->pos = (fb + s.n) * FS_BLOCK;
             return 0;
         }
-        const fs_key_t k = { fb, 0 };
+        const fs_key_t k = fb;
         TRYW(fs, op, fs_bt_prepare(&bt, k, op));
         /* データの枠は**変える前に**取る(変えた後に枠を待つと、やり直しで新しいブロックを「書いてある」と見て
          * 古い中身を読んで混ぜてしまう)*/
@@ -438,25 +438,11 @@ static int do_write(fs_t *fs, vfs_op_t *op)
                 if (r == -VFS_ENOSPC) {
                     if (wio) fs_io_free(fs, wio);
                     fs_txn_end(fs, op);
-                    if (fs->multi) {
-                        /* 複数コア: 解放待ちが空いても起こされない(周回で空ける)ので、次の step でまた見る(2026-12-13。
-                         * 前は起こされるのを待ち、空いた後に止まったままになった)*/
-                        const int sw = fs_space_short(fs, need);
-                        if (sw > 0) { op->p.wait = W_NONE; return 0; }
-                        FAIL(op, VFS_ENOSPC);
-                    }
-                    /* 解放して確定 / UNMAP を待っているブロックがあれば、使えるようになるのを待つ(大きなファイルを消した
-                     * 直後に、空きの数には入っているのに取れない間がある。ext4 は待たずに使える。xfstests generic/112・113)*/
-                    if (fs->nbusy > 0 && p->restarts++ < 100000u) {
-                        /* 解放待ちは確定と checkpoint(複数コアは周回)でしか空かない。ほかに変える操作が無いと誰もそれを
-                         * 起こさず、待ち続けた(区切り 3: ファイルを散らすと 1 つのノードの AG だけが埋まる)。確定済みの分を
-                         * 空け、checkpoint / 周回を求める */
-                        fs_busy_release(fs, fs->committed_seq, 0);
-                        if (fs->multi) fs_node_round_want(fs_node_round() + 2u);
-                        else fs->ckpt_req = 1;
-                        fs->st.enospc_waits++;
-                        WAIT_EVENT(fs, op);
-                    }
+                    /* 割り当て中の組の補充・解放して確定 / UNMAP を待っているブロック・自分宛ての解放の記録があれば、使えるように
+                     * なるのを待つ(大きなファイルを消した直後に、空きの数には入っているのに取れない間がある。ext4 は待たずに使える。
+                     * xfstests generic/112・113)。周回や checkpoint では起こされないので、次の step でまた見る(2026-12-13)*/
+                    const int sw = fs_space_short(fs, need);
+                    if (sw > 0 && (fs->multi || p->restarts++ < 1000000u)) { op->p.wait = W_NONE; return 0; }
                     FAIL(op, VFS_ENOSPC);
                 }
                 if (r < 0) { FS_SET_RO(fs); FAIL(op, VFS_EIO); }
@@ -726,13 +712,13 @@ static int do_truncate(fs_t *fs, vfs_op_t *op)
         fs_extent_bt(fs, &bt, ip, icb);
         const uint64_t nb = (nsize + FS_BLOCK - 1u) / FS_BLOCK;
         fs_cur_t c;
-        const fs_key_t top = { ~0ull, 0 };
+        const fs_key_t top = ~0ull;
         int r = fs_bt_floor(&bt, top, &c, op);
         TRY(fs, op, r);
         if (r == 0) { p->state = TR_META; return 0; }
         const fs_key_t ek = fs_bt_key(&bt, &c);
         const fs_ext_t *e = (const fs_ext_t *)fs_bt_val(&bt, &c);
-        if (ek.a + e->len <= nb) { p->state = TR_META; return 0; }
+        if (ek + e->len <= nb) { p->state = TR_META; return 0; }
         TRY(fs, op, fs_bt_prepare(&bt, ek, op));
         TRY(fs, op, fs_txn_begin(fs, op, 24));
         (void)fs_tok_acquire(fs, TOK_INODE, ip->ino, TOK_WRITE, op);
@@ -743,9 +729,9 @@ static int do_truncate(fs_t *fs, vfs_op_t *op)
             if (r != 1 || c.cb[0] != leaf || n >= 16u) break;
             const fs_key_t k2 = fs_bt_key(&bt, &c);
             fs_ext_t *e2 = (fs_ext_t *)fs_bt_val(&bt, &c);
-            if (k2.a + e2->len <= nb) break;
+            if (k2 + e2->len <= nb) break;
             fs_dirty(fs, icb);
-            if (k2.a >= nb) {
+            if (k2 >= nb) {
                 const uint64_t pb = e2->pblk;
                 const uint32_t len = e2->len;
                 if (fs_bt_delete(&bt, k2, op) < 0) { FS_SET_RO(fs); FAIL(op, VFS_EIO); }
@@ -753,7 +739,7 @@ static int do_truncate(fs_t *fs, vfs_op_t *op)
                 ip->blocks -= len;
                 if (*bt.rootp == 0) { n++; break; }
             } else {
-                const uint32_t keep = (uint32_t)(nb - k2.a);
+                const uint32_t keep = (uint32_t)(nb - k2);
                 fs_dirty(fs, c.cb[0]);
                 fs_txn_free(fs, e2->pblk + keep, e2->len - keep, 0);
                 ip->blocks -= e2->len - keep;
@@ -902,15 +888,15 @@ static int do_punch(fs_t *fs, vfs_op_t *op)
         fs_bt_t bt;
         fs_extent_bt(fs, &bt, ip, icb);
         fs_cur_t c;
-        const fs_key_t top = { b1 - 1u, 0 };
+        const fs_key_t top = b1 - 1u;
         int r = fs_bt_floor(&bt, top, &c, op);
         TRY(fs, op, r);
         if (r == 0) { p->state = PH_META; return 0; }
         const fs_key_t ek = fs_bt_key(&bt, &c);
         const fs_ext_t e = *(const fs_ext_t *)fs_bt_val(&bt, &c);
-        if (ek.a + e.len <= b0) { p->state = PH_META; return 0; }   /* もう範囲に重ならない */
-        const fs_key_t rk = { b1, 0 };
-        const int right = ek.a + e.len > b1;
+        if (ek + e.len <= b0) { p->state = PH_META; return 0; }   /* もう範囲に重ならない */
+        const fs_key_t rk = b1;
+        const int right = ek + e.len > b1;
         TRY(fs, op, fs_bt_prepare(&bt, ek, op));
         if (right) TRY(fs, op, fs_bt_prepare(&bt, rk, op));
         TRY(fs, op, fs_txn_begin(fs, op, 24));
@@ -918,20 +904,20 @@ static int do_punch(fs_t *fs, vfs_op_t *op)
         if (iget_fh(fs, &op->fh, &ip, &icb, op) != 0) { FS_SET_RO(fs); FAIL(op, VFS_EIO); }
         fs_extent_bt(fs, &bt, ip, icb);
         fs_dirty(fs, icb);
-        const uint64_t cs = ek.a > b0 ? ek.a : b0;                       /* 外す [cs, ce) */
-        const uint64_t ce = ek.a + e.len < b1 ? ek.a + e.len : b1;
-        fs_txn_free(fs, e.pblk + (cs - ek.a), (uint32_t)(ce - cs), 0);
+        const uint64_t cs = ek > b0 ? ek : b0;                       /* 外す [cs, ce) */
+        const uint64_t ce = ek + e.len < b1 ? ek + e.len : b1;
+        fs_txn_free(fs, e.pblk + (cs - ek), (uint32_t)(ce - cs), 0);
         ip->blocks -= ce - cs;
         int rr = 0;
-        if (ek.a < b0) {                                                 /* 左が残る: 縮める */
+        if (ek < b0) {                                                 /* 左が残る: 縮める */
             if (fs_bt_lookup(&bt, ek, &c, op) != 1) { FS_SET_RO(fs); FAIL(op, VFS_EIO); }
             fs_dirty(fs, fs_bt_val_cb(&c));
-            ((fs_ext_t *)fs_bt_val(&bt, &c))->len = (uint32_t)(b0 - ek.a);
+            ((fs_ext_t *)fs_bt_val(&bt, &c))->len = (uint32_t)(b0 - ek);
         } else {
             rr = fs_bt_delete(&bt, ek, op);
         }
         if (rr == 0 && right) {                                          /* 右が残る: b1 から入れ直す */
-            const fs_ext_t ne = { e.pblk + (b1 - ek.a), (uint32_t)(ek.a + e.len - b1), e.flags };
+            const fs_ext_t ne = { e.pblk + (b1 - ek), (uint32_t)(ek + e.len - b1), e.flags };
             rr = fs_bt_insert(&bt, rk, &ne, op);
         }
         if (rr < 0) { FS_SET_RO(fs); FAIL(op, VFS_EIO); }
@@ -1031,17 +1017,43 @@ int fs_file_step(fs_t *fs, vfs_op_t *op)
 }
 
 /* ---- orphan の解放 ---- */
-static int free_leaf_extents(fs_bt_t *bt, uint8_t *leaf, void *arg)
+#define REAP_EXTS 96u
+static int free_leaf_extents(fs_bt_t *bt, uint32_t nkeys, uint8_t *ents, void *arg)
 {
     fs_inode_t *ip = (fs_inode_t *)arg;
-    const fs_btn_t *n = (const fs_btn_t *)(void *)leaf;
     if (bt->tree != FS_TREE_EXTENT) return 0;
-    for (uint32_t i = 0; i < n->nkeys; i++) {
-        const fs_ext_t *e = (const fs_ext_t *)(void *)(leaf + FS_BT_HDR + i * 32u + 16u);
+    /* 末尾から REAP_EXTS 個まで(葉は 168 個。1 step の長さと、1 つの txn の UNMAP の枠に収める)*/
+    const uint32_t from = nkeys > REAP_EXTS ? nkeys - REAP_EXTS : 0u;
+    for (uint32_t i = from; i < nkeys; i++) {
+        const fs_ext_t *e = (const fs_ext_t *)(void *)(ents + i * (FS_BT_KEY + (uint32_t)sizeof(fs_ext_t)) + FS_BT_KEY);
         fs_txn_free(bt->fs, e->pblk, e->len, 0);
         if (ip->blocks >= e->len) ip->blocks -= e->len;
     }
-    return 0;
+    return (int)from;
+}
+
+/* 次に消す葉(一番左)の extent のうち、読みの要るビットマップを 16 枚まで読む */
+static int reap_prep(fs_t *fs, fs_bt_t *bt, vfs_op_t *op)
+{
+    fs_cur_t c;
+    int r = fs_bt_seek(bt, 0, &c, op);
+    unsigned miss = 0;
+    uint64_t lo = 0, hi = 0;   /* 見終わったビットマップの範囲(続く extent はたいてい同じ)*/
+    for (unsigned n = 0; r == 1 && n < 168u && miss < 16u; n++) {
+        const fs_ext_t *e = (const fs_ext_t *)fs_bt_val(bt, &c);
+        int p = 0;
+        if (e->pblk < lo || e->pblk + e->len > hi) {
+            p = fs_free_prep(fs, e->pblk, e->len, op);
+            lo = e->pblk - (e->pblk % fs->sbc.ag_blocks) % FS_BMAP_BITS;
+            hi = lo + FS_BMAP_BITS;
+            const uint64_t ae = (e->pblk / fs->sbc.ag_blocks + 1u) * fs->sbc.ag_blocks;
+            if (hi > ae) hi = ae;
+        }
+        if (p == FS_MISS) miss++;
+        else if (p < 0 && p != FS_POLL) return p;
+        r = fs_bt_next(bt, &c, op);
+    }
+    return miss ? FS_MISS : 0;
 }
 
 static void orphan_remove(fs_t *fs, uint64_t ino)
@@ -1059,6 +1071,7 @@ int fs_reap_step(fs_t *fs, vfs_op_t *op)
     fs_inode_t *ip;
     uint32_t icb;
     const uint64_t ino = op->fh.ino;
+    if (ino == 0) return fs_orph_refill(fs, op);   /* 一覧が空いた: 載らなかったものを消しかけの木から拾う */
     const uint64_t me[1] = { ino };
     TRY(fs, op, fs_lock(fs, op, me, 1));
     const int r = fs_iget(fs, ino, &ip, &icb, op);
@@ -1074,9 +1087,10 @@ int fs_reap_step(fs_t *fs, vfs_op_t *op)
         fs_inode_t *sp;
         uint32_t scb;
         TRY(fs, op, fs_iget(fs, sino, &sp, &scb, op));
-        TRY(fs, op, fs_txn_begin(fs, op, 8));
+        TRY(fs, op, fs_orph_prep(fs, sino, op));
+        TRY(fs, op, fs_txn_begin(fs, op, 12));
         if (fs_iget(fs, sino, &sp, &scb, op) < 0) { FS_SET_RO(fs); FAIL(op, VFS_EIO); }
-        fs_drop_link(fs, sp, scb, 1);
+        fs_drop_link(fs, op, sp, scb, 1);
         if (fs_iget(fs, ino, &ip, &icb, op) < 0) { FS_SET_RO(fs); FAIL(op, VFS_EIO); }
         fs_dirty(fs, icb);
         ip->sdir = 0;
@@ -1088,26 +1102,27 @@ int fs_reap_step(fs_t *fs, vfs_op_t *op)
         fs_bt_t dbt;
         fs_cur_t c;
         fs_extent_bt(fs, &dbt, ip, icb);
-        const fs_key_t k3 = { 3, 0 };
+        const fs_key_t k3 = 3;
         const int sr = fs_bt_seek(&dbt, k3, &c, op);
         TRY(fs, op, sr);
         if (sr == 1) {
             const fs_key_t dk = fs_bt_key(&dbt, &c);
-            const uint64_t tino = ((const fs_dent_t *)fs_bt_val(&dbt, &c))->ino;
+            const uint64_t tino = ((const fs_dslot_t *)fs_bt_val(&dbt, &c))->ino;
             fs_inode_t *tp;
             uint32_t tcb;
             TRY(fs, op, fs_iget(fs, tino, &tp, &tcb, op));
             TRY(fs, op, fs_iget(fs, ino, &ip, &icb, op));
             fs_extent_bt(fs, &dbt, ip, icb);
             TRY(fs, op, fs_bt_prepare(&dbt, dk, op));
-            TRY(fs, op, fs_txn_begin(fs, op, 24));
+            TRY(fs, op, fs_orph_prep(fs, tino, op));
+            TRY(fs, op, fs_txn_begin(fs, op, 28));
             if (fs_iget(fs, ino, &ip, &icb, op) < 0) { FS_SET_RO(fs); FAIL(op, VFS_EIO); }
             fs_extent_bt(fs, &dbt, ip, icb);
             if (fs_bt_delete(&dbt, dk, op) < 0) { FS_SET_RO(fs); FAIL(op, VFS_EIO); }
             fs_dirty(fs, icb);
             ip->dir_seq--;
             if (fs_iget(fs, tino, &tp, &tcb, op) < 0) { FS_SET_RO(fs); FAIL(op, VFS_EIO); }
-            fs_drop_link(fs, tp, tcb, 0);
+            fs_drop_link(fs, op, tp, tcb, 0);
             fs_txn_end(fs, op);
             WAIT_EVENT(fs, op);
         }
@@ -1147,11 +1162,13 @@ int fs_reap_step(fs_t *fs, vfs_op_t *op)
         fs_txn_end(fs, op);
         WAIT_EVENT(fs, op);
     }
-    if (ip->root != 0) {
+    if (ip->root != 0 || (ip->type == FS_IT_REG && ip->inl.n != 0)) {
         fs_bt_t bt;
         fs_extent_bt(fs, &bt, ip, icb);
-        const fs_key_t z = { 0, 0 };
+        const fs_key_t z = 0;
         TRY(fs, op, fs_bt_prepare(&bt, z, op));
+        /* 消す extent のビットマップを先に読む(版 4。読めなかった分は解放の記録に回るので、待つのは読みだけ)*/
+        TRY(fs, op, reap_prep(fs, &bt, op));
         TRY(fs, op, fs_txn_begin(fs, op, 24));
         if (fs_iget(fs, ino, &ip, &icb, op) < 0) { FS_SET_RO(fs); FAIL(op, VFS_EIO); }
         fs_dirty(fs, icb);
@@ -1161,10 +1178,11 @@ int fs_reap_step(fs_t *fs, vfs_op_t *op)
         if (pr < 0) { FS_SET_RO(fs); FAIL(op, VFS_EIO); }
         WAIT_EVENT(fs, op);   /* 次の周回で次の葉(一気にやらない)*/
     }
-    const fs_key_t ik = fs_ikey(ino);
-    TRY(fs, op, fs_bt_prepare(&fs->itree, ik, op));
-    TRY(fs, op, fs_txn_begin(fs, op, 16));
-    if (fs_bt_delete(&fs->itree, ik, op) < 0) { FS_SET_RO(fs); FAIL(op, VFS_EIO); }
+    const fs_key_t ik = ino;
+    TRY(fs, op, fs_bt_prepare(fs_itree(fs, ik), ik, op));
+    TRY(fs, op, fs_orph_prep(fs, ino, op));
+    TRY(fs, op, fs_txn_begin(fs, op, 20));
+    if (fs_orph_del(fs, ino, op) < 0 || fs_bt_delete(fs_itree(fs, ik), ik, op) < 0) { FS_SET_RO(fs); FAIL(op, VFS_EIO); }
     fs_txn_end(fs, op);
     orphan_remove(fs, ino);
     fs->st.reaped++;

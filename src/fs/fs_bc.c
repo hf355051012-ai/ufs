@@ -13,17 +13,17 @@
 #define IO_SLOT_BYTES (FS_BLOCK_LBAS * KPI_STRIDE)   /* 4,160 */
 
 /* ---- 頭と CRC ---- */
-uint32_t fs_crc_block(const void *blk)
+uint32_t fs_crc_block(uint32_t seed, const void *blk)
 {
     static const uint8_t zero4[4] = { 0, 0, 0, 0 };
     const uint8_t *b = (const uint8_t *)blk;
-    uint32_t c = osal_crc32c(0xFFFFFFFFu, b, 4);
+    uint32_t c = osal_crc32c(0xFFFFFFFFu ^ seed, b, 4);
     c = osal_crc32c(c, zero4, 4);
     c = osal_crc32c(c, b + 8, FS_BLOCK - 8u);
     return ~c;
 }
 
-void fs_hdr_seal(void *blk, uint32_t magic, uint64_t blkno, uint64_t gen, uint64_t owner)
+void fs_hdr_seal(uint32_t seed, void *blk, uint32_t magic, uint64_t blkno, uint64_t gen, uint64_t owner)
 {
     fs_hdr_t *h = (fs_hdr_t *)blk;
     h->magic = magic;
@@ -31,15 +31,40 @@ void fs_hdr_seal(void *blk, uint32_t magic, uint64_t blkno, uint64_t gen, uint64
     h->gen = gen;
     h->owner = owner;
     h->crc = 0;
-    h->crc = fs_crc_block(blk);
+    h->crc = fs_crc_block(seed, blk);
 }
 
-int fs_hdr_check(const void *blk, uint32_t magic, uint64_t blkno)
+int fs_hdr_check(uint32_t seed, const void *blk, uint32_t magic, uint64_t blkno)
 {
     const fs_hdr_t *h = (const fs_hdr_t *)blk;
     if (magic != 0 && h->magic != magic) return 1;
     if (h->blkno != blkno) return 2;
-    if (h->crc != fs_crc_block(blk)) return 3;
+    if (h->crc != fs_crc_block(seed, blk)) return 3;
+    return 0;
+}
+
+/* ---- 版と機能の旗(mount と fsck が同じ決まりで見る)---- */
+int fs_sb_check(const fs_sb_t *sb, int rdonly)
+{
+    if (sb->version != FS_VERSION || sb->draft != FS_DRAFT) {
+        osal_log(OSAL_LOG_ERR, "fs: ボリュームの版 %u(下書き %u)は使えない(使えるのは版 %u、下書き %u)。mkfs し直す\n",
+                 sb->version, sb->draft, FS_VERSION, FS_DRAFT);
+        return -VFS_EINVAL;
+    }
+    if (sb->feat_incompat & ~FS_INCOMPAT_KNOWN) {
+        osal_log(OSAL_LOG_ERR, "fs: 知らない機能を使っているボリューム(incompat %llx)\n",
+                 (unsigned long long)(sb->feat_incompat & ~FS_INCOMPAT_KNOWN));
+        return -VFS_EINVAL;
+    }
+    if ((sb->feat_incompat & FS_INCOMPAT_CASEFOLD) && sb->casefold_ver != FS_CASEFOLD_VER) {
+        osal_log(OSAL_LOG_ERR, "fs: 大小文字の対応表の版 %u は使えない(使えるのは %u)\n", sb->casefold_ver, FS_CASEFOLD_VER);
+        return -VFS_EINVAL;
+    }
+    if ((sb->feat_ro_compat & ~FS_RO_COMPAT_KNOWN) && !rdonly) {
+        osal_log(OSAL_LOG_ERR, "fs: 知らない機能を使っているボリューム(ro_compat %llx)。読み出し専用でしか mount できない\n",
+                 (unsigned long long)(sb->feat_ro_compat & ~FS_RO_COMPAT_KNOWN));
+        return -VFS_EROFS;
+    }
     return 0;
 }
 
@@ -164,8 +189,8 @@ uint32_t fs_bc_reset_part(fs_t *fs, uint32_t from, uint32_t n)
 /* ---- ハッシュ ---- */
 static inline uint32_t hslot(fs_t *fs, uint64_t blkno)
 {
-    uint64_t x = blkno * 0x9E3779B97F4A7C15ull;
-    return (uint32_t)(x >> 32) & (fs->nhash - 1u);
+    /* トークンの枠の番号から選ぶ: 同じ枠のブロックは必ず 1 本の鎖に並ぶ(トークンを返すときに枠から探す。fs_node.c の yield_one)*/
+    return fs_tok_slot_blk(blkno) & (fs->nhash - 1u);
 }
 
 static int hfind(fs_t *fs, uint64_t blkno)
@@ -175,6 +200,19 @@ static int hfind(fs_t *fs, uint64_t blkno)
         fs_cb_t *c = &fs->cbs[i - 1u];
         if (c->state != CB_FREE && c->blkno == blkno) return (int)(i - 1u);
         i = c->hnext;
+    }
+    return -1;
+}
+
+/* トークンの枠 slot のブロックを順に返す。*it は 0 から始める(返したものを捨ててもよい)。-1 = 終わり */
+int fs_cb_slot_next(fs_t *fs, uint32_t slot, uint32_t *it)
+{
+    uint32_t i = *it == 0 ? fs->hash[slot & (fs->nhash - 1u)] : *it - 1u;
+    while (i) {
+        const fs_cb_t *c = &fs->cbs[i - 1u];
+        const uint32_t cur = i - 1u;
+        i = c->hnext;
+        if (c->state != CB_FREE && c->tslot == slot && fs_tok_blk_needed(fs, c->blkno)) { *it = i + 1u; return (int)cur; }
     }
     return -1;
 }
@@ -217,7 +255,7 @@ static int cb_take(fs_t *fs, uint64_t blkno)
         c->data = d;
         c->blkno = blkno;
         c->lru = fs->lru_tick;
-        if (fs->multi) c->tslot = fs_tok_slot_blk(blkno);
+        c->tslot = fs_tok_slot_blk(blkno);
         hinsert(fs, i);
         return (int)i;
     }
@@ -312,7 +350,7 @@ static void io_done(void *arg, int status)
                 osal_log(OSAL_LOG_WARN, "fs: ブロック %llu の PI が合わない(LBA %llu)\n",
                          (unsigned long long)io->blkno, (unsigned long long)(io->blkno * FS_BLOCK_LBAS + bad));
             } else {
-                const int e = fs_hdr_check(c->data, 0, io->blkno);
+                const int e = fs_bcheck(fs, c->data, 0, io->blkno);
                 if (e) {
                     if (e == 2) fs->st.self_err++; else fs->st.crc_err++;
                     c->state = CB_ERROR;
@@ -497,23 +535,6 @@ void fs_cb_forget_clean(fs_t *fs, uint64_t blkno)
 }
 
 int fs_cb_find(fs_t *fs, uint64_t blkno) { return hfind(fs, blkno); }
-
-/* 中身の分かっている(本来の場所と同じ)ブロックを読まずにキャッシュへ入れる(段階 12: ほかのノードから AG を受けたとき)。
- * -1 = 空きが無い(後でやり直す)*/
-int fs_bc_install(fs_t *fs, uint64_t blkno, const uint8_t *data)
-{
-    const int f = hfind(fs, blkno);
-    if (f >= 0) {
-        fs_cb_t *c = &fs->cbs[f];
-        if (c->txn || c->in_commit || c->ckpt || c->yhome || c->state == CB_READING) return -1;
-        fs_cb_drop(fs, (uint32_t)f);
-    }
-    const int i = cb_take(fs, blkno);
-    if (i < 0) { fs->ckpt_req = 1; return -1; }
-    kmemcpy(fs->cbs[i].data, data, FS_BLOCK);
-    fs->cbs[i].state = CB_VALID;
-    return i;
-}
 
 /* 複数コアのノード 0 の mount の後(段階 12): トークンを持たずに揃えたブロックを捨てる。持ち続けるもののうち SB は
  * 読み直しの印に(AG とビットマップと解放の記録は自分のものなので残す)*/

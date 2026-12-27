@@ -22,6 +22,7 @@
 volatile int g_fs_test_nojournal;
 volatile int g_fs_test_commit_nowait;
 volatile int g_fs_test_unordered;
+volatile int g_fs_test_noseed;
 volatile int g_fs_test_nounmap;
 volatile int g_fs_test_freeze_nostop;
 
@@ -75,11 +76,13 @@ int fs_txn_begin(fs_t *fs, vfs_op_t *op, uint32_t est)
         fs->free_est = all > fs->free_res ? all - fs->free_res : 0u;
         fs->free_est_ok = 2;
     }
-    if (fs->multi && op->type != VFS_OP_MOUNT_ && op->type != VFS_OP_UNMOUNT_) {
-        /* 複数コア(段階 12): メタデータに使う予備のブロック(書きのトークンを先に取ったもの)と解放の記録の空き */
-        if (fs_pool_ready(fs, est) != 0 || fs_fi_room(fs, 160u) != 0) { fs->st.txn_waits++; return FS_MISS; }
+    /* 割り当て中の組に空きがあること(txn の途中でビットマップの読みを待たない。版 4)*/
+    if (fs_alloc_ready(fs, est) != 0) { fs->st.txn_waits++; return FS_MISS; }
+    if ((fs->multi || fs->fi_loaded) && op->type != VFS_OP_MOUNT_ && op->type != VFS_OP_UNMOUNT_) {
+        /* 複数コア(段階 12): メタデータに使う予備のブロック(書きのトークンを先に取ったもの)。解放の記録の空き */
+        if ((fs->multi && fs_pool_ready(fs, est) != 0) || fs_fi_room(fs, 200u) != 0) { fs->st.txn_waits++; return FS_MISS; }
     }
-    if (fs->ckpt_req || copying || t->nblocks + est > FS_TXN_MAX_BLOCKS || t->nfree + 16u > FS_TXN_FREES ||
+    if (fs->ckpt_req || copying || t->nblocks + est > FS_TXN_MAX_BLOCKS || t->nfree + 100u > FS_TXN_FREES ||
         fs_busy_room(fs) < 64 || fs->free_est < est + 16u) {
         if (fs->free_est < est + 16u) fs->ckpt_req = 1;
         fs->st.txn_waits++;
@@ -111,16 +114,7 @@ void fs_txn_end(fs_t *fs, vfs_op_t *op)
 
 void fs_txn_free(fs_t *fs, uint64_t pblk, uint32_t len, int meta)
 {
-    fs_free(fs, pblk, len, meta);
-    fs_txn_t *t = &fs->tx[fs->run];
-    /* ほかのノードの AG のデータは UNMAP しない(持ち主が空けて使い回した後に UNMAP が届くと 0 にする。段階 12)*/
-    const int foreign = fs->multi && fs_ag_owner(fs, (uint32_t)(pblk / fs->sbc.ag_blocks)) != (uint32_t)fs->node;
-    if (!meta && !foreign && t->nfree < FS_TXN_FREES) {   /* データは確定の後に UNMAP する */
-        t->frees[t->nfree].blk = pblk;
-        t->frees[t->nfree].len = len;
-        t->frees[t->nfree].meta = 0;
-        t->nfree++;
-    }
+    fs_free(fs, pblk, len, meta);   /* 確定の後の UNMAP の一覧にも入れる */
     fs->dirty_gen++;
 }
 
@@ -183,7 +177,7 @@ static void commit_done(fs_t *fs, int ok)
             }
         }
         fs_busy_release(fs, fs->committed_seq, 0);
-        if (fs->multi) fs_fi_commit_done(fs, fs->committed_seq);   /* 確定した解放の記録を持ち主へ(段階 12)*/
+        if (fs->fi_loaded) fs_fi_commit_done(fs, fs->committed_seq);   /* 確定した解放の記録を持ち主へ(段階 12)*/
         fs->st.commits++;
         fs->st.commit_blocks += t->nblocks;
         if (t->nblocks > fs->st.commit_max_blocks) fs->st.commit_max_blocks = t->nblocks;
@@ -219,7 +213,7 @@ static void commit_copy(fs_t *fs)
         const uint32_t i = t->copied;
         fs_cb_t *c = &fs->cbs[t->blk[i]];
         fs_hdr_t *h = (fs_hdr_t *)(void *)c->data;
-        fs_hdr_seal(c->data, h->magic, c->blkno, t->stamp, h->owner);   /* gen = 全部のコアで通しの stamp(版 2)*/
+        fs_bseal(fs, c->data, h->magic, c->blkno, t->stamp, h->owner);   /* gen = 全部のコアで通しの stamp(版 2)*/
         const uint64_t lba = g_fs_test_nojournal ? c->blkno * FS_BLOCK_LBAS : jblk(fs, t->jpos + 1u + i) * FS_BLOCK_LBAS;
         kpi_copy_in(jslot(fs, i + 1u), c->data, FS_BLOCK_LBAS, lba);
         t->data_crc = osal_crc32c(t->data_crc, c->data, FS_BLOCK);
@@ -248,7 +242,7 @@ static void commit_copy(fs_t *fs)
         cm->count = t->nblocks;
         cm->data_crc = ~t->data_crc;
         const uint32_t cpos = t->jpos + 1u + t->nblocks;
-        fs_hdr_seal(s_cm, FS_MAGIC_JCOMMIT, jblk(fs, cpos), t->seq, 0);
+        fs_bseal(fs, s_cm, FS_MAGIC_JCOMMIT, jblk(fs, cpos), t->seq, 0);
         kpi_copy_in(jslot(fs, t->nblocks + 1u), s_cm, FS_BLOCK_LBAS, jblk(fs, cpos) * FS_BLOCK_LBAS);
         t->jsub = 0;
 resubmit:;
@@ -304,7 +298,7 @@ static void commit_close(fs_t *fs)
         }
         d->target[FS_JDESC_MAX - 1u] = ((uint64_t)FS_JDESC_TAGS_MAGIC << 32) | t->ntags;
     }
-    fs_hdr_seal(s_d, FS_MAGIC_JDESC, jblk(fs, t->jpos), t->seq, 0);
+    fs_bseal(fs, s_d, FS_MAGIC_JDESC, jblk(fs, t->jpos), t->seq, 0);
     kpi_copy_in(jslot(fs, 0), s_d, FS_BLOCK_LBAS, jblk(fs, t->jpos) * FS_BLOCK_LBAS);
     t->data_crc = osal_crc32c(0xFFFFFFFFu, s_d, FS_BLOCK);
     if (t->nblocks == 0) {
@@ -320,7 +314,7 @@ static void commit_close(fs_t *fs)
 enum { CK_IDLE = 0, CK_DRAIN, CK_WRITE, CK_WAIT, CK_JSB, CK_JSB_WAIT };
 
 /* 本来の場所へ書く。kind = IO_HOME_WRITE(checkpoint。ckpt_inflight で数える)/ IO_YIELD_HOME(トークンを返す前。段階 12、
- * cb の yhome を完了で下ろす)。SB は末尾の写しも */
+ * cb の yhome を完了で下ろす)。SB は控えも */
 int fs_home_write(fs_t *fs, uint32_t cbi, int kind)
 {
     if (fs->multi) fs_node_stop_point(fs, FS_SP_HOME);   /* 試験: 本来の場所へ書く途中で止める */
@@ -334,17 +328,17 @@ int fs_home_write(fs_t *fs, uint32_t cbi, int kind)
     if (fs_io_submit_write(fs, io, c->blkno, 1) != BLK_OK) { fs_io_free(fs, io); return -1; }
     if (kind == IO_HOME_WRITE) fs->ckpt_inflight++; else c->yhome++;
     if (mirror) {
-        /* SB の写し(末尾)。頭の自分の番地だけ違う。2 枠目を別の io で書く */
+        /* SB の控え(ブロック 4,095)。頭の自分の番地だけ違う。2 枠目を別の io で書く */
         uint8_t *s_m = fs->sc_m;
         kmemcpy(s_m, c->data, FS_BLOCK);
         const fs_hdr_t *h = (const fs_hdr_t *)(void *)c->data;
-        fs_hdr_seal(s_m, FS_MAGIC_SB, fs->nblocks - 1u, h->gen, 0);
+        fs_bseal(fs, s_m, FS_MAGIC_SB, (uint64_t)FS_SB2_BLK, h->gen, 0);
         fs_io_t *io2 = fs_io_alloc(fs, 1);
         if (io2 != NULL) {
             io2->kind = kind;
             io2->cb = cbi;
-            kpi_copy_in(fs_io_buf(fs, io2), s_m, FS_BLOCK_LBAS, (fs->nblocks - 1u) * FS_BLOCK_LBAS);
-            if (fs_io_submit_write(fs, io2, fs->nblocks - 1u, 1) == BLK_OK) { if (kind == IO_HOME_WRITE) fs->ckpt_inflight++; else c->yhome++; }
+            kpi_copy_in(fs_io_buf(fs, io2), s_m, FS_BLOCK_LBAS, ((uint64_t)FS_SB2_BLK) * FS_BLOCK_LBAS);
+            if (fs_io_submit_write(fs, io2, (uint64_t)FS_SB2_BLK, 1) == BLK_OK) { if (kind == IO_HOME_WRITE) fs->ckpt_inflight++; else c->yhome++; }
             else fs_io_free(fs, io2);
         }
     }
@@ -373,7 +367,7 @@ static int write_jsb(fs_t *fs, int clean)
     fs->jsb_seq++;
     fs->jsb_slot ^= 1;
     const uint64_t blk = fs->jstart + (uint64_t)fs->jsb_slot;
-    fs_hdr_seal(s_j, FS_MAGIC_JSB, blk, fs->jsb_seq, 0);
+    fs_bseal(fs, s_j, FS_MAGIC_JSB, blk, fs->jsb_seq, 0);
     fs_io_t *io = fs_io_alloc(fs, 1);
     if (io == NULL) return -1;
     io->kind = IO_JSB_WRITE;
@@ -397,7 +391,7 @@ int fs_jsb_write_other(fs_t *fs, int node, int slot, uint64_t gen, uint64_t tail
     j->stamp = fs_stamp_now();
     j->tail_txn = tail;
     const uint64_t blk = fs->sbc.jnl[node].start + (uint64_t)(slot & 1);
-    fs_hdr_seal(s_j, FS_MAGIC_JSB, blk, gen, 0);
+    fs_bseal(fs, s_j, FS_MAGIC_JSB, blk, gen, 0);
     fs_io_t *io = fs_io_alloc(fs, 1);
     if (io == NULL) return -1;
     io->kind = IO_REPLAY_WRITE;
@@ -463,6 +457,7 @@ static void ckpt_poll(fs_t *fs)
         fs->ckpt_req = 0;
         fs->ckpt_state = CK_IDLE;
         fs->st.ckpts++;
+        fs->ckpt_n++;
         fs_wake(fs);
         return;
     default:
@@ -492,7 +487,7 @@ void fs_jnl_io_done(fs_t *fs, fs_io_t *io, int status)
         uint32_t bad;
         if (status == BLK_OK &&
             kpi_copy_out(fs->sc_iotmp, fs_io_buf(fs, io), FS_BLOCK_LBAS, io->blkno * FS_BLOCK_LBAS, &bad) == KPI_OK &&
-            fs_hdr_check(fs->sc_iotmp, 0, io->blkno) == 0)
+            fs_bcheck(fs, fs->sc_iotmp, 0, io->blkno) == 0)
             g = ((const fs_hdr_t *)(void *)fs->sc_iotmp)->gen;
         if (io->cb < FS_TXN_MAX_BLOCKS) fs->rp_home_gen[io->cb] = g;
     }
@@ -563,7 +558,7 @@ static int slot_block(fs_t *fs, uint32_t slot, uint64_t blk, uint32_t magic, uin
 {
     uint32_t bad;
     if (kpi_copy_out(out, jslot(fs, slot), FS_BLOCK_LBAS, blk * FS_BLOCK_LBAS, &bad) != KPI_OK) return -1;
-    return fs_hdr_check(out, magic, blk) ? -1 : 0;
+    return fs_bcheck(fs, out, magic, blk) ? -1 : 0;
 }
 
 int fs_replay_step(fs_t *fs, vfs_op_t *op)
@@ -740,14 +735,14 @@ int fs_replay_step(fs_t *fs, vfs_op_t *op)
             if (fs_io_submit_write(fs, io, target, 1) != BLK_OK) { fs_io_free(fs, io); return 0; }
             s_replay_pending++;
             if (target == 0) {
-                /* SB の写し(末尾)も */
+                /* SB の控え(ブロック 4,095)も */
                 fs_io_t *io2 = fs_io_alloc(fs, 1);
                 if (io2 != NULL) {
                     const fs_hdr_t *h = (const fs_hdr_t *)(void *)s_tmp;
-                    fs_hdr_seal(s_tmp, FS_MAGIC_SB, fs->nblocks - 1u, h->gen, 0);
+                    fs_bseal(fs, s_tmp, FS_MAGIC_SB, (uint64_t)FS_SB2_BLK, h->gen, 0);
                     io2->kind = IO_REPLAY_WRITE;
-                    kpi_copy_in(fs_io_buf(fs, io2), s_tmp, FS_BLOCK_LBAS, (fs->nblocks - 1u) * FS_BLOCK_LBAS);
-                    if (fs_io_submit_write(fs, io2, fs->nblocks - 1u, 1) == BLK_OK) s_replay_pending++;
+                    kpi_copy_in(fs_io_buf(fs, io2), s_tmp, FS_BLOCK_LBAS, ((uint64_t)FS_SB2_BLK) * FS_BLOCK_LBAS);
+                    if (fs_io_submit_write(fs, io2, (uint64_t)FS_SB2_BLK, 1) == BLK_OK) s_replay_pending++;
                     else fs_io_free(fs, io2);
                 }
             }

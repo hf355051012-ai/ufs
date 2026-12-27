@@ -51,6 +51,7 @@ typedef struct {
     uint8_t  *mem;          /* nblk * 520 */
     size_t    bytes;
     uint64_t  nblk;
+    int       sparse;       /* 触っていない LBA の ref は 0 のまま(大きいボリューム。読むときに書いていないブロックとして返す)*/
     int       ro;
     int       is_snap;
     blk_vol_t parent;
@@ -457,7 +458,7 @@ static int ev_vol_create_shm(blk_vol_t id, uint64_t nblk)
 }
 
 /* ---- ボリュームの作成・削除 ---- */
-static int ev_vol_create(blk_vol_t id, uint64_t nblk)
+static int ev_vol_create_ex(blk_vol_t id, uint64_t nblk, int sparse)
 {
     if (id >= BLKEMUL_MAX_VOLS || nblk == 0 || s_vol[id].in_use) return -1;
     const size_t bytes = (size_t)nblk * BLK_LBA_STRIDE;
@@ -470,9 +471,16 @@ static int ev_vol_create(blk_vol_t id, uint64_t nblk)
     v->nblk = nblk;
     v->parent = id;
     v->created_ns = osal_wallclock_ns();
-    for (uint64_t l = 0; l < nblk; l++) kst_be32(v->mem + l * BLK_LBA_STRIDE + BLK_LBA_DATA + 4, (uint32_t)l);
+    v->sparse = sparse;
+    if (!sparse) for (uint64_t l = 0; l < nblk; l++) kst_be32(v->mem + l * BLK_LBA_STRIDE + BLK_LBA_DATA + 4, (uint32_t)l);
     v->in_use = 1;
     return 0;
+}
+static int ev_vol_create(blk_vol_t id, uint64_t nblk) { return ev_vol_create_ex(id, nblk, 0); }
+/* まばらなボリュームで、まだ触っていない LBA か(書いた LBA の ref は 0 にならない。下 32 ビットが 0 の LBA は同じ形なので見なくてよい)*/
+static inline int ev_untouched(const ev_vol_t *v, const uint8_t *blk, uint64_t lba)
+{
+    return v->sparse && (uint32_t)lba != 0u && kld_be32(blk + BLK_LBA_DATA + 4) == 0u;
 }
 
 static void ev_vol_delete(blk_vol_t id)
@@ -918,7 +926,10 @@ static int ev_run(ev_req_t *r, unsigned *budget)
     switch (r->op) {
     case OP_READ:
         while (r->prog < n && ev_more(budget, 1u, (r->prog & 7u) == 0)) {
-            memcpy(ev_sgl_blk(r->sgl, r->prog), ev_blk(v, r->lba + r->prog), BLK_LBA_STRIDE);
+            uint8_t *dst = ev_sgl_blk(r->sgl, r->prog);
+            const uint8_t *sb = ev_blk(v, r->lba + r->prog);
+            if (ev_untouched(v, sb, r->lba + r->prog)) ev_set_zero(dst, r->lba + r->prog);
+            else memcpy(dst, sb, BLK_LBA_STRIDE);
             r->prog++;
             *budget -= 1u;
             s_step_units++;
@@ -966,7 +977,7 @@ static int ev_run(ev_req_t *r, unsigned *budget)
     case OP_UNMAP:
         if (!r->wl_begun) r->wl_begun = 1, r->wl_idx = ev_wl_begin(OP_UNMAP, r->vol, r->lba, n, &r->wl_gen);
         while (r->prog < n && ev_more(budget, 1u, (r->prog & 7u) == 0)) {
-            ev_set_zero(ev_blk(v, r->lba + r->prog), r->lba + r->prog);
+            if (!ev_untouched(v, ev_blk(v, r->lba + r->prog), r->lba + r->prog)) ev_set_zero(ev_blk(v, r->lba + r->prog), r->lba + r->prog);
             r->prog++;
             *budget -= 1u;
             s_step_units++;
@@ -976,6 +987,8 @@ static int ev_run(ev_req_t *r, unsigned *budget)
         ev_wl_end(r->wl_idx, r->wl_gen, r->status);
         return 1;
     case OP_CGET:
+        for (uint64_t i = 0; v->sparse && i < r->nblk; i++)
+            if (ev_untouched(v, ev_blk(v, r->lba + i), r->lba + i)) ev_set_zero(ev_blk(v, r->lba + i), r->lba + i);
         r->cref->addr = ev_blk(v, r->lba);
         r->cref->lba = r->lba;
         r->cref->nblk = (uint32_t)r->nblk;
@@ -1900,6 +1913,7 @@ int blk_emul_selftest(void)
  * 試験から使う口(FS の試験: fs_test.c)。シェルのコマンドと同じことを関数で。
  * ===============================================================*/
 int blk_emul_vol_create(blk_vol_t v, uint64_t mib) { return ev_vol_create(v, (mib << 20) / BLK_LBA_DATA); }
+int blk_emul_vol_create_sparse(blk_vol_t v, uint64_t mib) { return ev_vol_create_ex(v, (mib << 20) / BLK_LBA_DATA, 1); }
 int blk_emul_vol_create_shm(blk_vol_t v, uint64_t mib) { return ev_vol_create_shm(v, (mib << 20) / BLK_LBA_DATA); }
 void blk_emul_vol_delete(blk_vol_t v) { if (v != 0) ev_vol_delete(v); }
 int blk_emul_free_vol(void) { return ev_free_slot(); }

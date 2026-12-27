@@ -2,23 +2,24 @@
  * FS の B+ 木(inode / extent / ディレクトリで共通。段階 2)。
  *
  * 節(4 KiB): fs_btn_t(48 バイト)の後ろに項目を並べる。
- *   葉:   key(16)+ 値(vsize)。key の昇順。
- *   内側: key(16)+ 子の番地(8)。key[i] は子 i の部分木の key の下限(分けたときの値。消しても直さない)。
+ *   葉:   key(8)+ 値(vsize)。key の昇順。ディレクトリの葉は値に名前の位置を持ち、名前は後ろから置く(版 4)。
+ *         ファイルの extent は 10 個まで inode の中に同じ並びで置き(根が 0 の間)、超えたら葉のブロックへ移す(版 4)。
+ *   内側: key(8)+ 子の番地(8)。key[i] は子 i の部分木の key の下限(分けたときの値。消しても直さない)。
  *         探すときは「key[i] <= 探す key の最大の i」(無ければ 0)の子へ降りる。
  * 消すときは釣り合わせない(葉が空になったら親から外して解放し、根の子が 1 つになったら根を縮める)。
  * 変える関数は、道が揃っていること(fs_bt_prepare)を前提にする(途中で読みを待たない)。
  * ===============================================================*/
 #include "fs_int.h"
 
-#define NODE_CAP_INNER ((FS_BLOCK - FS_BT_HDR) / 24u)   /* 168 */
+#define NODE_CAP_INNER ((FS_BLOCK - FS_BT_HDR) / 16u)   /* 253 */
 
-uint32_t fs_bt_leaf_cap(uint16_t vsize) { return (FS_BLOCK - FS_BT_HDR) / (16u + vsize); }
+uint32_t fs_bt_leaf_cap(uint16_t vsize) { return (FS_BLOCK - FS_BT_HDR) / (FS_BT_KEY + vsize); }
 
 static inline fs_btn_t *nhdr(fs_t *fs, uint32_t cb) { return (fs_btn_t *)(void *)fs_bdata(fs, cb); }
 static inline uint8_t *nent(fs_t *fs, uint32_t cb) { return fs_bdata(fs, cb) + FS_BT_HDR; }
-static inline uint32_t esz(const fs_bt_t *bt, int level) { return level ? 24u : 16u + bt->vsize; }
-static inline fs_key_t ekey(const uint8_t *e) { fs_key_t k; kmemcpy(&k, e, 16); return k; }
-static inline uint64_t echild(const uint8_t *e) { uint64_t v; kmemcpy(&v, e + 16, 8); return v; }
+static inline uint32_t esz(const fs_bt_t *bt, int level) { return level ? 16u : FS_BT_KEY + bt->vsize; }
+static inline fs_key_t ekey(const uint8_t *e) { fs_key_t k; kmemcpy(&k, e, FS_BT_KEY); return k; }
+static inline uint64_t echild(const uint8_t *e) { uint64_t v; kmemcpy(&v, e + FS_BT_KEY, 8); return v; }
 static inline uint32_t ncap(const fs_bt_t *bt, int level) { return level ? NODE_CAP_INNER : fs_bt_leaf_cap(bt->vsize); }
 
 void fs_bt_init(fs_bt_t *bt, fs_t *fs, uint64_t *rootp, uint32_t root_cb, uint16_t tree, uint16_t vsize, uint64_t owner)
@@ -29,6 +30,82 @@ void fs_bt_init(fs_bt_t *bt, fs_t *fs, uint64_t *rootp, uint32_t root_cb, uint16
     bt->tree = tree;
     bt->vsize = vsize;
     bt->owner = owner;
+    bt->root_blk = 0;
+    bt->inl = NULL;
+}
+
+/* 葉の項目の数と並び。cursor が inode の中(版 4)を指していればそこ */
+static inline uint16_t *lcnt(const fs_bt_t *bt, const fs_cur_t *c) { return c->inl ? &bt->inl->inl.n : &nhdr(bt->fs, c->cb[0])->nkeys; }
+static inline uint8_t *lent(const fs_bt_t *bt, const fs_cur_t *c) { return c->inl ? bt->inl->inl.e : nent(bt->fs, c->cb[0]); }
+
+/* ---- ディレクトリの葉(版 4)---- 固定の項目を前から(鍵の順)、名前を後ろから隙間なく。heap = 名前の一番前 */
+#define DSZ (FS_BT_KEY + (uint32_t)sizeof(fs_dslot_t))   /* 20 */
+static inline fs_dslot_t *dslot(uint8_t *leaf, int i) { return (fs_dslot_t *)(void *)(leaf + FS_BT_HDR + (uint32_t)i * DSZ + FS_BT_KEY); }
+static inline int dfits(const fs_btn_t *n, uint32_t namelen) { return FS_BT_HDR + (n->nkeys + 1u) * DSZ + namelen <= n->heap; }
+static void dput(uint8_t *leaf, int slot, fs_key_t key, uint64_t ino, uint8_t type, const uint8_t *name, uint32_t len)
+{
+    fs_btn_t *n = (fs_btn_t *)(void *)leaf;
+    uint8_t *e = leaf + FS_BT_HDR + (uint32_t)slot * DSZ;
+    kmemmove(e + DSZ, e, (uint32_t)(n->nkeys - slot) * DSZ);
+    n->heap = (uint16_t)(n->heap - len);
+    kmemcpy(leaf + n->heap, name, len);
+    kmemcpy(e, &key, FS_BT_KEY);
+    fs_dslot_t *d = dslot(leaf, slot);
+    d->ino = ino;
+    d->type = type;
+    d->namelen = (uint8_t)len;
+    d->off = n->heap;
+    n->nkeys++;
+}
+static void ddel(uint8_t *leaf, int slot)
+{
+    fs_btn_t *n = (fs_btn_t *)(void *)leaf;
+    const uint32_t off = dslot(leaf, slot)->off, len = dslot(leaf, slot)->namelen;
+    kmemmove(leaf + n->heap + len, leaf + n->heap, off - n->heap);   /* 前にある名前を後ろへ詰める */
+    kmemset(leaf + n->heap, 0, len);
+    n->heap = (uint16_t)(n->heap + len);
+    for (int i = 0; i < n->nkeys; i++) if (dslot(leaf, i)->off < off) dslot(leaf, i)->off = (uint16_t)(dslot(leaf, i)->off + len);
+    uint8_t *e = leaf + FS_BT_HDR + (uint32_t)slot * DSZ;
+    kmemmove(e, e + DSZ, (uint32_t)(n->nkeys - slot - 1) * DSZ);
+    n->nkeys--;
+    kmemset(leaf + FS_BT_HDR + n->nkeys * DSZ, 0, DSZ);
+}
+/* 葉を 2 つに分ける(バイト数で半分)。左に残す数 */
+static int dsplit(fs_t *fs, uint8_t *l, uint8_t *r)
+{
+    uint8_t *s = fs->sc_leaf;
+    kmemcpy(s, l, FS_BLOCK);
+    fs_btn_t *ln = (fs_btn_t *)(void *)l;
+    const int total = ln->nkeys;
+    const uint32_t bytes = (uint32_t)total * DSZ + (FS_BLOCK - ln->heap);
+    kmemset(l + FS_BT_HDR, 0, FS_BLOCK - FS_BT_HDR);
+    ln->nkeys = 0;
+    ln->heap = FS_BLOCK;
+    int left = 0;
+    uint32_t got = 0;
+    for (int i = 0; i < total; i++) {
+        const fs_dslot_t *d = dslot(s, i);
+        const int to_l = left == i && i < total - 1 && (i == 0 || got < bytes / 2u);
+        uint8_t *t = to_l ? l : r;
+        dput(t, ((fs_btn_t *)(void *)t)->nkeys, ekey(s + FS_BT_HDR + (uint32_t)i * DSZ), d->ino, d->type, s + d->off, d->namelen);
+        got += DSZ + d->namelen;
+        left += to_l;
+    }
+    return left;
+}
+const uint8_t *fs_bt_dname(fs_bt_t *bt, const fs_cur_t *c)
+{
+    uint8_t *leaf = fs_bdata(bt->fs, c->cb[0]);
+    return leaf + dslot(leaf, c->slot[0])->off;
+}
+void fs_bt_dent(fs_bt_t *bt, const fs_cur_t *c, fs_dent_t *out)
+{
+    uint8_t *leaf = fs_bdata(bt->fs, c->cb[0]);
+    const fs_dslot_t *d = dslot(leaf, c->slot[0]);
+    out->ino = d->ino;
+    out->type = d->type;
+    out->namelen = d->namelen;
+    kmemcpy(out->name, leaf + d->off, d->namelen);
 }
 
 /* 節を引いて形を確かめる。番号 / FS_MISS / -VFS_EIO */
@@ -51,19 +128,34 @@ static int get_node(fs_bt_t *bt, uint64_t blk, int want_level, vfs_op_t *op)
 
 /* 降りる。葉の slot = key 以上の最初(lower bound)。0 / FS_MISS / 負。
  * wtop(段階 12、複数コア): 段 wtop 以下の節を書きのトークンで、それより上を読みのトークンで引く(根の近くを全部のノードで
- * 分け合う)。WT_ALL = 全部の段と根の番地(inode の木では SB)を書きで。根の番地を変えるのは WT_ALL のときだけ */
+ * 分け合う)。WT_ALL = 全部の段と根の番地(inode の木ではレーンの根のブロック)を書きで。根の番地を変えるのは WT_ALL のときだけ */
 #define WT_ALL 64
 static int descend1(fs_bt_t *bt, fs_key_t key, fs_cur_t *c, vfs_op_t *op, int wtop)
 {
+    c->inl = 0;
+    if (bt->inl != NULL && *bt->rootp == 0) {   /* inode の中(版 4)*/
+        if (bt->inl->inl.n > FS_INL_EXTS) { FS_SET_RO(bt->fs); bt->fs->st.self_err++; return -VFS_EIO; }
+        int s = 0;
+        while (s < bt->inl->inl.n && ekey(bt->inl->inl.e + (uint32_t)s * FS_INL_ESZ) < key) s++;
+        c->inl = 1;
+        c->height = 1;
+        c->cb[0] = bt->root_cb;
+        c->slot[0] = s;
+        return 0;
+    }
     fs_t *fs = bt->fs;
     c->height = 0;
     const uint8_t save = fs->tok_intent;
-    if (fs->multi && bt->root_cb != 0xFFFFFFFFu && bt->root_cb == fs->sb_cb) {
-        /* inode の木: 根の番地は SB の中。SB のトークンを確かめる(返した後なら読み直す)*/
+    if (bt->root_blk) {
+        /* inode の木: 根の番地はレーンの根のブロックの中(ほかのノードも読む)。毎回引いて、場所とトークンを確かめる */
         if (wtop < WT_ALL) fs->tok_intent = TK_R;
-        const int r = fs_bget(fs, 0, op);
+        const int r = fs_bget(fs, bt->root_blk, op);
         fs->tok_intent = save;
         if (r < 0) return r;
+        fs_lroot_t *lr = (fs_lroot_t *)(void *)fs_bdata(fs, (uint32_t)r);
+        if (lr->h.magic != FS_MAGIC_LROOT || bt->root_blk != fs->sbc.lroot_start + lr->lane) { FS_SET_RO(fs); fs->st.self_err++; return -VFS_EIO; }
+        bt->root_cb = (uint32_t)r;
+        bt->rootp = bt->tree == FS_TREE_ORPH ? &lr->orph_root : &lr->ino_root;
     }
     uint64_t blk = *bt->rootp;
     if (blk == 0) return 0;
@@ -91,9 +183,10 @@ static int descend1(fs_bt_t *bt, fs_key_t key, fs_cur_t *c, vfs_op_t *op, int wt
         const uint32_t sz = esz(bt, lv);
         c->cb[lv] = (uint32_t)cb;
         if (lv > 0) {
-            int s = 0;
-            for (int i = 1; i < n->nkeys; i++) {
-                if (fs_key_cmp(ekey(e + (uint32_t)i * sz), key) <= 0) s = i; else break;
+            int s = 0, hi = n->nkeys;   /* key[s] <= key の最大の s(無ければ 0)*/
+            while (hi - s > 1) {
+                const int mid = (s + hi) / 2;
+                if (fs_key_cmp(ekey(e + (uint32_t)mid * sz), key) <= 0) s = mid; else hi = mid;
             }
             if (n->nkeys == 0) { FS_SET_RO(bt->fs); return -VFS_EIO; }
             c->slot[lv] = s;
@@ -116,71 +209,47 @@ static int descend1(fs_bt_t *bt, fs_key_t key, fs_cur_t *c, vfs_op_t *op, int wt
 /* changing = 変える段(txn の handle を持つ): 揃える段で 4 つの余裕を見て書きのトークンを取ってあるので、1 つ入れる・外すだけの
  * 余裕で見る。前は変える段でも 4 つの余裕で見直し、同じ操作が葉に入れた後に親の inode を引き直すと「上の段も要る」となり、
  * 持っていないトークンを待って EIO になった(4 ノードのメタデータの測定の CREATE)*/
-/* 段階 12: 複数コアの inode の木の葉は、受け持つノードが 1 つの inode だけを持つ(違うノードの inode が同じ葉にあると、
- * 両方のノードの WRITE が inode を書くたびに葉の書きのトークンを往復させた。ファイルの少ない fio の 4k 書きで 15k IOPS)。
- * 鍵はハッシュの順で、ノードはハッシュの範囲で決まる(fs_route_ino)ので、ノードの境で葉を分ければ続いた範囲になる */
-static inline uint32_t key_node(fs_key_t k) { return (uint32_t)((k.a * (uint64_t)fs_node_count()) >> 32); }
-static int split_by_node(const fs_bt_t *bt, int level)
-{
-    return level == 0 && bt->tree == FS_TREE_INODE && bt->fs->multi && fs_node_count() > 1u;
-}
-/* 葉 cb に鍵 key を入れるとき、ほかのノードの鍵と分ける位置。-1 = 分けなくてよい。
- * key と同じノードの鍵が [g1, g2) にあるとき、g1 > 0 なら g1 で(key は右へ)、でなければ g2 で(key は左へ)分ける */
-static int node_split_pos(const fs_bt_t *bt, uint32_t cb, fs_key_t key, int *key_right)
-{
-    const fs_btn_t *n = nhdr(bt->fs, cb);
-    const uint8_t *e = nent(bt->fs, cb);
-    const uint32_t sz = esz(bt, 0), kn = key_node(key);
-    int g1 = 0, g2 = n->nkeys;
-    while (g1 < n->nkeys && key_node(ekey(e + (uint32_t)g1 * sz)) < kn) g1++;
-    g2 = g1;
-    while (g2 < n->nkeys && key_node(ekey(e + (uint32_t)g2 * sz)) == kn) g2++;
-    if (g1 > 0) { *key_right = 1; return g1; }
-    if (g2 < n->nkeys) { *key_right = 0; return g2; }
-    return -1;
-}
-
-static int write_top(const fs_bt_t *bt, const fs_cur_t *c, int changing, fs_key_t key)
+static int write_top(const fs_bt_t *bt, const fs_cur_t *c, int changing)
 {
     const int h = c->height;
-    int kr;
     const uint32_t m = changing ? 1u : 4u, lo = changing ? 1u : 2u;
     if (h == 0) return WT_ALL;
     if (h >= 2 && nhdr(bt->fs, c->cb[h - 1])->nkeys <= 2u) return WT_ALL;
+    /* 消しかけの木の根の葉は空になっても外さない: 分かれないなら葉だけ(根の番地のブロックを取り合わない)*/
+    if (h == 1 && bt->tree == FS_TREE_ORPH && nhdr(bt->fs, c->cb[0])->nkeys + 5u <= ncap(bt, 0)) return 0;
     for (int lv = 0; lv < h; lv++) {
         const fs_btn_t *n = nhdr(bt->fs, c->cb[lv]);
-        if (lv == 0 && split_by_node(bt, 0) && node_split_pos(bt, c->cb[0], key, &kr) >= 0) continue;   /* ノードの境で分かれる */
         if (n->nkeys + m <= ncap(bt, lv) - (changing ? 0u : 1u) && n->nkeys > lo) return lv;
     }
     return WT_ALL;
 }
 
 /* 複数コアの inode の木: まず内側を読みで降り、葉が分かれる・空になるかもしれなければ、変わり得る段だけを書きで降り直す。
- * 前は SB と全部の段を書きで取り直し、葉が分かれるたびに全部のノードが SB の枠を往復させた(段階 12)*/
+ * 前は根の番地と全部の段を書きで取り直し、葉が分かれるたびに全部のノードが枠を往復させた(段階 12)*/
 static int descend(fs_bt_t *bt, fs_key_t key, fs_cur_t *c, vfs_op_t *op)
 {
     fs_t *fs = bt->fs;
-    if (!fs->multi || bt->tree != FS_TREE_INODE || fs->tok_intent != TK_W) return descend1(bt, key, c, op, WT_ALL);
+    if (!fs->multi || (bt->tree != FS_TREE_INODE && bt->tree != FS_TREE_ORPH) || fs->tok_intent != TK_W) return descend1(bt, key, c, op, WT_ALL);
     int r = descend1(bt, key, c, op, 0);
     if (r < 0 || fs->tok_leaf_only) return r;
     const int changing = op != NULL && op->p.handle != 0;
-    const int wtop = write_top(bt, c, changing, key);
+    const int wtop = write_top(bt, c, changing);
     if (wtop == 0) return 0;
     if (wtop >= WT_ALL) return descend1(bt, key, c, op, WT_ALL);
     r = descend1(bt, key, c, op, wtop);
     if (r < 0) return r;
-    if (write_top(bt, c, changing, key) > wtop) return descend1(bt, key, c, op, WT_ALL);   /* 降り直す間に変わった */
+    if (write_top(bt, c, changing) > wtop) return descend1(bt, key, c, op, WT_ALL);   /* 降り直す間に変わった */
     return 0;
 }
 
 fs_key_t fs_bt_key(fs_bt_t *bt, const fs_cur_t *c)
 {
-    return ekey(nent(bt->fs, c->cb[0]) + (uint32_t)c->slot[0] * esz(bt, 0));
+    return ekey(lent(bt, c) + (uint32_t)c->slot[0] * esz(bt, 0));
 }
 
 void *fs_bt_val(fs_bt_t *bt, const fs_cur_t *c)
 {
-    return nent(bt->fs, c->cb[0]) + (uint32_t)c->slot[0] * esz(bt, 0) + 16u;
+    return lent(bt, c) + (uint32_t)c->slot[0] * esz(bt, 0) + FS_BT_KEY;
 }
 
 uint32_t fs_bt_val_cb(const fs_cur_t *c) { return c->cb[0]; }
@@ -190,7 +259,7 @@ static int descend_edge(fs_bt_t *bt, fs_cur_t *c, int lv, int dir, vfs_op_t *op)
 {
     while (lv > 0) {
         const uint8_t *e = nent(bt->fs, c->cb[lv]);
-        const uint64_t child = echild(e + (uint32_t)c->slot[lv] * 24u);
+        const uint64_t child = echild(e + (uint32_t)c->slot[lv] * 16u);
         const int cb = get_node(bt, child, lv - 1, op);
         if (cb < 0) return cb;
         lv--;
@@ -208,10 +277,10 @@ int fs_bt_next(fs_bt_t *bt, fs_cur_t *c, vfs_op_t *op)
     if (c->height == 0) return 0;
     c->slot[0]++;
     for (;;) {
-        if (c->slot[0] < nhdr(bt->fs, c->cb[0])->nkeys) return 1;
+        if (c->slot[0] < *lcnt(bt, c)) return 1;
         int lv = 1;
         while (lv < c->height && c->slot[lv] + 1 >= nhdr(bt->fs, c->cb[lv])->nkeys) lv++;
-        if (lv >= c->height) { c->slot[0] = nhdr(bt->fs, c->cb[0])->nkeys; return 0; }
+        if (lv >= c->height) { c->slot[0] = *lcnt(bt, c); return 0; }
         c->slot[lv]++;
         const int r = descend_edge(bt, c, lv, 1, op);
         if (r < 0) return r;
@@ -231,7 +300,7 @@ int fs_bt_prev(fs_bt_t *bt, fs_cur_t *c, vfs_op_t *op)
         c->slot[lv]--;
         const int r = descend_edge(bt, c, lv, -1, op);
         if (r < 0) return r;
-        c->slot[0] = nhdr(bt->fs, c->cb[0])->nkeys;   /* 末尾の後ろ -> 次の周回で 1 つ戻る */
+        c->slot[0] = *lcnt(bt, c);   /* 末尾の後ろ -> 次の周回で 1 つ戻る */
     }
 }
 
@@ -240,7 +309,7 @@ int fs_bt_seek(fs_bt_t *bt, fs_key_t key, fs_cur_t *c, vfs_op_t *op)
     const int r = descend(bt, key, c, op);
     if (r < 0) return r;
     if (c->height == 0) return 0;
-    if (c->slot[0] < nhdr(bt->fs, c->cb[0])->nkeys) return 1;
+    if (c->slot[0] < *lcnt(bt, c)) return 1;
     c->slot[0]--;   /* next が +1 する */
     return fs_bt_next(bt, c, op);
 }
@@ -250,7 +319,7 @@ int fs_bt_lookup(fs_bt_t *bt, fs_key_t key, fs_cur_t *c, vfs_op_t *op)
     const int r = descend(bt, key, c, op);
     if (r < 0) return r;
     if (c->height == 0) return 0;
-    if (c->slot[0] < nhdr(bt->fs, c->cb[0])->nkeys && fs_key_cmp(fs_bt_key(bt, c), key) == 0) return 1;
+    if (c->slot[0] < *lcnt(bt, c) && fs_key_cmp(fs_bt_key(bt, c), key) == 0) return 1;
     return 0;
 }
 
@@ -259,7 +328,7 @@ int fs_bt_floor(fs_bt_t *bt, fs_key_t key, fs_cur_t *c, vfs_op_t *op)
     const int r = descend(bt, key, c, op);
     if (r < 0) return r;
     if (c->height == 0) return 0;
-    if (c->slot[0] < nhdr(bt->fs, c->cb[0])->nkeys && fs_key_cmp(fs_bt_key(bt, c), key) == 0) return 1;
+    if (c->slot[0] < *lcnt(bt, c) && fs_key_cmp(fs_bt_key(bt, c), key) == 0) return 1;
     return fs_bt_prev(bt, c, op);
 }
 
@@ -287,6 +356,7 @@ static int new_node(fs_bt_t *bt, int level, uint64_t goal, uint32_t *cbo)
     n->nkeys = 0;
     n->vsize = level ? 0 : bt->vsize;
     n->tree = bt->tree;
+    n->heap = level == 0 && bt->tree == FS_TREE_DIR ? FS_BLOCK : 0;
     *cbo = (uint32_t)cb;
     return 0;
 }
@@ -297,23 +367,28 @@ static void set_root(fs_bt_t *bt, uint64_t blk)
     *bt->rootp = blk;
 }
 
-/* 節 cb の slot に項目(key + 本体)を入れる。入り切らなければ分けて、右の節を *rcb、その先頭の key を *sep に */
-static int node_insert(fs_bt_t *bt, uint32_t cb, int level, int slot, fs_key_t key, const void *body,
+/* 節 cb の slot に項目(key + 本体)を入れる。入り切らなければ分けて、右の節を *rcb、その先頭の key を *sep に。
+ * last = その段の一番右の節: 末尾に足すなら半分に分けず、新しい項目だけを右へ(番号の順に作る inode や、後ろへ伸びる extent の
+ * 葉が満杯まで詰まる。PLAN.md 3.6 の (4))*/
+static int node_insert(fs_bt_t *bt, uint32_t cb, int level, int slot, int last, fs_key_t key, const void *body,
                        int *split, uint32_t *rcb, fs_key_t *sep)
 {
     fs_t *fs = bt->fs;
     fs_btn_t *n = nhdr(fs, cb);
     const uint32_t sz = esz(bt, level);
-    const uint32_t bsz = sz - 16u;
+    const uint32_t bsz = sz - FS_BT_KEY;
     *split = 0;
     fs_dirty(fs, cb);
-    int key_right = 0;
-    const int npos = split_by_node(bt, level) ? node_split_pos(bt, cb, key, &key_right) : -1;
-    if (npos < 0 && n->nkeys < ncap(bt, level)) {
+    const fs_dent_t *nd = level == 0 && bt->tree == FS_TREE_DIR ? (const fs_dent_t *)body : NULL;
+    if (nd != NULL && dfits(n, nd->namelen)) {
+        dput(fs_bdata(fs, cb), slot, key, nd->ino, nd->type, nd->name, nd->namelen);
+        return 0;
+    }
+    if (nd == NULL && n->nkeys < ncap(bt, level)) {
         uint8_t *e = nent(fs, cb);
         kmemmove(e + (uint32_t)(slot + 1) * sz, e + (uint32_t)slot * sz, (uint32_t)(n->nkeys - slot) * sz);
-        kmemcpy(e + (uint32_t)slot * sz, &key, 16);
-        kmemcpy(e + (uint32_t)slot * sz + 16u, body, bsz);
+        kmemcpy(e + (uint32_t)slot * sz, &key, FS_BT_KEY);
+        kmemcpy(e + (uint32_t)slot * sz + FS_BT_KEY, body, bsz);
         n->nkeys++;
         return 0;
     }
@@ -324,20 +399,28 @@ static int node_insert(fs_bt_t *bt, uint32_t cb, int level, int slot, fs_key_t k
     n = nhdr(fs, cb);
     fs_btn_t *rn = nhdr(fs, r);
     const int total = n->nkeys;
-    const int left = npos >= 0 ? npos : total / 2;
+    if (nd != NULL) {
+        const int l = dsplit(fs, fs_bdata(fs, cb), fs_bdata(fs, r));
+        uint8_t *t = fs_bdata(fs, slot >= l ? r : cb);
+        dput(t, slot >= l ? slot - l : slot, key, nd->ino, nd->type, nd->name, nd->namelen);   /* 半分ずつなので必ず入る */
+        *split = 1;
+        *rcb = r;
+        *sep = ekey(nent(fs, r));
+        return 0;
+    }
+    const int left = last && slot == total ? total : total / 2;
     kmemcpy(nent(fs, r), nent(fs, cb) + (uint32_t)left * sz, (uint32_t)(total - left) * sz);
     kmemset(nent(fs, cb) + (uint32_t)left * sz, 0, (uint32_t)(total - left) * sz);
     rn->nkeys = (uint16_t)(total - left);
     n->nkeys = (uint16_t)left;
     uint32_t tgt = cb;
-    if (npos >= 0) { if (key_right) { tgt = r; slot -= left; } }   /* ノードの境: key と同じノードの側へ */
-    else if (slot > left) { tgt = r; slot -= left; }
-    else if (slot == left && level == 0) { tgt = r; slot = 0; }
+    if (slot > left) { tgt = r; slot -= left; }
+    else if (slot == left && (level == 0 || left == total)) { tgt = r; slot = 0; }
     fs_btn_t *tn = nhdr(fs, tgt);
     uint8_t *e = nent(fs, tgt);
     kmemmove(e + (uint32_t)(slot + 1) * sz, e + (uint32_t)slot * sz, (uint32_t)(tn->nkeys - slot) * sz);
-    kmemcpy(e + (uint32_t)slot * sz, &key, 16);
-    kmemcpy(e + (uint32_t)slot * sz + 16u, body, bsz);
+    kmemcpy(e + (uint32_t)slot * sz, &key, FS_BT_KEY);
+    kmemcpy(e + (uint32_t)slot * sz + FS_BT_KEY, body, bsz);
     tn->nkeys++;
     *split = 1;
     *rcb = r;
@@ -351,29 +434,49 @@ int fs_bt_insert(fs_bt_t *bt, fs_key_t key, const void *val, vfs_op_t *op)
     fs_cur_t c;
     const int r = descend(bt, key, &c, op);
     if (r < 0) return r == FS_MISS ? -VFS_EIO : r;   /* 揃えてあるはず */
-    if (c.height == 0) {
-        uint32_t cb;
-        const int rc = new_node(bt, 0, 0, &cb);
-        if (rc) return rc;
-        fs_btn_t *n = nhdr(fs, cb);
-        kmemcpy(nent(fs, cb), &key, 16);
-        kmemcpy(nent(fs, cb) + 16u, val, bt->vsize);
-        n->nkeys = 1;
-        set_root(bt, n->h.blkno);
-        return 0;
-    }
-    if (c.slot[0] < nhdr(fs, c.cb[0])->nkeys && fs_key_cmp(fs_bt_key(bt, &c), key) == 0) return -VFS_EEXIST;
     int split;
     uint32_t rcb;
     fs_key_t sep;
-    int rc = node_insert(bt, c.cb[0], 0, c.slot[0], key, val, &split, &rcb, &sep);
+    if (c.height == 0) {
+        uint32_t cb;
+        int rc = new_node(bt, 0, 0, &cb);
+        if (rc) return rc;
+        set_root(bt, nhdr(fs, cb)->h.blkno);
+        return node_insert(bt, cb, 0, 0, 1, key, val, &split, &rcb, &sep);
+    }
+    if (c.inl) {
+        fs_inode_t *ip = bt->inl;
+        const uint32_t n = ip->inl.n, sl = (uint32_t)c.slot[0];
+        uint8_t *e = ip->inl.e;
+        if (sl < n && ekey(e + sl * FS_INL_ESZ) == key) return -VFS_EEXIST;
+        if (n < FS_INL_EXTS) {
+            fs_dirty(fs, bt->root_cb);
+            kmemmove(e + (sl + 1u) * FS_INL_ESZ, e + sl * FS_INL_ESZ, (n - sl) * FS_INL_ESZ);
+            kmemcpy(e + sl * FS_INL_ESZ, &key, FS_BT_KEY);
+            kmemcpy(e + sl * FS_INL_ESZ + FS_BT_KEY, val, bt->vsize);
+            ip->inl.n++;
+            return 0;
+        }
+        /* 溢れた: 葉のブロックへ移してから入れる */
+        uint32_t cb;
+        const int rc = new_node(bt, 0, 0, &cb);
+        if (rc) return rc;
+        kmemcpy(nent(fs, cb), e, n * FS_INL_ESZ);
+        nhdr(fs, cb)->nkeys = (uint16_t)n;
+        set_root(bt, nhdr(fs, cb)->h.blkno);   /* inode も汚す */
+        kmemset(&ip->inl, 0, sizeof(ip->inl));
+        return node_insert(bt, cb, 0, (int)sl, 1, key, val, &split, &rcb, &sep);
+    }
+    if (c.slot[0] < nhdr(fs, c.cb[0])->nkeys && fs_key_cmp(fs_bt_key(bt, &c), key) == 0) return -VFS_EEXIST;
+    int last = 1;   /* 根までずっと一番右の子をたどった */
+    for (int k = 1; k < c.height; k++) last &= c.slot[k] + 1 == nhdr(fs, c.cb[k])->nkeys;
+    int rc = node_insert(bt, c.cb[0], 0, c.slot[0], last, key, val, &split, &rcb, &sep);
     if (rc) return rc;
     if (split && c.height >= 2) {
-        /* ノードの境で分けると、左に新しい鍵だけが残り、元の項目が全部右へ行くことがある。親の子 0 の鍵は下限の目安(古くて
-         * よい)なので元の最小の鍵のままで、右の先頭と同じになる(内側の節に同じ鍵が 2 つ)。左の本当の最小まで下げる */
+        /* 親の子 0 の鍵は下限の目安(古くてよい)で、左の最小より大きいことがある。左の本当の最小まで下げる */
         uint8_t *pe = nent(fs, c.cb[1]) + (uint32_t)c.slot[1] * esz(bt, 1);
         const fs_key_t lk = ekey(nent(fs, c.cb[0]));
-        if (fs_key_cmp(lk, ekey(pe)) < 0) { fs_dirty(fs, c.cb[1]); kmemcpy(pe, &lk, 16); }
+        if (fs_key_cmp(lk, ekey(pe)) < 0) { fs_dirty(fs, c.cb[1]); kmemcpy(pe, &lk, FS_BT_KEY); }
     }
     int lv = 1;
     while (split) {
@@ -385,15 +488,17 @@ int fs_bt_insert(fs_bt_t *bt, fs_key_t key, const void *val, vfs_op_t *op)
             if (rc) return rc;
             fs_btn_t *n = nhdr(fs, root);
             uint8_t *e = nent(fs, root);
-            const fs_key_t zero = { 0, 0 };
+            const fs_key_t zero = 0;
             const uint64_t lblk = nhdr(fs, c.cb[lv - 1])->h.blkno;
-            kmemcpy(e, &zero, 16); kmemcpy(e + 16, &lblk, 8);
-            kmemcpy(e + 24, &sep, 16); kmemcpy(e + 40, &rblk, 8);
+            kmemcpy(e, &zero, 8); kmemcpy(e + 8, &lblk, 8);
+            kmemcpy(e + 16, &sep, 8); kmemcpy(e + 24, &rblk, 8);
             n->nkeys = 2;
             set_root(bt, n->h.blkno);
             return 0;
         }
-        rc = node_insert(bt, c.cb[lv], lv, c.slot[lv] + 1, sep, &rblk, &split, &rcb, &sep);
+        last = 1;
+        for (int k = lv + 1; k < c.height; k++) last &= c.slot[k] + 1 == nhdr(fs, c.cb[k])->nkeys;
+        rc = node_insert(bt, c.cb[lv], lv, c.slot[lv] + 1, last, sep, &rblk, &split, &rcb, &sep);
         if (rc) return rc;
         lv++;
     }
@@ -408,6 +513,7 @@ static void node_remove(fs_bt_t *bt, uint32_t cb, int lv, int slot)
     const uint32_t sz = esz(bt, lv);
     uint8_t *e = nent(fs, cb);
     fs_dirty(fs, cb);
+    if (lv == 0 && bt->tree == FS_TREE_DIR) { ddel(fs_bdata(fs, cb), slot); return; }
     kmemmove(e + (uint32_t)slot * sz, e + (uint32_t)(slot + 1) * sz, (uint32_t)(n->nkeys - slot - 1) * sz);
     n->nkeys--;
     kmemset(e + (uint32_t)n->nkeys * sz, 0, sz);
@@ -427,6 +533,7 @@ static void shrink_after(fs_bt_t *bt, fs_cur_t *c)
     int lv = 0;
     while (lv < c->height && nhdr(fs, c->cb[lv])->nkeys == 0) {
         if (lv == c->height - 1) {   /* 根が空 */
+            if (lv == 0 && bt->tree == FS_TREE_ORPH) return;   /* 根の葉は残す */
             free_node(bt, c->cb[lv]);
             set_root(bt, 0);
             return;
@@ -451,24 +558,35 @@ int fs_bt_delete(fs_bt_t *bt, fs_key_t key, vfs_op_t *op)
     const int r = fs_bt_lookup(bt, key, &c, op);
     if (r < 0) return r == FS_MISS ? -VFS_EIO : r;
     if (r == 0) return -VFS_ENOENT;
+    if (c.inl) {
+        fs_inode_t *ip = bt->inl;
+        uint8_t *e = ip->inl.e + (uint32_t)c.slot[0] * FS_INL_ESZ;
+        fs_dirty(bt->fs, bt->root_cb);
+        ip->inl.n--;
+        kmemmove(e, e + FS_INL_ESZ, (uint32_t)(ip->inl.n - c.slot[0]) * FS_INL_ESZ);
+        kmemset(ip->inl.e + ip->inl.n * FS_INL_ESZ, 0, FS_INL_ESZ);
+        return 0;
+    }
     node_remove(bt, c.cb[0], 0, c.slot[0]);
     if (nhdr(bt->fs, c.cb[0])->nkeys == 0 || (c.height > 1 && nhdr(bt->fs, c.cb[c.height - 1])->nkeys == 1)) shrink_after(bt, &c);
     return 0;
 }
 
-int fs_bt_pop_leftmost(fs_bt_t *bt, vfs_op_t *op, int (*leaf_fn)(fs_bt_t *, uint8_t *, void *), void *arg)
+int fs_bt_pop_leftmost(fs_bt_t *bt, vfs_op_t *op, int (*leaf_fn)(fs_bt_t *, uint32_t, uint8_t *, void *), void *arg)
 {
-    const fs_key_t zero = { 0, 0 };
+    const fs_key_t zero = 0;
     fs_cur_t c;
     const int r = descend(bt, zero, &c, op);
     if (r < 0) return r;
     if (c.height == 0) return 0;
+    int left = 0;   /* 葉に残す項目の数(多い葉は何度かに分ける)*/
     if (leaf_fn) {
-        const int lr = leaf_fn(bt, fs_bdata(bt->fs, c.cb[0]), arg);
-        if (lr < 0) return lr;
+        left = leaf_fn(bt, *lcnt(bt, &c), lent(bt, &c), arg);
+        if (left < 0) return left;
     }
     fs_dirty(bt->fs, c.cb[0]);
-    nhdr(bt->fs, c.cb[0])->nkeys = 0;
-    shrink_after(bt, &c);
+    *lcnt(bt, &c) = (uint16_t)left;
+    if (c.inl) return left > 0;
+    if (left == 0) shrink_after(bt, &c);
     return *bt->rootp ? 1 : 0;
 }

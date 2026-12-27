@@ -10,9 +10,10 @@
 #include "blk_api.h"
 
 typedef struct {
-    uint32_t ag_blocks;      /* 0 = 16,384 */
+    uint32_t ag_blocks;      /* 0 = 容量と拡張の上限から決める。32,512 x 2^k か、2,048 以上 32,512 未満の 64 の倍数 */
     uint32_t jnl_blocks;     /* ジャーナル 1 本のブロック数(0 = 1,024)*/
     uint32_t casefold;       /* 1 = 名前を大小文字を区別せずに引く */
+    uint64_t max_blocks;     /* 拡張できる上限(ブロック数。0 = 初めの容量の 1,024 倍、最大 10 PiB)*/
 } fs_mkfs_opts_t;
 
 int fs_mkfs(const blk_ops_t *ops, blk_vol_t vol, const fs_mkfs_opts_t *o);
@@ -22,6 +23,8 @@ typedef struct {
     uint32_t warnings;
     uint32_t inodes, dirs, files, symlinks, orphans;
     uint64_t used_blocks, meta_blocks, data_blocks;
+    uint64_t dir_leaves;
+    uint64_t ino_leaves;     /* inode の木の葉の数(詰まり具合を見る)*/
     uint64_t crc_errors;     /* 頭(CRC / 自分の番地)の合わないメタデータのブロック */
     uint64_t pi_errors;
     uint32_t sb_clean;       /* SB が clean(unmount / freeze で書いた)*/

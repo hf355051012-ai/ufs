@@ -944,7 +944,7 @@ static void cmd_help(void)
                 "  kpar [1..3 | min <n>]    PI を付ける写しの手伝いをコア 6 から立てる / 配る区間の最小のブロック数(0 = 配らない)\n"
                 "  tcpq [clear]             網のコアとファイル側のコアの受け渡し(TCP のリング / UDP の待ち行列)の統計\n"
                 "  txdrop <N>               試験: データを持つ送信のセグメントを N 個に 1 個捨てる(0 = 止める)\n"
-                "  fs ...                   FS(fs help)。fsmodel <種> <回数> [間隔] / fscrash <種> <回数> [k の間隔] / fstorn <種> <回数>\n"
+                "  fs ...                   FS(fs help)。fsmodel <種> <回数> [間隔] / fscrash <種> <回数> [k の間隔] / fsreuse <同じ>(前の FS が残ったボリュームで) / fstorn <種> <回数>\n"
                 "  rpc [stat|clear|test|maxrec <n>|hold <n>|bigpool <MiB>|syncclose on|off|gsswin <n>|start]  ONC RPC(rpcbind 111 / NFS 2049)の統計・自己検査\n"
                 "  smb [start|hold <n>|iomax <n>|bigpool <MiB>|user <名前> <パスワード> [uid gid]|encrypt all|share on|off|sign on|off|drop|clear]  SMB 3.1.1(445)\n"
                 "  krb5 [keytab [名前]|apreq <名前>|rcclear|stat]  Kerberos(段階 14): keytab・AP-REQ の検証(設定の置き場のファイル)\n"
@@ -1262,6 +1262,32 @@ static void dispatch(char *line)
         uart_printf("txdrop: %u(0 = 捨てない)\n", g_tcp_tx_drop_every);
     } else if (!strcmp(line, "fs")) {
         fs_cmd(arg);
+    } else if (!strcmp(line, "fslane")) {
+        char *e1;
+        const long nf = strtol(arg, &e1, 0);
+        (void)fs_lane_test(nf > 0 ? (int)nf : 2000, (int)strtol(e1, NULL, 0));
+    } else if (!strcmp(line, "fsorph")) {
+        const long nf = strtol(arg, NULL, 0);
+        (void)fs_orph_test(nf > 0 ? (int)nf : 1000);
+    } else if (!strcmp(line, "fsname") || !strcmp(line, "fsext")) {
+        char *e1;
+        const unsigned long sd = strtoul(arg, &e1, 0);
+        const long rn = strtol(e1, NULL, 0);
+        if (line[2] == 'n') (void)fs_name_test((uint32_t)sd, rn > 0 ? (int)rn : 6000);
+        else (void)fs_ext_test((uint32_t)sd, rn > 0 ? (int)rn : 2000);
+    } else if (!strcmp(line, "fsbig")) {
+        char *e1;
+        const long gb = strtol(arg, &e1, 0);
+        (void)fs_big_test(gb > 0 ? (uint32_t)gb : 64u, (uint32_t)strtoul(e1, NULL, 0));
+    } else if (!strcmp(line, "fsfrag")) {
+        (void)fs_frag_test();
+    } else if (!strcmp(line, "fsgive")) {
+        char *e1;
+        const long nd = strtol(arg, &e1, 0);
+        while (*e1 == ' ') e1++;
+        (void)fs_give_test((int)nd, !strcmp(e1, "gift") ? 8 : !strcmp(e1, "give") ? 7 : 0);
+    } else if (!strcmp(line, "fsfeat")) {
+        (void)fs_feat_test();
     } else if (!strcmp(line, "fsacl")) {
         (void)fs_acl_test();
     } else if (!strcmp(line, "p256")) {
@@ -1283,13 +1309,14 @@ static void dispatch(char *line)
         (void)sscanf(arg, "%lu %ld %ld %15s", &seed, &nops, &every, mode);
         (void)fs_snap_test((uint32_t)seed, nops > 0 ? (int)nops : 400, every > 1 ? (int)every : 10,
                            !strcmp(mode, "nofreeze") ? 1 : !strcmp(mode, "nostop") ? 2 : 0);
-    } else if (!strcmp(line, "fsmodel") || !strcmp(line, "fscrash") || !strcmp(line, "fstorn") || !strcmp(line, "fsconc") || !strcmp(line, "fsdir") || !strcmp(line, "fssb") || !strcmp(line, "fsorder")) {
+    } else if (!strcmp(line, "fsmodel") || !strcmp(line, "fscrash") || !strcmp(line, "fsreuse") || !strcmp(line, "fstorn") || !strcmp(line, "fsconc") || !strcmp(line, "fsdir") || !strcmp(line, "fssb") || !strcmp(line, "fsorder")) {
         char *e1;
         const unsigned long seed = strtoul(arg, &e1, 0);
         char *e2;
         const long nops = strtol(e1, &e2, 0);
         const long x = strtol(e2, NULL, 0);
         if (!strcmp(line, "fsmodel")) (void)fs_model_test((uint32_t)seed, nops > 0 ? (int)nops : 200, x > 0 ? (int)x : 50);
+        else if (!strcmp(line, "fsreuse")) (void)fs_crash_reuse_test((uint32_t)seed, nops > 0 ? (int)nops : 60, x > 0 ? (int)x : 1);
         else if (!strcmp(line, "fscrash")) (void)fs_crash_test((uint32_t)seed, nops > 0 ? (int)nops : 60, x > 0 ? (int)x : 1);
         else if (!strcmp(line, "fsorder")) {
             char *e3;
