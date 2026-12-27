@@ -185,6 +185,8 @@ enum { TK_R = 1, TK_W = 2 };
 #define FS_WANTS      256u
 #define FS_YIELDS     256u
 #define FS_POOL       64u
+#define FS_FI_ROOM    200u      /* ふつうの操作が txn を始めるのに要る、解放の記録の枠の空き */
+#define FS_FI_ROOM1   (FS_BT_MAXH + 2u)   /* 受けた記録を 1 つ当てるのに要る空き(持ち主が変わったブロックか、合わせて空いた節)*/
 #define FS_FIQ        1024u
 typedef struct { uint32_t slot; uint8_t mode; uint8_t rsv[3]; uint64_t t_sent; } fs_want_t;
 typedef struct { uint32_t slot; uint32_t io; } fs_yield_t;
@@ -344,7 +346,7 @@ typedef struct fs {
     struct { uint64_t blk; uint32_t len; uint32_t st; } um[FS_UMS];   /* まとめて出す UNMAP(段階 16.5)*/
     uint32_t        um_rdy;          /* busy のうち UM_READY の数 */
     uint32_t        um_nb;           /* 前に見たときの nbusy */
-    uint32_t        old_mrd;         /* 一番古い操作が、自分のメタデータの読みの完了を待っている(トークンを手放さない)*/
+    uint32_t        old_mrd;         /* 一番古い操作が、トークンか自分のメタデータの読みの完了を待っている(トークンを手放さない)*/
     uint64_t        mg_seq;          /* 最後に節を併合した txn(止める試験が見る)*/
     uint64_t        um_t;            /* それが変わった時刻(暇なときに checkpoint を求める)*/
     /* 錠・操作 */

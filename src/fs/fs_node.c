@@ -211,6 +211,8 @@ static int senior(const fs_t *fs, uint32_t slot)
      * 持ったまま待ち、ほかの全部のノードがその枠を待った)。求め直したときは一番古いので、ほかのノードが返す */
     /* 自分のメタデータの読みの完了を待っている間は持ち続ける(読みはほかのノードの進みに掛からず、必ず終わる)。前は手放していて、
      * 2 つのブロックを揃える操作(RENAME)どうしが、片方を読む間にもう片方を取られて取り直し続け、終わらなかった(2026-12-27)*/
+    /* トークンを待つ間も同じ印を立てる(fs_tok_get)。待っていたトークンを同じノードの若い操作が受け取って読みを出すと、待ちの数は
+     * 0 になり、古い操作は自分で読みを出していないので、読みの途中で手放していた(2026-12-28)*/
     if (fs->nwant == 0 && !fs->old_mrd) return 0;
     const uint64_t w = __atomic_load_n(&g_tok[slot], __ATOMIC_ACQUIRE);
     const uint32_t wanters = (TWR(w) | TWW(w)) & ~(1u << fs->node);
@@ -340,6 +342,7 @@ int fs_tok_get(fs_t *fs, uint32_t slot, int mode, vfs_op_t *op)
         const uint64_t nw = w | ((uint64_t)me << (mode == TK_W ? 24 : 16));
         if (nw != w && !tcas(slot, &w, nw)) continue;
         want_add(fs, slot, mode, conflict ? conflict : (R | W) & ~me);
+        if (op != NULL) op->p.mrd = 1;
         fs->ns.tok_waits++;
         return FS_MISS;
     }
@@ -508,7 +511,11 @@ static void want_step(fs_t *fs)
         const uint32_t R = TR(w), W = TW(w);
         const int have = e->mode == TK_W ? (W & me) != 0 : ((R | W) & me) != 0;
         const uint32_t conflict = e->mode == TK_W ? ((R | W) & ~me) : (W & ~me);
-        if (have) { fs->want[i] = fs->want[--fs->nwant]; continue; }
+        if (have) {
+            if (fs->old_mrd) fs_wake(fs);   /* 若い操作が受け取った: 待っていた一番古い操作を起こす(持ったまま眠らせない)*/
+            fs->want[i] = fs->want[--fs->nwant];
+            continue;
+        }
         if (!conflict) {
             if (!e->rsv[0]) { e->rsv[0] = 1; e->t_sent = now; fs_wake(fs); }
             else if (ticks_to_us(now - e->t_sent) > 20000u) {
@@ -795,7 +802,7 @@ int fs_fi_apply_step(fs_t *fs, vfs_op_t *op)
     if (!any_ok && any_poll) { op->p.wait = 0; return 0; }   /* 起こされない待ち: 次の step でまた */
     if (!any_ok && any_wait) { op->p.wait = 1; op->p.wait_gen = fs->event_gen; return 0; }
     /* 持ち主でなくなった AG のものは新しい持ち主へ回す(fs_free が自分の記録に書く)ので、記録の空きを先に見る */
-    if (fs_fi_room(fs, n < 32u ? n : 32u) != 0) { op->p.wait = 1; op->p.wait_gen = fs->event_gen; return 0; }
+    if (fs_fi_room(fs, FS_FI_ROOM1) != 0) { op->p.wait = 1; op->p.wait_gen = fs->event_gen; return 0; }
     const int r = fs_txn_begin(fs, op, 3u * (n < 32u ? n : 32u) + 8u);
     if (r == FS_MISS) { op->p.wait = 1; op->p.wait_gen = fs->event_gen; return 0; }
     if (r < 0) { op->status = -r; return 1; }
@@ -805,6 +812,7 @@ int fs_fi_apply_step(fs_t *fs, vfs_op_t *op)
         progress = 0;
         for (uint32_t i = 0; i < fs->nfiq_in && done < 32u; i++) {
             if (done && ticks_to_us(timer_now() - t0) >= 15u) { progress = 0; break; }   /* 1 step を 50 us に収める(残りは次の txn)*/
+            if (fs_fi_room(fs, FS_FI_ROOM1) != 0) { progress = 0; break; }   /* 当てる間に自分の枠が減った: ここまでを確定する */
             fs_fiq_t *q = &fs->fiq_in[i];
             if (q->st != 1 || q->seq != fs->fi_applied[q->src] + 1u) continue;
             if (FS_FI_KIND(q->meta) != FS_FI_K_BLK) {

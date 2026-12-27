@@ -231,7 +231,7 @@ typedef struct {
     uint64_t txn;
     uint64_t t_submit;
     uint64_t tkt;            /* 段階 12: トークンを初めて待った順の番号(古いほど優先。0 = まだ待っていない)*/
-    uint32_t  mrd;            /* 自分のメタデータの読みの完了を待っている(次に動かすときに下ろす)*/
+    uint32_t  mrd;            /* トークンか、自分のメタデータの読みの完了を待っている(次に動かすときに下ろす)*/
     uint32_t origin;         /* vfs_op_t の origin を受けたもの */
     uint64_t fwd_tag;        /* vfs_op_t の fwd_tag を受けたもの(段階 13.4)*/
     struct vfs_op *next, *prev;
