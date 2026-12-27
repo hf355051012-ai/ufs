@@ -475,6 +475,7 @@ int fs_bget(fs_t *fs, uint64_t blkno, vfs_op_t *op)
         if (c->state == CB_ERROR) { FS_SET_RO(fs); return -VFS_EIO; }
         if (c->state == CB_STALE) return reread_pinned(fs, (uint32_t)f);
         fs->st.misses++;
+        if (op) op->p.mrd = 1;
         return FS_MISS;   /* 読んでいる途中 */
     }
     fs->st.misses++;
@@ -489,7 +490,7 @@ int fs_bget(fs_t *fs, uint64_t blkno, vfs_op_t *op)
         hremove(fs, (uint32_t)i);
         fs->cbs[i].state = CB_FREE;
         fs_io_free(fs, io);
-    }
+    } else if (op) op->p.mrd = 1;
     return FS_MISS;
 }
 

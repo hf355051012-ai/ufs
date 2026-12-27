@@ -635,10 +635,12 @@ static void merge_up(fs_bt_t *bt, fs_cur_t *c, int lv)
             ln->nkeys = (uint16_t)(ln->nkeys + rn->nkeys);
         }
         free_node(bt, r);
+        if (fs->multi) fs_node_stop_point(fs, FS_SP_MERGE);
         node_remove(bt, pcb, lv + 1, rs);
         c->cb[lv] = l;
         if (dir < 0) c->slot[lv + 1]--;
         fs->st.bt_merges++;
+        fs->mg_seq = fs->tx[fs->run].seq;
     }
 }
 

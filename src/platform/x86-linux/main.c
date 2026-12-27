@@ -1293,6 +1293,11 @@ static void dispatch(char *line)
         else (void)fs_resize_test(agb ? agb : 2048u, p);
     } else if (!strcmp(line, "fsmkfs")) {
         (void)fs_mkfs_test(!strcmp(arg, "noclear"));
+    } else if (!strcmp(line, "fsbal") && !strncmp(arg, "stop", 4)) {
+        unsigned sd = 1, nd = 1, us = 0;
+        char pt[16] = "merge";
+        (void)sscanf(arg + 4, "%u %u %15s %u", &sd, &nd, pt, &us);
+        (void)fs_bal_stop_test(sd, (int)nd, pt, (int)us);
     } else if (!strcmp(line, "fsbal") && !strncmp(arg, "crash", 5)) {
         char *e1, *e2;
         const unsigned long sd = strtoul(arg + 5, &e1, 0);

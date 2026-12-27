@@ -209,7 +209,9 @@ static int senior(const fs_t *fs, uint32_t slot)
     /* トークンを待っていない(古い操作が別のこと = txn の空き・解放の記録の返事などを待っている)なら持ち続けない。前は持ち続け、
      * その待ちがほかのノードの進みに掛かっていると止まった(4 ノードのメタデータの測定の unlink で、ノード 0 の REAP が SB の枠を
      * 持ったまま待ち、ほかの全部のノードがその枠を待った)。求め直したときは一番古いので、ほかのノードが返す */
-    if (fs->nwant == 0) return 0;
+    /* 自分のメタデータの読みの完了を待っている間は持ち続ける(読みはほかのノードの進みに掛からず、必ず終わる)。前は手放していて、
+     * 2 つのブロックを揃える操作(RENAME)どうしが、片方を読む間にもう片方を取られて取り直し続け、終わらなかった(2026-12-27)*/
+    if (fs->nwant == 0 && !fs->old_mrd) return 0;
     const uint64_t w = __atomic_load_n(&g_tok[slot], __ATOMIC_ACQUIRE);
     const uint32_t wanters = (TWR(w) | TWW(w)) & ~(1u << fs->node);
     for (uint32_t k = 0; k < s_nn; k++) {
@@ -233,8 +235,9 @@ static void prio_step(fs_t *fs)
 {
     uint64_t m = 0;
     unsigned n = 0;
+    fs->old_mrd = 0;
     for (const vfs_op_t *op = fs->ops_head; op != NULL && n < 4096u; op = op->p.next, n++)
-        if (op->p.tkt && (m == 0 || op->p.tkt < m)) m = op->p.tkt;
+        if (op->p.tkt && (m == 0 || op->p.tkt < m)) { m = op->p.tkt; fs->old_mrd = op->p.mrd; }
     __atomic_store_n(&s_prio[fs->node], m, __ATOMIC_RELEASE);
 }
 
@@ -919,20 +922,36 @@ int fs_fi_load(fs_t *fs, vfs_op_t *op)
 }
 
 /* ---- 止める点(試験)---- */
+static struct { int on; uint64_t base; } s_stop_mg[FS_NODES_MAX];   /* FS_SP_F_MERGED: 仕掛けた後に併合した txn を待つ */
+static int stop_merged(const fs_t *fs, int point)
+{
+    if (!s_stop_mg[fs->node].on) return 1;
+    if (fs->st.bt_merges <= s_stop_mg[fs->node].base) return 0;
+    if (point == FS_SP_STEP || point == FS_SP_DIRTY) return fs->mg_seq == fs->tx[fs->run].seq;   /* 確定の前 */
+    if (point == FS_SP_COPY) return fs->committing >= 0 && fs->mg_seq == fs->tx[fs->committing].seq;
+    return fs->mg_seq <= fs->committed_seq;
+}
+int fs_node_stop_pending(uint32_t node) { return node < FS_NODES_MAX && __atomic_load_n(&s_stop[node], __ATOMIC_ACQUIRE) != 0u; }
 void fs_node_stop_point(fs_t *fs, int point)
 {
     if (!fs->multi) return;
     const uint32_t s = __atomic_load_n(&s_stop[fs->node], __ATOMIC_ACQUIRE);
     if (s == 0 || (s != (uint32_t)point + 1u && s != (uint32_t)FS_SP_ANY + 1u)) return;
+    if (!stop_merged(fs, point)) return;
     __atomic_store_n(&s_stop[fs->node], 0u, __ATOMIC_RELEASE);
-    osal_log(OSAL_LOG_WARN, "fs%d: 試験: コア %u をここ(点 %d)で止める\n", fs->node, fs->core, point);
+    osal_log(OSAL_LOG_WARN, "fs%d: 試験: コア %u をここ(点 %d)で止める(併合 %llu 回、最後は txn %llu。走っている %llu、確定 %llu)\n", fs->node, fs->core, point,
+             (unsigned long long)fs->st.bt_merges, (unsigned long long)fs->mg_seq, (unsigned long long)fs->tx[fs->run].seq, (unsigned long long)fs->committed_seq);
     for (;;) { __asm__ volatile("pause" ::: "memory"); }
 }
 
 int fs_node_stop(uint32_t node, int point)
 {
     if (node == 0 || node >= s_nn || s_state[node] != NS_UP) return -VFS_EINVAL;
-    if (point < 0 || point > FS_SP_SIZE) return -VFS_EINVAL;
+    const int mg = (point & FS_SP_F_MERGED) != 0;
+    point &= ~FS_SP_F_MERGED;
+    if (point < 0 || point > FS_SP_UNMAP) return -VFS_EINVAL;
+    s_stop_mg[node].base = fs_node_fs(node)->st.bt_merges;
+    s_stop_mg[node].on = mg;
     __atomic_store_n(&s_stop[node], point == 0 ? 0u : (uint32_t)point + 1u, __ATOMIC_RELEASE);   /* 0 = 仕掛けを外す */
     return 0;
 }

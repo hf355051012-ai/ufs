@@ -2767,6 +2767,7 @@ static int op_mutates(const fs_t *fs, const vfs_op_t *op)
 /* 1 つの操作を 1 回進める */
 static void op_step(fs_t *fs, vfs_op_t *op)
 {
+    op->p.mrd = 0;
     fs->lru_tick++;
     fs->cur_op_name = vfs_op_name(op->type);
     op->p.wait = W_NONE;

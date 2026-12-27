@@ -222,7 +222,10 @@ typedef struct {
 } fs_mkslot_t;
 #define FS_SUBQ 512u
 /* 試験で止める点(fsnode stop)*/
-enum { FS_SP_STEP = 1, FS_SP_DIRTY, FS_SP_COPY, FS_SP_HOME, FS_SP_YIELD, FS_SP_ANY, FS_SP_GIVE, FS_SP_GIFT, FS_SP_SIZE };   /* GIVE: AG を譲る途中(求めを取った後)。GIFT: 表を書き換えた後、知らせる前 */
+enum { FS_SP_STEP = 1, FS_SP_DIRTY, FS_SP_COPY, FS_SP_HOME, FS_SP_YIELD, FS_SP_ANY, FS_SP_GIVE, FS_SP_GIFT, FS_SP_SIZE,
+       FS_SP_MERGE /* 節の併合の途中 */, FS_SP_UNMAP /* メタデータの UNMAP を出した直後 */ };
+#define FS_SP_F_MERGED 0x100   /* 併合が入った txn のときだけ止める(COPY・HOME・YIELD は、それが確定する・した後)。段階 16.5 */
+   /* GIVE: AG を譲る途中(求めを取った後)。GIFT: 表を書き換えた後、知らせる前 */
 #define FS_OP_ST_FINAL 1000   /* fs_ops.c の ST_FINAL(確定を待っている)*/
 
 /* ---- 試験用の陰性対照(PLAN.md 7 章の段階 2 の (d))---- */
@@ -341,6 +344,8 @@ typedef struct fs {
     struct { uint64_t blk; uint32_t len; uint32_t st; } um[FS_UMS];   /* まとめて出す UNMAP(段階 16.5)*/
     uint32_t        um_rdy;          /* busy のうち UM_READY の数 */
     uint32_t        um_nb;           /* 前に見たときの nbusy */
+    uint32_t        old_mrd;         /* 一番古い操作が、自分のメタデータの読みの完了を待っている(トークンを手放さない)*/
+    uint64_t        mg_seq;          /* 最後に節を併合した txn(止める試験が見る)*/
     uint64_t        um_t;            /* それが変わった時刻(暇なときに checkpoint を求める)*/
     /* 錠・操作 */
     fs_lock_t       locks[FS_LOCKS];
@@ -714,6 +719,7 @@ void     fs_fi_commit_done(fs_t *fs, uint64_t committed);
 int      fs_fi_apply_step(fs_t *fs, vfs_op_t *op);
 int      fs_fi_load(fs_t *fs, vfs_op_t *op);
 void     fs_node_stop_point(fs_t *fs, int point);
+int      fs_node_stop_pending(uint32_t node);   /* まだ止まっていない */
 int      fs_node_stop(uint32_t node, int point);
 void     fs_node_op_done(fs_t *fs, vfs_op_t *op);
 void     fs_node_hook(fs_t *fs, uint64_t fsid, uint64_t ino, uint32_t origin);

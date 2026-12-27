@@ -806,6 +806,7 @@ void fs_busy_unmap_step(fs_t *fs)
         const int rc = fs_io_unmap(fs, fs->um[s].blk, fs->um[s].len, s);
         if (rc == BLK_EBUSY) break;   /* 次の step で出し直す */
         fs->um[s].st = rc == BLK_OK ? UMS_SENT : UMS_DONE;   /* 受けられない範囲は、出さずに使えるようにする */
+        if (fs->multi) fs_node_stop_point(fs, FS_SP_UNMAP);
     }
     /* 暇になっても、解放したメタデータが checkpoint(複数コアは周回)を待ったまま残らないように求める */
     if (fs->nbusy != fs->um_nb) { fs->um_nb = fs->nbusy; fs->um_t = timer_now(); }

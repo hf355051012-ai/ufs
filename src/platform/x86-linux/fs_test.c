@@ -2976,6 +2976,108 @@ int fs_bal_test(uint32_t nfiles, int mode)
     return bad ? 1 : 0;
 }
 
+/* fsbal stop <種> <ノード> <点> [ブロック側の遅れ us]: 多数を作り、128 個ずつ同時に REMOVE(4 個に 1 個はほかのディレクトリへの RENAME)を
+ * 流して併合を起こしながら、途中でノードを止める。点は merge(併合の途中)・unmap(メタデータの UNMAP を出した直後)のほか、
+ * step / dirty / copy / home / yield(併合が入った txn のときだけ止める)。全部の操作が成功し、残した名前だけが引け、fsck の誤りが 0 であること */
+static int sp_parse(const char *s);
+enum { BS_N = 6000, BS_D = 24, BS_B = 128 };
+static vfs_op_t s_bsop[BS_B];
+static int bs_flush(int n, const char *what, int want, uint32_t *bad)   /* 出して全部を待つ。want = 期待する答え */
+{
+    s_conc_left = n;
+    for (int k = 0; k < n; k++) { s_bsop[k].done = conc_cb; if (vfs_submit(0, &s_bsop[k]) != 0) { s_conc_left--; (*bad)++; } }
+    const uint64_t t0 = timer_now();
+    while (s_conc_left > 0 && !timeout_ms(t0, 20000)) job_scheduler_tick();
+    if (s_conc_left > 0) { uart_printf("  NG %s: %d 個の操作が終わらない\n", what, s_conc_left); fs_node_dump_wait(uart_printf); return -1; }
+    for (int k = 0; k < n; k++)
+        if (s_bsop[k].status != want && (*bad)++ < 8u) uart_printf("  NG %s %s: %d\n", what, s_bsop[k].name, s_bsop[k].status);
+    return 0;
+}
+int fs_bal_stop_test(uint32_t seed, int node, const char *point, int delay_us)
+{
+    static char nm[BS_B][M_NAME];
+    static int8_t loc[BS_N];   /* いるディレクトリ、-1 = 消した */
+    static uint32_t ord[BS_N];
+    vfs_fh_t root, dir[BS_D];
+    uint32_t bad = 0;
+    int sp = sp_parse(point), armed = 0, n = 0;
+    char cmd[32];
+    if (sp != FS_SP_MERGE && sp != FS_SP_UNMAP) sp |= FS_SP_F_MERGED;
+    extern uint32_t g_fs_bt_merge;
+    const int nostop = !strcmp(point, "none") || !strcmp(point, "nomerge");   /* 止めない(切り分け)*/
+    g_fs_bt_merge = strcmp(point, "nomerge") != 0;
+    uart_printf("[fsbal] ノード %u 個、種 %u、ノード %d を %s で止める(ブロック側の遅れ %d us)\n", fs_node_cfg_count(), seed, node, point, delay_us);
+    s_rng = seed ? seed : 1u;
+    if (vols_fresh(512) != 0 || fs_mkfs(blk_emul_ops(), s_T, &s_mkopt) != 0 || do_mount(s_T) != 0) return -1;
+    (void)vfs_root(0, &root);
+    for (int d = 0; d < BS_D; d++) { snprintf(nm[0], M_NAME, "sd%d", d); if (lane_create(&root, nm[0], 1, &dir[d]) != VFS_OK) bad++; }
+#define BS_OP(t, i) do { snprintf(nm[n], M_NAME, "file-%06u-%010u", (unsigned)(i), (unsigned)(i) * 2654435761u); memset(&s_bsop[n], 0, sizeof(s_bsop[n])); \
+        s_bsop[n].type = (t); s_bsop[n].fh = dir[loc[i]]; s_bsop[n].name = nm[n]; } while (0)
+    for (uint32_t i = 0; i < BS_N && !bad; i++) {
+        loc[i] = (int8_t)(i % BS_D);
+        BS_OP(VFS_OP_CREATE, i);
+        s_bsop[n].flags = VFS_CF_EXCL;
+        s_bsop[n].sattr.mask = VFS_SA_MODE;
+        s_bsop[n].sattr.mode = 0644;
+        if (++n == BS_B || i + 1u == BS_N) { if (bs_flush(n, "作成", VFS_OK, &bad) != 0) return -1; n = 0; }
+    }
+    for (uint32_t i = 0; i < BS_N; i++) ord[i] = i;
+    for (uint32_t i = BS_N - 1u; i > 0; i--) { const uint32_t j = rnd() % (i + 1u), x = ord[i]; ord[i] = ord[j]; ord[j] = x; }
+    if (delay_us) { snprintf(cmd, sizeof(cmd), "delay %d", delay_us); blk_emul_cmd(cmd); }
+    uint64_t m0 = 0;
+    const uint32_t cut = BS_N / 10u * 9u;
+    for (uint32_t i = 0; i < cut && !bad; i++) {
+        const uint32_t x = ord[i];
+        if ((i & 3u) == 3u) {
+            const int to = (loc[x] + 1 + (int)(rnd() % (BS_D - 1u))) % BS_D;
+            BS_OP(VFS_OP_RENAME, x);
+            s_bsop[n].fh2 = dir[to];
+            s_bsop[n].name2 = nm[n];
+            loc[x] = (int8_t)to;
+        } else { BS_OP(VFS_OP_REMOVE, x); loc[x] = -1; }
+        if (++n < BS_B && i + 1u < cut) continue;
+        if (!nostop && !armed && i >= cut / 2u) {   /* 半分を過ぎて、葉が疎になった所で */
+            m0 = fs_merges();
+            const int r = fs_node_stop((uint32_t)node, sp);
+            uart_printf("  %u 個目で仕掛けた(%d)。それまでの併合 %llu 回\n", i, r, (unsigned long long)m0);
+            armed = 1;
+        }
+        if (bs_flush(n, "消す・移す", VFS_OK, &bad) != 0) return -1;
+        n = 0;
+    }
+    if (delay_us) blk_emul_cmd("delay 0");
+    const uint64_t t0 = timer_now();
+    while (fs_node_stop_pending((uint32_t)node) && !timeout_ms(t0, 5000)) job_scheduler_tick();
+    if (fs_node_stop_pending((uint32_t)node)) { uart_printf("  NG ノードが止まらなかった(止める点に来ない)\n"); (void)fs_node_stop((uint32_t)node, 0); bad++; }
+    if (!nostop) tick_us(1200000);   /* 心拍の途切れ(500 ms)に気付くまで */
+    g_fs_bt_merge = 1;
+    while (!fs_node_up((uint32_t)node) && !timeout_ms(t0, 15000)) job_scheduler_tick();
+    if (!fs_node_up((uint32_t)node)) { uart_printf("  NG 引き継ぎが終わらない\n"); return -1; }
+    for (int gone = 0; gone < 2; gone++) {   /* 残したものは引ける。消したものは引けない */
+        n = 0;
+        for (uint32_t i = 0; i < BS_N; i++) {
+            const int8_t l = loc[i];
+            if ((l < 0) != gone) continue;
+            if (gone) loc[i] = (int8_t)(i % BS_D);
+            BS_OP(VFS_OP_LOOKUP, i);
+            loc[i] = l;
+            if (++n == BS_B) { if (bs_flush(n, gone ? "消したもの" : "残したもの", gone ? VFS_ENOENT : VFS_OK, &bad) != 0) return -1; n = 0; }
+        }
+        if (n && bs_flush(n, gone ? "消したもの" : "残したもの", gone ? VFS_ENOENT : VFS_OK, &bad) != 0) return -1;
+    }
+#undef BS_OP
+    const uint64_t mg = fs_merges();
+    const uint32_t viol = fs_node_violations();
+    fs_fsck_t fr;
+    const int u = do_unmount();
+    const int fk = fsck_vol(s_T, 0, &fr);
+    uart_printf("  併合: 仕掛けた後にほかのノードも含めて %llu(引き継いだノードの数えは 0 から)、トークンの破れ %u、unmount %d、fsck の誤り %u、葉 %llu + %llu 枚\n",
+                (unsigned long long)mg, viol, u, fr.errors, (unsigned long long)fr.dir_leaves, (unsigned long long)fr.ino_leaves);
+    if (viol || u || fk) { uart_printf("  NG 終わりの確かめ\n"); bad++; }
+    uart_printf("[fsbal] %s\n", bad == 0 ? "合格" : "不合格");
+    return bad ? 1 : 0;
+}
+
 /* ---- fsmkfs(段階 16.3)---- 使っていた FS の上に mkfs し、途中のどこで落ちても「前の FS のまま / mount できない / できあがっている」の
  * どれかになること。書きの失敗で誤りを返すこと、混んだブロック側でも終わること。noclear = 陰性対照(古い SB を消さない)*/
 static int mk_mount_try(void)   /* s_R を mount してみる。0 = 断った、1 = 誤りの無い FS、-1 = 壊れた FS が mount できた */
@@ -3063,8 +3165,8 @@ int fs_mkfs_test(int noclear)
 
 static int sp_parse(const char *s)
 {
-    static const char *const nm[] = { "", "step", "dirty", "copy", "home", "yield", "any", "give", "gift" };
-    for (int i = 1; i <= FS_SP_GIFT; i++) if (!strcmp(s, nm[i])) return i;
+    static const char *const nm[] = { "", "step", "dirty", "copy", "home", "yield", "any", "give", "gift", "size", "merge", "unmap" };
+    for (int i = 1; i <= FS_SP_UNMAP; i++) if (!strcmp(s, nm[i])) return i;
     return atoi(s);
 }
 
