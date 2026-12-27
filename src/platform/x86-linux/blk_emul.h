@@ -43,6 +43,8 @@ int  blk_emul_selftest(void);
 /* ---- 試験から使う口(fs_test.c)---- */
 int      blk_emul_vol_create(blk_vol_t v, uint64_t mib);
 int      blk_emul_vol_create_sparse(blk_vol_t v, uint64_t mib);   /* 触った所だけメモリを使う(大きいボリュームの試験)*/
+uint64_t blk_emul_touched(blk_vol_t v);   /* まばらなボリュームで、書いたことのある 4 KiB の数 */
+uint64_t blk_emul_touched_at(blk_vol_t v, uint64_t i);   /* その i 番目のブロック番号(触った順)*/
 /* /dev/shm/ufs_vol<v> に置く(プロセスが落ちても残る。段階 6)。同じ大きさのものが残っていればそのまま使って 1、
  * 新しく作れば 0、失敗は負。blk_emul_vol_delete でファイルも消す */
 int      blk_emul_vol_create_shm(blk_vol_t v, uint64_t mib);

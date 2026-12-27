@@ -126,6 +126,8 @@ int fs_bc_init(fs_t *fs, uint32_t ncb)
         s_m[idx].jbuf = m;
         s_m[idx].ncb = ncb;
         s_m[idx].nhash = nhash;
+        /* data は消すときも残すので、書くのは 1 度だけ(468 MiB のキャッシュでは 12 万個で、ノードの参加の step には長い。段階 16.3)*/
+        for (uint32_t i = 0; i < ncb; i++) s_m[idx].cbs[i].data = s_m[idx].cache_mem + (size_t)i * FS_BLOCK;
         s_m[idx].done = 1;
     }
     fs->cbs = s_m[idx].cbs;
@@ -135,7 +137,6 @@ int fs_bc_init(fs_t *fs, uint32_t ncb)
     fs->jbuf = s_m[idx].jbuf;
     fs->io_used = s_m[idx].io_used;
     fs->nhash = s_m[idx].nhash;
-    for (uint32_t i = 0; i < fs->ncb; i++) fs->cbs[i].data = s_m[idx].cache_mem + (size_t)i * FS_BLOCK;
     if (is_node) {
         /* ノード 1.. はノード 0 の step の中で mount を始める(参加・引き継ぎ)。消すのは約 55 us かかるので、mount の
          * 操作の初めに区切って消す(段階 12)*/
@@ -149,7 +150,7 @@ int fs_bc_init(fs_t *fs, uint32_t ncb)
 
 void fs_bc_reset(fs_t *fs) { (void)fs_bc_reset_part(fs, 0, ~0u); }
 
-/* キャッシュを [from, from + n) だけ消し、終わりまで来たらハッシュと受け渡しの枠も消す。次の番号を返す(ncb = 済んだ)。
+/* キャッシュを [from, from + n) だけ消し、ハッシュも同じ割合で消す。終わりまで来たら受け渡しの枠も消す。次の番号を返す(ncb = 済んだ)。
  * mount の再生の後に区切って使う(全部で約 55 us。その間はキャッシュを使わない。段階 12)*/
 /* 置き場の全部に 1 度触る(段階 12: Linux の匿名の mmap は触るまで実メモリが無く、ノードを参加させる step で初めて触ると
  * page fault で 1 step が 165 us になった。mount の前に殻から呼ぶ。RTOS の静的な領域では要らない)*/
@@ -169,8 +170,12 @@ uint32_t fs_bc_reset_part(fs_t *fs, uint32_t from, uint32_t n)
         kmemset(&fs->cbs[i], 0, sizeof(fs_cb_t));
         fs->cbs[i].data = d;
     }
+    /* ハッシュも同じ割合で区切って消す(キャッシュに比例する。468 MiB で 1 MiB あり、最後にまとめて消すと 100 us を超えた。段階 16.3)*/
+    const uint32_t per = (fs->nhash + fs->ncb - 1u) / fs->ncb;
+    const uint32_t h0 = from * per < fs->nhash ? from * per : fs->nhash;
+    const uint32_t h1 = to < fs->ncb && to * per < fs->nhash ? to * per : fs->nhash;
+    kmemset(&fs->hash[h0], 0, (size_t)(h1 - h0) * 4u);
     if (to < fs->ncb) return to;
-    kmemset(fs->hash, 0, (size_t)fs->nhash * 4u);
     kmemset(fs->io_used, 0, FS_IO_SLOTS);
     for (uint32_t i = 0; i < FS_IOS; i++) {
         kmemset(&fs->ios[i], 0, sizeof(fs_io_t));

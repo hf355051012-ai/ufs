@@ -16,8 +16,12 @@
 
 int fs_sync_read(const blk_ops_t *ops, blk_vol_t vol, uint64_t blkno, void *blk);
 
-#define FSCK_MAX_INODES 65536u
-#define FSCK_MAX_BLOCKS (1u << 28)   /* 1 TiB(32 MiB の表)*/
+#define FSCK_MAX_INODES (1u << 20)
+/* 使っているブロックの表は、使っている所のあるビットマップの分だけ持つ(10 PiB の全部の表は 320 GiB になる。段階 16.3)。
+ * 1 枚 = ビットマップ 1 枚(32,512 ブロック)。AG の先頭は初めから使用中 */
+#define FSCK_PAGES  16384u           /* 64 MiB。足りなければ点検できないと返す */
+#define FSCK_PGH    65536u
+#define PG_WORDS    (FS_BMAP_BITS / 64u)
 
 typedef struct {
     uint64_t ino, parent, root, size, blocks, dir_seq;
@@ -32,7 +36,12 @@ typedef struct {
 
 static fi_t s_in[FSCK_MAX_INODES];
 static uint32_t s_nin;
-static uint64_t s_used[FSCK_MAX_BLOCKS / 64u];
+static uint64_t s_pg[FSCK_PAGES][PG_WORDS];
+static uint64_t s_pgkey[FSCK_PAGES];         /* ビットマップの通し番号(AG の番号 * 枚数 + AG の中の番号)*/
+static uint16_t s_pgh[FSCK_PGH];             /* 開番地法。値 = 枚の番号 + 1 */
+static uint32_t s_npg, s_pglast;
+static uint32_t s_agpg[FS_MAX_AGS];          /* AG ごとの枚数(0 なら、AG の先頭のほかは使っていない)*/
+static int      s_pgover;
 static fs_fsck_t *s_r;
 static const blk_ops_t *s_ops;
 static blk_vol_t s_vol;
@@ -50,12 +59,41 @@ static void err(const char *fmt, ...)
     va_end(ap);
 }
 
+/* ビットマップの通し番号 g の枚。make = 無ければ作る。NULL = 無い(作れない)*/
+static uint64_t *page(uint64_t g, int make)
+{
+    if (s_npg && s_pgkey[s_pglast] == g) return s_pg[s_pglast];
+    uint32_t h = (uint32_t)((g * 0x9E3779B97F4A7C15ull) >> 48);
+    for (; s_pgh[h]; h = (h + 1u) % FSCK_PGH)
+        if (s_pgkey[s_pgh[h] - 1u] == g) { s_pglast = s_pgh[h] - 1u; return s_pg[s_pglast]; }
+    if (!make) return NULL;
+    if (s_npg >= FSCK_PAGES) { s_pgover = 1; return NULL; }
+    s_pgkey[s_npg] = g;
+    fs_bm_init(&s_sb, (uint32_t)(g / s_sb.ag_nbm), (uint32_t)(g % s_sb.ag_nbm), (uint8_t *)s_pg[s_npg]);
+    s_agpg[g / s_sb.ag_nbm]++;
+    s_pglast = s_npg++;
+    s_pgh[h] = (uint16_t)s_npg;
+    return s_pg[s_pglast];
+}
+/* ブロック b を使用中にする。1 = もう使用中だった、-1 = 表が足りない */
+static int use(uint64_t b)
+{
+    const uint64_t ag = b / s_sb.ag_blocks;
+    const uint32_t off = (uint32_t)(b % s_sb.ag_blocks), i = off % FS_BMAP_BITS;
+    uint64_t *p = page(ag * s_sb.ag_nbm + off / FS_BMAP_BITS, 1);
+    if (p == NULL) return -1;
+    if (p[i >> 6] & (1ull << (i & 63u))) return 1;
+    p[i >> 6] |= 1ull << (i & 63u);
+    return 0;
+}
 static int mark(uint64_t b, const char *what)
 {
-    if (b >= s_nblocks) { err("fsck: %s のブロック %llu が範囲の外\n", what, (unsigned long long)b); return -1; }
-    if (s_used[b >> 6] & (1ull << (b & 63u))) { err("fsck: ブロック %llu を 2 度使っている(%s)\n", (unsigned long long)b, what); return -1; }
-    s_used[b >> 6] |= 1ull << (b & 63u);
+    if (b >= s_nblocks || b / s_sb.ag_blocks >= s_sb.ag_count) { err("fsck: %s のブロック %llu が範囲の外\n", what, (unsigned long long)b); return -1; }
+    const int r = use(b);
+    if (r > 0) err("fsck: ブロック %llu を 2 度使っている(%s)\n", (unsigned long long)b, what);
+    if (r) return -1;
     s_r->used_blocks++;
+    if (b > s_r->max_blk) s_r->max_blk = b;
     return 0;
 }
 
@@ -288,8 +326,10 @@ int fs_fsck(const blk_ops_t *ops, blk_vol_t vol, fs_fsck_t *r)
     blk_vol_info_t vi;
     if (ops->vol_info(vol, &vi) != BLK_OK) return -1;
     s_nblocks = vi.nblk / FS_BLOCK_LBAS;
-    if (s_nblocks > FSCK_MAX_BLOCKS) return -1;
-    kmemset(s_used, 0, (size_t)((s_nblocks + 63u) / 64u) * 8u);
+    s_npg = s_pglast = 0;
+    s_pgover = 0;
+    kmemset(s_pgh, 0, sizeof(s_pgh));
+    kmemset(s_agpg, 0, sizeof(s_agpg));
     /* SB */
     if (rd(0, b, FS_MAGIC_SB, "SB(主)") != 0) {
         if (rd(FS_SB2_BLK, b, FS_MAGIC_SB, "SB(控え)") != 0) return -1;
@@ -299,10 +339,8 @@ int fs_fsck(const blk_ops_t *ops, blk_vol_t vol, fs_fsck_t *r)
     if (s_sb.nblocks != s_nblocks || s_sb.ag_count == 0 || s_sb.ag_count > FS_MAX_AGS || s_sb.ag_nbm == 0 || s_sb.ag_blocks < FS_AG_MIN_BLOCKS ||
         (uint64_t)(s_sb.ag_count - 1u) * s_sb.ag_blocks >= s_nblocks) { err("fsck: SB の大きさが合わない\n"); return 1; }
     /* 固定の領域(SB・AG の先頭・ノードの記録・解放の記録・レーンの記録と根・ジャーナル)。mkfs が置いた木の根の葉は木として数える */
-    (void)mark(0, "SB");
-    (void)mark(FS_SB2_BLK, "SB の控え");
-    for (uint32_t ag = 0; ag < s_sb.ag_count; ag++)
-        for (uint32_t i = 0; i < 1u + s_sb.ag_nsum + s_sb.ag_nbm; i++) (void)mark(fs_agd_blk(&s_sb, ag) + i, "AG の先頭");
+    for (uint32_t ag = 0; ag < s_sb.ag_count; ag++) r->used_blocks += fs_ag_head(&s_sb, ag);
+    (void)mark(FS_SB2_BLK, "SB の控え");   /* SB(主)と AG の先頭は、表を作るときに使用中になる */
     for (uint32_t i = 0; i < FS_NODES_MAX; i++) (void)mark(s_sb.nrec_start + i, "ノードの記録");
     for (uint32_t i = 0; i < FS_NODES_MAX * FS_FI_BLOCKS; i++) (void)mark(s_sb.fi_start + i, "解放の記録");
     for (uint32_t i = 0; i < FS_LANES; i++) { (void)mark(s_sb.lown_start + i, "レーンの記録"); (void)mark(s_sb.lroot_start + i, "レーンの根"); }
@@ -491,7 +529,7 @@ int fs_fsck(const blk_ops_t *ops, blk_vol_t vol, fs_fsck_t *r)
             if (e->len == 0 || FS_FI_KIND(e->meta) != FS_FI_K_BLK) continue;   /* inode の記録(区切り 3)はブロックを指さない */
             const uint32_t ag = (uint32_t)(e->pblk / s_sb.ag_blocks);
             const uint32_t owner = (e->meta >> 8) & 0xFFu;
-            if (ag >= s_sb.ag_count || owner >= FS_NODES_MAX || e->pblk + e->len > s_nblocks) {
+            if (ag >= s_sb.ag_count || owner >= FS_NODES_MAX || e->pblk + e->len > s_nblocks || (e->pblk + e->len - 1u) / s_sb.ag_blocks != ag) {
                 err("fsck: 解放の記録の項目が範囲の外(%llu)\n", (unsigned long long)e->pblk);
                 continue;
             }
@@ -499,51 +537,57 @@ int fs_fsck(const blk_ops_t *ops, blk_vol_t vol, fs_fsck_t *r)
             s_r->fi_pending++;
             for (uint32_t j = 0; j < e->len; j++) {
                 const uint64_t blk = e->pblk + j;
-                if (!(s_used[blk >> 6] & (1ull << (blk & 63u)))) s_used[blk >> 6] |= 1ull << (blk & 63u);
-                else err("fsck: 解放の記録のブロック %llu をまだ使っている\n", (unsigned long long)blk);
+                if (use(blk) > 0) err("fsck: 解放の記録のブロック %llu をまだ使っている\n", (unsigned long long)blk);
             }
         }
     }
-    static uint8_t s_m[FS_BMAP_BITS / 8u];
-    static fs_sument_t s_sum[FS_SUM_PER_BLOCK];
+    if (s_pgover) {
+        osal_log(OSAL_LOG_WARN, "fsck: 使っている所が %u 枚のビットマップより広く散っていて点検できない(この fsck の上限)\n", FSCK_PAGES);
+        return -1;
+    }
+    static uint64_t s_m[PG_WORDS], s_u[PG_WORDS];
+    static fs_sument_t s_sum[FS_SUM_PER_BLOCK], s_ini[FS_SUM_PER_BLOCK];
     for (uint32_t ag = 0; ag < s_sb.ag_count; ag++) {
         const fs_agd_t *d = &s_agd[ag];
         if (d->len == 0) continue;   /* 記述子が読めない(誤りは数えた)*/
         if (d->len != fs_ag_len(&s_sb, ag)) err("fsck: AG %u の長さ %u が違う(%u のはず)\n", ag, d->len, fs_ag_len(&s_sb, ag));
+        const uint32_t allsi = (1u << s_sb.ag_nsum) - 1u;
+        if (s_agpg[ag] == 0 && (d->flags & allsi) == allsi) {   /* 一度も使っていない AG(要約もビットマップも書いていない)*/
+            const uint32_t want = fs_ag_len(&s_sb, ag) - fs_ag_head(&s_sb, ag);
+            if (d->free != want) err("fsck: AG %u の空きの数 %u が違う(使っていないので %u のはず)\n", ag, d->free, want);
+            continue;
+        }
         uint32_t agfree = 0, leak = 0, lost = 0;
         uint64_t first_leak = 0, first_lost = 0;
         for (uint32_t j = 0; j < s_sb.ag_nbm; j++) {
             const uint32_t si = j / (uint32_t)FS_SUM_PER_BLOCK, k = j % (uint32_t)FS_SUM_PER_BLOCK;
             if (k == 0) {
-                if ((d->flags >> si) & 1u) fs_sum_init(&s_sb, ag, si, s_sum);
+                fs_sum_init(&s_sb, ag, si, s_ini);
+                if ((d->flags >> si) & 1u) kmemcpy(s_sum, s_ini, sizeof(s_sum));
                 else if (rd(fs_sum_blk(&s_sb, ag, si), b, FS_MAGIC_SUM, "AG の要約") == 0) kmemcpy(s_sum, b + sizeof(fs_hdr_t), sizeof(s_sum));
                 else break;
             }
             const fs_sument_t *e = &s_sum[k];
-            if (e->free & FS_SUM_UNINIT) fs_bm_init(&s_sb, ag, j, s_m);
+            const uint64_t *u = s_agpg[ag] ? page((uint64_t)ag * s_sb.ag_nbm + j, 0) : NULL;
+            if ((e->free & FS_SUM_UNINIT) && u == NULL) {   /* 書いていないビットマップで、使っている所も無い */
+                if (e->free != s_ini[k].free || e->lrun != s_ini[k].lrun)
+                    err("fsck: AG %u の要約 %u(書いていないビットマップ)の空きの数 %u・一番長い空き %u が違う\n", ag, j, e->free & FS_SUM_FREE, e->lrun);
+                agfree += s_ini[k].free & FS_SUM_FREE;
+                continue;
+            }
+            if (e->free & FS_SUM_UNINIT) fs_bm_init(&s_sb, ag, j, (uint8_t *)s_m);
             else if (rd(fs_bmap_blk(&s_sb, ag, j), b, FS_MAGIC_BMAP, "ビットマップ") == 0) kmemcpy(s_m, b + sizeof(fs_hdr_t), sizeof(s_m));
             else continue;
+            if (u == NULL) { fs_bm_init(&s_sb, ag, j, (uint8_t *)s_u); u = s_u; }
             const uint64_t b0 = (uint64_t)ag * s_sb.ag_blocks + (uint64_t)j * FS_BMAP_BITS;
-            const uint32_t left = s_sb.ag_blocks - j * FS_BMAP_BITS, n = left < FS_BMAP_BITS ? left : FS_BMAP_BITS;
             uint32_t freec = 0;
-            for (uint32_t i = 0; i < FS_BMAP_BITS; i++) {
-                const uint64_t blk = b0 + i;
-                if ((blk & 63u) == 0 && (i & 63u) == 0 && i + 64u <= n && blk + 64u <= s_nblocks && s_used[blk >> 6] == 0) {
-                    uint64_t v;
-                    kmemcpy(&v, s_m + (i >> 3), 8);
-                    if (v == 0) { freec += 64u; i += 63u; continue; }   /* 丸ごと空き(大きいボリュームで 1 ビットずつ見ない)*/
-                }
-                const int on = (s_m[i >> 3] >> (i & 7u)) & 1u;
-                if (i >= n || blk >= s_nblocks) {
-                    if (!on) { err("fsck: AG %u のビットマップ %u が範囲の外を空きとしている\n", ag, j); break; }
-                    continue;
-                }
-                const int used = (int)((s_used[blk >> 6] >> (blk & 63u)) & 1u);
-                if (!on) freec++;
-                if (on && !used) { if (!leak++) first_leak = blk; }
-                if (!on && used) { if (!lost++) first_lost = blk; }
+            for (uint32_t w = 0; w < PG_WORDS; w++) {   /* 範囲の外は、どちらの表でも使用中 */
+                freec += fs_popc(~s_m[w]);
+                const uint64_t lk = s_m[w] & ~u[w], ls = ~s_m[w] & u[w];
+                if (lk) { if (!leak) first_leak = b0 + w * 64u + fs_popc((lk & -lk) - 1u); leak += fs_popc(lk); }
+                if (ls) { if (!lost) first_lost = b0 + w * 64u + fs_popc((ls & -ls) - 1u); lost += fs_popc(ls); }
             }
-            const uint32_t lr = fs_bm_lrun(s_m, FS_BMAP_BITS), ef = e->free & FS_SUM_FREE;
+            const uint32_t lr = fs_bm_lrun((const uint8_t *)s_m, FS_BMAP_BITS), ef = e->free & FS_SUM_FREE;
             if (ef != freec) err("fsck: AG %u の要約 %u の空きの数 %u がビットマップの %u と違う\n", ag, j, ef, freec);
             if (e->lrun < lr || e->lrun > ef) err("fsck: AG %u の要約 %u の一番長い空き %u が合わない(実際 %u、空き %u)\n", ag, j, e->lrun, lr, ef);
             agfree += freec;

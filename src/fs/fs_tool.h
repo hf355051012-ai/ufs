@@ -16,13 +16,20 @@ typedef struct {
     uint64_t max_blocks;     /* 拡張できる上限(ブロック数。0 = 初めの容量の 1,024 倍、最大 10 PiB)*/
 } fs_mkfs_opts_t;
 
+/* mkfs を始める。呼んだコアのジョブが step に区切って進め、終わったら cb(arg, 0 か -VFS_EIO)。戻り値 0 = 始めた、
+ * -VFS_EBUSY = 別の mkfs が動いている、ほかの負 = 形が作れない(何も書いていない)。mount 中のボリュームに呼ばないこと */
+int fs_mkfs_start(const blk_ops_t *ops, blk_vol_t vol, const fs_mkfs_opts_t *o, blk_done_fn cb, void *arg);
+/* 同じことを、終わるまで待つ */
 int fs_mkfs(const blk_ops_t *ops, blk_vol_t vol, const fs_mkfs_opts_t *o);
+typedef struct { uint64_t steps, writes; uint32_t step_max_us, steps_over50, max_inflight; } fs_mkfs_stat_t;
+extern fs_mkfs_stat_t g_fs_mkfs_stat;   /* 最後の mkfs */
 
 typedef struct {
     uint32_t errors;
     uint32_t warnings;
     uint32_t inodes, dirs, files, symlinks, orphans;
     uint64_t used_blocks, meta_blocks, data_blocks;
+    uint64_t max_blk;          /* 使っている一番大きいブロック番号(AG の先頭を除く)*/
     uint64_t dir_leaves;
     uint64_t ino_leaves;     /* inode の木の葉の数(詰まり具合を見る)*/
     uint64_t crc_errors;     /* 頭(CRC / 自分の番地)の合わないメタデータのブロック */

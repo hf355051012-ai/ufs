@@ -2112,7 +2112,7 @@ static uint64_t nrec_hw(fs_t *fs, uint32_t o, uint32_t src)
 static int op_mount(fs_t *fs, vfs_op_t *op)
 {
     if (fs->bc_need_reset) {   /* ノード 1..: キャッシュを区切って消す(fs_bc_init)*/
-        const uint32_t nx = fs_bc_reset_part(fs, fs->bc_reset_pos, 2048u);
+        const uint32_t nx = fs_bc_reset_part(fs, fs->bc_reset_pos, FS_CB_SCAN);
         if (nx < fs->ncb) { fs->bc_reset_pos = nx; POLL(op); }
         fs->bc_need_reset = 0;
     }
@@ -2164,7 +2164,7 @@ static int op_mount(fs_t *fs, vfs_op_t *op)
         /* 再生の後: 本来の場所が変わったのでキャッシュを捨てて読み直す。区切って消す(1 step 50 us。段階 12)。
          * 消し終わるまではトークンを返さない(返す処理がキャッシュを見る)。位置は fs に置く(op->p は再生が使う:
          * p.g は jsb の枠で、前は p.g を消しの印にしていて、新しい jsb が枠 1 だと再生を飛ばした)*/
-        const uint32_t nx = fs_bc_reset_part(fs, fs->bc_reset_pos, 8192u);
+        const uint32_t nx = fs_bc_reset_part(fs, fs->bc_reset_pos, FS_CB_SCAN);
         if (nx < fs->ncb) { fs->bc_reset_pos = nx; POLL(op); }
         fs->bc_reset_pos = 0;
         fs->tok_ready = 1;   /* 再生が済んだ: 求められたトークンを返してよい(段階 12)*/
@@ -2443,7 +2443,7 @@ static int op_mount(fs_t *fs, vfs_op_t *op)
     case MS_FI_DROP: {
         /* トークンを持たずに揃えたブロックを捨てる(SB は次に使うときにトークンを取って読み直す)。区切る(全部で約 230 us)。
          * 位置は fs に置く(op->p は前の段の値が残る)*/
-        const uint32_t nx = fs_bc_drop_unpinned(fs, fs->bc_reset_pos, 4096u);
+        const uint32_t nx = fs_bc_drop_unpinned(fs, fs->bc_reset_pos, FS_CB_SCAN);
         if (nx < fs->ncb) { fs->bc_reset_pos = nx; POLL(op); }
         fs->bc_reset_pos = 0;
         fs->mounted = 1;
@@ -3100,13 +3100,13 @@ static int mount_on(fs_t *fs, blk_vol_t v, int rdonly, uint64_t fsid_view, uint3
     return mount_on_node(fs, v, rdonly, fsid_view, parent, name, 0, 0, 0, cb, arg);
 }
 
-/* fs nodes の後、mount の前(殻の中。step の外): ノード 1.. のキャッシュの置き場を取って触っておく(段階 12)*/
+/* fs nodes の後、mount の前(殻の中。step の外): 全部のノードのキャッシュの置き場を取って触っておく(段階 12。ノード 0 も: 段階 16.3)*/
 void fs_nodes_prepare(void)
 {
     const uint32_t ncb = s_cfg.cache_bytes ? (uint32_t)(s_cfg.cache_bytes / FS_BLOCK) : 4096u;
-    for (uint32_t k = 1; k < fs_node_cfg_count(); k++) {
-        fs_t *fs = &g_fs_node[k];
-        if (fs->mounted || __atomic_load_n(&fs->job, __ATOMIC_ACQUIRE) != NULL) continue;
+    for (uint32_t k = 0; k < fs_node_cfg_count(); k++) {
+        fs_t *fs = k ? &g_fs_node[k] : &g_fs[0];
+        if (fs->mounted || fs->in_use || __atomic_load_n(&fs->job, __ATOMIC_ACQUIRE) != NULL) continue;
         if (fs_bc_init(fs, ncb) == 0) fs_bc_prefault(fs);
     }
 }

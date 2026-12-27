@@ -520,12 +520,13 @@ static void nfs_cmd(const char *arg)
         const unsigned long mib = a2[0] && isdigit((unsigned char)a2[0]) ? strtoul(a2, NULL, 0) : 1024ul;
         const int fresh = !strcmp(a2, "fresh") || !strcmp(a3, "fresh");
         int created = 0;
-        const int vr = blk_emul_vol_create_shm(NFS_VOL, mib);   /* 1 = 前のものを使う、0 = 新しい、負 = もうある */
+        const int huge = mib >= (1ul << 20);   /* 1 TiB から: まばらなボリューム(段階 16.3。/dev/shm に置かず、プロセスが終われば消える)*/
+        const int vr = huge ? blk_emul_vol_create_sparse(NFS_VOL, mib) : blk_emul_vol_create_shm(NFS_VOL, mib);   /* 1 = 前のものを使う、0 = 新しい、負 = もうある */
         if (vr == 0) created = 1;
         if (vr == 1) uart_printf("nfs: ボリューム %u は前の起動のものを使う(/dev/shm/ufs_vol%u)\n", NFS_VOL, NFS_VOL);
         int rc = 0;
         if (fresh || created) {
-            if (!created) { blk_emul_vol_delete(NFS_VOL); (void)blk_emul_vol_create_shm(NFS_VOL, mib); }
+            if (!created) { blk_emul_vol_delete(NFS_VOL); if (huge) (void)blk_emul_vol_create_sparse(NFS_VOL, mib); else (void)blk_emul_vol_create_shm(NFS_VOL, mib); }
             const int ci = strstr(arg, " ci") != NULL;
             rc = fs_test_mkfs(NFS_VOL, ci);
             uart_printf("nfs: ボリューム %u(%lu MiB)を mkfs%s -> %d\n", NFS_VOL, mib, ci ? "(大小文字を区別しない)" : "", rc);
@@ -1279,6 +1280,12 @@ static void dispatch(char *line)
         char *e1;
         const long gb = strtol(arg, &e1, 0);
         (void)fs_big_test(gb > 0 ? (uint32_t)gb : 64u, (uint32_t)strtoul(e1, NULL, 0));
+    } else if (!strcmp(line, "fsckbad")) {
+        (void)fs_fsckbad_test();
+    } else if (!strcmp(line, "fsmkfs")) {
+        (void)fs_mkfs_test(!strcmp(arg, "noclear"));
+    } else if (!strcmp(line, "fsmany")) {
+        (void)fs_many_test(arg[0] ? (uint32_t)strtoul(arg, NULL, 0) : 20000u);
     } else if (!strcmp(line, "fsfrag")) {
         (void)fs_frag_test();
     } else if (!strcmp(line, "fsgive")) {

@@ -44,16 +44,16 @@ static uint32_t next_set(const uint8_t *m, uint32_t from, uint32_t end)
     }
     return end;
 }
-/* [0, from) で最後に立っている位置 + 1(無ければ 0)= from の手前の空きの始まり */
-static uint32_t prev_set_end(const uint8_t *m, uint32_t from)
+/* [floor, from) で最後に立っている位置 + 1(無ければ floor)= from の手前の空きの始まり */
+static uint32_t prev_set_end(const uint8_t *m, uint32_t from, uint32_t floor)
 {
-    while (from) {
+    while (from > floor) {
         const uint32_t w = (from - 1u) >> 6, k = from - (w << 6);   /* その語の下 k ビットを見る */
         const uint64_t v = wd(m, w) & span(0, k);
-        if (v) return (w << 6) + 64u - (uint32_t)__builtin_clzll(v);
+        if (v) { const uint32_t e = (w << 6) + 64u - (uint32_t)__builtin_clzll(v); return e > floor ? e : floor; }
         from = w << 6;
     }
-    return 0;
+    return floor;
 }
 
 /* 一番長い空き(0 の並び)*/
@@ -79,13 +79,6 @@ uint32_t fs_bm_lrun(const uint8_t *m, uint32_t nbits)
 /* ---- 解放待ちの枠 ---- */
 typedef struct { uint32_t key, n; uint16_t hn; uint8_t hot, rsv; } bfm_t;   /* key = ビットマップの通し番号 + 1(0 = 空き)*/
 static uint64_t s_bfb[FS_NODES_MAX][FS_BFR][FS_BFR_WORDS] __attribute__((aligned(64)));
-/* 立っているビットの数(__builtin_popcountll は libgcc の関数を呼ぶので使わない)*/
-static inline uint32_t popc(uint64_t v)
-{
-    v -= (v >> 1) & 0x5555555555555555ull;
-    v = (v & 0x3333333333333333ull) + ((v >> 2) & 0x3333333333333333ull);
-    return (uint32_t)((((v + (v >> 4)) & 0x0F0F0F0F0F0F0F0Full) * 0x0101010101010101ull) >> 56);
-}
 static bfm_t    s_bfm[FS_NODES_MAX][FS_BFR];
 static uint16_t s_bfh[FS_NODES_MAX][1024];
 /* ノードごとの空きの鎖の先頭(番号 + 1)と数。隣のノードとキャッシュラインを分ける(同じラインだと、同時の mount で 1 step 130 us)*/
@@ -149,7 +142,7 @@ static void bf_mark(fs_t *fs, uint32_t i, uint32_t off, uint32_t len, int v)
         if (n > len) n = len;
         const uint64_t mask = span(sh, n), old = b[off >> 6];
         b[off >> 6] = v ? old | mask : old & ~mask;
-        d += (uint32_t)popc(old ^ b[off >> 6]);
+        d += (uint32_t)fs_popc(old ^ b[off >> 6]);
         off += n;
         len -= n;
     }
@@ -669,6 +662,7 @@ int fs_free_ok(fs_t *fs, uint64_t pblk, uint32_t len)
     return 1;
 }
 
+#define RUN_SCAN 1024u
 void fs_free(fs_t *fs, uint64_t pblk, uint32_t len, int meta)
 {
     while (len) {
@@ -695,7 +689,7 @@ void fs_free(fs_t *fs, uint64_t pblk, uint32_t len, int meta)
             uint32_t n = 64u - sh;
             if (n > left) n = left;
             const uint64_t v = wd(m, i >> 6), mask = span(sh, n);
-            freed += (uint32_t)popc(v & mask);
+            freed += (uint32_t)fs_popc(v & mask);
             wd_put(m, i >> 6, v & ~mask);
             i += n;
             left -= n;
@@ -704,12 +698,19 @@ void fs_free(fs_t *fs, uint64_t pblk, uint32_t len, int meta)
             osal_log(OSAL_LOG_ERR, "fs: 空いているブロックを解放しようとした(%llu..+%u のうち %u 個)\n", (unsigned long long)pblk, c, c - freed);
             FS_SET_RO(fs);
         }
-        /* つながった空きの長さ(要約の一番長い空きは、実際より短くならない上限で持つ)*/
-        const uint32_t run = next_set(m, off + c, FS_BMAP_BITS) - prev_set_end(m, off);
+        /* 要約の一番長い空きは、実際より短くならない上限で持つ */
         const uint32_t fr = (uint32_t)bf_get(fs, g);
         fs_hot_t *h = hot_find(fs, g);
         uint32_t lr = h ? h->lrun : ent_of(fs, cb[1], g % fs->sbc.ag_nbm)->lrun;
-        if (run > lr) lr = run;
+        /* 前後に数えるのは RUN_SCAN まで(空きの多いビットマップを端まで数えると、1 step に 96 個の解放で 100 us を超えた。
+         * 10 PiB で見つけた)。そこまで全部空きなら、その側の長さは今の上限 lr を超えない */
+        const uint32_t hi = off + c, rl = hi + RUN_SCAN < FS_BMAP_BITS ? hi + RUN_SCAN : FS_BMAP_BITS;
+        const uint32_t ll = off > RUN_SCAN ? off - RUN_SCAN : 0u;
+        uint32_t right = next_set(m, hi, rl) - hi, left = off - prev_set_end(m, off, ll);
+        if (hi + right == rl && rl < FS_BMAP_BITS && right < lr) right = lr;
+        if (off - left == ll && ll > 0u && left < lr) left = lr;
+        if (left + c + right > lr) lr = left + c + right;
+        if (lr > FS_BMAP_BITS) lr = FS_BMAP_BITS;   /* 空きの数で抑えるのは ag_apply */
         if (h) { h->lrun = lr; fs->hot_use += freed; }
         ag_apply(fs, g, cb[0], cb[1], cb[2], (int32_t)freed, lr);
         bf_mark(fs, fr, off, c, 1);
@@ -822,12 +823,15 @@ int fs_alloc_ino(fs_t *fs, uint64_t *ino, uint32_t lane)
 
 /* ---- mount ---- */
 /* mount の初め: 組と枠を空にする。引き継ぎ(recover)では枠のビットを残す(fs_alloc_recover が見直す)*/
+uint32_t g_fs_test_tail;            /* 試験: 後ろから N 個の AG から取り始める(`fs tail N`。大きいブロック番号を通す)*/
+static uint32_t rf_first(const fs_t *fs) { return g_fs_test_tail && g_fs_test_tail < fs->sbc.ag_count ? fs->sbc.ag_count - g_fs_test_tail : 0u; }
 void fs_alloc_reset(fs_t *fs)
 {
     fs->nhot = 0;
     fs->hot_use = 0;
     fs->nbusy = 0;
-    fs->rf_ag = fs->rf_j = fs->rf_seen = 0;
+    fs->rf_ag = rf_first(fs);
+    fs->rf_j = fs->rf_seen = 0;
     fs->rf_dry = fs->rf_part = fs->rf_win = fs->rf_nowin = 0;
     fs->agl_pos = 0;
     fs->bf_pos = 0;
@@ -916,7 +920,7 @@ int fs_alloc_recover(fs_t *fs, vfs_op_t *op)
         uint32_t cnt = 0;
         for (uint32_t w = 0; w < FS_BFR_WORDS; w++) {
             b[w] = own ? b[w] & ~wd(m, w) : 0u;
-            cnt += (uint32_t)popc(b[w]);
+            cnt += (uint32_t)fs_popc(b[w]);
         }
         f->n = cnt;
         for (uint32_t i = 0; cnt && i < FS_BMAP_BITS;) {
@@ -953,7 +957,8 @@ void fs_fi_hw_set(fs_t *fs, uint32_t src, uint64_t seq)
 void fs_alloc_own_only(fs_t *fs)
 {
     while (fs->nhot) hot_drop(fs, &fs->hot[fs->nhot - 1u]);
-    fs->rf_ag = fs->rf_j = fs->rf_seen = 0;
+    fs->rf_ag = rf_first(fs);
+    fs->rf_j = fs->rf_seen = 0;
     fs->rf_dry = fs->rf_part = fs->rf_win = fs->rf_nowin = 0;
     for (uint32_t l = 0; l < FS_LANES; l++) {
         if (fs->lown_cb[l] == 0xFFFFFFFFu || fs_route_lane(l) == (uint32_t)fs->node) continue;

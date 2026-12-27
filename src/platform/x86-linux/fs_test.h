@@ -23,6 +23,9 @@ int  fs_snap_test(uint32_t seed, int nops, int every, int mode);   /* 段階 7�
 int  fs_busy_test(int nowake);   /* 段階 7。ブロック側に断られた読みが止まらない(nowake = 陰性対照)*/
 int  fs_gate_test(int nogate);   /* 段階 10。ディレクトリの門と口(nogate = 陰性対照)*/
 int  fs_order_test(uint32_t seed0, int count, int nops, uint32_t reorder_us);
+int  fs_fsckbad_test(void);              /* 段階 16.3。壊した像を fsck が見つけるか */
+int  fs_mkfs_test(int noclear);          /* 段階 16.3。mkfs の途中で落ちた像・書きの失敗(noclear = 陰性対照)*/
+int  fs_many_test(uint32_t nfiles);      /* 段階 16.3。多数のファイル(葉の詰まり・読みの回数)*/
 void fs_cmd(const char *args);
 /* NFS の試験用(main の nfs コマンド): ボリューム v を mkfs / mount / unmount する。0 = 成功 */
 int  fs_test_mkfs(uint32_t vol, int casefold);   /* casefold: 名前を大小文字を区別せずに引く(D6)*/

@@ -51,7 +51,15 @@ typedef struct {
     uint8_t  *mem;          /* nblk * 520 */
     size_t    bytes;
     uint64_t  nblk;
-    int       sparse;       /* 触っていない LBA の ref は 0 のまま(大きいボリューム。読むときに書いていないブロックとして返す)*/
+    /* まばらなボリューム(段階 16.3。10 PiB は 1 本の仮想アドレスに入らない): 256 MiB の区画ごとに、初めて書くときに mem の中の
+     * 場所を割り当てる。触った 4 KiB の一覧を持ち、複製と再生はそこだけを写す。触っていない LBA の ref は 0 のまま */
+    int       sparse;
+    uint32_t *dir;          /* 区画 → mem の中の場所 + 1(0 = まだ無い)*/
+    size_t    dir_bytes;
+    uint32_t  nch;          /* 割り当てた区画の数 */
+    uint8_t  *tb;           /* 触った 4 KiB の印(1 区画 8 KiB)*/
+    uint64_t *tl;           /* 触った 4 KiB の番号(LBA / 8)の並び */
+    uint64_t  ntl;
     int       ro;
     int       is_snap;
     blk_vol_t parent;
@@ -192,6 +200,9 @@ static int         s_wl_on;
 static blk_vol_t   s_wl_vol;
 static uint8_t    *s_wl_base;      /* log を始めた時点のボリュームの写し */
 static size_t      s_wl_base_bytes;
+static size_t      s_wl_base_map;       /* s_wl_base の大きさ(まばらなボリュームは触った所だけを詰めて持つ)*/
+static uint64_t   *s_wl_bl;             /* まばらなボリューム: 詰めた 4 KiB の番号の並び */
+static uint64_t    s_wl_bn;
 static ev_wlrec_t *s_wl_rec;
 static uint8_t    *s_wl_data;
 static uint64_t    s_wl_n, s_wl_data_used, s_wl_seq;
@@ -247,7 +258,38 @@ static uint16_t ev_crc16(const uint8_t *p, size_t n)
     return crc;
 }
 
-static inline uint8_t *ev_blk(const ev_vol_t *v, uint64_t lba) { return v->mem + lba * BLK_LBA_STRIDE; }
+#define EV_CH_SHIFT  19u                                   /* 1 区画 = 2^19 LBA = 256 MiB */
+#define EV_CH_LBAS   (1ull << EV_CH_SHIFT)
+#define EV_CH_BYTES  ((size_t)EV_CH_LBAS * BLK_LBA_STRIDE)
+#define EV_CH_MAX    65536u                                 /* 1 ボリュームの区画の上限(10 PiB の AG の先頭が 41,283 個)*/
+#define EV_CH_TB     ((size_t)EV_CH_LBAS / 64u)
+#define EV_TL_MAX    (1ull << 24)                           /* 触れる 4 KiB の数の上限(64 GiB)*/
+static uint8_t s_ev_none[BLK_LBA_STRIDE] __attribute__((aligned(64)));   /* 実体の無い LBA(読むだけ)*/
+/* 1 LBA の置き場(読むだけ。まばらなボリュームで実体が無ければ 0 の並び)*/
+static inline uint8_t *ev_blk(const ev_vol_t *v, uint64_t lba)
+{
+    if (v->dir == NULL) return v->mem + lba * BLK_LBA_STRIDE;
+    const uint32_t ch = v->dir[lba >> EV_CH_SHIFT];
+    return ch ? v->mem + (size_t)(ch - 1u) * EV_CH_BYTES + (size_t)(lba & (EV_CH_LBAS - 1u)) * BLK_LBA_STRIDE : s_ev_none;
+}
+/* 書くための置き場(まばらなボリュームなら実体を割り当てて、触った印を付ける)*/
+static uint8_t *ev_blk_w(ev_vol_t *v, uint64_t lba)
+{
+    if (v->dir == NULL) return v->mem + lba * BLK_LBA_STRIDE;
+    uint32_t *d = &v->dir[lba >> EV_CH_SHIFT];
+    if (*d == 0) {
+        if (v->nch >= EV_CH_MAX) { uart_printf("[blkemul] !! まばらなボリュームの区画を使い切った\n"); uart_flush(); _exit(3); }
+        *d = ++v->nch;
+    }
+    const uint32_t o = (uint32_t)(lba & (EV_CH_LBAS - 1u)) >> 3;
+    uint8_t *t = &v->tb[(size_t)(*d - 1u) * EV_CH_TB + (o >> 3)];
+    if (!(*t & (1u << (o & 7u)))) {
+        if (v->ntl >= EV_TL_MAX) { uart_printf("[blkemul] !! まばらなボリュームに触れる量を使い切った\n"); uart_flush(); _exit(3); }
+        *t |= (uint8_t)(1u << (o & 7u));
+        v->tl[v->ntl++] = lba >> 3;
+    }
+    return v->mem + (size_t)(*d - 1u) * EV_CH_BYTES + (size_t)(lba & (EV_CH_LBAS - 1u)) * BLK_LBA_STRIDE;
+}
 
 /* 「書いていない」ブロック: データ 0、guard 0(0 の並びの CRC16 は 0)、app 0、ref = LBA */
 static void ev_set_zero(uint8_t *blk, uint64_t lba)
@@ -458,22 +500,54 @@ static int ev_vol_create_shm(blk_vol_t id, uint64_t nblk)
 }
 
 /* ---- ボリュームの作成・削除 ---- */
+static void *ev_map(size_t bytes)
+{
+    void *m = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    return m == MAP_FAILED ? NULL : m;
+}
+static void ev_unmap_all(ev_vol_t *v)
+{
+    if (v->mem) munmap(v->mem, v->dir || v->sparse ? (size_t)EV_CH_MAX * EV_CH_BYTES : v->bytes);
+    if (v->dir) munmap(v->dir, v->dir_bytes);
+    if (v->tb) munmap(v->tb, (size_t)EV_CH_MAX * EV_CH_TB);
+    if (v->tl) munmap(v->tl, (size_t)EV_TL_MAX * 8u);
+}
 static int ev_vol_create_ex(blk_vol_t id, uint64_t nblk, int sparse)
 {
     if (id >= BLKEMUL_MAX_VOLS || nblk == 0 || s_vol[id].in_use) return -1;
     const size_t bytes = (size_t)nblk * BLK_LBA_STRIDE;
-    void *m = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (m == MAP_FAILED) return -1;
     ev_vol_t *v = &s_vol[id];
     memset(v, 0, sizeof(*v));
-    v->mem = (uint8_t *)m;
+    v->sparse = sparse;
     v->bytes = bytes;
+    v->mem = (uint8_t *)ev_map(sparse ? (size_t)EV_CH_MAX * EV_CH_BYTES : bytes);
+    if (sparse) {
+        v->dir_bytes = (size_t)((nblk + EV_CH_LBAS - 1u) >> EV_CH_SHIFT) * 4u;
+        v->dir = (uint32_t *)ev_map(v->dir_bytes);
+        v->tb = (uint8_t *)ev_map((size_t)EV_CH_MAX * EV_CH_TB);
+        v->tl = (uint64_t *)ev_map((size_t)EV_TL_MAX * 8u);
+    }
+    if (v->mem == NULL || (sparse && (v->dir == NULL || v->tb == NULL || v->tl == NULL))) {
+        ev_unmap_all(v);
+        memset(v, 0, sizeof(*v));
+        return -1;
+    }
+    /* 2 MiB のページで受けると、4 KiB 触るたびに 2 MiB 使う */
+    if (sparse) (void)madvise(v->mem, (size_t)EV_CH_MAX * EV_CH_BYTES, MADV_NOHUGEPAGE);
     v->nblk = nblk;
     v->parent = id;
     v->created_ns = osal_wallclock_ns();
-    v->sparse = sparse;
     if (!sparse) for (uint64_t l = 0; l < nblk; l++) kst_be32(v->mem + l * BLK_LBA_STRIDE + BLK_LBA_DATA + 4, (uint32_t)l);
     v->in_use = 1;
+    return 0;
+}
+/* 中身を写す(同じ大きさ・同じ種類)。まばらなら、写し先の触った所を消してから、元の触った所だけを写す */
+static int ev_vol_copy(ev_vol_t *d, const ev_vol_t *a)
+{
+    if (d->bytes != a->bytes || d->sparse != a->sparse) return -1;
+    if (!a->sparse) { memcpy(d->mem, a->mem, a->bytes); return 0; }
+    for (uint64_t i = 0; i < d->ntl; i++) memset(ev_blk_w(d, d->tl[i] << 3), 0, 8u * BLK_LBA_STRIDE);
+    for (uint64_t i = 0; i < a->ntl; i++) memcpy(ev_blk_w(d, a->tl[i] << 3), ev_blk(a, a->tl[i] << 3), 8u * BLK_LBA_STRIDE);
     return 0;
 }
 static int ev_vol_create(blk_vol_t id, uint64_t nblk) { return ev_vol_create_ex(id, nblk, 0); }
@@ -486,7 +560,7 @@ static inline int ev_untouched(const ev_vol_t *v, const uint8_t *blk, uint64_t l
 static void ev_vol_delete(blk_vol_t id)
 {
     if (id >= BLKEMUL_MAX_VOLS || !s_vol[id].in_use) return;
-    munmap(s_vol[id].mem, s_vol[id].bytes);
+    ev_unmap_all(&s_vol[id]);
     if (s_vol[id].shm) {
         char name[32];
         snprintf(name, sizeof(name), "ufs_vol%u", (unsigned)id);
@@ -589,12 +663,21 @@ static int ev_wl_start(blk_vol_t vol)
 {
     ev_vol_t *v = ev_vol(vol);
     if (v == NULL || ev_wl_alloc() != 0) return -1;
-    if (s_wl_base) munmap(s_wl_base, s_wl_base_bytes);
-    void *b = mmap(NULL, v->bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (b == MAP_FAILED) { s_wl_base = NULL; return -1; }
-    s_wl_base = (uint8_t *)b;
+    if (s_wl_base) munmap(s_wl_base, s_wl_base_map);
+    if (s_wl_bl) munmap(s_wl_bl, (size_t)s_wl_bn * 8u);
+    s_wl_bl = NULL;
+    s_wl_bn = v->ntl;
     s_wl_base_bytes = v->bytes;
-    memcpy(s_wl_base, v->mem, v->bytes);
+    s_wl_base_map = v->sparse ? (size_t)(v->ntl ? v->ntl : 1u) * 8u * BLK_LBA_STRIDE : v->bytes;
+    s_wl_base = (uint8_t *)ev_map(s_wl_base_map);
+    if (s_wl_base == NULL) return -1;
+    if (!v->sparse) memcpy(s_wl_base, v->mem, v->bytes);
+    else if (v->ntl) {
+        s_wl_bl = (uint64_t *)ev_map((size_t)v->ntl * 8u);
+        if (s_wl_bl == NULL) return -1;
+        memcpy(s_wl_bl, v->tl, (size_t)v->ntl * 8u);
+        for (uint64_t k = 0; k < v->ntl; k++) memcpy(s_wl_base + k * 8u * BLK_LBA_STRIDE, ev_blk(v, v->tl[k] << 3), 8u * BLK_LBA_STRIDE);
+    }
     s_wl_vol = vol;
     s_wl_n = s_wl_data_used = s_wl_seq = 0;
     s_wl_gen++;
@@ -608,13 +691,17 @@ static int ev_wl_replay(uint64_t k, blk_vol_t dst)
 {
     ev_vol_t *d = ev_vol(dst);
     if (s_wl_base == NULL || d == NULL || dst == s_wl_vol || d->bytes != s_wl_base_bytes || k > s_wl_n) return -1;
-    memcpy(d->mem, s_wl_base, d->bytes);
+    if (!d->sparse) memcpy(d->mem, s_wl_base, d->bytes);
+    else {
+        for (uint64_t i = 0; i < d->ntl; i++) memset(ev_blk_w(d, d->tl[i] << 3), 0, 8u * BLK_LBA_STRIDE);
+        for (uint64_t i = 0; i < s_wl_bn; i++) memcpy(ev_blk_w(d, s_wl_bl[i] << 3), s_wl_base + i * 8u * BLK_LBA_STRIDE, 8u * BLK_LBA_STRIDE);
+    }
     for (uint64_t i = 0; i < k; i++) {
         const ev_wlrec_t *r = &s_wl_rec[i];
         if (r->op == OP_UNMAP) {
-            for (uint64_t l = 0; l < r->nblk; l++) ev_set_zero(ev_blk(d, r->lba + l), r->lba + l);
+            for (uint64_t l = 0; l < r->nblk; l++) ev_set_zero(ev_blk_w(d, r->lba + l), r->lba + l);
         } else {
-            memcpy(ev_blk(d, r->lba), s_wl_data + r->data_off, r->nblk * BLK_LBA_STRIDE);
+            for (uint64_t l = 0; l < r->nblk; l++) memcpy(ev_blk_w(d, r->lba + l), s_wl_data + r->data_off + l * BLK_LBA_STRIDE, BLK_LBA_STRIDE);
         }
     }
     return 0;
@@ -959,8 +1046,8 @@ static int ev_run(ev_req_t *r, unsigned *budget)
         while (r->prog < n && ev_more(budget, EV_COST_WRITE, 1)) {
             const uint8_t *src = ev_sgl_blk(r->sgl, r->prog);
             if (s_picheck && !s_pistrict) (void)ev_pi_note(src, r->lba + r->prog);   /* strict なら照合は済んでいる */
-            if (s_nt) ev_copy_nt(ev_blk(v, r->lba + r->prog), src);
-            else memcpy(ev_blk(v, r->lba + r->prog), src, BLK_LBA_STRIDE);
+            if (s_nt) ev_copy_nt(ev_blk_w(v, r->lba + r->prog), src);
+            else memcpy(ev_blk_w(v, r->lba + r->prog), src, BLK_LBA_STRIDE);
             ev_wl_put(r->wl_idx, r->wl_gen, r->prog, src);
             r->prog++;
             *budget -= EV_COST_WRITE;
@@ -977,7 +1064,7 @@ static int ev_run(ev_req_t *r, unsigned *budget)
     case OP_UNMAP:
         if (!r->wl_begun) r->wl_begun = 1, r->wl_idx = ev_wl_begin(OP_UNMAP, r->vol, r->lba, n, &r->wl_gen);
         while (r->prog < n && ev_more(budget, 1u, (r->prog & 7u) == 0)) {
-            if (!ev_untouched(v, ev_blk(v, r->lba + r->prog), r->lba + r->prog)) ev_set_zero(ev_blk(v, r->lba + r->prog), r->lba + r->prog);
+            if (!ev_untouched(v, ev_blk(v, r->lba + r->prog), r->lba + r->prog)) ev_set_zero(ev_blk_w(v, r->lba + r->prog), r->lba + r->prog);
             r->prog++;
             *budget -= 1u;
             s_step_units++;
@@ -987,8 +1074,9 @@ static int ev_run(ev_req_t *r, unsigned *budget)
         ev_wl_end(r->wl_idx, r->wl_gen, r->status);
         return 1;
     case OP_CGET:
+        if (v->sparse && (r->lba ^ (r->lba + r->nblk - 1u)) >> EV_CH_SHIFT) { r->status = BLK_EINVAL; return 1; }   /* 区画をまたぐと続いた番地にならない */
         for (uint64_t i = 0; v->sparse && i < r->nblk; i++)
-            if (ev_untouched(v, ev_blk(v, r->lba + i), r->lba + i)) ev_set_zero(ev_blk(v, r->lba + i), r->lba + i);
+            if (ev_untouched(v, ev_blk_w(v, r->lba + i), r->lba + i)) ev_set_zero(ev_blk_w(v, r->lba + i), r->lba + i);
         r->cref->addr = ev_blk(v, r->lba);
         r->cref->lba = r->lba;
         r->cref->nblk = (uint32_t)r->nblk;
@@ -1016,9 +1104,9 @@ static int ev_run(ev_req_t *r, unsigned *budget)
     case OP_SNAP: {
         /* 模擬なので全体を一度に写す(step の計測からは外す)*/
         const int id = ev_free_slot();
-        if (id < 0 || ev_vol_create((blk_vol_t)id, v->nblk) != 0) { r->status = BLK_ENOSPC; return 1; }
+        if (id < 0 || ev_vol_create_ex((blk_vol_t)id, v->nblk, v->sparse) != 0) { r->status = BLK_ENOSPC; return 1; }
         ev_vol_t *s = &s_vol[id];
-        memcpy(s->mem, v->mem, v->bytes);
+        (void)ev_vol_copy(s, v);
         s->ro = 1;
         s->is_snap = 1;
         s->parent = r->vol;
@@ -1320,7 +1408,7 @@ static int ev_pibad(blk_vol_t vol, uint64_t lba)
 {
     ev_vol_t *v = ev_vol(vol);
     if (v == NULL || lba >= v->nblk) return -1;
-    ev_blk(v, lba)[BLK_LBA_DATA] ^= 0x01u;
+    ev_blk_w(v, lba)[BLK_LBA_DATA] ^= 0x01u;
     return 0;
 }
 
@@ -1388,7 +1476,8 @@ void blk_emul_cmd(const char *args)
         ev_vol_t *v = ev_vol((blk_vol_t)vol);
         if (v == NULL || n == 0 || n > BLK_LBA_DATA) { uart_printf("blkemul find <vol> <文字列>\n"); return; }
         unsigned hit = 0;
-        for (uint64_t l = 0; l < v->nblk && hit < 4; l++) {
+        for (uint64_t k = 0; k < (v->sparse ? v->ntl * 8u : v->nblk) && hit < 4; k++) {
+            const uint64_t l = v->sparse ? (v->tl[k >> 3] << 3) + (k & 7u) : k;
             if (memcmp(ev_blk(v, l), p, n) == 0) { uart_printf("blkemul: vol %u lba %llu\n", (unsigned)vol, (unsigned long long)l); hit++; }
         }
         if (!hit) uart_printf("blkemul: 見つからない\n");
@@ -1935,10 +2024,10 @@ void blk_emul_inject_clear(void) { ev_clear_inject(); }
 int blk_emul_copy_vol(blk_vol_t src, blk_vol_t dst)
 {
     ev_vol_t *a = ev_vol(src), *b = ev_vol(dst);
-    if (a == NULL || b == NULL || a->bytes != b->bytes) return -1;
-    memcpy(b->mem, a->mem, a->bytes);
-    return 0;
+    return a == NULL || b == NULL ? -1 : ev_vol_copy(b, a);
 }
+uint64_t blk_emul_touched_at(blk_vol_t id, uint64_t i) { const ev_vol_t *v = ev_vol(id); return v && i < v->ntl ? v->tl[i] : 0; }
+uint64_t blk_emul_touched(blk_vol_t id) { const ev_vol_t *v = ev_vol(id); return v ? v->ntl : 0; }
 void blk_emul_set_reorder(uint32_t max_us, uint32_t seed)
 {
     s_reorder_us = max_us;

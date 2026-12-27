@@ -23,6 +23,7 @@
 /* ---- 大きさ ---- */
 #define FS_SNAP_MOUNTS     3u        /* スナップショットを読み出し専用で mount する枠(段階 7)*/
 #define FS_MAX_MOUNTS      (1u + FS_SNAP_MOUNTS)   /* 0 = 本体 */
+#define FS_CB_SCAN         1024u     /* キャッシュの全部を順に見る処理が 1 step に見る数(段階 16.3。キャッシュが大きいとメモリから読むので、4,096 個で 100 us を超えた)*/
 #define FS_SNAP_NCB        1024u     /* スナップショットの FS のキャッシュ(4 MiB)*/
 #define FS_TXN_MAX_BLOCKS  256u      /* 1 txn の写しの上限(ジャーナルの 1 記録)*/
 #define FS_TXN_TAGS        240u      /* 段階 13.4: 1 txn に残す転送された操作の番号の上限(記述子の空いた場所)*/
@@ -538,6 +539,13 @@ void     fs_alloc_step(fs_t *fs);                    /* 割り当て中の組の
 int      fs_alloc_ready(fs_t *fs, uint32_t est);
 int      fs_free_prep(fs_t *fs, uint64_t pblk, uint32_t len, vfs_op_t *op);   /* 解放の前にビットマップを揃える(txn の外)*/
 int      fs_free_ok(fs_t *fs, uint64_t pblk, uint32_t len);
+/* 立っているビットの数(__builtin_popcountll は libgcc の関数を呼ぶので使わない)*/
+static inline uint32_t fs_popc(uint64_t v)
+{
+    v -= (v >> 1) & 0x5555555555555555ull;
+    v = (v & 0x3333333333333333ull) + ((v >> 2) & 0x3333333333333333ull);
+    return (uint32_t)((((v + (v >> 4)) & 0x0F0F0F0F0F0F0F0Full) * 0x0101010101010101ull) >> 56);
+}
 uint32_t fs_bm_lrun(const uint8_t *m, uint32_t nbits);
 void     fs_bm_init(const fs_sb_t *sb, uint32_t ag, uint32_t j, uint8_t *m);
 void     fs_sum_init(const fs_sb_t *sb, uint32_t ag, uint32_t si, fs_sument_t *e);
