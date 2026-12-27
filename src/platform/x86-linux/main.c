@@ -1331,6 +1331,8 @@ static void dispatch(char *line)
     } else if (!strcmp(line, "fsbusy")) {
         /* fsbusy [nowake](段階 7: ブロック側に断られた読みが止まらない)*/
         (void)fs_busy_test(!strcmp(arg, "nowake"));
+    } else if (!strcmp(line, "fsshare")) {
+        (void)fs_share_test(!strcmp(arg, "nowake"));   /* 段階 17.1b: 資源を FS の間で分け合う */
     } else if (!strcmp(line, "fssnap")) {
         /* fssnap <種> <回数> <間隔> [nofreeze|nostop](段階 7)*/
         unsigned long seed = 1;

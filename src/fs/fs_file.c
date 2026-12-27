@@ -44,7 +44,7 @@ static int iget_fh(fs_t *fs, const vfs_fh_t *fh, fs_inode_t **ip, uint32_t *cb, 
 void fs_file_io_done(fs_t *fs, fs_io_t *io, int status)
 {
     vfs_op_t *op = io->op;
-    uint8_t *s_tmp = fs->sc_iotmp;   /* 段階 12: ノードごと */
+    uint8_t *s_tmp = fs->cr->sc_iotmp;   /* 段階 12: ノードごと */
     if (status != BLK_OK) {
         op->p.io_err = VFS_EIO;
         if (io->kind == IO_DATA_WRITE) fs->failed = 1;   /* 書き込みが途中で止まった = コントローラが落ちたのと同じ */
@@ -511,8 +511,8 @@ static int do_write(fs_t *fs, vfs_op_t *op)
         /* fallthrough */
     case WR_FILL: {
         fs_io_t *wio = (fs_io_t *)p->iop;
-        uint8_t *s_blk = fs->sc_blk;   /* 段階 12: ノードごと */
-        uint8_t *s_wtmp = fs->sc_wtmp;   /* 2 片をまたぐブロックを集める(区切り O。段階 12 でノードごと)*/
+        uint8_t *s_blk = fs->cr->sc_blk;   /* 段階 12: ノードごと */
+        uint8_t *s_wtmp = fs->cr->sc_wtmp;   /* 2 片をまたぐブロックを集める(区切り O。段階 12 でノードごと)*/
         const uint64_t wbeg = p->pos, wend = op->off + op->len;
         s_wr_filled = 1;
         const int par = g_fs_par_min != 0u && p->c >= g_fs_par_min && kpar_workers() != 0u;
@@ -685,7 +685,7 @@ static int do_truncate(fs_t *fs, vfs_op_t *op)
         if (p->io_pending) WAIT_IO(op);
         fs_io_t *io = (fs_io_t *)p->iop;
         if (p->io_err) { fs_io_free(fs, io); p->iop = NULL; FAIL(op, p->io_err); }
-        uint8_t *s_blk = fs->sc_blk;   /* 段階 12: ノードごと */
+        uint8_t *s_blk = fs->cr->sc_blk;   /* 段階 12: ノードごと */
         uint32_t bad;
         if (kpi_copy_out(s_blk, fs_io_buf(fs, io), FS_BLOCK_LBAS, p->a * FS_BLOCK_LBAS, &bad) != KPI_OK) {
             fs_io_free(fs, io); p->iop = NULL; FAIL(op, VFS_EIO);
@@ -860,7 +860,7 @@ static int do_punch(fs_t *fs, vfs_op_t *op)
         if (p->io_pending) WAIT_IO(op);
         fs_io_t *io = (fs_io_t *)p->iop;
         if (p->io_err) { fs_io_free(fs, io); p->iop = NULL; FAIL(op, p->io_err); }
-        uint8_t *s_blk = fs->sc_blk;   /* 段階 12: ノードごと */
+        uint8_t *s_blk = fs->cr->sc_blk;   /* 段階 12: ノードごと */
         uint32_t bad;
         if (kpi_copy_out(s_blk, fs_io_buf(fs, io), FS_BLOCK_LBAS, p->a * FS_BLOCK_LBAS, &bad) != KPI_OK) {
             fs_io_free(fs, io); p->iop = NULL; FAIL(op, VFS_EIO);

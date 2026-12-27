@@ -5,16 +5,16 @@
  *   落ちても無害)、全部書けてから 1 つの txn で、最後の短い AG の長さ・AG の数・容量・スーパーブロックの控えを変える。
  *   途中のどこで落ちても、前の大きさか後の大きさのどちらかになる。
  * - **縮小**: 使用量が新しい上限以下なら、容量の上限(cap_blocks)を書き換えるだけ。上回れば断る。データも AG も動かさない。
- *   上限を超える分は「隠した空き」(s_live.hidden)として、空きの数・statfs・空き無しの判定から引く。
+ *   上限を超える分は「隠した空き」(sh->live.hidden)として、空きの数・statfs・空き無しの判定から引く。
  *
  * 複数ノードの順番:
- *   1. ノード 0 の操作(fs_resize_step)が足す AG の記述子を書き、求め s_rq を出す。
- *   2. 最後の AG の所有者のノードが、自分の内側の操作(fs_rsztx_step)で上の txn を確定させ、大きさ s_sz を公開する。
+ *   1. ノード 0 の操作(fs_resize_step)が足す AG の記述子を書き、求め sh->rq を出す。
+ *   2. 最後の AG の所有者のノードが、自分の内側の操作(fs_rsztx_step)で上の txn を確定させ、大きさ sh->sz を公開する。
  *      求めの間は最後の AG を譲らない。所有者が確定の前に止まれば引き継いだノードが求めを見てやり直し、確定の後に止まれば
  *      引き継ぎの mount がスーパーブロックの通番を見て公開する(fs_size_mounted)。
  *   3. 各ノードが自分の step で、足した AG のうち自分が所有するものを数えてから、手元の AG の数を広げる(fs_size_step)。
  *      公開より前に足した AG を使うノードは無い(使うと、確定しなかったときに範囲の外のブロックを指す)。
- *   4. 全部のノードが取り込んだら、ノード 0 が見せる容量(s_live)を変えて終わる。
+ *   4. 全部のノードが取り込んだら、ノード 0 が見せる容量(sh->live)を変えて終わる。
  * ===============================================================*/
 #include "fs_int.h"
 
@@ -25,38 +25,32 @@
 #define RSZ_STEP  8u     /* 1 step に出す数 */
 #define SZ_STEP   512u   /* 1 step に取り込む AG の数 */
 
-typedef struct { volatile uint64_t seq, nblocks, fixed; volatile uint32_t ag_count, err; } sz_t;
-static sz_t s_sz;                               /* 公開した(確定した)大きさ */
-static sz_t s_rq;                               /* 求め。seq が s_sz.seq より大きい間だけ有効 */
-static struct { volatile uint64_t total, hidden, seq; } s_live;   /* 見せる容量。seq = どの通番まで反映したか */
-static volatile uint64_t s_ack[FS_NODES_MAX];   /* ノードが取り込んだ通番 */
-static volatile uint64_t s_ev;                  /* ブロック側の知らせ: 新しい容量(LBA)+ 1。0 = 無し */
-static uint64_t s_ev_t;
+/* 大きさの状態は FS ごと(fs_sh_t の sz = 公開した大きさ、rq = 求め、live = 見せる容量、sz_ack、sz_ev*)*/
 int g_fs_test_rsz_nodesc;                       /* 陰性対照: 足す AG の記述子を書かずにスーパーブロックを変える */
 
 static inline uint64_t ld(const volatile uint64_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 static inline void st(volatile uint64_t *p, uint64_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
 
-uint64_t fs_size_total(const fs_t *fs) { return fs->rdonly ? fs->sbc.cap_blocks - fs->sbc.fixed_blocks : ld(&s_live.total); }
-uint64_t fs_size_hidden(const fs_t *fs) { return fs->rdonly ? fs->sbc.nblocks - fs->sbc.cap_blocks : ld(&s_live.hidden); }
-int fs_size_current(const fs_t *fs) { return fs->sz_seq == ld(&s_sz.seq); }
-int fs_size_covers(const fs_t *fs, uint64_t blk) { return !fs->rdonly && blk < ld(&s_sz.nblocks); }
+uint64_t fs_size_total(const fs_t *fs) { return fs->rdonly ? fs->sbc.cap_blocks - fs->sbc.fixed_blocks : ld(&fs->sh->live.total); }
+uint64_t fs_size_hidden(const fs_t *fs) { return fs->rdonly ? fs->sbc.nblocks - fs->sbc.cap_blocks : ld(&fs->sh->live.hidden); }
+int fs_size_current(const fs_t *fs) { return fs->sz_seq == ld(&fs->sh->sz.seq); }
+int fs_size_covers(const fs_t *fs, uint64_t blk) { return !fs->rdonly && blk < ld(&fs->sh->sz.nblocks); }
 /* 最後の AG の長さを変える求めが出ている(その AG は譲らない)*/
-int fs_size_pending(void) { return ld(&s_rq.seq) > ld(&s_sz.seq); }
+int fs_size_pending(fs_sh_t *sh) { return ld(&sh->rq.seq) > ld(&sh->sz.seq); }
 
-static void live_set(const fs_sb_t *sb)
+static void live_set(fs_sh_t *sh, const fs_sb_t *sb)
 {
-    st(&s_live.total, sb->cap_blocks - sb->fixed_blocks);
-    st(&s_live.hidden, sb->nblocks - sb->cap_blocks);
-    st(&s_live.seq, sb->resize_seq);
+    st(&sh->live.total, sb->cap_blocks - sb->fixed_blocks);
+    st(&sh->live.hidden, sb->nblocks - sb->cap_blocks);
+    st(&sh->live.seq, sb->resize_seq);
 }
-static void publish(uint64_t seq, uint64_t nblocks, uint64_t fixed, uint32_t ag_count)
+static void publish(fs_sh_t *sh, uint64_t seq, uint64_t nblocks, uint64_t fixed, uint32_t ag_count)
 {
-    if (seq <= ld(&s_sz.seq)) return;
-    st(&s_sz.nblocks, nblocks);
-    st(&s_sz.fixed, fixed);
-    __atomic_store_n(&s_sz.ag_count, ag_count, __ATOMIC_RELEASE);
-    st(&s_sz.seq, seq);
+    if (seq <= ld(&sh->sz.seq)) return;
+    st(&sh->sz.nblocks, nblocks);
+    st(&sh->sz.fixed, fixed);
+    __atomic_store_n(&sh->sz.ag_count, ag_count, __ATOMIC_RELEASE);
+    st(&sh->sz.seq, seq);
 }
 
 /* mount がスーパーブロックと AG の表を読み終えた */
@@ -64,19 +58,19 @@ void fs_size_mounted(fs_t *fs)
 {
     const fs_sb_t *sb = &fs->sbc;
     if (fs->node == 0 && !fs->recover) {
-        s_ev = 0;
-        s_ev_t = 0;
-        for (uint32_t k = 0; k < FS_NODES_MAX; k++) s_ack[k] = ~0ull;
-        s_sz = (sz_t){ .seq = sb->resize_seq, .nblocks = sb->nblocks, .fixed = sb->fixed_blocks, .ag_count = sb->ag_count };
-        st(&s_rq.seq, sb->resize_seq);
-        live_set(sb);
+        fs->sh->sz_ev = 0;
+        fs->sh->sz_ev_t = 0;
+        for (uint32_t k = 0; k < FS_NODES_MAX; k++) fs->sh->sz_ack[k] = ~0ull;
+        fs->sh->sz = (fs_sz_t){ .seq = sb->resize_seq, .nblocks = sb->nblocks, .fixed = sb->fixed_blocks, .ag_count = sb->ag_count };
+        st(&fs->sh->rq.seq, sb->resize_seq);
+        live_set(fs->sh, sb);
     } else {
-        publish(sb->resize_seq, sb->nblocks, sb->fixed_blocks, sb->ag_count);   /* 確定させたノードが、公開する前に止まっていた */
-        if (fs->node == 0) st(&s_live.seq, ~0ull);   /* 全部のノードが取り込んでから、見せる容量を直す */
+        publish(fs->sh, sb->resize_seq, sb->nblocks, sb->fixed_blocks, sb->ag_count);   /* 確定させたノードが、公開する前に止まっていた */
+        if (fs->node == 0) st(&fs->sh->live.seq, ~0ull);   /* 全部のノードが取り込んでから、見せる容量を直す */
     }
     fs->sz_seq = sb->resize_seq;
     fs->sz_pos = 0;
-    st(&s_ack[fs->node], sb->resize_seq);
+    st(&fs->sh->sz_ack[fs->node], sb->resize_seq);
 }
 
 static void rsztx_done(vfs_op_t *op)
@@ -85,33 +79,33 @@ static void rsztx_done(vfs_op_t *op)
     fs->rsz_busy = 0;
     if (op->status == VFS_OK) {
         if (fs->multi) fs_node_stop_point(fs, FS_SP_SIZE);   /* 試験: 確定した後、公開する前に止める */
-        publish(ld(&s_rq.seq), s_rq.nblocks, s_rq.fixed, s_rq.ag_count);
-    } else if (op->status != VFS_EAGAIN) __atomic_store_n(&s_rq.err, (uint32_t)op->status, __ATOMIC_RELEASE);
+        publish(fs->sh, ld(&fs->sh->rq.seq), fs->sh->rq.nblocks, fs->sh->rq.fixed, fs->sh->rq.ag_count);
+    } else if (op->status != VFS_EAGAIN) __atomic_store_n(&fs->sh->rq.err, (uint32_t)op->status, __ATOMIC_RELEASE);
     fs_wake(fs);
 }
 
 /* 公開された大きさを取り込む(ノードの step ごと)。1 ノードでは拡張の操作から呼ぶ */
 void fs_size_step(fs_t *fs)
 {
-    const uint64_t seq = ld(&s_sz.seq);
+    const uint64_t seq = ld(&fs->sh->sz.seq);
     if (seq != fs->sz_seq) {
-        const uint32_t nag = s_sz.ag_count;
-        const uint64_t nb = s_sz.nblocks;
+        const uint32_t nag = fs->sh->sz.ag_count;
+        const uint64_t nb = fs->sh->sz.nblocks;
         if (fs->sz_pos < fs->sbc.ag_count) fs->sz_pos = fs->sbc.ag_count;
         for (uint32_t n = 0; n < SZ_STEP && fs->sz_pos < nag; n++, fs->sz_pos++) fs_alloc_new_ag(fs, fs->sz_pos, nb);
         if (fs->sz_pos < nag) return;
         fs->sbc.nblocks = fs->sbc.cap_blocks = nb;
-        fs->sbc.fixed_blocks = s_sz.fixed;
+        fs->sbc.fixed_blocks = fs->sh->sz.fixed;
         fs->sbc.ag_count = nag;
         fs->sbc.resize_seq = seq;
         if (fs->nblocks < nb) fs->nblocks = nb;
         fs_alloc_grown(fs);
         fs->sz_pos = 0;
         fs->sz_seq = seq;
-        st(&s_ack[fs->node], seq);
+        st(&fs->sh->sz_ack[fs->node], seq);
         fs_wake(fs);
     }
-    if (ld(&s_rq.seq) > seq && fs->multi && !fs->rsz_busy && fs_alloc_can_grow(fs, fs->sbc.ag_count - 1u)) {
+    if (ld(&fs->sh->rq.seq) > seq && fs->multi && !fs->rsz_busy && fs_alloc_can_grow(fs, fs->sbc.ag_count - 1u)) {
         kmemset(&fs->rsz_op, 0, sizeof(fs->rsz_op));
         fs->rsz_op.type = VFS_OP_RSZTX_;
         fs->rsz_op.done = rsztx_done;
@@ -121,12 +115,12 @@ void fs_size_step(fs_t *fs)
         fs->rsz_busy = 1;
         fs_op_enqueue(fs, &fs->rsz_op);
     }
-    if (fs->node == 0 && ld(&s_live.seq) != fs->sz_seq && fs_size_current(fs)) {
+    if (fs->node == 0 && ld(&fs->sh->live.seq) != fs->sz_seq && fs_size_current(fs)) {
         if (fs->multi) {
-            if (!fs_node_all_up()) return;
-            for (uint32_t k = 0; k < fs_node_count(); k++) if (ld(&s_ack[k]) != fs->sz_seq) return;
+            if (!fs_node_all_up(fs->sh)) return;
+            for (uint32_t k = 0; k < fs_node_count(); k++) if (ld(&fs->sh->sz_ack[k]) != fs->sz_seq) return;
         }
-        live_set(&fs->sbc);
+        live_set(fs->sh, &fs->sbc);
     }
 }
 
@@ -159,15 +153,15 @@ int fs_rsztx_step(fs_t *fs, vfs_op_t *op)
 {
     const uint32_t last = fs->sbc.ag_count - 1u;
     uint32_t cb2 = 0;
-    if (!fs_size_pending()) FAIL(op, VFS_EAGAIN);
+    if (!fs_size_pending(fs->sh)) FAIL(op, VFS_EAGAIN);
     TRY(op, sb_res(fs, op, &cb2));
-    if (((const fs_sb_t *)(const void *)fs_bdata(fs, fs->sb_cb))->resize_seq >= s_rq.seq) FAIL(op, VFS_OK);   /* 止まったノードが確定させていた */
+    if (((const fs_sb_t *)(const void *)fs_bdata(fs, fs->sb_cb))->resize_seq >= fs->sh->rq.seq) FAIL(op, VFS_OK);   /* 止まったノードが確定させていた */
     if (!fs_alloc_can_grow(fs, last)) FAIL(op, VFS_EAGAIN);   /* 譲った: 新しい所有者がやる */
-    TRY(op, fs_alloc_grow_prep(fs, last, s_rq.nblocks, op));
+    TRY(op, fs_alloc_grow_prep(fs, last, fs->sh->rq.nblocks, op));
     TRY(op, fs_txn_begin(fs, op, 8));
     /* ---- 変える(ここから待たない)---- */
-    fs_alloc_grow(fs, last, s_rq.nblocks);
-    sb_put(fs, cb2, s_rq.nblocks, s_rq.nblocks, s_rq.fixed, s_rq.ag_count, s_rq.seq);
+    fs_alloc_grow(fs, last, fs->sh->rq.nblocks);
+    sb_put(fs, cb2, fs->sh->rq.nblocks, fs->sh->rq.nblocks, fs->sh->rq.fixed, fs->sh->rq.ag_count, fs->sh->rq.seq);
     fs_txn_end(fs, op);
     FAIL(op, VFS_OK);   /* 確定してから done(公開)*/
 }
@@ -177,8 +171,8 @@ static int write_agds(fs_t *fs, vfs_op_t *op)
 {
     static uint8_t s_b[FS_BLOCK] __attribute__((aligned(64)));
     fs_sb_t nb = fs->sbc;   /* 足した後の形で長さを計算する */
-    nb.nblocks = s_rq.nblocks;
-    for (uint32_t n = 0; n < RSZ_STEP && fs->rsz_pos < s_rq.ag_count && op->p.io_pending < RSZ_IOS && !op->p.io_err; n++) {
+    nb.nblocks = fs->sh->rq.nblocks;
+    for (uint32_t n = 0; n < RSZ_STEP && fs->rsz_pos < fs->sh->rq.ag_count && op->p.io_pending < RSZ_IOS && !op->p.io_err; n++) {
         const uint32_t ag = fs->rsz_pos;
         const uint64_t blk = fs_agd_blk(&nb, ag);
         fs_io_t *io = fs_io_alloc(fs, 1);
@@ -196,7 +190,7 @@ static int write_agds(fs_t *fs, vfs_op_t *op)
         op->p.io_pending++;
         fs->rsz_pos++;
     }
-    return fs->rsz_pos >= s_rq.ag_count || op->p.io_err;
+    return fs->rsz_pos >= fs->sh->rq.ag_count || op->p.io_err;
 }
 void fs_resize_io_done(fs_t *fs, fs_io_t *io, int status)
 {
@@ -216,8 +210,8 @@ int fs_resize_step(fs_t *fs, vfs_op_t *op)
     switch (op->off) {
     case RS_START: {
         blk_vol_info_t vi;
-        if (fs->frozen || (fs->multi && !fs_node_all_up())) FAIL(op, VFS_EBUSY);
-        if (ld(&s_live.seq) != ld(&s_sz.seq) || fs_size_pending()) FAIL(op, VFS_EBUSY);   /* 前の変更がまだ行き渡っていない(引き継ぎの後)*/
+        if (fs->frozen || (fs->multi && !fs_node_all_up(fs->sh))) FAIL(op, VFS_EBUSY);
+        if (ld(&fs->sh->live.seq) != ld(&fs->sh->sz.seq) || fs_size_pending(fs->sh)) FAIL(op, VFS_EBUSY);   /* 前の変更がまだ行き渡っていない(引き継ぎの後)*/
         if (fs->ops->vol_info(fs->vol, &vi) != BLK_OK) FAIL(op, VFS_EIO);
         const uint64_t vb = vi.nblk / FS_BLOCK_LBAS, t = fs->rsz_arg ? fs->rsz_arg / FS_BLOCK_LBAS : vb;
         if (t > vb) {
@@ -236,10 +230,10 @@ int fs_resize_step(fs_t *fs, vfs_op_t *op)
         }
         /* 固定の分: 入らない末尾(前と後)と、足した AG の先頭 */
         const uint64_t c0 = (uint64_t)sb->ag_count * sb->ag_blocks, c1 = agc * sb->ag_blocks;
-        s_rq.nblocks = t;
-        s_rq.ag_count = (uint32_t)agc;
-        s_rq.fixed = sb->fixed_blocks - (sb->nblocks > c0 ? sb->nblocks - c0 : 0u) + (t > c1 ? t - c1 : 0u) + (agc - sb->ag_count) * head;
-        s_rq.err = 0;
+        fs->sh->rq.nblocks = t;
+        fs->sh->rq.ag_count = (uint32_t)agc;
+        fs->sh->rq.fixed = sb->fixed_blocks - (sb->nblocks > c0 ? sb->nblocks - c0 : 0u) + (t > c1 ? t - c1 : 0u) + (agc - sb->ag_count) * head;
+        fs->sh->rq.err = 0;
         fs->rsz_pos = sb->ag_count;
         op->off = RS_AGD;
         return 0;
@@ -247,9 +241,9 @@ int fs_resize_step(fs_t *fs, vfs_op_t *op)
     case RS_AGD: {
         /* 数えていない印を先に付ける(前の大きい FS の表の残りを、取り込みが数え済みと見ないように)*/
         const uint32_t p0 = fs->rsz_pos;
-        if (g_fs_test_rsz_nodesc) fs->rsz_pos = s_rq.ag_count;
+        if (g_fs_test_rsz_nodesc) fs->rsz_pos = fs->sh->rq.ag_count;
         const int fin = write_agds(fs, op);
-        for (uint32_t ag = p0; ag < fs->rsz_pos; ag++) fs_alloc_clear_ag(ag);
+        for (uint32_t ag = p0; ag < fs->rsz_pos; ag++) fs_alloc_clear_ag(fs->sh, ag);
         if (fin) op->off = RS_AGD_WAIT;
         POLL(op);
     }
@@ -257,25 +251,25 @@ int fs_resize_step(fs_t *fs, vfs_op_t *op)
         if (op->p.io_pending) POLL(op);
         if (op->p.io_err) FAIL(op, op->p.io_err);
         if (fs->failed) FAIL(op, VFS_EIO);
-        st(&s_rq.seq, sb->resize_seq + 1u);   /* 求めを出す */
+        st(&fs->sh->rq.seq, sb->resize_seq + 1u);   /* 求めを出す */
         op->off = RS_TXN;
         return 0;
     case RS_TXN:
         if (!fs->multi) {
             if (!fs_rsztx_step(fs, op)) return 0;
-            if (op->status != VFS_OK) { st(&s_rq.seq, ld(&s_sz.seq)); return 1; }
-            publish(s_rq.seq, s_rq.nblocks, s_rq.fixed, s_rq.ag_count);
-        } else if (fs_size_pending()) {
-            const uint32_t e = __atomic_load_n(&s_rq.err, __ATOMIC_ACQUIRE);
+            if (op->status != VFS_OK) { st(&fs->sh->rq.seq, ld(&fs->sh->sz.seq)); return 1; }
+            publish(fs->sh, fs->sh->rq.seq, fs->sh->rq.nblocks, fs->sh->rq.fixed, fs->sh->rq.ag_count);
+        } else if (fs_size_pending(fs->sh)) {
+            const uint32_t e = __atomic_load_n(&fs->sh->rq.err, __ATOMIC_ACQUIRE);
             if (e == 0) POLL(op);
-            st(&s_rq.seq, ld(&s_sz.seq));
+            st(&fs->sh->rq.seq, ld(&fs->sh->sz.seq));
             FAIL(op, (int)e);
         }
         op->off = RS_ADOPT;
         return 0;
     case RS_ADOPT:
         if (!fs->multi) fs_size_step(fs);
-        if (ld(&s_live.seq) != ld(&s_sz.seq)) POLL(op);
+        if (ld(&fs->sh->live.seq) != ld(&fs->sh->sz.seq)) POLL(op);
         osal_log(OSAL_LOG_INFO, "fs: 拡張した: %llu MiB、AG %u 個、%llu us\n", (unsigned long long)(sb->nblocks / mib), sb->ag_count,
                  (unsigned long long)get_us_from(fs->rsz_t0));
         FAIL(op, VFS_OK);
@@ -283,7 +277,7 @@ int fs_resize_step(fs_t *fs, vfs_op_t *op)
         /* 先に見せる空きを減らしてから使用量を見る(並行する書きが、見た後に上限を超えないように)*/
         fs->rsz_hid = fs_size_hidden(fs);
         if (fs->rsz_arg <= sb->fixed_blocks) FAIL(op, VFS_ENOSPC);
-        if (sb->nblocks - fs->rsz_arg > fs->rsz_hid) st(&s_live.hidden, sb->nblocks - fs->rsz_arg);
+        if (sb->nblocks - fs->rsz_arg > fs->rsz_hid) st(&fs->sh->live.hidden, sb->nblocks - fs->rsz_arg);
         op->off = RS_CAP_TXN;
         POLL(op);
     }
@@ -291,7 +285,7 @@ int fs_resize_step(fs_t *fs, vfs_op_t *op)
         const uint64_t cap = fs->rsz_arg, hid = sb->nblocks - cap, fr = fs_free_blocks_total(fs);
         uint32_t cb2 = 0;
         if (cap < sb->cap_blocks && fr < hid) {
-            st(&s_live.hidden, fs->rsz_hid);
+            st(&fs->sh->live.hidden, fs->rsz_hid);
             osal_log(OSAL_LOG_WARN, "fs: 縮小を断る: 使用量が %llu MiB で、新しい上限 %llu MiB を超えている\n",
                      (unsigned long long)((sb->nblocks - fr) / mib), (unsigned long long)(cap / mib));
             FAIL(op, VFS_ENOSPC);
@@ -299,11 +293,11 @@ int fs_resize_step(fs_t *fs, vfs_op_t *op)
         int r = sb_res(fs, op, &cb2);
         if (r == 0) r = fs_txn_begin(fs, op, 4);
         if (r == FS_MISS || r == FS_POLL) POLL(op);
-        if (r < 0) { st(&s_live.hidden, fs->rsz_hid); FAIL(op, -r); }
+        if (r < 0) { st(&fs->sh->live.hidden, fs->rsz_hid); FAIL(op, -r); }
         sb_put(fs, cb2, sb->nblocks, cap, sb->fixed_blocks, sb->ag_count, sb->resize_seq);
         fs_txn_end(fs, op);
         sb->cap_blocks = cap;
-        live_set(sb);
+        live_set(fs->sh, sb);
         osal_log(OSAL_LOG_INFO, "fs: 容量の上限を %llu MiB にした(ボリュームの形は %llu MiB のまま)\n", (unsigned long long)(cap / mib),
                  (unsigned long long)(sb->nblocks / mib));
         fs_wake(fs);
@@ -316,22 +310,21 @@ int fs_resize_step(fs_t *fs, vfs_op_t *op)
 
 /* ---- ブロック側の知らせ(UFS_EV_VOL_RESIZE)---- 受けた所では覚えるだけ。ノード 0 の step が操作を始める。freeze の間や
  * ほかの管理の操作の間は待つ。断った結果はログに残す */
-void fs_size_event(uint64_t nblk) { st(&s_ev, nblk + 1u); }
-static uint64_t s_ev_run;
+void fs_size_event(fs_sh_t *sh, uint64_t nblk) { st(&sh->sz_ev, nblk + 1u); }
 static void ev_done(void *arg, int status)
 {
-    (void)arg;
-    if (status == -VFS_EBUSY) return;   /* s_ev は残っている: 少し待ってやり直す */
-    uint64_t v = s_ev_run;              /* 途中で新しい知らせが来ていれば、それは残す */
-    (void)__atomic_compare_exchange_n(&s_ev, &v, 0u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-    s_ev_t = 0;
+    fs_sh_t *const sh = (fs_sh_t *)arg;
+    if (status == -VFS_EBUSY) return;   /* sh->sz_ev は残っている: 少し待ってやり直す */
+    uint64_t v = sh->sz_ev_run;              /* 途中で新しい知らせが来ていれば、それは残す */
+    (void)__atomic_compare_exchange_n(&sh->sz_ev, &v, 0u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    sh->sz_ev_t = 0;
     if (status) osal_log(OSAL_LOG_ERR, "fs: ブロック側の求めた容量にできない(%d)\n", status);
 }
 void fs_size_event_poll(fs_t *fs)
 {
-    const uint64_t v = ld(&s_ev);
-    if (v == 0 || !fs->mounted || fs->frozen || fs->ctl_op.p.in_list || (s_ev_t && !timeout_ms(s_ev_t, 20))) return;
-    s_ev_t = timer_now();
-    s_ev_run = v;
-    (void)ufs_resize(0, v - 1u, ev_done, NULL);
+    const uint64_t v = ld(&fs->sh->sz_ev);
+    if (v == 0 || !fs->mounted || fs->frozen || fs->ctl_op.p.in_list || (fs->sh->sz_ev_t && !timeout_ms(fs->sh->sz_ev_t, 20))) return;
+    fs->sh->sz_ev_t = timer_now();
+    fs->sh->sz_ev_run = v;
+    (void)ufs_resize(fs->sh->id, v - 1u, ev_done, fs->sh);
 }

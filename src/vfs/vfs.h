@@ -239,6 +239,7 @@ typedef struct {
     struct vfs_op *fnext, *fprev;
     uint8_t  routed;         /* ノードへ送った(完了は送り手へ返す)*/
     uint8_t  fnode;          /* 送ったノード */
+    void    *sh;             /* 送った FS の共有の状態(fs_sh_t)*/
     void    *mk;             /* 段階 12 の区切り 3: inode の作成を頼んでいる枠(fs_mkslot_t)*/
     uint32_t why;            /* 最後に知らせを待った所(fs_file.c / fs_ops.c の行。nodestat wait で出す)*/
 } vfs_op_priv_t;

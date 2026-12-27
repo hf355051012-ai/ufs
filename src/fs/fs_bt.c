@@ -75,7 +75,7 @@ static void ddel(uint8_t *leaf, int slot)
 /* 葉を 2 つに分ける(バイト数で半分)。左に残す数 */
 static int dsplit(fs_t *fs, uint8_t *l, uint8_t *r)
 {
-    uint8_t *s = fs->sc_leaf;
+    uint8_t *s = fs->cr->sc_leaf;
     kmemcpy(s, l, FS_BLOCK);
     fs_btn_t *ln = (fs_btn_t *)(void *)l;
     const int total = ln->nkeys;
