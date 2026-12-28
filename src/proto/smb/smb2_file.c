@@ -249,7 +249,7 @@ static int st_open_on(const vfs_fh_t *fh)
     return 0;
 }
 static struct {
-    uint64_t opened, created, closed, reads, writes, rbytes, wbytes, dir_entries, renames, deletes, submit_fail;
+    uint64_t opened, created, closed, reads, writes, rbytes, wbytes, dir_entries, renames, deletes, submit_fail, ren_others, only_miss;
 } s_st;
 
 /* ---- 小物 ---- */
@@ -343,6 +343,9 @@ static int submit(smb_slot_t *sl, vfs_fs_t fs, int type, int (*cont)(smb_slot_t 
 
 uint32_t smb2_map_access(uint32_t a);
 static void op_reset(smb_slot_t *sl) { kmemset(&sl->r.op, 0, sizeof(sl->r.op)); }
+/* U16: 名前で消す・名前を変える操作に「名前の指すものが、開いている fh のときだけ」の条件を付ける。開いた後に名前が変わり(NFS や
+ * もう 1 台のコントローラから、など)、同じ名前に別のファイルがあっても、それには触らない */
+static void op_only(vfs_op_t *op, const vfs_fh_t *fh) { op->only_ino = fh->ino; op->only_gen = fh->gen; }
 
 /* ---- 開いたもの ---- */
 static void lk_drop_open(uint32_t oi, uint32_t ogen);
@@ -1353,7 +1356,11 @@ static int do_oplock_break(smb_slot_t *sl)
 #define SMB_DROPOPS 16u
 static struct { int busy; vfs_op_t op; vfs_cred_t cred; char name[NAME_MAX_ + 1u]; } s_dop[SMB_DROPOPS];
 static uint64_t s_dop_full;
-static void dop_done(vfs_op_t *op) { *(int *)op->ctx = 0; }
+static void dop_done(vfs_op_t *op)
+{
+    if (op->status == VFS_ENOENT) s_st.only_miss++;
+    *(int *)op->ctx = 0;
+}
 
 /* 閉じる開いたもの o が消す役(doc / bdoc)を持つとき、渡す先: 消すもの(元のファイルか、o のストリームか)を開いている
  * ほかの開いたもの。元のファイルなら、そのストリームの開いたものにも渡す(smb2.streams.delete)*/
@@ -1393,6 +1400,9 @@ static void doc_target(const open_t *o, vfs_fh_t *dir, const char **name, int *r
     else { *dir = o->parent; *name = o->leaf; *rmdir = o->is_dir; }
 }
 
+/* 消すものの fh(doc_target の名前が指しているはずのもの)*/
+static const vfs_fh_t *doc_fh(const open_t *o) { return doc_base(o) ? file_of(o) : &o->fh; }
+
 /* 戻り値 0 = 済んだ、-1 = 消す枠が無い(後でもう一度呼ぶ)*/
 static int drop_doc(open_t *o)
 {
@@ -1412,6 +1422,7 @@ static int drop_doc(open_t *o)
         op->type = rmdir ? VFS_OP_RMDIR : VFS_OP_REMOVE;
         op->fh = dir;
         op->name = s_dop[k].name;
+        op_only(op, doc_fh(o));
         op->cred = &s_dop[k].cred;   /* uid 0: 消すことは開いたときに認められている */
         op->done = dop_done;
         op->ctx = &s_dop[k].busy;
@@ -3154,6 +3165,7 @@ static int close_finish(smb_slot_t *sl)
         sl->r.op.fh = dir;
         kstrlcpy((char *)sl->scratch, nm, NAME_MAX_ + 1u);
         sl->r.op.name = (const char *)sl->scratch;
+        op_only(&sl->r.op, doc_fh(o));
         smb2_req_cred(sl, &sl->r.cred);
         if (o->is_stream) sl->r.cred.uid = sl->r.cred.gid = 0;   /* 消すことは開いたときに元のファイルで認められている */
         return submit(sl, o->fs, rmdir ? VFS_OP_RMDIR : VFS_OP_REMOVE, close_after_remove);
@@ -3193,6 +3205,7 @@ static int close_after_attr(smb_slot_t *sl)
 static int close_after_remove(smb_slot_t *sl)
 {
     open_t *o = open_of(sl);
+    if (sl->r.op.status == VFS_ENOENT) s_st.only_miss++;   /* 名前がもう無いか、別のファイルを指している: 何も消していない(Samba と同じく成功で答える)*/
     if (sl->r.op.status == VFS_OK && doc_base(o)) {   /* ストリームを消しただけなら知らせない */
         s_st.deletes++;
         nt_name(o, o->path, NA_REMOVED);
@@ -4066,6 +4079,7 @@ static int st_ren_after_lookup(smb_slot_t *sl)
     op_reset(sl);
     sl->r.op.fh = o->sdir;
     sl->r.op.name = o->sname;
+    op_only(&sl->r.op, &o->fh);
     sl->r.op.fh2 = o->sdir;
     sl->r.op.name2 = sl->r.sname;
     smb2_req_cred(sl, &sl->r.cred);
@@ -4076,8 +4090,12 @@ static int st_ren_after_lookup(smb_slot_t *sl)
 static int st_ren_done(smb_slot_t *sl)
 {
     if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
-    open_t *o = open_of(sl);
-    kstrlcpy(o->sname, sl->r.sname, sizeof(o->sname));
+    const vfs_fh_t fh = open_of(sl)->fh;
+    /* 同じストリームを開いているもの全部(ストリームは名前を 1 つしか持たない。U16)*/
+    O_FH_EACH(c, &fh) {
+        open_t *x = &s_open[c - 1u];
+        if (x->in_use && x->is_stream && fh_eq(&x->fh, &fh)) kstrlcpy(x->sname, sl->r.sname, sizeof(x->sname));
+    }
     return si_ok(sl);
 }
 
@@ -4102,6 +4120,7 @@ static int st_def_after_base(smb_slot_t *sl)
     sl->r.op.fh = o->sdir;
     kstrlcpy((char *)sl->scratch, o->sname, NAME_MAX_ + 1u);
     sl->r.op.name = (const char *)sl->scratch;
+    op_only(&sl->r.op, &o->fh);
     smb2_req_cred(sl, &sl->r.cred);
     sl->r.cred.uid = sl->r.cred.gid = 0;
     return submit(sl, o->fs, VFS_OP_REMOVE, st_def_done);
@@ -4437,32 +4456,56 @@ static int rename_after_check(smb_slot_t *sl)
     sl->r.op.fh = o->parent;
     kstrlcpy((char *)sl->scratch, o->leaf, NAME_MAX_ + 1u);
     sl->r.op.name = (const char *)sl->scratch;
+    op_only(&sl->r.op, &o->fh);
     sl->r.op.fh2 = dir;
     sl->r.op.name2 = (const char *)sl->scratch + 512;
     smb2_req_cred(sl, &sl->r.cred);
     return submit(sl, o->fs, VFS_OP_RENAME, rename_done);
 }
 
+/* 名前を変えた後: 同じファイルを同じ名前(親 op.fh と、scratch の元の名前)で開いているもの全部の名前を直す。消す役は最後に閉じる
+ * ものへ渡るので、直さないと古い名前で消しにいく(U16)。別の名前(ハードリンク)で開いたものはそのまま */
+static void rename_opens(smb_slot_t *sl, const open_t *o, int same_dir)
+{
+    const vfs_fh_t fh = o->fh, od = sl->r.op.fh, nd = sl->r.op.fh2;
+    const char *const on = (const char *)sl->scratch, *const nn = (const char *)sl->scratch + 512;
+    const uint32_t gen = o->share_gen;
+    const int cf = vfs_casefold(o->fs);
+    O_FH_EACH(c, &fh) {
+        open_t *x = &s_open[c - 1u];
+        if (!x->in_use || x->is_stream || !fh_eq(&x->fh, &fh)) continue;
+        if (x != o && (!fh_eq(&x->parent, &od) || !(kstrcmp(x->leaf, on) == 0 || (cf && ascii_ieq_(x->leaf, on))))) continue;
+        /* path は共有の根からの名前。根の違う共有(段階 17.2)で開いたものは、同じディレクトリの中なら最後の部分だけ替える */
+        if (x->share_gen == gen) kstrlcpy(x->path, sl->r.name, sizeof(x->path));
+        else if (same_dir) {
+            const uint32_t pl = (uint32_t)(kstrlen(x->path) - kstrlen(x->leaf));
+            kstrlcpy(x->path + pl, nn, sizeof(x->path) - pl);
+        }
+        x->parent = nd;
+        kstrlcpy(x->leaf, nn, sizeof(x->leaf));
+        o_set_path(x);   /* path が変わった: パスのハッシュと見張りの桶を掛け直す(段階 10、PLAN.md 7.1 の区切り D)*/
+        if (s_o_w[oix(x)]) nt_rekey(s_o_w[oix(x)] - 1u);
+        if (x != o) s_st.ren_others++;
+    }
+}
+
 static int rename_done(smb_slot_t *sl)
 {
     if (sl->r.op.status != VFS_OK) return smb_err(sl, st_of(sl->r.op.status));
     open_t *o = open_of(sl);
+    int same_dir;
     {
         /* 同じディレクトリの中なら RENAMED_OLD / NEW、違えば REMOVED と ADDED を知らせる */
         const uint32_t ol = (uint32_t)kstrlen(o->path) - (uint32_t)kstrlen(o->leaf);
         const uint32_t nl = (uint32_t)kstrlen(sl->r.name) - (uint32_t)kstrlen((const char *)sl->scratch + 512);
-        const int same_dir = ol == nl && kmemcmp(o->path, sl->r.name, ol) == 0;
+        same_dir = ol == nl && kmemcmp(o->path, sl->r.name, ol) == 0;
         nt_name(o, o->path, same_dir ? NA_OLD : NA_REMOVED);
         nt_name(o, sl->r.name, same_dir ? NA_NEW : NA_ADDED);
     }
     /* 親のディレクトリのリース: 元と行き先(違えば)を、ParentLeaseKey の同じものを除いてブレーク(dirlease.rename)*/
     dl_break(&o->parent, pkey_of(o));
     if (o->parent.ino != sl->r.op.fh2.ino || o->parent.fsid != sl->r.op.fh2.fsid) dl_break(&sl->r.op.fh2, pkey_of(o));
-    o->parent = sl->r.op.fh2;
-    kstrlcpy(o->leaf, (const char *)sl->scratch + 512, sizeof(o->leaf));
-    kstrlcpy(o->path, sl->r.name, sizeof(o->path));
-    o_set_path(o);   /* path が変わった: パスのハッシュと見張りの桶を掛け直す(段階 10、PLAN.md 7.1 の区切り D)*/
-    if (s_o_w[oix(o)]) nt_rekey(s_o_w[oix(o)] - 1u);
+    rename_opens(sl, o, same_dir);
     return si_ok(sl);
 }
 
@@ -5317,11 +5360,12 @@ void smb2_file_show(void)
 {
     const unsigned n = s_open_n;   /* 数は持っている(段階 10、PLAN.md 7.1 の区切り D)*/
     osal_log(OSAL_LOG_INFO, "smb2: 開いたもの %u(開いた %llu / 作った %llu / 閉じた %llu)、READ %llu 回 %llu バイト、"
-             "WRITE %llu 回 %llu バイト、ディレクトリの項目 %llu、名前の変え %llu、消した %llu、FS に出せない %llu\n",
+             "WRITE %llu 回 %llu バイト、ディレクトリの項目 %llu、名前の変え %llu、消した %llu、FS に出せない %llu、名前の変えでほかの開いたものも直した %llu、消す名前が別のものか無かった %llu\n",
              n, (unsigned long long)s_st.opened, (unsigned long long)s_st.created, (unsigned long long)s_st.closed,
              (unsigned long long)s_st.reads, (unsigned long long)s_st.rbytes, (unsigned long long)s_st.writes,
              (unsigned long long)s_st.wbytes, (unsigned long long)s_st.dir_entries, (unsigned long long)s_st.renames,
-             (unsigned long long)s_st.deletes, (unsigned long long)s_st.submit_fail);
+             (unsigned long long)s_st.deletes, (unsigned long long)s_st.submit_fail,
+             (unsigned long long)s_st.ren_others, (unsigned long long)s_st.only_miss);
     const unsigned nh = s_hold_n, nl = s_hold_nl, nb = s_hold_nb;
     osal_log(OSAL_LOG_INFO, "smb2: oplock / リース: いま %u(リース %u、応答待ち %u)、与えた リース %llu / oplock %llu、ブレーク %llu"
              "(書き込みで %llu)、応答 %llu、期限切れ %llu、開く要求を待たせた %llu。ロック: 置いた %llu、衝突 %llu、待たせた %llu\n",

@@ -42,6 +42,7 @@ typedef struct {
     uint64_t lk_owner;
     uint32_t lk_type, pad2;
     uint64_t tag;            /* 段階 13.4: 頼む側が振る操作の番号(所有者は確定した txn に残す)*/
+    uint64_t only_ino, only_gen;   /* U16: REMOVE / RMDIR / RENAME の条件 */
 } m_op_t;   /* 続けて name、name2(0 で終える。無ければ長さ 0xFFFFFFFF)、データの頭 */
 typedef struct { mhdr_t h; uint64_t off; } m_data_t;
 typedef struct {
@@ -254,6 +255,8 @@ static int rq_send(uint32_t i)
         m->lk_owner = op->lk_owner | VFS_LOWN_PEER;   /* 所有者の表では相方の客の持ち主 */
         m->lk_type = op->lk_type;
         m->tag = r->tag;
+        m->only_ino = op->p.only_ino;
+        m->only_gen = op->p.only_gen;
         m->out_off = m->in_off + r->in_bytes;
         uint32_t pos = sizeof(*m);
         const uint32_t n1 = op->name ? (uint32_t)kstrnlen(op->name, 255u) : NAME_NONE;
@@ -420,6 +423,8 @@ static void on_op(const m_op_t *m, uint32_t len)
     op->origin = m->origin;
     op->lk_owner = m->lk_owner;
     op->fwd_tag = m->tag;   /* 段階 13.4: FS が確定した txn に残す */
+    op->only_ino = m->only_ino;
+    op->only_gen = m->only_gen;
     op->lk_type = m->lk_type;
     uint32_t pos = sizeof(*m);
     const uint8_t *b = (const uint8_t *)m;
@@ -723,9 +728,13 @@ int vfs_fwd_submit(vfs_fs_t fs, vfs_op_t *op)
     if (!vfs_fwd_remote(fs) || op == NULL || op->type <= 0 || op->type >= VFS_OP_MOUNT_) return -VFS_EINVAL;
     if (op->p.in_list) return -VFS_EBUSY;
     const uint32_t origin = op->origin;
+    const uint64_t oino = op->only_ino, ogen = op->only_gen;
     op->origin = 0;
+    op->only_ino = op->only_gen = 0;
     kmemset(&op->p, 0, sizeof(op->p));
     op->p.origin = origin;
+    op->p.only_ino = oino;
+    op->p.only_gen = ogen;
     op->p.fnode = (uint8_t)(fs - VFS_FWD_FS0);
     op->p.in_list = 1;
     op->p.t_submit = timer_now();
@@ -993,6 +1002,8 @@ static void fix_done(vfs_op_t *op)
 static void reissue(vfs_op_t *op, vfs_fs_t local, int committed)
 {
     op->origin = op->p.origin;
+    op->only_ino = op->p.only_ino;
+    op->only_gen = op->p.only_gen;
     if (op->done == iop_done) {   /* 答えを待たない外し / 弱め: 自分の表はもう正しい */
         op->status = VFS_OK;
         iop_done(op);

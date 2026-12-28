@@ -4130,6 +4130,81 @@ static int g_start(vfs_op_t *op)
     return vfs_submit(s_tfs, op);
 }
 
+/* U16: REMOVE / RMDIR / RENAME の条件(only_ino / only_gen)。名前が変わった後、古い名前に別のファイルがあっても触らない。
+ * nocond = 陰性対照: 条件を付けない(別のファイルが消えて不合格になる)*/
+int fs_only_test(int nocond)
+{
+    uart_printf("[fsonly] 同じファイルのときだけ消す・名前を変える%s\n", nocond ? "(陰性対照: 条件を付けない)" : "");
+    if (vols_fresh(64) != 0) return -1;
+    if (fs_mkfs(blk_emul_ops(), s_T, &s_mkopt) != 0 || do_mount(s_T) != 0) { uart_printf("[fsonly] !! mkfs / mount\n"); return -1; }
+    int bad = 0;
+    static vfs_op_t op;
+    vfs_fh_t root, dir[2];
+    (void)vfs_root(0, &root);
+#define CHK(cond, ...) do { if (!(cond)) { if (bad++ < 8) { uart_printf("  NG " __VA_ARGS__); uart_printf("\n"); } } } while (0)
+#define MK(ty, d, nm, out) do { memset(&op, 0, sizeof(op)); op.type = (ty); op.fh = (d); op.name = (nm); op.flags = (ty) == VFS_OP_CREATE ? VFS_CF_EXCL : 0u; \
+        CHK(run_op(&op) == VFS_OK, "作成 %s %d", (nm), op.status); (out) = op.out_fh; } while (0)
+#define ONLY(ty, d, nm, d2, nm2, f, dg) do { memset(&op, 0, sizeof(op)); op.type = (ty); op.fh = (d); op.name = (nm); op.fh2 = (d2); op.name2 = (nm2); \
+        if (!nocond) { op.only_ino = (f).ino; op.only_gen = (f).gen + (dg); } (void)run_op(&op); } while (0)
+#define IS(d, nm, f, what) do { memset(&op, 0, sizeof(op)); op.type = VFS_OP_LOOKUP; op.fh = (d); op.name = (nm); \
+        CHK(run_op(&op) == VFS_OK && op.out_fh.ino == (f).ino && op.out_fh.gen == (f).gen, "%s: %s が違う(%d)", (what), (nm), op.status); } while (0)
+#define NONE(d, nm, what) do { memset(&op, 0, sizeof(op)); op.type = VFS_OP_LOOKUP; op.fh = (d); op.name = (nm); \
+        CHK(run_op(&op) == VFS_ENOENT, "%s: %s が残っている(%d)", (what), (nm), op.status); } while (0)
+    MK(VFS_OP_MKDIR, root, "d0", dir[0]);
+    MK(VFS_OP_MKDIR, root, "d1", dir[1]);
+    const vfs_fh_t none = { 0, 0, 0 };
+    for (uint32_t i = 0; i < 64u; i++) {   /* 複数ノードでは inode を受け持つノードがばらける */
+        const vfs_fh_t d = dir[i & 1u], e = dir[(i >> 1) & 1u];
+        char a[16], b[16], c[16];
+        (void)snprintf(a, sizeof(a), "a%u", i);
+        (void)snprintf(b, sizeof(b), "b%u", i);
+        (void)snprintf(c, sizeof(c), "c%u", i);
+        vfs_fh_t f, g, x, y;
+        const int isdir = i % 4u == 3u, mk = isdir ? VFS_OP_MKDIR : VFS_OP_CREATE, rm = isdir ? VFS_OP_RMDIR : VFS_OP_REMOVE;
+        MK(mk, d, a, f);
+        ONLY(VFS_OP_RENAME, d, a, e, b, f, 0);
+        CHK(op.status == VFS_OK && op.only_ino == 0, "合う条件の RENAME %d", op.status);
+        MK(mk, d, a, g);   /* 古い名前に別のもの */
+        ONLY(rm, d, a, none, NULL, f, 0);
+        CHK(op.status == VFS_ENOENT, "別のものを指す名前の削除が %d(ENOENT のはず)", op.status);
+        if (nocond) break;
+        IS(d, a, g, "削除を断った後");
+        ONLY(VFS_OP_RENAME, d, a, e, c, f, 0);
+        CHK(op.status == VFS_ENOENT, "別のものを指す名前の RENAME が %d(ENOENT のはず)", op.status);
+        IS(d, a, g, "RENAME を断った後");
+        NONE(e, c, "RENAME を断った後");
+        ONLY(rm, d, a, none, NULL, g, 1);
+        CHK(op.status == VFS_ENOENT, "世代の違う削除が %d(ENOENT のはず)", op.status);
+        ONLY(VFS_OP_RENAME, d, a, e, c, g, 1);
+        CHK(op.status == VFS_ENOENT, "世代の違う RENAME が %d(ENOENT のはず)", op.status);
+        IS(d, a, g, "世代の違う操作を断った後");
+        IS(e, b, f, "断った後");
+        ONLY(rm, e, b, none, NULL, f, 0);
+        CHK(op.status == VFS_OK, "合う条件の削除 %d", op.status);
+        NONE(e, b, "消した後");
+        /* 消したものの番号を使い回した別のもの(世代が違う)*/
+        MK(mk, e, b, x);
+        if (x.ino == f.ino) CHK(x.gen != f.gen, "使い回した inode の世代が同じ");
+        ONLY(rm, e, b, none, NULL, f, 0);
+        CHK(op.status == VFS_ENOENT, "消えたものの条件の削除が %d(ENOENT のはず)", op.status);
+        IS(e, b, x, "消えたものの条件の削除を断った後");
+        MK(mk, e, c, y);
+        (void)y;
+    }
+#undef MK
+#undef ONLY
+#undef IS
+#undef NONE
+    const int u = do_unmount();
+    fs_fsck_t fr;
+    const int fk = fsck_vol(s_T, 1, &fr);
+    CHK(u == 0 && fk == 0, "unmount %d fsck %d", u, fk);
+#undef CHK
+    if (nocond) uart_printf("[fsonly] 不合格 %d 件 -- %s\n", bad, bad ? "陰性対照どおり" : "!! 陰性対照で落ちない");
+    else uart_printf("[fsonly] %s\n", bad ? "不合格" : "合格");
+    return bad ? -1 : 0;
+}
+
 int fs_gate_test(int nogate)
 {
     uart_printf("[fsgate] ディレクトリの門と口%s\n", nogate ? "(陰性対照: 門を付けない)" : "");

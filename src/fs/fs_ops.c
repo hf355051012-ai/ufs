@@ -1142,12 +1142,46 @@ static void make_fill(fs_t *fs, const vfs_op_t *op, const fs_inode_t *dp, int ty
     }
 }
 
+/* この mount で作った inode の世代の覚え(U16)。ほかのノードが受け持つファイルを消す近道は inode を読まない(読むとトークンが
+ * 往復し、SMB の削除が 16 % 遅くなった)ので、世代もここで照らす。
+ *  - 書くのは inode を作るノードだけ。レーンの受け持ちは変わらず、止まったノードの分は同じ番号のまま引き継がれるので、番号 ino の
+ *    世代は必ず fs_route_ino(ino) の表にあり、作り直せば同じ場所が書き換わる。
+ *  - 照らす側は名前の項目のトークンを持つので、その間に ino が作り直されることはない(書きかけを見るのは別の番号のときだけ)。
+ *  - 合えば確か。無い・違うときは分からないだけなので inode を読む(確定しなかった作成の覚えが残ることがある)*/
+#define IG_BITS 15u
+typedef struct { uint64_t ino, gen, mid, pad; } ig_t;
+static ig_t s_ig[FS_NODES_MAX][1u << IG_BITS] __attribute__((aligned(64)));
+static ig_t *ig_at(uint32_t node, uint64_t ino, uint64_t mid)
+{
+    return &s_ig[node][((ino + mid * 0x632BE59BD9B4E019ull) * 0x9E3779B97F4A7C15ull) >> (64u - IG_BITS)];
+}
+static void ig_put(fs_t *fs, uint64_t ino, uint64_t gen)
+{
+    if (!fs->multi) return;
+    ig_t *e = ig_at((uint32_t)fs->node, ino, fs->sh->mid);
+    __atomic_store_n(&e->ino, 0u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&e->gen, gen, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->mid, fs->sh->mid, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->ino, ino, __ATOMIC_RELEASE);
+}
+static int ig_same(fs_t *fs, uint64_t ino, uint64_t gen)
+{
+    if (!fs->multi) return 0;
+    const ig_t *e = ig_at(fs_route_ino(ino), ino, fs->sh->mid);
+    if (__atomic_load_n(&e->ino, __ATOMIC_ACQUIRE) != ino) return 0;
+    const int ok = __atomic_load_n(&e->gen, __ATOMIC_RELAXED) == gen && __atomic_load_n(&e->mid, __ATOMIC_RELAXED) == fs->sh->mid;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return ok && __atomic_load_n(&e->ino, __ATOMIC_RELAXED) == ino;
+}
+
 /* 変える段: 番号 ino で inode を入れる(受け継ぐ ACL と長いリンクのブロックも)。0 / -1(読み出し専用に落とす誤り)*/
 static int make_inode(fs_t *fs, vfs_op_t *op, fs_inode_t *ni, uint64_t ino, const vfs_ace_t *inh, uint32_t n_inh,
                       const char *lnk, uint32_t lnk_len)
 {
     ni->ino = ino;
     ni->gen = op->p.txn;
+    ig_put(fs, ino, ni->gen);
     if (n_inh) {
         /* 受け継いだ ACL のブロック(txn_begin で 1 ブロック分の余裕を足してある)*/
         uint64_t pblk;
@@ -1548,6 +1582,7 @@ static int op_streamdir(fs_t *fs, vfs_op_t *op)
     const uint64_t now = vfs_time_from_unix_ns(osal_wallclock_ns());
     ni.ino = ino;
     ni.gen = op->p.txn;
+    ig_put(fs, ino, ni.gen);
     ni.type = FS_IT_DIR;
     ni.mode = 0777u;
     ni.uid = bp->uid;
@@ -1689,6 +1724,21 @@ void fs_drop_link(fs_t *fs, vfs_op_t *op, fs_inode_t *ip, uint32_t icb, int is_d
     }
 }
 
+/* U16: 名前の指すもの ino が、頼んだ人の思っているものか(only_ino が 0 なら条件なし)。inode の番号は使い回すので世代も照らす。
+ * 読みが要れば FS_MISS(何も変えていない)。inode を引くので、呼んだ後はディレクトリの枠を引き直す */
+static int only_ok(fs_t *fs, vfs_op_t *op, uint64_t ino)
+{
+    if (op->p.only_ino == 0) return 0;
+    if (op->p.only_ino != ino) return -VFS_ENOENT;
+    if (ig_same(fs, ino, op->p.only_gen)) { fs->ns.only_fast++; return 0; }
+    fs->ns.only_read++;
+    fs_inode_t *ip;
+    uint32_t cb;
+    const int r = fs_iget(fs, ino, &ip, &cb, op);
+    if (r < 0) return r;
+    return ip->gen == op->p.only_gen ? 0 : -VFS_ENOENT;
+}
+
 /* REMOVE / RMDIR */
 static int op_remove(fs_t *fs, vfs_op_t *op)
 {
@@ -1709,8 +1759,14 @@ static int op_remove(fs_t *fs, vfs_op_t *op)
     TRY(fs, op, fr);
     if (fr == 0) FAIL(op, VFS_ENOENT);
     const uint64_t tino = d->ino;
+    const uint32_t ttype = d->type;
     const uint32_t towner = fs->multi ? fs_route_ino(tino) : (uint32_t)fs->node;
-    if (!rmdir && d->type != FS_IT_DIR && !(dp->mode & 01000u) && towner != (uint32_t)fs->node && fs_node_up(fs->sh, towner)) {
+    if (op->p.only_ino != 0) {
+        TRY(fs, op, only_ok(fs, op, tino));
+        TRY(fs, op, iget_fh(fs, &op->fh, &dp, &dcb, op));
+        fs_extent_bt(fs, &dbt, dp, dcb);
+    }
+    if (!rmdir && ttype != FS_IT_DIR && !(dp->mode & 01000u) && towner != (uint32_t)fs->node && fs_node_up(fs->sh, towner)) {
         /* 区切り 3: inode はほかのノードが受け持つ。名前の項目を外し、「外した」の記録(FS_FI_K_DROP)を同じ txn で書く。
          * nlink は記録が届いたノードが減らす(inode を触らないのでトークンを受け渡さない)。sticky のディレクトリは
          * 持ち主を見るので前の形 */
@@ -1783,6 +1839,7 @@ static int op_rename(fs_t *fs, vfs_op_t *op)
     TRY(fs, op, r);
     if (r == 0) FAIL(op, VFS_ENOENT);
     const uint64_t sino = sdent->ino;
+    TRY(fs, op, only_ok(fs, op, sino));
     TRY(fs, op, iget_fh(fs, &op->fh2, &dd, &ddcb, op));
     fs_extent_bt(fs, &dbt, dd, ddcb);
     r = dir_find(fs, dd, &dbt, op->name2, dlen, &c, &ddent, &dcookie, op);
@@ -2803,9 +2860,11 @@ void fs_ops_priv_reset(vfs_op_t *op)
     const uint8_t fnode = op->p.fnode, gate = op->p.gate, snap = op->p.snap;
     void *const sh = op->p.sh;
     const uint32_t origin = op->p.origin;
-    const uint64_t t = op->p.t_submit, ftag = op->p.fwd_tag;
+    const uint64_t t = op->p.t_submit, ftag = op->p.fwd_tag, oino = op->p.only_ino, ogen = op->p.only_gen;
     kmemset(&op->p, 0, sizeof(op->p));
     op->p.fwd_tag = ftag;
+    op->p.only_ino = oino;
+    op->p.only_gen = ogen;
     op->p.routed = 1;
     op->p.fnode = fnode;
     op->p.snap = snap;
@@ -3233,9 +3292,10 @@ int vfs_submit(vfs_fs_t id, vfs_op_t *op)
     if (!fs->in_use || !fs->mounted) return -VFS_EINVAL;
     if (op->p.in_list) return -VFS_EBUSY;
     const uint32_t origin = op->origin;
-    const uint64_t ftag = op->fwd_tag;
+    const uint64_t ftag = op->fwd_tag, oino = op->only_ino, ogen = op->only_gen;
     op->origin = 0;
     op->fwd_tag = 0;
+    op->only_ino = op->only_gen = 0;
     /* ハンドルがこの FS の下に mount したスナップショットのものなら、そちらへ(段階 7)*/
     if (op->fh.fsid != fs->sbc.fsid) {
         for (uint32_t k = FS_SHS; k < FS_MAX_MOUNTS; k++)
@@ -3244,6 +3304,8 @@ int vfs_submit(vfs_fs_t id, vfs_op_t *op)
     kmemset(&op->p, 0, sizeof(op->p));
     op->p.origin = origin;
     op->p.fwd_tag = ftag;
+    op->p.only_ino = oino;
+    op->p.only_gen = ogen;
     op->status = 0;
     op->count = 0;
     op->eof = 0;
@@ -3272,6 +3334,12 @@ int vfs_root(vfs_fs_t id, vfs_fh_t *fh)
     fh->ino = g_fs[id].sbc.root_ino;
     fh->gen = 1;   /* mkfs が根を世代 1 で作る */
     return 0;
+}
+int vfs_casefold(vfs_fs_t id)
+{
+    id = vfs_fwd_local(id);
+    if (vfs_fwd_remote(id) || id >= FS_MAX_MOUNTS || !g_fs[id].mounted) return 0;
+    return (g_fs[id].sbc.feat_incompat & FS_INCOMPAT_CASEFOLD) != 0;
 }
 int vfs_fh_key(vfs_fs_t id, uint8_t key[16])
 {

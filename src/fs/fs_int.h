@@ -320,6 +320,7 @@ typedef struct {
 typedef struct fs_sh {
     uint32_t          id;                          /* FS の番号 */
     volatile uint8_t  gen;                         /* mount の世代(知らせに入れる)*/
+    uint64_t          mid;                         /* mount ごとの通しの番号(inode の世代の覚え ig_t の鍵。全部の FS で重ならない)*/
     struct fs        *fsn[FS_NODES_MAX];           /* ノードごとの状態 */
     uint64_t         *tok;                         /* トークンの表(2 << tok_bits 語。NULL = 1 ノードなので持たない)*/
     uint32_t          tok_bits;
@@ -646,7 +647,7 @@ typedef struct fs {
         uint64_t pool_fills, fi_out, fi_in, fi_acks;
         uint64_t ops_in, ops_routed;
         volatile uint64_t ops_done;   /* 送り手から受けて終えた操作(コア 0 の停止で流し切りを待つ、段階 12)*/
-        uint64_t mk_remote, mk_local, mk_collide, rm_remote, fi_ino;   /* 作成・削除をほかのノードへ頼んだ(区切り 3)*/
+        uint64_t mk_remote, mk_local, mk_collide, rm_remote, fi_ino, only_fast, only_read;   /* 作成・削除をほかのノードへ頼んだ(区切り 3)*/
     } ns;
 } fs_t;
 

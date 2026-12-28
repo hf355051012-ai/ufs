@@ -234,6 +234,7 @@ typedef struct {
     uint32_t  mrd;            /* トークンか、自分のメタデータの読みの完了を待っている(次に動かすときに下ろす)*/
     uint32_t origin;         /* vfs_op_t の origin を受けたもの */
     uint64_t fwd_tag;        /* vfs_op_t の fwd_tag を受けたもの(段階 13.4)*/
+    uint64_t only_ino, only_gen;   /* vfs_op_t の only_* を受けたもの(U16)*/
     struct vfs_op *next, *prev;
     /* 複数コア(段階 12): 送り手(プロトコルのコア)だけが触る。ノードは触らない */
     struct vfs_op *fnext, *fprev;
@@ -271,6 +272,9 @@ typedef struct vfs_op {
     /* 段階 13.4: 相手側のコントローラから転送された操作の番号(0 = 違う)。FS は変えた txn の記録にこれを残し、引き継いだ側が再生で
      * 「確定済みか」を見分ける(vfs_fwd_committed)。vfs_submit が受け取って 0 に戻す */
     uint64_t  fwd_tag;
+    /* U16: REMOVE / RMDIR / RENAME の条件。0 でなければ、name の指すものがこの inode・世代のときだけ行う(違えば ENOENT で、何も変えない)。
+     * 開いているものを名前で消す SMB が、名前の変わった後に別のファイルを消さないため。vfs_submit が受け取って 0 に戻す */
+    uint64_t  only_ino, only_gen;
     /* 範囲ロック(段階 13.3、VFS_OP_LOCK / LOCKT / LOCKU)*/
     uint64_t  lk_owner;
     uint32_t  lk_type;
@@ -329,6 +333,8 @@ int vfs_fwd_committed(vfs_fs_t id, uint64_t tag);
 int vfs_submit(vfs_fs_t fs, vfs_op_t *op);
 /* FS の根のハンドル(mount している間。根は作り直さないので世代はいつも 1)。0 = 成功 */
 int vfs_root(vfs_fs_t fs, vfs_fh_t *fh);
+/* 名前の大小文字(ASCII)を区別しない FS か。所有者でない FS は分からないので 0 */
+int vfs_casefold(vfs_fs_t fs);
 /* NFS のファイルハンドルの検査値の鍵(FS ごと。変わらない。段階 17.2)。0 = 成功 */
 int vfs_fh_key(vfs_fs_t fs, uint8_t key[16]);
 const char *vfs_op_name(int type);

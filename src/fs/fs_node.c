@@ -1947,6 +1947,8 @@ int fs_node_reset_shared(fs_sh_t *sh, uint64_t nblocks)
         for (uint32_t k = 0; k < FS_NODES_MAX; k++) s_stop[k] = 0;
         s_nn = s_cfg_n;
     }
+    static uint64_t s_mid;
+    sh->mid = ++s_mid;
     sh->gen++;
     sh->ag_gen = 1;
     sh->q_on = 0;
@@ -2116,9 +2118,10 @@ void fs_node_dump(fs_sh_t *sh, void (*pr)(const char *fmt, ...))
            (unsigned long long)f->st.over50_single, (unsigned long long)f->st.over50_accum, (unsigned long long)f->st.over50_jnl,
            (unsigned long long)f->st.step_hist[3], (unsigned long long)f->st.step_hist[4], (unsigned long long)f->st.step_hist[5],
            (unsigned long long)f->ns.nstep_max_us, (unsigned long long)f->ns.nstep_over50);
-        pr("    作成を頼んだ %llu(自分で作った %llu、名前がぶつかった %llu)、削除を頼んだ %llu、inode の記録を当てた %llu、"
+        pr("    作成を頼んだ %llu(自分で作った %llu、名前がぶつかった %llu)、削除を頼んだ %llu、同じファイルか: 覚えで分かった %llu / inode を読んだ %llu、inode の記録を当てた %llu、"
            "mount で捨てた作りかけ %llu\n", (unsigned long long)f->ns.mk_remote, (unsigned long long)f->ns.mk_local,
-           (unsigned long long)f->ns.mk_collide, (unsigned long long)f->ns.rm_remote, (unsigned long long)f->ns.fi_ino,
+           (unsigned long long)f->ns.mk_collide, (unsigned long long)f->ns.rm_remote, (unsigned long long)f->ns.only_fast,
+           (unsigned long long)f->ns.only_read, (unsigned long long)f->ns.fi_ino,
            (unsigned long long)f->st.pend_dropped);
         int any = 0;
         for (int t = 1; t < VFS_OP_MAX_; t++)
