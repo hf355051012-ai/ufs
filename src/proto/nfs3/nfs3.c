@@ -43,6 +43,7 @@ typedef struct {
     vfs_op_t      op;
     vfs_cred_t    cred;
     const nfs_export_t *exp;
+    uint32_t      exp_gen;     /* exp->gen(処理の間に消えて番号が使い回されたら、ハンドルを渡さない)*/
     rpc_call_t   *call;
     uint32_t      proc;
     int           phase;
@@ -163,12 +164,15 @@ static void put_wcc(xdr_enc_t *e, const vfs_wcc_t *pre, int post_valid, const vf
     put_post(e, post_valid, post);
 }
 
-static void put_fh(xdr_enc_t *e, const nfs_export_t *x, const vfs_fh_t *fh)
+static void put_fh(xdr_enc_t *e, const nfs_call_t *nc, const vfs_fh_t *fh)
 {
     uint8_t b[NFS_FH_SIZE];
-    nfs_fh_encode(b, x, fh);
+    nfs_fh_encode(b, nfs_export_get_gen(nc->exp->id, nc->exp_gen), fh);
     xdr_put_opaque(e, b, NFS_FH_SIZE);
 }
+
+/* ハンドルがエクスポートの根か。根の ".." は根自身にする(親はエクスポートの外。knfsd と同じ。段階 17.2)*/
+static int at_root(const nfs_call_t *nc, const vfs_fh_t *fh) { return fh->ino == nc->exp->root.ino && fh->fsid == nc->exp->root.fsid; }
 
 static uint64_t get_time(xdr_dec_t *d)
 {
@@ -252,6 +256,7 @@ static int get_fh(nfs_call_t *nc, xdr_dec_t *d, vfs_fh_t *fh)
     /* xprtsec=tls のエクスポートを TLS でない接続から・sec= に無い資格から: knfsd と同じく NFS3ERR_ACCES(段階 8 / 14.3)*/
     if (!nfs_export_sec_ok(x, &nc->call->ctx)) { reply_fail(nc, NFS3ERR_ACCES); return 1; }
     nc->exp = x;
+    nc->exp_gen = x->gen;
     return 0;
 }
 
@@ -346,6 +351,7 @@ static int start(nfs_call_t *nc, xdr_dec_t *d)
         FH(&op->fh);
         NAME(nc->name);
         make_cred(nc);
+        if (kstrcmp(nc->name, "..") == 0 && at_root(nc, &op->fh)) nc->name[1] = 0;
         op->name = nc->name;
         return submit(nc, VFS_OP_LOOKUP);
     case NFSPROC3_ACCESS:
@@ -522,6 +528,7 @@ static void readdir_done(nfs_call_t *nc)
     const uint32_t limit = nc->start + 4u + 4u + NFS3_FATTR_SIZE + 8u + nc->count;
     const uint8_t *p = (const uint8_t *)nc->call->scratch;
     int full = 0;
+    const int root = at_root(nc, &op->fh);
     for (uint64_t i = 0; i < op->count; i++) {
         uint32_t namelen, sz;
         const char *name;
@@ -536,6 +543,8 @@ static void readdir_done(nfs_call_t *nc)
             namelen = de->namelen; name = de->name; ino = de->ino; cookie = de->cookie;
             sz = (uint32_t)VFS_DIRENT_SIZE(namelen);
         }
+        const int up = root && namelen == 2u && name[0] == '.' && name[1] == '.';   /* 根の "..": 根自身を見せる(親のハンドルを渡さない)*/
+        if (up) ino = nc->exp->root.ino;
         uint32_t need = 4u + 8u + 4u + XDR_PAD4(namelen) + 8u;
         if (plus) need += 4u + (ep->has_attr ? NFS3_FATTR_SIZE : 0u) + 4u + (ep->has_attr ? 4u + NFS_FH_SIZE : 0u);
         if (e->len + need + 8u > limit) { full = 1; break; }
@@ -544,11 +553,12 @@ static void readdir_done(nfs_call_t *nc)
         xdr_put_opaque(e, name, namelen);
         xdr_put_u64(e, cookie);
         if (plus) {
-            put_post(e, ep->has_attr, &ep->attr);
+            put_post(e, ep->has_attr, up ? &op->dir_attr : &ep->attr);
             xdr_put_bool(e, ep->has_attr);
             if (ep->has_attr) {
-                const vfs_fh_t fh = { ep->attr.fsid, ep->ino, ep->gen };
-                put_fh(e, nc->exp, &fh);
+                const vfs_fh_t ofh = { ep->attr.fsid, ep->ino, ep->gen };
+                const vfs_fh_t fh = up ? nc->exp->root : ofh;
+                put_fh(e, nc, &fh);
             }
         }
         nc->nent++;
@@ -602,7 +612,7 @@ static void op_done(vfs_op_t *op)
     case NFSPROC3_LOOKUP:
         if (st != VFS_OK) { reply_fail(nc, ns); break; }
         reply_begin(nc, ns);
-        put_fh(e, nc->exp, &op->out_fh);
+        put_fh(e, nc, &op->out_fh);
         put_post(e, 1, &op->attr);
         put_post(e, 1, &op->dir_attr);
         break;
@@ -672,7 +682,7 @@ static void op_done(vfs_op_t *op)
         }
         reply_begin(nc, NFS3_OK);
         xdr_put_bool(e, 1);
-        put_fh(e, nc->exp, &nc->fh);
+        put_fh(e, nc, &nc->fh);
         put_post(e, 1, &nc->attr);
         put_wcc(e, &nc->pre, 1, &nc->dattr);
         break;
@@ -766,7 +776,7 @@ static int nfs3_dispatch(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r)
     (void)r;
     if (ctx->proc == NFSPROC3_NULL) { s_st.calls[0]++; return RPC_SUCCESS; }   /* 引数も結果も void */
     if (ctx->proc >= NFSPROC3_NPROC) return RPC_PROC_UNAVAIL;
-    if (ctx->call == NULL) return RPC_SYSTEM_ERR;   /* NFS は TCP だけ(UDP は登録していない)*/
+    if (ctx->call == NULL || ctx->xprt != RPC_XPRT_TCP) return RPC_SYSTEM_ERR;   /* NFS は TCP だけ(UDP は登録していない)*/
     nfs_call_t *nc = (nfs_call_t *)(void *)ctx->call->proc;
     kmemset(nc, 0, offsetof(nfs_call_t, name));
     nc->call = ctx->call;

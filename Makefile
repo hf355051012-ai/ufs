@@ -30,7 +30,7 @@ endif
 TARGET := $(BUILD_DIR)/ufs
 
 # x86-linux のプラットフォーム(HAL・osal・ブロック側の模擬・入口)
-PLATFORM_OBJS := console hal_timer hal_smp hal_dma vfio osal_linux blk_emul dc_ntb klib_test rpc_test fs_test lock_test tls_test core0 main
+PLATFORM_OBJS := console hal_timer hal_smp hal_dma vfio osal_linux blk_emul dc_ntb klib_test rpc_test fs_test lock_test tls_test share_test core0 main
 
 # vfio_nvme から写した部品(NOTICE_vfio_nvme.md)
 CORE_OBJS := crc32c crc16t10 dif crypto crypto_dh crypto_aes crypto_aes_x86 crypto_x25519 crypto_mlkem crypto_p256 crypto_smb tls13 \
@@ -38,9 +38,9 @@ CORE_OBJS := crc32c crc16t10 dif crypto crypto_dh crypto_aes crypto_aes_x86 cryp
              tcp ip ipv6 ipfrag udp arp icmp pmtu tcpq
 
 # ファイル側(freestanding)。段階が進むと src/fs / src/vfs / src/proto が増える
-KLIB_OBJS := kmem kfmt kpi ksort kpar kbig
+KLIB_OBJS := kmem kfmt kpi ksort kpar kbig ksip
 PROTO_OBJS := xdr rpc_rm rpc rpc_gss rpcbind rpc_svc rpc_clnt nfs_export nfs3 mount3 nlm4 nfs4 nfs4_state nfs4_attr nfs4_cb \
-              smb_svc smb2 smb2_ntlm smb2_file smb2_sec krb5_crypto krb5_asn1 krb5_ap krb5_gss
+              smb_svc smb_share smb2 smb2_ntlm smb2_file smb2_sec krb5_crypto krb5_asn1 krb5_ap krb5_gss
 VFS_OBJS   := vfs_lock vfs_stable vfs_acl vfs_fwd vfs_share
 FS_OBJS    := fs_bc fs_bt fs_alloc fs_jnl fs_ops fs_file fs_mkfs fs_fsck fs_node fs_resize
 
@@ -65,6 +65,12 @@ define proto_cc
 	objcopy --rename-section .bss=ufs_pbss --rename-section .data=ufs_pdata --rename-section .data.rel.local=ufs_pdrl \
 	        --rename-section .data.rel=ufs_pdr $@
 endef
+
+# 共有とエクスポートの表は設定なので、巻き戻す領域に入れない(動いている間に足したものが、コア 0 の停止で消えないように。段階 17.2)
+$(BUILD_DIR)/nfs_export.o: src/proto/nfs3/nfs_export.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -c $< -o $@
+$(BUILD_DIR)/smb_share.o: src/proto/smb/smb_share.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/%.o: src/proto/rpc/%.c | $(BUILD_DIR)
 	$(proto_cc)

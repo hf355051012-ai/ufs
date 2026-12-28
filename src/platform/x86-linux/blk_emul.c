@@ -58,6 +58,7 @@ typedef struct {
     uint32_t *dir;          /* 区画 → mem の中の場所 + 1(0 = まだ無い)*/
     size_t    dir_bytes;
     uint32_t  nch;          /* 割り当てた区画の数 */
+    uint32_t  ch_max;       /* 番地を取ってある区画の数(要る分と拡張の余りだけ。256 個を並べると番地が足りない。段階 17.1e)*/
     uint8_t  *tb;           /* 触った 4 KiB の印(1 区画 8 KiB)*/
     uint64_t *tl;           /* 触った 4 KiB の番号(LBA / 8)の並び */
     uint64_t  ntl;
@@ -279,7 +280,7 @@ static uint8_t *ev_blk_w(ev_vol_t *v, uint64_t lba)
     if (v->dir == NULL) return v->mem + lba * BLK_LBA_STRIDE;
     uint32_t *d = &v->dir[lba >> EV_CH_SHIFT];
     if (*d == 0) {
-        if (v->nch >= EV_CH_MAX) { uart_printf("[blkemul] !! まばらなボリュームの区画を使い切った\n"); uart_flush(); _exit(3); }
+        if (v->nch >= v->ch_max) { uart_printf("[blkemul] !! まばらなボリュームの区画を使い切った\n"); uart_flush(); _exit(3); }
         *d = ++v->nch;
     }
     const uint32_t o = (uint32_t)(lba & (EV_CH_LBAS - 1u)) >> 3;
@@ -510,9 +511,9 @@ static void *ev_map(size_t bytes)
 }
 static void ev_unmap_all(ev_vol_t *v)
 {
-    if (v->mem) munmap(v->mem, v->dir || v->sparse ? (size_t)EV_CH_MAX * EV_CH_BYTES : v->map_bytes);
+    if (v->mem) munmap(v->mem, v->dir || v->sparse ? (size_t)v->ch_max * EV_CH_BYTES : v->map_bytes);
     if (v->dir) munmap(v->dir, v->dir_bytes);
-    if (v->tb) munmap(v->tb, (size_t)EV_CH_MAX * EV_CH_TB);
+    if (v->tb) munmap(v->tb, (size_t)v->ch_max * EV_CH_TB);
     if (v->tl) munmap(v->tl, (size_t)EV_TL_MAX * 8u);
 }
 static int ev_vol_create_ex(blk_vol_t id, uint64_t nblk, int sparse)
@@ -524,12 +525,15 @@ static int ev_vol_create_ex(blk_vol_t id, uint64_t nblk, int sparse)
     v->sparse = sparse;
     v->bytes = bytes;
     v->map_bytes = bytes + EV_GROW;
-    v->mem = (uint8_t *)ev_map(sparse ? (size_t)EV_CH_MAX * EV_CH_BYTES : v->map_bytes);
+    /* 拡張の余り: 若い番号は 1 TiB(fsresize が AG を 3,000 個足す)、ほかは 64 GiB(FS 256 個の試験)*/
+    const uint64_t ch = ((nblk + EV_CH_LBAS - 1u) >> EV_CH_SHIFT) + (id < 16u ? 4096u : 256u);
+    v->ch_max = ch < EV_CH_MAX ? (uint32_t)ch : EV_CH_MAX;
+    v->mem = (uint8_t *)ev_map(sparse ? (size_t)v->ch_max * EV_CH_BYTES : v->map_bytes);
     if (sparse) {
         v->dir_bytes = (size_t)((nblk + EV_CH_LBAS - 1u) >> EV_CH_SHIFT) * 4u;
         if (v->dir_bytes < ((size_t)256 << 20)) v->dir_bytes = (size_t)256 << 20;   /* 16 PiB まで大きくできる(番地だけ取る)*/
         v->dir = (uint32_t *)ev_map(v->dir_bytes);
-        v->tb = (uint8_t *)ev_map((size_t)EV_CH_MAX * EV_CH_TB);
+        v->tb = (uint8_t *)ev_map((size_t)v->ch_max * EV_CH_TB);
         v->tl = (uint64_t *)ev_map((size_t)EV_TL_MAX * 8u);
     }
     if (v->mem == NULL || (sparse && (v->dir == NULL || v->tb == NULL || v->tl == NULL))) {
@@ -538,7 +542,7 @@ static int ev_vol_create_ex(blk_vol_t id, uint64_t nblk, int sparse)
         return -1;
     }
     /* 2 MiB のページで受けると、4 KiB 触るたびに 2 MiB 使う */
-    if (sparse) (void)madvise(v->mem, (size_t)EV_CH_MAX * EV_CH_BYTES, MADV_NOHUGEPAGE);
+    if (sparse) (void)madvise(v->mem, (size_t)v->ch_max * EV_CH_BYTES, MADV_NOHUGEPAGE);
     v->nblk = nblk;
     v->parent = id;
     v->created_ns = osal_wallclock_ns();
@@ -954,7 +958,7 @@ static int ev_take_fail(blk_vol_t vol, uint64_t lba, uint64_t nblk)
 {
     for (unsigned i = 0; i < EV_MAX_FAIL; i++) {
         ev_fail_t *f = &s_fail[i];
-        if (f->count && f->vol == vol && f->lba >= lba && f->lba < lba + nblk) {
+        if (f->count && f->vol == vol && (f->lba == UINT64_MAX || (f->lba >= lba && f->lba < lba + nblk))) {
             f->count--;
             s_st.fail_hits++;
             return 1;
@@ -1476,10 +1480,10 @@ void blk_emul_cmd(const char *args)
     if (ev_word(&p, "pistrict")) { s_pistrict = ev_word(&p, "on"); uart_printf("blkemul: pistrict %s\n", s_pistrict ? "on" : "off"); return; }
     if (ev_word(&p, "fail")) {
         if (ev_word(&p, "clear")) { smp_spin_lock(&s_lock); memset(s_fail, 0, sizeof(s_fail)); smp_spin_unlock(&s_lock); return; }
-        const uint64_t lba = ev_num(&p);
+        const uint64_t lba = ev_word(&p, "any") ? UINT64_MAX : ev_num(&p);   /* any = そのボリュームのどの I/O も(段階 17.1d)*/
         const uint64_t cnt = ev_num(&p);
         const uint64_t vol = ev_num(&p);
-        if (cnt == 0 || ev_add_fail((blk_vol_t)vol, lba, (uint32_t)cnt) != 0) uart_printf("blkemul fail <lba> <回数> [vol]\n");
+        if (cnt == 0 || ev_add_fail((blk_vol_t)vol, lba, (uint32_t)cnt) != 0) uart_printf("blkemul fail <lba | any> <回数> [vol]\n");
         else uart_printf("blkemul: vol %u lba %llu を含む I/O を %llu 回 EIO にする\n", (unsigned)vol,
                          (unsigned long long)lba, (unsigned long long)cnt);
         return;

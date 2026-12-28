@@ -23,7 +23,7 @@
 #include "blk_api.h"
 #include "vfs.h"
 
-#define VFS_FWD_FS0       64u          /* 所有者でない FS の番号の始まり */
+#define VFS_FWD_FS0       1024u        /* 所有者でない FS の番号の始まり。自分の FS の番号(FS_MAX_MOUNTS まで。本体 256 個とスナップショット)より上(段階 17.1c。前は 64)*/
 #define VFS_FWD_NFS       8u
 #define VFS_FWD_MSG       65536u       /* メッセージ 1 つの大きさの上限(ic_send の受け口の枠)*/
 #define VFS_ORIGIN_REMOTE 0x40000000u  /* 相方の客が変えた(origin の印)*/
@@ -37,6 +37,7 @@ int  vfs_fwd_open(vfs_fs_t fs, uint32_t owner_fs, blk_done_fn cb, void *arg);
 int  vfs_fwd_remote(vfs_fs_t fs);       /* 所有者でない FS か(vfs_submit などの入口が見る)*/
 int  vfs_fwd_submit(vfs_fs_t fs, vfs_op_t *op);
 int  vfs_fwd_root(vfs_fs_t fs, vfs_fh_t *fh);
+int  vfs_fwd_fh_key(vfs_fs_t fs, uint8_t key[16]);
 int  vfs_fwd_fsid_ok(vfs_fs_t fs, uint64_t fsid);
 
 /* FS が呼ぶ: 自分の口へ渡す origin(相方から来た操作は 0)。skip = 1 なら自分の口へは渡さない(loop の形で、同じ客に二度渡さない)*/

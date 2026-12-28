@@ -16,6 +16,7 @@
 #include "tcpq.h"
 #include "tcp.h"   /* 表示する数(g_tcp_close_*)だけ */
 #include "udp.h"
+#include "netif.h"
 #include "rpc_clnt.h"
 #include "vfs_stable.h"
 #include "tls13.h"
@@ -1061,6 +1062,37 @@ static uint16_t s_udp_port[SVC_UDP_PORTS];
 static uint8_t  s_udp_out[RPC_SVC_UDP_MAX];
 static uint32_t s_udp_rx, s_udp_tx, s_udp_drop;
 
+/* 後で答える UDP の呼び出し(段階 17.2: MNT で下のディレクトリを辿る。mount.nfs は v3 の MNT をまず UDP で送る)。枠が無ければ、その場で
+ * 答えられるものだけを答える。RPCSEC_GSS は TCP だけなので枠を渡さない */
+#define UDP_CALLS 8u
+typedef struct {
+    rpc_call_t call;
+    uint8_t    out[RPC_SVC_UDP_MAX];
+    netif_t   *ni;        /* 受けたポート(後で答えるときに選び直す。送り元の IP はここから決まる)*/
+    uint8_t    mac[6];
+    uint8_t    busy;
+} udp_call_t;
+static udp_call_t s_uc[UDP_CALLS];
+
+static void svc_udp_reply(const rpc_ctx_t *ctx, const uint8_t *mac, const uint8_t *out, uint32_t n)
+{
+    if (n == 0) { s_udp_drop++; return; }
+    vfs_stable_fence();
+    const int rc = ctx->remote.family == NETADDR_V4
+        ? udp_send(ctx->remote.a, mac, ctx->local_port, ctx->remote_port, out, (uint16_t)n)
+        : udp_send6(ctx->remote.a, mac, ctx->local_port, ctx->remote_port, out, (uint16_t)n);
+    if (rc >= 0) s_udp_tx++; else s_udp_drop++;
+}
+static void udp_on_done(rpc_call_t *c, uint32_t n)
+{
+    udp_call_t *u = (udp_call_t *)c->owner;
+    netif_t *prev = g_active_ctx;
+    if (u->ni) netif_activate(u->ni);
+    svc_udp_reply(&c->ctx, u->mac, u->out, n);
+    if (u->ni && prev) netif_activate(prev);
+    u->busy = 0;
+}
+
 static void svc_udp_rx(unsigned k, const uint8_t *data, size_t len, const netaddr_t *src, uint16_t src_port,
                        const netaddr_t *dst, const uint8_t *src_mac)
 {
@@ -1071,20 +1103,34 @@ static void svc_udp_rx(unsigned k, const uint8_t *data, size_t len, const netadd
         if (!rpc_clnt_input(data, (uint32_t)len, src, src_port)) s_udp_drop++;
         return;
     }
-    rpc_ctx_t ctx;
-    kmemset(&ctx, 0, sizeof(ctx));
-    ctx.xprt = RPC_XPRT_UDP;
-    ctx.local = *dst;
-    ctx.local_port = s_udp_port[k];
-    ctx.remote = *src;
-    ctx.remote_port = src_port;
-    const uint32_t n = rpc_process(data, (uint32_t)len, &ctx, s_udp_out, sizeof(s_udp_out));
-    if (n == 0 || n == RPC_REPLY_PENDING) { s_udp_drop++; return; }
-    vfs_stable_fence();
-    const int rc = src->family == NETADDR_V4
-        ? udp_send(src->a, src_mac, s_udp_port[k], src_port, s_udp_out, (uint16_t)n)
-        : udp_send6(src->a, src_mac, s_udp_port[k], src_port, s_udp_out, (uint16_t)n);
-    if (rc >= 0) s_udp_tx++; else s_udp_drop++;
+    rpc_ctx_t c0;
+    udp_call_t *u = NULL;
+    if (len >= 28u && kld_be32(data + 24) != RPC_AUTH_GSS)
+        for (uint32_t i = 0; i < UDP_CALLS && u == NULL; i++) if (!s_uc[i].busy) u = &s_uc[i];
+    rpc_ctx_t *ctx = u ? &u->call.ctx : &c0;
+    kmemset(ctx, 0, sizeof(*ctx));
+    ctx->xprt = RPC_XPRT_UDP;
+    ctx->local = *dst;
+    ctx->local_port = s_udp_port[k];
+    ctx->remote = *src;
+    ctx->remote_port = src_port;
+    if (u) {
+        u->busy = 1;
+        u->ni = g_active_ctx;
+        kmemcpy(u->mac, src_mac, 6);
+        ctx->call = &u->call;
+        u->call.scratch = NULL;
+        u->call.scratch_cap = 0;
+        u->call.on_done = udp_on_done;
+        u->call.queue_work = NULL;
+        u->call.grow = NULL;
+        u->call.owner = u;
+    }
+    uint8_t *out = u ? u->out : s_udp_out;
+    const uint32_t n = rpc_process(data, (uint32_t)len, ctx, out, RPC_SVC_UDP_MAX);
+    if (n == RPC_REPLY_PENDING) return;   /* 後で udp_on_done */
+    svc_udp_reply(ctx, src_mac, out, n);
+    if (u) u->busy = 0;
 }
 
 static void svc_udp_rx0(const uint8_t *d, size_t l, const netaddr_t *s, uint16_t sp, const netaddr_t *dst, const uint8_t *m)

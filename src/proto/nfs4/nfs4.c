@@ -20,7 +20,7 @@ enum { N4_DONE = 0, N4_ASYNC = 1 };
 typedef struct {
     int      valid;
     int      pseudo;
-    uint8_t  exp_id;
+    uint32_t exp_id, exp_gen;   /* エクスポートの番号と足した回 */
     vfs_fh_t fh;
 } n4fh_t;
 
@@ -121,7 +121,7 @@ static int done_err(n4c_t *c, uint32_t st)
     return done(c, st);
 }
 
-static const nfs_export_t *exp_of(const n4fh_t *f) { return f->pseudo ? NULL : nfs_export_get(f->exp_id); }
+static const nfs_export_t *exp_of(const n4fh_t *f) { return f->pseudo ? NULL : nfs_export_get_gen(f->exp_id, f->exp_gen); }
 
 static void make_cred(n4c_t *c, const nfs_export_t *x)
 {
@@ -152,7 +152,7 @@ static void run(n4c_t *c);
 static int submit(n4c_t *c, int type, int (*cont)(n4c_t *c))
 {
     const nfs_export_t *x = exp_of(&c->cur);
-    if (x == NULL) return done_err(c, NFS4ERR_SERVERFAULT);
+    if (x == NULL) return done_err(c, NFS4ERR_STALE);   /* 途中でエクスポートが消えた */
     vfs_op_t *op = &c->op;
     op->type = type;
     op->cred = &c->cred;
@@ -187,7 +187,7 @@ static void pseudo_fh_bytes(uint8_t out[NFS_FH_SIZE])
 static void fh_bytes(const n4fh_t *f, uint8_t out[NFS_FH_SIZE])
 {
     if (f->pseudo) { pseudo_fh_bytes(out); return; }
-    nfs_fh_encode(out, nfs_export_get(f->exp_id), &f->fh);
+    nfs_fh_encode(out, exp_of(f), &f->fh);
 }
 
 /* 0 / NFS4ERR_BADHANDLE / NFS4ERR_STALE / NFS4ERR_ACCESS */
@@ -213,6 +213,7 @@ static uint32_t fh_parse(n4c_t *c, const uint8_t *p, uint32_t n, n4fh_t *f)
     f->valid = 1;
     f->pseudo = 0;
     f->exp_id = x->id;
+    f->exp_gen = x->gen;
     f->fh = fh;
     return 0;
 }
@@ -224,7 +225,7 @@ static void pseudo_attr(vfs_attr_t *a)
     a->mode = 0555u;
     a->nlink = 2u;
     a->ino = 1u;
-    a->change = g_n4_boot;
+    a->change = g_n4_boot + nfs_export_cfg_gen();   /* 足す・消すと変わる(客が一覧を読み直す)*/
     a->size = 4096u;
 }
 
@@ -808,17 +809,17 @@ static int op_lookup(n4c_t *c)
     if (st) return done_err(c, st);
     if (c->cur.pseudo) {
         /* 擬似の根: エクスポートのパスの最初の段と比べる */
-        for (uint32_t id = 1; id <= NFS_EXPORTS; id++) {
-            const nfs_export_t *x = nfs_export_get(id);
-            if (x == NULL) continue;
-            const char *p = x->path[0] == '/' ? x->path + 1 : x->path;
-            if (kstrnlen(p, NFS_EXPORT_PATH) != kstrnlen(c->name, 256) || kmemcmp(p, c->name, kstrnlen(c->name, 256)) != 0) continue;
-            if (!nfs_export_client_ok(x, &c->call->ctx.remote)) continue;
+        char p[260];
+        p[0] = '/';
+        kstrlcpy(p + 1, c->name, sizeof(p) - 1u);
+        const nfs_export_t *x = nfs_export_find(p);
+        if (x != NULL && nfs_export_client_ok(x, &c->call->ctx.remote)) {
             /* 擬似の根から xprtsec=tls のエクスポートへ、TLS でない接続から入る: knfsd と同じく NFS4ERR_WRONGSEC。
              * SECINFO はふつうに答える(客は答えを見て、それでも入れないので EPERM で mount を諦める)。段階 8 */
             if (c->opnum != OP_SECINFO && !nfs_export_sec_ok(x, &c->call->ctx)) return done_err(c, NFS4ERR_WRONGSEC);
             c->cur.pseudo = 0;
             c->cur.exp_id = x->id;
+            c->cur.exp_gen = x->gen;
             c->cur.fh = x->root;
             if (c->opnum == OP_SECINFO) {
                 kmemset(&c->cur, 0, sizeof(c->cur));
@@ -1132,6 +1133,7 @@ static int op_write(n4c_t *c)
     const nfs_export_t *x = exp_of(&c->cur);
     const uint32_t st = check_stateid(c, &c->sid, OPEN4_SHARE_ACCESS_WRITE);
     if (st) return done_err(c, st);
+    if (x == NULL) return done_err(c, NFS4ERR_STALE);
     if (x->ro) return done_err(c, NFS4ERR_ROFS);
     make_cred(c, x);
     op_reset(c);
@@ -1295,7 +1297,7 @@ static int readdir_fs_done(n4c_t *c)
         xdr_put_bool(e, 1);
         xdr_put_u64(e, ep->cookie);
         xdr_put_opaque(e, ep->name, ep->namelen);
-        const n4fh_t f = { 1, 0, c->cur.exp_id, { ep->attr.fsid, ep->ino, ep->gen } };
+        const n4fh_t f = { 1, 0, c->cur.exp_id, c->cur.exp_gen, { ep->attr.fsid, ep->ino, ep->gen } };
         encode_attrs(c, &f, &ep->attr, c->bm);
         if (e->err || e->len + 8u > limit) {   /* 入らない: この項目で切る */
             e->len = at;
@@ -1344,14 +1346,14 @@ static int pseudo_readdir_done(n4c_t *c)
 {
     xdr_enc_t *e = E(c);
     const uint32_t limit = c->data_pos + c->u32b;
-    if (c->phase > 0 && c->op.status == VFS_OK) {
-        const nfs_export_t *x = nfs_export_get(c->u32d);
+    const nfs_export_t *x = c->phase == 1 && c->op.status == VFS_OK ? nfs_export_get(c->u32d) : NULL;
+    if (x != NULL) {
         const char *nm = x->path[0] == '/' ? x->path + 1 : x->path;
         const uint32_t at = e->len;
         xdr_put_bool(e, 1);
         xdr_put_u64(e, 2u + c->u32d);
         xdr_put_string(e, nm);
-        const n4fh_t f = { 1, 0, x->id, x->root };
+        const n4fh_t f = { 1, 0, x->id, x->gen, x->root };
         encode_attrs(c, &f, &c->op.attr, c->bm);
         if (e->err || e->len + 8u > limit) {
             e->len = at;
@@ -1364,10 +1366,14 @@ static int pseudo_readdir_done(n4c_t *c)
         c->u32c++;
     }
     c->phase = 1;
-    for (uint32_t id = c->u32d + 1u; id <= NFS_EXPORTS; id++) {
-        const nfs_export_t *x = nfs_export_get(id);
-        if (x == NULL || 2u + id <= c->u64a || !nfs_export_client_ok(x, &c->call->ctx.remote)) continue;
+    if (c->u64a > 2u && c->u32d < c->u64a - 2u) c->u32d = c->u64a - 2u > NFS_EXPORTS ? NFS_EXPORTS : (uint32_t)(c->u64a - 2u);   /* クッキー = 番号 + 2 */
+    for (uint32_t id = c->u32d, k = 0; (id = nfs_export_next(id)) != 0; k++) {
+        x = nfs_export_get(id);
         c->u32d = id;
+        if (!nfs_export_client_ok(x, &c->call->ctx.remote)) {
+            if (k < 128u) continue;
+            c->phase = 2;   /* 見せないものが続く: 1 つ GETATTR を出して譲る(結果は使わない。段階 17.2)*/
+        }
         make_cred(c, x);
         op_reset(c);
         c->op.fh = x->root;
@@ -1376,7 +1382,7 @@ static int pseudo_readdir_done(n4c_t *c)
         c->op.done = op_done;
         c->op.ctx = c;
         c->cont = pseudo_readdir_done;
-        if (vfs_submit(x->fs, &c->op) != 0) return done_err(c, NFS4ERR_DELAY);
+        if (vfs_submit(x->fs, &c->op) != 0) continue;   /* その FS が無い(下ろしている途中)なら飛ばす */
         return N4_ASYNC;
     }
     xdr_put_bool(e, 0);
@@ -1718,6 +1724,7 @@ static n4_state_t *deleg_grant(n4c_t *c, const vfs_lkey_t *k, uint32_t client, u
     if (d == NULL) return NULL;
     d->fh = c->cur.fh;
     d->exp_id = c->cur.exp_id;
+    d->exp_gen = c->cur.exp_gen;
     d->dtype = wr ? 2u : 1u;
     d->d_change = c->attr.change;
     return d;
@@ -1789,6 +1796,7 @@ static int open_finish(n4c_t *c)
         if (s == NULL) { open_share_undo(c, &k, NULL); return done_err(c, NFS4ERR_RESOURCE); }
         s->fh = c->cur.fh;
         s->exp_id = c->cur.exp_id;
+        s->exp_gen = c->cur.exp_gen;
         s->access = c->o_access;
         s->deny = c->o_deny;
     }
@@ -1974,6 +1982,7 @@ static int op_open(n4c_t *c)
     if (c->o_claim == CLAIM_NULL) {
         if (c->cur.pseudo) return done_err(c, c->o_type == OPEN4_CREATE ? NFS4ERR_ROFS : NFS4ERR_ISDIR);
         const nfs_export_t *x = exp_of(&c->cur);
+        if (x == NULL) return done_err(c, NFS4ERR_STALE);
         if (c->o_type == OPEN4_CREATE && x->ro) return done_err(c, NFS4ERR_ROFS);
         if ((c->o_access & OPEN4_SHARE_ACCESS_WRITE) && x->ro) return done_err(c, NFS4ERR_ROFS);
         make_cred(c, x);
@@ -2329,6 +2338,7 @@ static int op_lock(n4c_t *c)
             if (ls == NULL) return done_err(c, NFS4ERR_RESOURCE);
             ls->fh = open->fh;
             ls->exp_id = open->exp_id;
+            ls->exp_gen = open->exp_gen;
             ls->seqid = 0;   /* 下で 1 にする */
         }
     } else {
@@ -2609,6 +2619,7 @@ static int gdd_done(n4c_t *c)
         if (dl) {
             dl->fh = c->cur.fh;
             dl->exp_id = c->cur.exp_id;
+            dl->exp_gen = c->cur.exp_gen;
             dl->dtype = N4_DT_DIR;
             dl->d_change = c->op.attr.change;
             g_n4_ndirdeleg++;
@@ -2851,7 +2862,7 @@ int nfs4_dispatch(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r)
     (void)r;
     if (ctx->proc == 0u) return RPC_SUCCESS;
     if (ctx->proc != 1u) return RPC_PROC_UNAVAIL;
-    if (ctx->call == NULL) return RPC_SYSTEM_ERR;   /* NFSv4 は TCP だけ */
+    if (ctx->call == NULL || ctx->xprt != RPC_XPRT_TCP) return RPC_SYSTEM_ERR;   /* NFSv4 は TCP だけ */
     n4c_t *c = (n4c_t *)(void *)ctx->call->proc;
     kmemset(c, 0, offsetof(n4c_t, name));
     c->call = ctx->call;

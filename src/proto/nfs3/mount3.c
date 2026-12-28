@@ -24,11 +24,22 @@ typedef struct {
     vfs_op_t      op;
     rpc_call_t   *call;
     const nfs_export_t *exp;
+    uint32_t      exp_gen;
     uint32_t      pos, len;      /* path の中の次の段の位置 */
     char          name[256];
     char          path[MNTPATHLEN + 1u];
 } mnt_walk_t;
 _Static_assert(sizeof(mnt_walk_t) <= RPC_CALL_PROC_BYTES, "mnt_walk_t は rpc_call_t の proc に入ること");
+
+/* EXPORT の一覧を区切って書く間の状態(段階 17.2: 4,096 個で約 200 KiB)*/
+typedef struct {
+    vfs_op_t      op;
+    rpc_call_t   *call;
+    uint32_t      id, bytes;     /* 見た番号、応答の大きさ(初めの 1 回りで数える)*/
+    int           put;           /* 0 = 数えている、1 = 書いている */
+} exp_walk_t;
+_Static_assert(sizeof(exp_walk_t) <= RPC_CALL_PROC_BYTES, "exp_walk_t は rpc_call_t の proc に入ること");
+#define EXP_STEP 64u             /* 1 step で見るエクスポート */
 
 static uint32_t s_mnt, s_mnt_ok, s_mnt_denied, s_mnt_noent, s_export, s_umnt;
 
@@ -97,6 +108,7 @@ static int mnt_walk_next(mnt_walk_t *w)
 static void mnt_walk_finish(mnt_walk_t *w, uint32_t st)
 {
     xdr_enc_t *r = &w->call->enc;
+    if (st == MNT3_OK && nfs_export_get_gen(w->exp->id, w->exp_gen) != w->exp) st = MNT3ERR_NOENT;   /* 辿る間に消えた */
     if (st == MNT3_OK) { s_mnt_ok++; mnt_reply_ok(r, w->call->ctx.vers, w->exp, &w->op.out_fh); }
     else { xdr_put_u32(r, st); if (st == MNT3ERR_NOENT) s_mnt_noent++; }
     if (st == MNT3_OK) osal_log(OSAL_LOG_INFO, "mount: %s を v%u で渡した\n", w->path, w->call->ctx.vers);
@@ -121,21 +133,64 @@ static void mnt_walk_done(vfs_op_t *op)
     mnt_walk_step(w);
 }
 
-/* path がエクスポートの下なら、そのエクスポートと残りの位置を返す(一番長く一致するもの)*/
+/* path がエクスポートの下なら、そのエクスポートと残りの位置を返す。公開する名前は 1 段なので、初めの段だけで決まる */
 static const nfs_export_t *export_under(const char *path, uint32_t n, uint32_t *rest)
 {
-    const nfs_export_t *best = NULL;
-    uint32_t bl = 0;
-    for (uint32_t id = 1; id <= NFS_EXPORTS; id++) {
-        const nfs_export_t *x = nfs_export_get(id);
+    char top[NFS_EXPORT_PATH];
+    uint32_t m = 1;
+    while (m < n && path[m] != '/') m++;
+    *rest = 0;
+    if (n == 0 || path[0] != '/' || m >= n || m >= sizeof(top)) return NULL;
+    kmemcpy(top, path, m);
+    top[m] = 0;
+    *rest = m;
+    return nfs_export_find(top);
+}
+
+static void put_export(xdr_enc_t *r, const nfs_export_t *x)
+{
+    xdr_put_bool(r, 1);
+    xdr_put_string(r, x->path);
+    for (uint32_t k = 0; k < x->nclients; k++) put_group(r, &x->clients[k]);
+    xdr_put_bool(r, 0);
+}
+
+/* 一覧を EXP_STEP 個ずつ進める。1 = 済んだ(*st = RPC_*)、0 = FS の GETATTR を 1 つ出して譲った(完了で続ける)*/
+static void exp_walk_done(vfs_op_t *op);
+static int exp_walk(exp_walk_t *w, int *st)
+{
+    xdr_enc_t *r = &w->call->enc;
+    *st = RPC_SUCCESS;
+    for (;;) {
+        for (uint32_t k = 0; k < EXP_STEP; k++) {
+            const uint32_t id = nfs_export_next(w->id);
+            if (id == 0) {
+                if (w->put) { xdr_put_bool(r, 0); return 1; }
+                if (rpc_call_grow(w->call, r->len + w->bytes + 8u) != 0) { *st = RPC_SYSTEM_ERR; return 1; }
+                w->put = 1;
+                w->id = 0;
+                continue;
+            }
+            const nfs_export_t *x = nfs_export_get(id);
+            w->id = id;
+            if (w->put) put_export(r, x);
+            else w->bytes += 12u + XDR_PAD4((uint32_t)kstrnlen(x->path, NFS_EXPORT_PATH)) + x->nclients * 28u;
+        }
+        const nfs_export_t *x = nfs_export_get(w->id);
         if (x == NULL) continue;
-        const uint32_t m = (uint32_t)kstrnlen(x->path, NFS_EXPORT_PATH);
-        if (m == 0 || m >= n || kmemcmp(x->path, path, m) != 0) continue;
-        if (path[m] != '/' && !(m == 1u && x->path[0] == '/')) continue;
-        if (m > bl) { best = x; bl = m; }
+        kmemset(&w->op, 0, sizeof(w->op));
+        w->op.type = VFS_OP_GETATTR;
+        w->op.fh = x->root;
+        w->op.done = exp_walk_done;
+        w->op.ctx = w;
+        if (vfs_submit(x->fs, &w->op) == 0) return 0;
     }
-    *rest = bl;
-    return best;
+}
+static void exp_walk_done(vfs_op_t *op)
+{
+    exp_walk_t *w = (exp_walk_t *)op->ctx;
+    int st;
+    if (exp_walk(w, &st)) rpc_call_finish(w->call, st);
 }
 
 static int mount3_dispatch(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r)
@@ -164,6 +219,7 @@ static int mount3_dispatch(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r)
             kmemset(&w->op, 0, sizeof(w->op));
             w->call = ctx->call;
             w->exp = x;
+            w->exp_gen = x->gen;
             w->op.out_fh = x->root;
             kmemcpy(w->path, path, n + 1u);
             w->pos = rest;
@@ -194,16 +250,19 @@ static int mount3_dispatch(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r)
         return RPC_SUCCESS;
     case MOUNTPROC_EXPORT:
         s_export++;
-        for (uint32_t id = 1; id <= NFS_EXPORTS; id++) {
-            const nfs_export_t *x = nfs_export_get(id);
-            if (x == NULL) continue;
-            xdr_put_bool(r, 1);
-            xdr_put_string(r, x->path);
-            for (uint32_t k = 0; k < x->nclients; k++) put_group(r, &x->clients[k]);
+        if (ctx->call == NULL) {   /* UDP: 応答は 1 つの datagram なので、入らなければ誤りで答える(客は TCP で聞く)*/
+            if (nfs_export_count() > EXP_STEP) return RPC_SYSTEM_ERR;
+            for (uint32_t id = 0; (id = nfs_export_next(id)) != 0;) put_export(r, nfs_export_get(id));
             xdr_put_bool(r, 0);
+            return r->err ? RPC_SYSTEM_ERR : RPC_SUCCESS;
         }
-        xdr_put_bool(r, 0);
-        return RPC_SUCCESS;
+        {
+            exp_walk_t *w = (exp_walk_t *)(void *)ctx->call->proc;
+            int st;
+            kmemset(w, 0, sizeof(*w));
+            w->call = ctx->call;
+            return exp_walk(w, &st) ? st : RPC_ASYNC;
+        }
     default:
         return RPC_PROC_UNAVAIL;
     }

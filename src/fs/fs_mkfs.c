@@ -398,6 +398,7 @@ static int mk_plan(const blk_ops_t *ops, blk_vol_t vol, const fs_mkfs_opts_t *o)
     if (sb.crc_seed == 0) sb.crc_seed = 1;   /* 0 は「混ぜない」(スーパーブロック)と同じになる */
     if (g_fs_test_noseed) sb.crc_seed = 0;   /* 陰性対照 */
     if (osal_random(sb.uuid, sizeof(sb.uuid)) != 0) return -VFS_EIO;
+    if (osal_random(sb.fh_key, sizeof(sb.fh_key)) != 0) return -VFS_EIO;
     if (osal_random(&sb.fsid, sizeof(sb.fsid)) != 0) return -VFS_EIO;
     sb.fsid |= 1u;
     sb.nblocks = nblocks;

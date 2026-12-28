@@ -19,7 +19,7 @@
 #include <stdint.h>
 #include "blk_api.h"
 
-#define BLKEMUL_MAX_VOLS 8u
+#define BLKEMUL_MAX_VOLS 272u   /* FS 256 個とスナップショット(段階 17.1e。前は 8)*/
 
 /* vol0_mib MiB(データの量)のボリューム 0 を作り、完了のジョブを done_core に立てる。0 = 成功。 */
 int  blk_emul_init(uint64_t vol0_mib, unsigned done_core);

@@ -9,6 +9,7 @@
  * ===============================================================*/
 #include "smb_int.h"
 #include "smb2.h"
+#include "smb_share.h"
 #include "osal.h"
 #include "klib.h"
 #include "vfs_share.h"
@@ -56,6 +57,7 @@ typedef struct {
     uint8_t  act;              /* 開いたときの CreateAction(再送の応答に使う)*/
     uint32_t dur_ms;           /* 切れてから残す長さ */
     uint32_t uid;              /* 開いた利用者(繋ぎ直しで照らす)*/
+    uint32_t share_gen;        /* 開いた共有(別の共有からは繋ぎ直せない。段階 17.2)*/
     uint8_t  cguid[16];        /* 開いた接続の ClientGuid */
     uint8_t  create_guid[16];  /* v2 の CreateGuid(あるかどうかは s_o_cg)*/
     uint64_t pos;              /* FilePositionInformation */
@@ -318,6 +320,10 @@ static uint32_t dos_new(uint32_t req, int dir, int add_archive)
 
 static void op_done(vfs_op_t *op) { smb2_resume((smb_slot_t *)op->ctx); }
 
+#define OB(t) (1ull << VFS_OP_##t)
+#define OPS_CHANGE (OB(SETATTR) | OB(CREATE) | OB(MKDIR) | OB(SYMLINK) | OB(LINK) | OB(REMOVE) | OB(RMDIR) | OB(RENAME) | OB(WRITE) | \
+                    OB(ALLOCATE) | OB(MKNOD) | OB(SETXATTR) | OB(REMOVEXATTR) | OB(PUNCH) | OB(SETACL))
+_Static_assert(VFS_OP_MAX_ < 64, "OPS_CHANGE は 64 ビット");
 static int submit(smb_slot_t *sl, vfs_fs_t fs, int type, int (*cont)(smb_slot_t *sl))
 {
     vfs_op_t *op = &sl->r.op;
@@ -326,6 +332,11 @@ static int submit(smb_slot_t *sl, vfs_fs_t fs, int type, int (*cont)(smb_slot_t 
     op->done = op_done;
     op->ctx = sl;
     sl->r.cont = cont;
+    /* 読み出し専用の共有: 変える操作はここで全部止める(CREATE の検査の後ろの 2 つ目の守り。段階 17.2)*/
+    if (((OPS_CHANGE >> type) & 1u || (type == VFS_OP_STREAMDIR && (op->flags & VFS_SD_CREATE))) && smb2_req_ro(sl)) {
+        op->status = VFS_EROFS;
+        return cont(sl);
+    }
     if (vfs_submit(fs, op) != 0) { s_st.submit_fail++; return smb_err(sl, ST_INSUFFICIENT_RESOURCES); }
     return SMB2_ASYNC;
 }
@@ -379,6 +390,7 @@ static open_t *open_new(smb_slot_t *sl, uint64_t *p, uint64_t *v)
     (void)osal_random(&o->vol, sizeof(o->vol));
     s_o_si[i] = sl->r.sess_idx;
     s_o_ti[i] = sl->r.tree_idx;
+    o->share_gen = smb2_req_share_gen(sl);
     s_o_cg[i] = 0;
     s_o_dl[i] = 0;
     s_odep[i] = 0;
@@ -1802,7 +1814,8 @@ static int dh_reconnect(smb_slot_t *sl)
     const uint32_t oi = (uint32_t)p;
     if (oi >= SMB_OPENS) return create_fail_at(sl, ST_OBJECT_NAME_NOT_FOUND, __LINE__);
     open_t *o = &s_open[oi];
-    if (!o->in_use || o->gen != (uint32_t)(p >> 32) || !o->dur || !o_disc(o)) return create_fail_at(sl, ST_OBJECT_NAME_NOT_FOUND, __LINE__);
+    if (!o->in_use || o->gen != (uint32_t)(p >> 32) || !o->dur || !o_disc(o) || o->share_gen != smb2_req_share_gen(sl))
+        return create_fail_at(sl, ST_OBJECT_NAME_NOT_FOUND, __LINE__);
     if (sl->r.dh_rc == 2 && o->dur == 1 && o->oplock != OPL_LEASE)
         return create_fail_at(sl, ST_OBJECT_NAME_NOT_FOUND, __LINE__);   /* oplock の v1 は DH2C では繋ぎ直せない(durable-v2-open.reopen2c)*/
     if (sl->r.dh_rc == 2 && o->dur == 2 && (!o_has_cg(o) || kmemcmp(o->create_guid, sl->r.dh_cguid, 16) != 0))
@@ -1856,7 +1869,7 @@ static int dh_replay(smb_slot_t *sl, int *ret)
             s_o_cg[i] = 0;
             return 0;
         }
-        if (replay && o_disc(o) && o->dur && o->uid == sl->r.cred.uid) {
+        if (replay && o_disc(o) && o->dur && o->uid == sl->r.cred.uid && o->share_gen == smb2_req_share_gen(sl)) {
             /* 切れた durable への再送(同じ客が繋ぎ直して送り直した): 付け直してその開いたものを返す(replay.durable-reconnect-replay1)*/
             const holder_t *hh = hold_of(o);
             if ((o->oplock == OPL_LEASE) != (sl->r.lease_ver != 0) ||
@@ -1944,7 +1957,7 @@ static int sh_ask(smb_slot_t *sl, uint32_t a3, uint32_t dfl, uint32_t want, uint
 static int create_reply(smb_slot_t *sl, const vfs_attr_t *a, const vfs_fh_t *fh, const vfs_fh_t *parent, uint32_t act, int root)
 {
     vfs_fs_t fs; vfs_fh_t rt; int ipc; uint64_t vid;
-    (void)smb2_req_share(sl, &fs, &rt, &ipc, &vid);
+    if (smb2_req_share(sl, &fs, &rt, &ipc, &vid) != 0) return create_fail_at(sl, ST_NETWORK_NAME_DELETED, __LINE__);
     /* 段階 13.3: 所有者でない FS に作ったファイルも、所有者の表に置いてもらう(所有者の客が先に開いていることもある)*/
     if (!root && act == ACT_CREATED && !sl->r.sh_state && !sl->r.sname[0] && parent) {
         const vfs_lkey_t k = { fh->fsid, fh->ino };
@@ -2034,7 +2047,7 @@ static int create_reply(smb_slot_t *sl, const vfs_attr_t *a, const vfs_fh_t *fh,
         kmemcpy(c + 16, "MxAc", 4);
         kst_le16(c + 10, 24); kst_le32(c + 12, 8);
         kst_le32(c + 24, 0);                     /* QueryStatus */
-        kst_le32(c + 28, sl->r.acc_done ? sl->r.acc_allowed : SMB_SEC_ALL);   /* MaximalAccess */
+        kst_le32(c + 28, (sl->r.acc_done ? sl->r.acc_allowed : SMB_SEC_ALL) & (smb2_req_ro(sl) ? SMB_ACCESS_RO : ~0u));   /* MaximalAccess */
         prev = o8; o8 += 32u; n++;
     }
     if (want & 2u) {
@@ -2094,6 +2107,7 @@ static int create_fail_at(smb_slot_t *sl, uint32_t st, int line)
         n++;
         osal_log(OSAL_LOG_INFO, "smb2: CREATE が %08x で失敗(行 %d)\n", st, line);
     }
+    if (sl->r.ro_open && st == ST_OBJECT_NAME_NOT_FOUND) st = ST_ACCESS_DENIED;
     sl->r.create_err = st;
     return smb_err(sl, st);
 }
@@ -2101,11 +2115,13 @@ static int create_fail_at(smb_slot_t *sl, uint32_t st, int line)
 static int do_create(smb_slot_t *sl)
 {
     const uint8_t *b = smb_qb(sl);
+    sl->r.ro_open = 0;
     if (smb_qblen(sl) < 56u || kld_le16(b) != 57u) return create_fail_at(sl, ST_INVALID_PARAMETER, __LINE__);
     vfs_fs_t fs; vfs_fh_t root; int ipc; uint64_t vid;
     if (smb2_req_share(sl, &fs, &root, &ipc, &vid) != 0) return create_fail_at(sl, ST_NETWORK_NAME_DELETED, __LINE__);
     if (ipc) return create_fail_at(sl, ST_OBJECT_NAME_NOT_FOUND, __LINE__);   /* 名前つきパイプ(srvsvc など)はまだ無い */
-    const uint32_t access = kld_le32(b + 24), share = kld_le32(b + 32), disp = kld_le32(b + 36), opts = kld_le32(b + 40);
+    const uint32_t access = kld_le32(b + 24), share = kld_le32(b + 32), opts = kld_le32(b + 40);
+    uint32_t disp = kld_le32(b + 36);
     const uint32_t no = kld_le16(b + 44), nl = kld_le16(b + 46);
     const uint32_t cco = kld_le32(b + 48), ccl = kld_le32(b + 52);
     /* 作成の文脈: 知っているもの(MxAc / QFid)だけ見て、ほか(リース・durable など)はいまは受け流す */
@@ -2204,9 +2220,18 @@ static int do_create(smb_slot_t *sl)
         sl->r.secd_len = 0;
     }
     smb2_req_cred(sl, &sl->r.cred);
+    const int ro = smb2_req_ro(sl);
+    if (ro && !sl->r.dh_rc) {
+        /* 読み出し専用の共有(段階 17.2): 変える権利・上書き・消す指定は断る。OPEN_IF は OPEN にし、無ければ ACCESS_DENIED。CREATE は
+         * 在るものなら COLLISION(ふつうの道)、無ければ作る所で断る */
+        if ((smb2_map_access(access & ~0x02000000u) & ~SMB_ACCESS_RO) || (opts & CO_DELETE_ON_CLOSE) || disp == DISP_SUPERSEDE ||
+            disp == DISP_OVERWRITE || disp == DISP_OVERWRITE_IF || (disp == DISP_CREATE && sl->r.sname[0]))
+            return create_fail_at(sl, ST_ACCESS_DENIED, __LINE__);
+        if (disp == DISP_OPEN_IF) { disp = DISP_OPEN; sl->r.ro_open = 1; }
+    }
     /* "名前::$DATA" はファイルとしてだけ開ける(ディレクトリなら FILE_IS_A_DIRECTORY。smb2.streams.dir)*/
     sl->r.a = disp | ((uint64_t)(opts | (sl->r.st_data && !sl->r.dh_rc ? CO_NON_DIRECTORY_FILE : 0u)) << 32);
-    sl->r.b = smb2_map_access(access) | ((uint64_t)share << 32);
+    sl->r.b = (smb2_map_access(access) & (ro ? SMB_ACCESS_RO : ~0u)) | ((uint64_t)share << 32);
     sl->r.acc_desired = access;
     sl->r.c = 0;
     sl->r.d = want | ((uint64_t)kld_le32(b + 28) << 32);   /* 下 = 求めた応答の文脈、上 = FileAttributes */
@@ -2292,6 +2317,7 @@ static int create_after_lookup(smb_slot_t *sl)
     /* 無い: 作る */
     const uint32_t disp = disp_of(sl);
     if (disp == DISP_OPEN || disp == DISP_OVERWRITE) return create_fail_at(sl, ST_OBJECT_NAME_NOT_FOUND, __LINE__);
+    if (smb2_req_ro(sl)) return create_fail_at(sl, ST_ACCESS_DENIED, __LINE__);
     vfs_fs_t fs; vfs_fh_t root; int ipc; uint64_t vid;
     (void)smb2_req_share(sl, &fs, &root, &ipc, &vid);
     const vfs_fh_t dir = sl->r.op.fh;
@@ -2702,6 +2728,7 @@ static int acc_decide(smb_slot_t *sl)
     sl->r.op.dir_attr = sl->r.acc_dattr;
     /* 読み取り専用のファイルは中身を書けない(MS-FSA 2.1.5.1.2.1。MAXIMUM_ALLOWED からも落とす)*/
     if (ro_of(&sl->r.acc_attr)) sl->r.acc_allowed &= ~(A_WRITE | A_APPEND);
+    if (smb2_req_ro(sl)) sl->r.acc_allowed &= SMB_ACCESS_RO;
     if (req & ~sl->r.acc_allowed) return create_fail_at(sl, ST_ACCESS_DENIED, __LINE__);
     if ((copts_of(sl) & CO_DELETE_ON_CLOSE) && ro_of(&sl->r.acc_attr))
         return create_fail_at(sl, ST_CANNOT_DELETE, __LINE__);   /* 読み取り専用は消せない */
@@ -4568,9 +4595,13 @@ static int qd_after_readdir(smb_slot_t *sl)
     uint8_t *out = smb_rb(sl) + 8;
     const uint8_t *p = sl->scratch;
     int full = 0;
+    vfs_fs_t sfs; vfs_fh_t root; int ipc; uint64_t vid;
+    (void)smb2_req_share(sl, &sfs, &root, &ipc, &vid);
+    const int at_root = fh_eq(&o->fh, &root);
     for (uint64_t i = 0; i < op->count; i++) {
         const vfs_direntp_t *e = (const vfs_direntp_t *)(const void *)p;
         p += VFS_DIRENTP_SIZE(e->namelen);
+        const int up = at_root && e->namelen == 2 && e->name[0] == '.' && e->name[1] == '.';   /* 共有の根の "..": 根自身を見せる */
         char s83[16];
         const int mangled = name83(e->name, s83);
         if (!e->has_attr || !(wild(o->pattern, e->name) || (mangled && wild(o->pattern, s83)))) { o->dir_cookie = e->cookie; continue; }
@@ -4584,7 +4615,8 @@ static int qd_after_readdir(smb_slot_t *sl)
         if (start > at) kmemset(out + at, 0, start - at);
         uint8_t *q = out + start;
         kmemset(q, 0, fixed);
-        const vfs_attr_t *a = &e->attr;
+        const vfs_attr_t *a = up ? &op->dir_attr : &e->attr;
+        const uint64_t ino = up ? root.ino : e->ino;
         const int dir = a->type == VFS_DIR;
         kst_le32(q + 4, 0);                                       /* FileIndex */
         if (cls == 12) {
@@ -4598,8 +4630,8 @@ static int qd_after_readdir(smb_slot_t *sl)
             kst_le64(q + 48, dir ? 0 : a->used);
             kst_le32(q + 56, attrs_of(a, e->name));
             kst_le32(q + 60, (uint32_t)l16);
-            if (cls == 37) kst_le64(q + 96, e->ino);
-            if (cls == 38) kst_le64(q + 72, e->ino);
+            if (cls == 37) kst_le64(q + 96, ino);
+            if (cls == 38) kst_le64(q + 72, ino);
             if ((cls == 3 || cls == 37) && mangled) {
                 /* ShortNameLength(68)・ShortName(70 から 24 バイト)。8.3 に収まる名前は空 */
                 const uint32_t sl16 = put_name16(q + 70, s83, 24u);

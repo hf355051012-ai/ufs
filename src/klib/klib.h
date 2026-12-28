@@ -99,4 +99,15 @@ void  kbig_forget(kbig_t *b, const void *owner);
 /* 試験用: 使える単位の数を絞る(0 = 全部に戻す)。借りているものがあれば -1 */
 int   kbig_limit(kbig_t *b, uint32_t units);
 
+/* 立っているビットの数(__builtin_popcountll は libgcc の関数を呼ぶので使わない)*/
+static inline uint32_t kpopc64(uint64_t v)
+{
+    v -= (v >> 1) & 0x5555555555555555ull;
+    v = (v & 0x3333333333333333ull) + ((v >> 2) & 0x3333333333333333ull);
+    return (uint32_t)((((v + (v >> 4)) & 0x0F0F0F0F0F0F0F0Full) * 0x0101010101010101ull) >> 56);
+}
+
+/* ---- 鍵つきの 64 ビットのハッシュ(ksip.c、段階 17.2)---- */
+uint64_t ksiphash24(const uint8_t key[16], const void *data, size_t len);
+
 #endif /* KLIB_H */

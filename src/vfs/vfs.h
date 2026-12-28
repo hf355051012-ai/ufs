@@ -239,6 +239,7 @@ typedef struct {
     struct vfs_op *fnext, *fprev;
     uint8_t  routed;         /* ノードへ送った(完了は送り手へ返す)*/
     uint8_t  fnode;          /* 送ったノード */
+    uint8_t  snap;           /* 送ったスナップショットの番号 + 1(0 = 本体。段階 17.1d)*/
     void    *sh;             /* 送った FS の共有の状態(fs_sh_t)*/
     void    *mk;             /* 段階 12 の区切り 3: inode の作成を頼んでいる枠(fs_mkslot_t)*/
     uint32_t why;            /* 最後に知らせを待った所(fs_file.c / fs_ops.c の行。nodestat wait で出す)*/
@@ -328,6 +329,8 @@ int vfs_fwd_committed(vfs_fs_t id, uint64_t tag);
 int vfs_submit(vfs_fs_t fs, vfs_op_t *op);
 /* FS の根のハンドル(mount している間。根は作り直さないので世代はいつも 1)。0 = 成功 */
 int vfs_root(vfs_fs_t fs, vfs_fh_t *fh);
+/* NFS のファイルハンドルの検査値の鍵(FS ごと。変わらない。段階 17.2)。0 = 成功 */
+int vfs_fh_key(vfs_fs_t fs, uint8_t key[16]);
 const char *vfs_op_name(int type);
 /* fsid が FS fs か、その下に読み出し専用で mount したスナップショット(根の .snapshot/<名前>)のものか(段階 7)。
  * vfs_submit はハンドルの fsid でスナップショットの FS へ振り分ける */

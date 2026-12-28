@@ -3,19 +3,28 @@
 /*=================================================================
  * NFS のエクスポートとファイルハンドル(段階 3)。
  *
- * エクスポート = (パス, FS, 接続元の許可の並び, root_squash, anon の uid / gid, 読み出し専用)。
- * この試作は FS の根だけをエクスポートする(MOUNT の MNT は登録したパスと一致したときだけ答える)。
+ * エクスポート = (パス, FS, 根のディレクトリ, 許す接続元, root_squash, anon の uid / gid, 読み出し専用, xprtsec, sec)。
+ * パスは公開する名前("/名前" の 1 段だけ)で、根は FS のどのディレクトリでもよい(段階 17.2。前は FS の根だけ)。MOUNT の MNT は
+ * パスとその下のディレクトリに答える。
  *
- * ファイルハンドル(32 バイト、ビッグエンディアン):
+ * ファイルハンドル(40 バイト、ビッグエンディアン。段階 17.2 で版 2):
  *   [0..3]   magic 'U' 'F' 'H' '3'
- *   [4]      版(1)
- *   [5]      エクスポートの番号
- *   [6..7]   0
+ *   [4]      版(2)
+ *   [5]      0
+ *   [6..7]   エクスポートの番号
  *   [8..15]  FS の ID(mkfs が決める。再起動・再生の後も同じ)
  *   [16..23] inode 番号(使い回さない)
  *   [24..31] 世代(作った txn の番号)
- * 起動し直しても同じ値になる(どれも FS の中に書いてある値だけで作る)。形が違えば BADHANDLE、
- * エクスポートが無い / FS の ID が違う / inode が無い・世代が違えば STALE。
+ *   [32..39] 検査値 = SipHash-2-4(FS の鍵, [0..31] || エクスポートの根の inode と世代)
+ * 起動し直しても同じ値になる(どれも FS の中に書いてある値だけで作る。番号は、同じ順に足すか id を決めて足す)。形が違えば
+ * BADHANDLE、エクスポートが無い / FS の ID が違う / 検査値が違う / inode が無い・世代が違えば STALE。
+ *
+ * 外へ出られない: サーバが渡すハンドルは、根から名前で辿ったものだけ(根の ".." は根自身)。番地を書き換えたハンドルや、ほかの
+ * エクスポートのハンドルの番号だけを変えたものは検査値で落ちる。検査値に根を入れてあるので、消した番号を別の根で使い回しても、前の
+ * ハンドルは通らない。防げないもの: 渡した後にエクスポートの外へ名前を変えて移したファイルは、そのハンドルで触れるまま(knfsd の
+ * no_subtree_check と同じ)。
+ *
+ * 表に触るのはプロトコルのコア(コア 0)だけ。設定なので、コア 0 の停止で巻き戻す領域には置かない(Makefile)。
  *
  * freestanding(klib だけ)。
  * ===============================================================*/
@@ -24,22 +33,22 @@
 #include "netaddr.h"
 #include "rpc.h"
 
-#define NFS_FH_SIZE    32u
+#define NFS_FH_SIZE    40u
 #define NFS_FH_MAGIC   0x55464833u
-#define NFS_FH_VERSION 1u
+#define NFS_FH_VERSION 2u
 
-#define NFS_EXPORTS        4u
+#define NFS_EXPORTS        4096u
 #define NFS_EXPORT_CLIENTS 8u
 #define NFS_EXPORT_PATH    128u
 
-typedef struct {
-    netaddr_t addr;
-    uint8_t   prefix;        /* 0 = 誰でも */
-} nfs_client_rule_t;
+typedef netaddr_net_t nfs_client_rule_t;   /* prefix 0 = 誰でも */
 
 typedef struct {
     int       in_use;
-    uint8_t   id;
+    uint16_t  id;            /* 1〜NFS_EXPORTS */
+    uint16_t  bkt, hnext;    /* パスの鎖(番号、0 = 終わり)*/
+    uint32_t  gen;           /* 足すたびに変わる(長く覚える側が、番号が使い回されたことを見分ける)*/
+    uint8_t   fh_key[16];
     char      path[NFS_EXPORT_PATH];
     vfs_fs_t  fs;
     vfs_fh_t  root;
@@ -61,6 +70,14 @@ typedef struct {
 
 /* 登録(起動時 / シェル)。戻り値 = 番号(負 = 失敗)。clients が 0 個のエクスポートは誰にも見せない */
 int  nfs_export_add(const char *path, vfs_fs_t fs, const vfs_fh_t *root);
+int  nfs_export_add_at(uint32_t id, const char *path, vfs_fs_t fs, const vfs_fh_t *root);   /* 番号を決めて(0 = 空いた一番若いもの)*/
+int  nfs_export_del(uint32_t id);
+uint32_t nfs_export_del_fs(vfs_fs_t fs);         /* その FS のものを全部消す(unmount の前)。消した数 */
+int  nfs_export_set_root(uint32_t id, vfs_fs_t fs, const vfs_fh_t *root);
+const nfs_export_t *nfs_export_get_gen(uint32_t id, uint32_t gen);   /* 足した回も同じもの(NULL = もう無い)*/
+uint32_t nfs_export_next(uint32_t id);           /* id より後の、使っている番号(0 = もう無い)*/
+uint32_t nfs_export_count(void);
+uint32_t nfs_export_cfg_gen(void);               /* 足す・消すたびに変わる(NFSv4 の擬似の根の change)*/
 int  nfs_export_allow(int id, const netaddr_t *addr, uint8_t prefix);
 void nfs_export_clear(void);
 const nfs_export_t *nfs_export_get(uint32_t id);
@@ -82,6 +99,8 @@ void nfs_export_put_flavors(xdr_enc_t *x, const nfs_export_t *e);
 nfs_export_t *nfs_export_mut(uint32_t id);
 
 /* ハンドル */
+extern int      g_nfs_test_fh_nomac;
+extern uint32_t g_nfs_fh_bad_mac;
 void nfs_fh_encode(uint8_t out[NFS_FH_SIZE], const nfs_export_t *e, const vfs_fh_t *fh);
 /* 0 = 読めた。-1 = 形が違う(BADHANDLE)、-2 = エクスポートが無い / FS が違う(STALE)*/
 int  nfs_fh_decode(const uint8_t *p, uint32_t len, const nfs_export_t **e, vfs_fh_t *fh);

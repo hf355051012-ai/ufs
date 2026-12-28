@@ -100,4 +100,25 @@ static inline int netaddr_is_unset(const netaddr_t *n)
     return (n->family != NETADDR_V4 && n->family != NETADDR_V6);
 }
 
+/* 網(アドレスとプレフィックスの長さ。0 = 全部)。NFS のエクスポートと SMB の共有の「許す接続元」(段階 17.2)*/
+typedef struct {
+    netaddr_t addr;
+    uint8_t   prefix;
+} netaddr_net_t;
+
+static inline int netaddr_in_net(const netaddr_t *a, const netaddr_net_t *n)
+{
+    unsigned bits = n->prefix;
+    if (bits == 0) return 1;
+    if (a->family != n->addr.family) return 0;
+    const unsigned max = a->family == NETADDR_V4 ? 32u : 128u;
+    if (bits > max) bits = max;
+    for (unsigned i = 0; i < bits / 8u; i++) if (a->a[i] != n->addr.a[i]) return 0;
+    if (bits % 8u) {
+        const uint8_t m = (uint8_t)(0xFFu << (8u - bits % 8u));
+        if ((a->a[bits / 8u] & m) != (n->addr.a[bits / 8u] & m)) return 0;
+    }
+    return 1;
+}
+
 #endif /* NETADDR_H */

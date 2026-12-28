@@ -93,7 +93,7 @@ void osal_panic(const char *msg)
  * ほかの全部のファイルの大きい配列の扱いまで変わるため(2026-12-03、4 GiB で確かめた)。
  * 大きさはビルドで変えられる(EXTRA_CFLAGS=-DOSAL_ARENA_MIB=4096)。 */
 #ifndef OSAL_ARENA_MIB
-#define OSAL_ARENA_MIB 256u
+#define OSAL_ARENA_MIB 1024u   /* 触るまで実メモリは使わない。FS 256 個ではキャッシュを 1 ノード 64 MiB にする(段階 17.1e。前は 256)*/
 #endif
 #define OSAL_ARENA_BYTES ((size_t)OSAL_ARENA_MIB << 20)
 static uint8_t *s_arena;          /* NULL = まだ取っていない */

@@ -11,6 +11,7 @@
  * 最後の要求を足した値を Context にして SP800-108 で鍵を作る(最後の応答は足さず、作った鍵で署名する)。
  * ===============================================================*/
 #include "smb2.h"
+#include "smb_share.h"
 #include "smb_int.h"
 #include "osal.h"
 #include "klib.h"
@@ -41,7 +42,6 @@ enum { SHAREF_ENCRYPT_DATA = 0x8000u };
 #define SMB_TREES    4000u   /* TreeId の下 12 ビット = 番号 + 1(客 1 台で共有と IPC$ の 2 つを張ることがある)*/
 _Static_assert(0x1000u + SMB_SESSIONS <= 0x10000u, "SessionId の下 16 ビットに入る数");
 _Static_assert(SMB_TREES < 0xFFFu, "TreeId の下 12 ビットに入る数");
-#define SMB_SHARES   4u
 #define SMB_CREDITS_MAX 8192u   /* Samba の既定(smb2 max credits)と同じ。通番の窓(s_midw)の幅でもある。64 の倍数 */
 #define SMB_COMPOUND_MAX 32u
 #define SMB_HOLD_MAX 8u       /* 中間応答なしで待つときに抱える前の答えの数 */
@@ -109,17 +109,10 @@ typedef struct {
     uint32_t id;
     uint32_t si;               /* セッションの番号 */
     uint64_t sess_id;
-    int      share;
+    int      share;            /* 共有の番号と足した回(smb_share.h)*/
+    uint32_t share_gen;
 } tree_t;
 
-typedef struct {
-    int      in_use;
-    char     name[32];
-    int      ipc;
-    vfs_fs_t fs;
-    vfs_fh_t root;
-    uint8_t  encrypt;
-} share_t;
 
 static conn_t  s_conn[SMB_CONNS];
 _Static_assert(SMB_CREDITS_MAX % 64u == 0u, "通番の印は 64 個ずつ");
@@ -147,7 +140,6 @@ static inline uint32_t sess_valid_by_id(uint64_t id)
     return (i != ~0u && s_sess[i].st == SS_VALID && s_sess[i].id == id) ? i : ~0u;
 }
 static tree_t  s_tree[SMB_TREES];
-static share_t s_share[SMB_SHARES];
 
 /* マルチチャネル(MS-SMB2 3.3.5.5.2): 既にあるセッションに別の接続を結び付けたもの。セッションの最初の接続は sess_t が持ち、
  * 2 本目からをここに持つ。署名の鍵はチャネルごと(結び付けの交換の前認証のハッシュから導く)、暗号の鍵はセッションで共通 */
@@ -342,23 +334,28 @@ static int err(smb_slot_t *sl, uint32_t st)
 }
 
 /* ---- 共有・セッション・ツリー ---- */
-int smb2_share_add(const char *name, vfs_fs_t fs, const vfs_fh_t *root)
+/* ツリーの共有(NULL = もう無い)*/
+static smb_share_t *share_of(uint32_t ti)
 {
-    for (unsigned i = 0; i < SMB_SHARES; i++) {
-        share_t *s = &s_share[i];
-        if (s->in_use) continue;
-        kmemset(s, 0, sizeof(*s));
-        kstrlcpy(s->name, name, sizeof(s->name));
-        s->fs = fs;
-        if (root) s->root = *root;
-        s->in_use = 1;
-        return (int)i;
-    }
-    return -1;
+    smb_share_t *sh = smb_share_get(s_tree[ti].share);
+    return sh && sh->gen == s_tree[ti].share_gen ? sh : NULL;
 }
 
-void smb2_share_set_root(int id, const vfs_fh_t *root) { if (id >= 0 && id < (int)SMB_SHARES) s_share[id].root = *root; }
-void smb2_share_set_encrypt(int id, int on) { if (id >= 0 && id < (int)SMB_SHARES) s_share[id].encrypt = on ? 1 : 0; }
+/* 共有を外した後: その共有のツリーを TREE_DISCONNECT と同じに閉じる。後の要求は NETWORK_NAME_DELETED */
+uint32_t smb2_share_gone(void)
+{
+    uint32_t n = 0;
+    for (uint32_t t = 0; t < SMB_TREES; t++) {
+        if (!s_tree[t].in_use || share_of(t) != NULL) continue;
+        const uint32_t si = s_tree[t].si;
+        smb2_file_drop(si, t);
+        smb2_async_cancel_tree(si, t, ST_CANCELLED);
+        tree_release(t);
+        n++;
+    }
+    return n;
+}
+
 void smb2_set_encrypt_all(int on) { s_encrypt_all = on ? 1 : 0; }
 void smb2_set_signing_required(int on) { s_sign_required = on ? 1 : 0; }
 
@@ -1093,11 +1090,15 @@ static int do_tree_connect(smb_slot_t *sl)
     if (smb_utf16_to_utf8(qh(sl) + po, pl, path, sizeof(path)) < 0) return err(sl, ST_INVALID_PARAMETER);
     const char *name = path;
     for (const char *p = path; *p; p++) if (*p == '\\') name = p + 1;
-    int sh = -1;
-    for (unsigned i = 0; i < SMB_SHARES; i++) if (s_share[i].in_use && ascii_ieq(s_share[i].name, name)) { sh = (int)i; break; }
-    if (sh < 0) return err(sl, ST_BAD_NETWORK_NAME);
+    const int shi = smb_share_find(name);
+    if (shi < 0) return err(sl, ST_BAD_NETWORK_NAME);
+    const smb_share_t *sh = smb_share_get(shi);
+    uint32_t ip = 0;
+    smb_svc_remote(sl->ci, &ip);
+    if (!smb_share_client_ok(sh, ip)) return err(sl, ST_ACCESS_DENIED);
+    if (sh->encrypt && !s_conn[sl->ci].cipher) { s_st.enc_denied++; return err(sl, ST_ACCESS_DENIED); }   /* 暗号のできない客(MS-SMB2 3.3.5.7)*/
     sess_t *s = &s_sess[sl->r.sess_idx];
-    if (s->anonymous && !s_share[sh].ipc) return err(sl, ST_ACCESS_DENIED);
+    if (s->anonymous && !sh->ipc) return err(sl, ST_ACCESS_DENIED);
     uint32_t ti = ~0u;
     for (unsigned k = 0; k < SMB_TREES; k++) {
         const uint32_t i = (s_tree_free_hint + k) % SMB_TREES;
@@ -1114,19 +1115,20 @@ static int do_tree_connect(smb_slot_t *sl)
     s_tsi[ti] = (uint16_t)(sl->r.sess_idx + 1u);
     s_tcnt[sl->r.sess_idx]++;
     t->sess_id = s->id;
-    t->share = sh;
+    t->share = shi;
+    t->share_gen = sh->gen;
     s_st.trees++;
     kst_le32(rh(sl) + 36, t->id);
     sl->r.tree_idx = ti;
     uint8_t *r = rb(sl);
     kmemset(r, 0, 16);
     kst_le16(r, 16);
-    r[2] = s_share[sh].ipc ? 2 : 1;                                 /* ShareType: DISK / PIPE */
+    r[2] = sh->ipc ? 2 : 1;                                 /* ShareType: DISK / PIPE */
     uint32_t sf = 0;
-    if (s_share[sh].encrypt && s_conn[sl->ci].cipher) sf |= SHAREF_ENCRYPT_DATA;
+    if (sh->encrypt) sf |= SHAREF_ENCRYPT_DATA;
     kst_le32(r + 4, sf);
     kst_le32(r + 8, 0);                                             /* Capabilities */
-    kst_le32(r + 12, 0x001F01FFu);                                  /* MaximalAccess(FILE_ALL_ACCESS)*/
+    kst_le32(r + 12, sh->ro ? SMB_ACCESS_RO : 0x001F01FFu);       /* MaximalAccess(FILE_ALL_ACCESS か、読むだけ)*/
     set_blen(sl, 16);
     return DONE;
 }
@@ -1169,7 +1171,6 @@ static int lock_only_unlock(const uint8_t *h, uint32_t len)
 static int dispatch(smb_slot_t *sl)
 {
     smb_req_t *r = &sl->r;
-    conn_t *c = &s_conn[sl->ci];
     uint8_t *h = sl->msg + r->in_off;
     const uint16_t cmd = kld_le16(h + 12);
     const uint32_t fl = kld_le32(h + 16);
@@ -1265,23 +1266,43 @@ static int dispatch(smb_slot_t *sl)
     r->tree_idx = tree_find(r->sess_idx, tid);
     if (r->tree_idx == ~0u) return err(sl, ST_NETWORK_NAME_DELETED);
     r->last_tree = tid;
-    if (!r->encrypted && s_share[s_tree[r->tree_idx].share].encrypt && c->cipher) {
+    if (cmd == CMD_TREE_DISCONNECT) return do_tree_disconnect(sl);
+    const smb_share_t *sh = share_of(r->tree_idx);
+    if (sh == NULL) return err(sl, ST_NETWORK_NAME_DELETED);
+    if (sh->nclients) {   /* 接続元の制限は後から足せるので、要求ごとに見る */
+        uint32_t ip = 0;
+        smb_svc_remote(sl->ci, &ip);
+        if (!smb_share_client_ok(sh, ip)) return err(sl, ST_ACCESS_DENIED);
+    }
+    if (!r->encrypted && sh->encrypt) {
         s_st.enc_denied++;
         return err(sl, ST_ACCESS_DENIED);
     }
-    if (cmd == CMD_TREE_DISCONNECT) return do_tree_disconnect(sl);
     return smb2_file_dispatch(sl, cmd);
 }
 
 int smb2_req_share(smb_slot_t *sl, vfs_fs_t *fs, vfs_fh_t *root, int *ipc, uint64_t *volid)
 {
-    if (sl->r.tree_idx == ~0u) return -1;
-    const share_t *sh = &s_share[s_tree[sl->r.tree_idx].share];
+    const smb_share_t *sh = sl->r.tree_idx != ~0u ? share_of(sl->r.tree_idx) : NULL;
+    if (sh == NULL) {   /* 途中で共有が消えた: 無い FS を返す(vfs_submit が断る)*/
+        *fs = ~(vfs_fs_t)0;
+        kmemset(root, 0, sizeof(*root));
+        *ipc = 0;
+        *volid = 0;
+        return -1;
+    }
     *fs = sh->fs;
     *root = sh->root;
     *ipc = sh->ipc;
     *volid = sh->root.fsid;
     return 0;
+}
+
+uint32_t smb2_req_share_gen(smb_slot_t *sl) { return sl->r.tree_idx != ~0u ? s_tree[sl->r.tree_idx].share_gen : 0u; }
+int smb2_req_ro(smb_slot_t *sl)
+{
+    const smb_share_t *sh = sl->r.tree_idx != ~0u ? share_of(sl->r.tree_idx) : NULL;
+    return sh == NULL || sh->ro;
 }
 
 void smb2_req_cred(smb_slot_t *sl, vfs_cred_t *c)
@@ -2546,7 +2567,11 @@ int smb2_init(void)
     kmemset(s_akind, 0xFF, sizeof(s_akind));   /* 空き(区切り E)*/
     kmemset(s_asi, 0xFF, sizeof(s_asi));
     smb2_file_init();
-    if (smb2_share_add("IPC$", 0, NULL) >= 0) s_share[0].ipc = 1;
+    {
+        int i = smb_share_find("IPC$");
+        if (i < 0) i = smb_share_add("IPC$", 0, NULL);
+        if (i >= 0) smb_share_get(i)->ipc = 1;
+    }
     return 0;
 }
 

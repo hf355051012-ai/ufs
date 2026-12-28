@@ -51,6 +51,7 @@ static void publish(fs_sh_t *sh, uint64_t seq, uint64_t nblocks, uint64_t fixed,
     st(&sh->sz.fixed, fixed);
     __atomic_store_n(&sh->sz.ag_count, ag_count, __ATOMIC_RELEASE);
     st(&sh->sz.seq, seq);
+    fs_kick_all(sh);
 }
 
 /* mount がスーパーブロックと AG の表を読み終えた */
@@ -103,6 +104,7 @@ void fs_size_step(fs_t *fs)
         fs->sz_pos = 0;
         fs->sz_seq = seq;
         st(&fs->sh->sz_ack[fs->node], seq);
+        fs_kick(fs->sh->fsn[0]);
         fs_wake(fs);
     }
     if (ld(&fs->sh->rq.seq) > seq && fs->multi && !fs->rsz_busy && fs_alloc_can_grow(fs, fs->sbc.ag_count - 1u)) {
@@ -241,6 +243,9 @@ int fs_resize_step(fs_t *fs, vfs_op_t *op)
     case RS_AGD: {
         /* 数えていない印を先に付ける(前の大きい FS の表の残りを、取り込みが数え済みと見ないように)*/
         const uint32_t p0 = fs->rsz_pos;
+        const int mr = fs_node_ag_map(fs->sh, fs->sh->rq.ag_count);   /* 足す AG の表の置き場 */
+        if (mr > 0) POLL(op);
+        if (mr < 0) FAIL(op, -mr);
         if (g_fs_test_rsz_nodesc) fs->rsz_pos = fs->sh->rq.ag_count;
         const int fin = write_agds(fs, op);
         for (uint32_t ag = p0; ag < fs->rsz_pos; ag++) fs_alloc_clear_ag(fs->sh, ag);
@@ -252,6 +257,7 @@ int fs_resize_step(fs_t *fs, vfs_op_t *op)
         if (op->p.io_err) FAIL(op, op->p.io_err);
         if (fs->failed) FAIL(op, VFS_EIO);
         st(&fs->sh->rq.seq, sb->resize_seq + 1u);   /* 求めを出す */
+        fs_kick_all(fs->sh);
         op->off = RS_TXN;
         return 0;
     case RS_TXN:
@@ -310,7 +316,7 @@ int fs_resize_step(fs_t *fs, vfs_op_t *op)
 
 /* ---- ブロック側の知らせ(UFS_EV_VOL_RESIZE)---- 受けた所では覚えるだけ。ノード 0 の step が操作を始める。freeze の間や
  * ほかの管理の操作の間は待つ。断った結果はログに残す */
-void fs_size_event(fs_sh_t *sh, uint64_t nblk) { st(&sh->sz_ev, nblk + 1u); }
+void fs_size_event(fs_sh_t *sh, uint64_t nblk) { st(&sh->sz_ev, nblk + 1u); fs_kick(sh->fsn[0]); }
 static void ev_done(void *arg, int status)
 {
     fs_sh_t *const sh = (fs_sh_t *)arg;

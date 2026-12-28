@@ -56,7 +56,7 @@ typedef struct {
     uint32_t lkc_type, pad2;
     vfs_fsstat_t st;
 } m_rep_t;  /* 続けて結果のデータの頭 */
-typedef struct { mhdr_t h; uint32_t fs, status; vfs_fh_t root; } m_root_t;
+typedef struct { mhdr_t h; uint32_t fs, status; vfs_fh_t root; uint8_t fh_key[16]; } m_root_t;
 typedef struct { mhdr_t h; uint32_t origin, pad; uint64_t fsid, ino; } m_hook_t;
 
 #define NAME_NONE 0xFFFFFFFFu
@@ -88,6 +88,7 @@ typedef struct {
     uint32_t    used, open, owner_fs, opening;
     uint32_t    taken, local;   /* 段階 13.4: 引き継いだ(以後は自分の FS local へ)*/
     vfs_fh_t    root;
+    uint8_t     fh_key[16];
     blk_done_fn cb;
     void       *arg;
 } rfs_t;
@@ -541,7 +542,7 @@ void vfs_fwd_recv(const void *msg, uint32_t len)
             rfs_t *f = &s_rfs[k];
             if (!f->used || !f->opening || f->owner_fs != m->fs) continue;
             f->opening = 0;
-            if (m->status == 0) { f->root = m->root; f->open = 1; }
+            if (m->status == 0) { f->root = m->root; kmemcpy(f->fh_key, m->fh_key, 16); f->open = 1; }
             if (f->cb) f->cb(f->arg, m->status == 0 ? 0 : -1);
         }
         break;
@@ -703,6 +704,13 @@ int vfs_fwd_root(vfs_fs_t fs, vfs_fh_t *fh)
     return 0;
 }
 
+int vfs_fwd_fh_key(vfs_fs_t fs, uint8_t key[16])
+{
+    if (!vfs_fwd_remote(fs) || !s_rfs[fs - VFS_FWD_FS0].open) return -VFS_EINVAL;
+    kmemcpy(key, s_rfs[fs - VFS_FWD_FS0].fh_key, 16);
+    return 0;
+}
+
 int vfs_fwd_fsid_ok(vfs_fs_t fs, uint64_t fsid)
 {
     if (!vfs_fwd_remote(fs)) return 0;
@@ -843,7 +851,7 @@ static job_result_t fwd_step(job_t *self)
         m.h.type = M_ROOTA;
         m.h.len = sizeof(m);
         m.fs = s_roota_fs[s_roota_n - 1u];
-        m.status = vfs_root(m.fs, &m.root) == 0 ? 0u : 1u;
+        m.status = vfs_root(m.fs, &m.root) == 0 && vfs_fh_key(m.fs, m.fh_key) == 0 ? 0u : 1u;
         if (tx(&m, sizeof(m)) != 0) break;
         s_roota_n--;
     }

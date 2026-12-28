@@ -102,7 +102,7 @@ typedef struct {
         n4_stkey_t set_;         /* n4s_state_new だけが書く */
     };
     vfs_fh_t   fh;
-    uint8_t    exp_id;
+    uint32_t   exp_id, exp_gen;
     uint32_t   access, deny;     /* open: 共有の予約(OPEN4_SHARE_ACCESS_* / DENY_*)*/
     uint8_t    dtype;            /* delegation: 1 = 読み、2 = 書き、3 = ディレクトリ(N4_DT_DIR、段階 10) */
     uint8_t    recalled, revoked;

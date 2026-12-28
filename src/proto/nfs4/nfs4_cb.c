@@ -108,7 +108,7 @@ static int cb_send(n4_state_t *d, uint32_t kind, void (*done)(void *, int, uint6
     xdr_enc_init(&e, s_msg, sizeof(s_msg));
     cb->xid = ++s_xid;
     put_head(&e, s, cb->xid, 2u);
-    const nfs_export_t *x = nfs_export_get(d->exp_id);
+    const nfs_export_t *x = nfs_export_get_gen(d->exp_id, d->exp_gen);
     uint8_t fh[NFS_FH_SIZE];
     nfs_fh_encode(fh, x, &d->fh);
     if (kind == OP_CB_RECALL) {

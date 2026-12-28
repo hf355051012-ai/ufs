@@ -163,6 +163,15 @@ static void kt_pi(void)
 
 static void kt_osal(void)
 {
+    {   /* SipHash-2-4: 論文の付録 A と参照の実装の値 */
+        uint8_t key[16], in[15];
+        for (unsigned i = 0; i < 16; i++) key[i] = (uint8_t)i;
+        for (unsigned i = 0; i < 15; i++) in[i] = (uint8_t)i;
+        const uint64_t a = ksiphash24(key, in, 15), b = ksiphash24(key, in, 0), c = ksiphash24(key, in, 8);
+        key[0] ^= 1u;
+        kt_report("ksiphash24(陰性: 参照の値 / 陽性: 鍵の 1 ビットで変わる)",
+                  a == 0xa129ca6149be45e5ull && b == 0x726fdb47dd0e0e31ull && c == 0x93f5f5799a932462ull && ksiphash24(key, in, 15) != a, NULL);
+    }
     const uint64_t w = osal_wallclock_ns();
     kt_report("osal_wallclock_ns(2024 年より後)", w > 1704067200ull * 1000000000ull, NULL);
 

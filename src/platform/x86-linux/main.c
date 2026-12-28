@@ -50,6 +50,8 @@
 #include "vfs_fwd.h"
 #include "tcp.h"
 #include "smb2.h"
+#include "smb_share.h"
+#include "share_test.h"
 #include "krb5.h"
 #include "tcpq.h"
 
@@ -205,6 +207,9 @@ static int rpc_services_start(void)
  *   nfs boot                 起動の処理をする(1 回だけ効く)
  *   nfs stop                 unmount(エクスポートは残る。客の操作は失敗する)
  *   nfs allow <a.b.c.d/p|*>  接続元を許す(何も許さないと誰も mount できない)
+ *   nfs export <名前> <ディレクトリ> [ro] [allow=a.b.c.d/p] [id=N] [fs=<nfs vol の名前>] [mkdir] [squash=off]、nfs unexport <名前>
+ *                            ディレクトリを根にするエクスポート(段階 17.2)
+ *   nfs many <数> [del]      試験用に /many/s0001… をエクスポートと SMB の共有にする。nfs fhmac on|off は陰性対照
  *   nfs squash on|off、nfs ro on|off、nfs stat、nfs clear */
 #define NFS_VOL 1u
 static int s_nfs_export = -1;
@@ -512,6 +517,220 @@ static void dc_takeover(void)
                 (unsigned long long)((timer_now() - t0) * 1000ull / timer_freq()));
 }
 
+/* 段階 17.1c: 2 つ目からの FS。nfs vol <名前> <ボリューム 2..> [MiB] [fresh] で mount して /<名前> にエクスポートし(接続元と sec= は
+ * /ufs と同じ)、smb share <名前> で共有に足す。nfs unvol <名前> で外して下ろす */
+static struct { char name[32]; int exp, share; ufs_fs_t fs; } s_xvol[3];
+static volatile int s_xv_done, s_xv_st;
+static void xv_cb(void *a, int st) { (void)a; s_xv_st = st; __atomic_store_n(&s_xv_done, 1, __ATOMIC_RELEASE); }
+static int xv_wait(int rc)
+{
+    const uint64_t t0 = timer_now();
+    if (rc != 0) return rc;
+    while (!__atomic_load_n(&s_xv_done, __ATOMIC_ACQUIRE)) { job_scheduler_tick(); if (timer_now() - t0 > 30ull * timer_freq()) return -999; }
+    return s_xv_st;
+}
+static int xv_find(const char *name)
+{
+    for (int i = 0; i < 3; i++) if (name[0] && !strcmp(s_xvol[i].name, name)) return i;
+    return -1;
+}
+static void xvol_add(const char *name, const char *args)
+{
+    unsigned vol = 0;
+    unsigned long mib = 1024ul;
+    (void)sscanf(args, "%*s %*s %u %lu", &vol, &mib);
+    int k = -1;
+    for (int i = 0; i < 3; i++) if (!s_xvol[i].name[0]) { k = i; break; }
+    if (!name[0] || strlen(name) >= sizeof(s_xvol[0].name) || vol < 2u || vol >= BLKEMUL_MAX_VOLS || k < 0 || xv_find(name) >= 0 || s_nfs_export < 0) {
+        uart_printf("nfs vol <名前> <ボリューム 2..%u> [MiB] [fresh](先に nfs start。3 つまで)\n", BLKEMUL_MAX_VOLS - 1u);
+        return;
+    }
+    const int vr = blk_emul_vol_create_shm(vol, mib);   /* 1 = 前の起動のもの、0 = 新しい、負 = もうある */
+    int rc = 0;
+    if (vr == 0 || strstr(args, " fresh")) rc = fs_test_mkfs(vol, 0);
+    s_xv_done = 0;
+    if (rc == 0) rc = xv_wait(ufs_mount_ex(vol, &s_xvol[k].fs, xv_cb, NULL));
+    vfs_fh_t root;
+    if (rc != 0 || vfs_root(s_xvol[k].fs, &root) != 0) { uart_printf("nfs vol: %s を mount できない(%d)\n", name, rc); return; }
+    char path[40];
+    snprintf(path, sizeof(path), "/%s", name);
+    const int e = nfs_export_add(path, s_xvol[k].fs, &root);
+    if (e >= 0) {
+        nfs_export_t *x = nfs_export_mut((uint32_t)e);
+        const nfs_export_t *b = nfs_export_get((uint32_t)s_nfs_export);
+        x->nclients = b->nclients;
+        memcpy(x->clients, b->clients, sizeof(x->clients));
+        x->root_squash = b->root_squash; x->anon_uid = b->anon_uid; x->anon_gid = b->anon_gid;
+        x->xprtsec_tls = b->xprtsec_tls; x->nsec = b->nsec;
+        memcpy(x->sec, b->sec, sizeof(x->sec));
+    }
+    snprintf(s_xvol[k].name, sizeof(s_xvol[k].name), "%s", name);
+    s_xvol[k].exp = e;
+    s_xvol[k].share = -1;
+    uart_printf("nfs vol: ボリューム %u を FS %u として %s にエクスポート(番号 %d、fsid %llx)\n", vol, s_xvol[k].fs, path, e, (unsigned long long)root.fsid);
+}
+/* 段階 17.2: ディレクトリを根にするエクスポートと共有 */
+static void sh_op_done(vfs_op_t *op) { __atomic_store_n((int *)op->ctx, 1, __ATOMIC_RELEASE); }
+static int sh_op(vfs_fs_t fs, vfs_op_t *op, int type)
+{
+    int done = 0;
+    op->type = type;
+    op->done = sh_op_done;
+    op->ctx = &done;
+    if (vfs_submit(fs, op) != 0) return VFS_EINVAL;
+    while (!__atomic_load_n(&done, __ATOMIC_ACQUIRE)) job_scheduler_tick();
+    return op->status;
+}
+/* FS の根から path を root の権限で辿る。mk = 無ければ作る(0777)。0 = 成功、VFS_E* */
+int share_walk(vfs_fs_t fs, const char *path, int mk, vfs_fh_t *fh)
+{
+    char buf[1024], *sv = NULL;
+    if (vfs_root(fs, fh) != 0) return VFS_EINVAL;
+    snprintf(buf, sizeof(buf), "%s", path);
+    for (char *p = strtok_r(buf, "/", &sv); p; p = strtok_r(NULL, "/", &sv)) {
+        vfs_op_t op;
+        if (!strcmp(p, "..")) return VFS_EINVAL;
+        memset(&op, 0, sizeof(op));
+        op.fh = *fh; op.name = p;
+        int st = sh_op(fs, &op, VFS_OP_LOOKUP);
+        if (st == VFS_ENOENT && mk) {
+            memset(&op, 0, sizeof(op));
+            op.fh = *fh; op.name = p; op.flags = VFS_CF_EXCL;
+            op.sattr.mask = VFS_SA_MODE; op.sattr.mode = 0777u;
+            st = sh_op(fs, &op, VFS_OP_MKDIR);
+        }
+        if (st != VFS_OK) return st;
+        if (op.attr.type != VFS_DIR) return VFS_ENOTDIR;
+        *fh = op.out_fh;
+    }
+    return VFS_OK;
+}
+/* " key=value" の値(無ければ NULL を返し、out は空)*/
+static const char *opt_val(const char *args, const char *key, char *out, size_t cap)
+{
+    const char *p = strstr(args, key);
+    size_t n = 0;
+    out[0] = 0;
+    if (p == NULL) return NULL;
+    for (p += strlen(key); *p && *p != ' ' && n + 1u < cap; p++) out[n++] = *p;
+    out[n] = 0;
+    return out;
+}
+static int parse_net(const char *s, netaddr_t *na, uint8_t *pfx)
+{
+    unsigned b0, b1, b2, b3, p = 32;
+    if (sscanf(s, "%u.%u.%u.%u/%u", &b0, &b1, &b2, &b3, &p) < 4 || p == 0 || p > 32 || (b0 | b1 | b2 | b3) > 255u) return -1;
+    *na = netaddr_v4((b0 << 24) | (b1 << 16) | (b2 << 8) | b3);
+    *pfx = (uint8_t)p;
+    return 0;
+}
+/* 共通の引数: <名前> <ディレクトリ> [fs=<nfs vol の名前>] [mkdir] */
+static int share_args(const char *args, const char *path, vfs_fs_t *fs, vfs_fh_t *root)
+{
+    char v[64];
+    *fs = s_nfs_fs;
+    if (opt_val(args, " fs=", v, sizeof(v))) {
+        const int k = xv_find(v);
+        if (k < 0) { uart_printf("share: FS %s は無い\n", v); return -1; }
+        *fs = s_xvol[k].fs;
+    }
+    const int st = share_walk(*fs, path, strstr(args, " mkdir") != NULL, root);
+    if (st != 0) uart_printf("share: %s を辿れない(%d)\n", path, st);
+    return st == 0 ? 0 : -1;
+}
+/* nfs export <名前> <ディレクトリ> [ro] [allow=a.b.c.d/p] [id=N] [fs=…] [mkdir] [squash=off]。allow が無ければ /ufs の設定を継ぐ */
+static void export_cmd(const char *arg)
+{
+    char name[96] = "", path[1000] = "", pub[100], v[64];
+    vfs_fs_t fs; vfs_fh_t root;
+    netaddr_t na; uint8_t pfx = 0;
+    if (sscanf(arg, "%*s %95s %999s", name, path) < 2) { uart_printf("nfs export <名前> <ディレクトリ> [ro] [allow=a.b.c.d/p] [id=N] [fs=…] [mkdir] [squash=off]\n"); return; }
+    const int al = opt_val(arg, " allow=", v, sizeof(v)) != NULL;
+    if (al && parse_net(v, &na, &pfx) != 0) { uart_printf("nfs: allow=a.b.c.d/p\n"); return; }
+    if (share_args(arg, path, &fs, &root) != 0) return;
+    const uint32_t id = opt_val(arg, " id=", v, sizeof(v)) ? (uint32_t)strtoul(v, NULL, 0) : 0u;
+    snprintf(pub, sizeof(pub), "%s%s", name[0] == '/' ? "" : "/", name);
+    const int e = nfs_export_add_at(id, pub, fs, &root);
+    if (e < 0) { uart_printf("nfs: %s をエクスポートできない(名前は 1 段。同じ名前・番号が無いこと)\n", pub); return; }
+    nfs_export_t *x = nfs_export_mut((uint32_t)e);
+    const nfs_export_t *b = s_nfs_export > 0 ? nfs_export_get((uint32_t)s_nfs_export) : NULL;
+    if (b) {
+        x->root_squash = b->root_squash; x->xprtsec_tls = b->xprtsec_tls; x->nsec = b->nsec;
+        memcpy(x->sec, b->sec, sizeof(x->sec));
+        if (!al) { memcpy(x->clients, b->clients, sizeof(x->clients)); x->nclients = b->nclients; }
+    }
+    if (al) (void)nfs_export_allow(e, &na, pfx);
+    if (strstr(arg, " squash=off")) x->root_squash = 0;
+    x->ro = strstr(arg, " ro") != NULL;
+    uart_printf("nfs: %s = %s をエクスポート(番号 %d、inode %llu%s)\n", pub, path, e, (unsigned long long)root.ino, x->ro ? "、ro" : "");
+}
+/* smb share <名前> <ディレクトリ> [ro] [encrypt] [allow=…] [fs=…] [mkdir] */
+static void smb_share_cmd(const char *arg)
+{
+    char name[96] = "", path[1000] = "", v[64];
+    vfs_fs_t fs; vfs_fh_t root;
+    netaddr_t na; uint8_t pfx = 0;
+    if (sscanf(arg, "%*s %95s %999s", name, path) < 2) { uart_printf("smb share <名前> <ディレクトリ> [ro] [encrypt] [allow=a.b.c.d/p] [fs=…] [mkdir]\n"); return; }
+    const int al = opt_val(arg, " allow=", v, sizeof(v)) != NULL;
+    if (al && parse_net(v, &na, &pfx) != 0) { uart_printf("smb: allow=a.b.c.d/p\n"); return; }
+    if (share_args(arg, path, &fs, &root) != 0) return;
+    const int s = smb_share_add(name, fs, &root);
+    if (s < 0) { uart_printf("smb: 共有 %s を足せない(同じ名前がある・一杯)\n", name); return; }
+    smb_share_t *sh = smb_share_get(s);
+    sh->ro = strstr(arg, " ro") != NULL;
+    sh->encrypt = strstr(arg, " encrypt") != NULL;
+    if (al) (void)smb_share_allow(s, &na, pfx);
+    uart_printf("smb: 共有 %s = %s(番号 %d%s%s)\n", name, path, s, sh->ro ? "、ro" : "", sh->encrypt ? "、暗号" : "");
+}
+/* nfs many <数> [del]: 試験用。/many/s0001… のディレクトリ(中に印のディレクトリ d0001)を作り、エクスポートと共有にする */
+static void many_cmd(const char *arg)
+{
+    unsigned n = 0, ok = 0, oks = 0;
+    char nm[32], p[80];
+    (void)sscanf(arg, "%*s %u", &n);
+    const uint64_t t0 = timer_now();
+    if (strstr(arg, " del")) {
+        for (unsigned i = 1; i <= n; i++) {
+            snprintf(p, sizeof(p), "/s%04u", i);
+            const nfs_export_t *x = nfs_export_find(p);
+            if (x) ok += nfs_export_del(x->id) == 0;
+            oks += smb_share_del(smb_share_find(p + 1)) == 0;
+        }
+        uart_printf("nfs many: エクスポート %u 個・共有 %u 個を外した、閉じたツリー %u\n", ok, oks, smb2_share_gone());
+        return;
+    }
+    for (unsigned i = 1; i <= n; i++) {
+        vfs_fh_t fh, in;
+        snprintf(nm, sizeof(nm), "s%04u", i);
+        snprintf(p, sizeof(p), "/many/%s/d%04u", nm, i);
+        if (share_walk(s_nfs_fs, p, 1, &in) != 0) break;
+        snprintf(p, sizeof(p), "/many/%s", nm);
+        if (share_walk(s_nfs_fs, p, 0, &fh) != 0) break;
+        snprintf(p, sizeof(p), "/%s", nm);
+        const int e = nfs_export_add(p, s_nfs_fs, &fh);
+        const nfs_export_t *b = nfs_export_get((uint32_t)s_nfs_export);
+        if (e > 0) {
+            nfs_export_t *x = nfs_export_mut((uint32_t)e);
+            memcpy(x->clients, b->clients, sizeof(x->clients)); x->nclients = b->nclients; x->root_squash = b->root_squash;
+            ok++;
+        }
+        oks += smb_share_add(nm, s_nfs_fs, &fh) >= 0;
+    }
+    uart_printf("nfs many: エクスポート %u 個・共有 %u 個を足した(計 %u・%u)、%llu ms\n", ok, oks, nfs_export_count(), smb_share_count(),
+                (unsigned long long)((timer_now() - t0) * 1000ull / timer_freq()));
+}
+static void xvol_del(const char *name)
+{
+    const int k = xv_find(name);
+    if (k < 0) { uart_printf("nfs unvol: %s は無い\n", name); return; }
+    /* その FS のエクスポートと共有を先に全部外す(ディレクトリのものも)*/
+    const uint32_t ne = nfs_export_del_fs(s_xvol[k].fs), ns = smb_share_del_fs(s_xvol[k].fs), nt = ns ? smb2_share_gone() : 0;
+    s_xv_done = 0;
+    const int rc = xv_wait(ufs_unmount_ex(s_xvol[k].fs, xv_cb, NULL));
+    uart_printf("nfs unvol: %s の unmount -> %d(エクスポート %u・共有 %u を外し、ツリー %u を閉じた)\n", name, rc, ne, ns, nt);
+    if (rc == 0) s_xvol[k].name[0] = 0;
+}
+
 static void nfs_cmd(const char *arg)
 {
     char a1[64] = "", a2[64] = "", a3[64] = "";
@@ -539,7 +758,7 @@ static void nfs_cmd(const char *arg)
         if (vfs_root(0, &root) != 0) { uart_printf("nfs: 根のハンドルが無い\n"); return; }
         s_nfs_fs = 0;
         if (s_nfs_export < 0) s_nfs_export = nfs_export_add("/ufs", 0, &root);
-        else { nfs_export_mut((uint32_t)s_nfs_export)->root = root; nfs_export_mut((uint32_t)s_nfs_export)->fs = 0; }
+        else (void)nfs_export_set_root((uint32_t)s_nfs_export, 0, &root);
         uart_printf("nfs: /ufs をエクスポート(番号 %d、fsid %llx)\n", s_nfs_export, (unsigned long long)root.fsid);
         /* 段階 14.3: 設定の置き場に keytab があれば読む(RPCSEC_GSS の nfs/名前@REALM)*/
         krb_keytab_load_once("nfs");
@@ -566,7 +785,7 @@ static void nfs_cmd(const char *arg)
         s_nfs_fs = VFS_FWD_FS0;
         krb_keytab_load_once("nfs");
         if (s_nfs_export < 0) s_nfs_export = nfs_export_add("/ufs", VFS_FWD_FS0, &root);
-        else { nfs_export_mut((uint32_t)s_nfs_export)->root = root; nfs_export_mut((uint32_t)s_nfs_export)->fs = VFS_FWD_FS0; }
+        else (void)nfs_export_set_root((uint32_t)s_nfs_export, VFS_FWD_FS0, &root);
         uart_printf("nfs: 相方の FS を /ufs としてエクスポート(番号 %d、FS %u、fsid %llx)\n", s_nfs_export, VFS_FWD_FS0,
                     (unsigned long long)root.fsid);
         s_boot_fresh |= strstr(arg, "fresh") != NULL;
@@ -577,6 +796,22 @@ static void nfs_cmd(const char *arg)
         nfs4_boot(s_boot_fresh);
         nlm_boot(s_boot_fresh);
         uart_printf("nfs: boot 済み\n");
+    } else if (!strcmp(a1, "vol")) {
+        xvol_add(a2, arg);
+    } else if (!strcmp(a1, "unvol")) {
+        xvol_del(a2);
+    } else if (!strcmp(a1, "export")) {
+        export_cmd(arg);
+    } else if (!strcmp(a1, "unexport")) {
+        char p[100];
+        snprintf(p, sizeof(p), "%s%s", a2[0] == '/' ? "" : "/", a2);
+        const nfs_export_t *x = nfs_export_find(p);
+        uart_printf("nfs: %s のエクスポートを外す -> %d\n", p, x ? nfs_export_del(x->id) : -1);
+    } else if (!strcmp(a1, "many")) {
+        many_cmd(arg);
+    } else if (!strcmp(a1, "fhmac")) {   /* 陰性対照: ハンドルの検査値を見ない */
+        g_nfs_test_fh_nomac = !strcmp(a2, "off");
+        uart_printf("nfs: ハンドルの検査値を見%s\n", g_nfs_test_fh_nomac ? "ない(陰性対照)" : "る");
     } else if (!strcmp(a1, "stop")) {
         snap_drop_all();
         uart_printf("nfs: unmount -> %d\n", fs_test_umount());
@@ -694,10 +929,20 @@ static void smb_cmd(const char *arg)
         }
         /* 段階 14.2: 設定の置き場に keytab があれば読み、SPNEGO で Kerberos も受ける(無ければ NTLMv2 だけ)*/
         krb_keytab_load_once("smb");
-        if (s_smb_share < 0) s_smb_share = smb2_share_add("ufs", s_nfs_fs, &root);
-        else smb2_share_set_root(s_smb_share, &root);
+        if (s_smb_share < 0) s_smb_share = smb_share_add("ufs", s_nfs_fs, &root);
+        else { smb_share_t *sh = smb_share_get(s_smb_share); if (sh) { sh->fs = s_nfs_fs; sh->root = root; } }
         uart_printf("smb: 共有 ufs(番号 %d)、TCP %u で待ち受け -> %d\n", s_smb_share, SMB_PORT,
                     s_nic ? smb_svc_start(SMB_PORT) : -1);
+    } else if (!strcmp(a1, "share")) {   /* 段階 17.1c: nfs vol で足した FS を共有に */
+        const int k = xv_find(a2);
+        vfs_fh_t root;
+        if (a3[0] == '/') { smb_share_cmd(arg); return; }   /* ディレクトリを根に(段階 17.2)*/
+        if (!s_smb_started || k < 0 || vfs_root(s_xvol[k].fs, &root) != 0) { uart_printf("smb share <nfs vol の名前>(先に smb start と nfs vol)\n"); return; }
+        if (s_xvol[k].share < 0) s_xvol[k].share = smb_share_add(a2, s_xvol[k].fs, &root);
+        uart_printf("smb: 共有 %s(番号 %d、FS %u)\n", a2, s_xvol[k].share, s_xvol[k].fs);
+    } else if (!strcmp(a1, "unshare")) {
+        const int r = smb_share_del(smb_share_find(a2));
+        uart_printf("smb: 共有 %s を外す -> %d、閉じたツリー %u\n", a2, r, r == 0 ? smb2_share_gone() : 0u);
     } else if (!strcmp(a1, "user")) {
         if (!a2[0] || !a3[0]) { uart_printf("smb user <名前> <パスワード> [uid gid]\n"); return; }
         const uint32_t uid = a4[0] ? (uint32_t)strtoul(a4, NULL, 0) : 1000u, gid = a5[0] ? (uint32_t)strtoul(a5, NULL, 0) : 1000u;
@@ -705,7 +950,7 @@ static void smb_cmd(const char *arg)
     } else if (!strcmp(a1, "encrypt")) {
         const int on = !strcmp(a3, "on");
         if (!strcmp(a2, "all")) smb2_set_encrypt_all(on);
-        else if (!strcmp(a2, "share")) smb2_share_set_encrypt(s_smb_share, on);
+        else if (!strcmp(a2, "share")) { smb_share_t *sh = smb_share_get(s_smb_share); if (sh) sh->encrypt = (uint8_t)on; }
         else { uart_printf("smb encrypt all|share on|off\n"); return; }
         uart_printf("smb: 暗号 %s %s\n", a2, on ? "on" : "off");
     } else if (!strcmp(a1, "sign")) {
@@ -718,6 +963,7 @@ static void smb_cmd(const char *arg)
     } else {
         smb_svc_show();
         smb2_show();
+        smb_share_show();
     }
 }
 
@@ -1333,6 +1579,15 @@ static void dispatch(char *line)
         (void)fs_busy_test(!strcmp(arg, "nowake"));
     } else if (!strcmp(line, "fsshare")) {
         (void)fs_share_test(!strcmp(arg, "nowake"));   /* 段階 17.1b: 資源を FS の間で分け合う */
+    } else if (!strcmp(line, "fsmax")) {
+        unsigned nf = 256, ms = 4000;
+        int st = 0;
+        (void)sscanf(arg, "%u %u %d", &nf, &ms, &st);
+        (void)fs_max_test(nf, ms, st);
+    } else if (!strcmp(line, "fsmff")) {
+        (void)fs_mff_test(arg);
+    } else if (!strcmp(line, "fsmfs")) {
+        (void)fs_mfs_test(!strcmp(arg, "noidle"));   /* 段階 17.1c: 複数の本体の FS */
     } else if (!strcmp(line, "fssnap")) {
         /* fssnap <種> <回数> <間隔> [nofreeze|nostop](段階 7)*/
         unsigned long seed = 1;
@@ -1360,6 +1615,8 @@ static void dispatch(char *line)
         else if (!strcmp(line, "fsdir")) (void)fs_dir_test((uint32_t)seed, nops > 0 ? (int)nops : 100);
         else if (!strcmp(line, "fsconc")) (void)fs_conc_test((uint32_t)seed, nops > 0 ? (int)nops : 32, x > 0 ? (int)x : 10);
         else (void)fs_torn_test((uint32_t)seed, nops > 0 ? (int)nops : 60);
+    } else if (!strcmp(line, "sharetest")) {
+        (void)share_test_run(s_nfs_fs);   /* 段階 17.2 */
     } else if (!strcmp(line, "nfs")) {
         nfs_cmd(arg);
     } else if (!strcmp(line, "smb")) {

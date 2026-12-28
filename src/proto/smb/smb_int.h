@@ -72,6 +72,7 @@ typedef struct {
     uint64_t park_key;
     uint64_t park_deadline;    /* 0 = 期限なし(osal_wallclock_ns の値)*/
     /* CREATE の oplock / リースの求め(smb2_file.c)*/
+    uint8_t  ro_open;          /* 読み出し専用の共有で OPEN_IF を OPEN にした(無ければ ACCESS_DENIED)*/
     uint8_t  oplock_req;       /* RequestedOplockLevel */
     uint8_t  lease_ver;        /* 0 = リースの文脈なし、1 / 2 */
     uint16_t lease_epoch;
@@ -250,6 +251,8 @@ int  smb2_guid_sess(const uint8_t guid[16], uint32_t *si);
 int  smb2_async_cguid_pending(uint32_t si, const uint8_t g[16], uint32_t self_ai);
 void smb2_resume(smb_slot_t *sl);
 /* いまの要求のツリーの共有(0 = ある。ipc = IPC$)と、セッションの利用者 */
+uint32_t smb2_req_share_gen(smb_slot_t *sl);        /* いまの要求の共有の「足した回」*/
+int  smb2_req_ro(smb_slot_t *sl);                   /* 1 = 読み出し専用の共有(段階 17.2)*/
 int  smb2_req_share(smb_slot_t *sl, vfs_fs_t *fs, vfs_fh_t *root, int *ipc, uint64_t *volid);
 void smb2_req_cred(smb_slot_t *sl, vfs_cred_t *c);
 

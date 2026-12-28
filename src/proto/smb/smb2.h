@@ -46,11 +46,8 @@ int  smb2_init(void);
 void smb2_show(void);
 void smb2_reboot(void);   /* 段階 12: コア 0 の停止の後の立て直し */
 
-/* 共有(TREE_CONNECT の \\server\<name>)。IPC$ は初めからある。戻り値 = 番号(負 = 失敗)*/
-int  smb2_share_add(const char *name, vfs_fs_t fs, const vfs_fh_t *root);
-void smb2_share_set_root(int id, const vfs_fh_t *root);
-/* 1 = その共有に繋いだセッションの通信を必ず暗号化する(ShareFlags の ENCRYPT_DATA)*/
-void smb2_share_set_encrypt(int id, int on);
+/* 共有の表は smb_share.h。共有を消した後に呼ぶ: そのツリーと開いたものを閉じる。閉じたツリーの数 */
+uint32_t smb2_share_gone(void);
 /* 1 = 全部のセッションを暗号化する(SessionFlags の ENCRYPT_DATA。次の SESSION_SETUP から)*/
 void smb2_set_encrypt_all(int on);
 /* 1 = 署名を必ず求める(NEGOTIATE の SecurityMode の SIGNING_REQUIRED)*/

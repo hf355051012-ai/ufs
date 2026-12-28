@@ -88,8 +88,8 @@ static int do_unmount(void)
             uart_printf("  unmount の op: 位置 %llu 印 %llu 待ち %d、送り手が空 %d\n", (unsigned long long)fs->ctl_op.off,
                         (unsigned long long)fs->ctl_op.p.f, fs->ctl_op.p.wait, fs_node_idle(FS_SH0));
             for (uint32_t k = 1; k < fs_node_count(); k++)
-                uart_printf("  node %u: mounted %d job %p 操作 %u ctl %s\n", k, g_fs_node[k].mounted, (void *)g_fs_node[k].job,
-                            g_fs_node[k].nops, g_fs_node[k].ctl_op.p.in_list ? "列に居る" : "-");
+                uart_printf("  node %u: mounted %d 載っている %d 操作 %u ctl %s\n", k, fs_node_fs(FS_SH0, k)->mounted, fs_node_fs(FS_SH0, k)->jon,
+                            fs_node_fs(FS_SH0, k)->nops, fs_node_fs(FS_SH0, k)->ctl_op.p.in_list ? "列に居る" : "-");
             fs_node_dump(FS_SH0, uart_printf);
             fs_node_dump_wait(FS_SH0, uart_printf);
         }
@@ -1048,7 +1048,7 @@ static int s_conc_stop_round = -1, s_conc_stop_node, s_conc_stop_point;
 static uint64_t commits_all(void)
 {
     uint64_t c = g_fs[0].st.commits;
-    for (uint32_t k = 1; k < fs_node_count(); k++) c += g_fs_node[k].st.commits;
+    for (uint32_t k = 1; k < fs_node_count(); k++) c += fs_node_fs(FS_SH0, k)->st.commits;
     return c;
 }
 
@@ -2551,8 +2551,8 @@ int fs_share_test(int nowake)
         s_done = 0;
         if (ufs_unmount_ex(sid[g], blk_cb, NULL) != 0 || wait_done(30000) != 0 || s_status != 0) { uart_printf("  NG 像の unmount\n"); fails++; }
         const uint64_t t0 = timer_now();
-        while (cr->use[FS_SHS - 1u + sid[g]].on && !timeout_ms(t0, 5000)) job_scheduler_tick();
-        const fs_use_t *u = &cr->use[FS_SHS - 1u + sid[g]];
+        while (cr->use[sid[g]].on && !timeout_ms(t0, 5000)) job_scheduler_tick();
+        const fs_use_t *u = &cr->use[sid[g]];
         if (u->on || u->cb.used || u->slot.used || u->io.used) { uart_printf("  NG 像の FS が資源を返さない(%u %u %u)\n", u->cb.used, u->slot.used, u->io.used); fails++; }
         audit += fs_core_audit(cr);
     }
@@ -2579,6 +2579,589 @@ int fs_share_test(int nowake)
     return base && !hog_ok ? 0 : -1;
 }
 
+/* ---- (段階 17.1c)複数の本体の FS を同時に mount する ----
+ *  (1) MF_N 個を待たずに続けて mount する(枠の鎖の作り直しが重なる)。空きが無い・同じボリューム・同じ fsid の mount を断ること
+ *  (2) ほかの FS のファイルハンドルを断ること。2 つのハンドルを取る操作の 2 つ目も(同じ inode 番号がどの FS にもあるので、断らないと
+ *      別の中身に当たる)
+ *  (3) 全部の FS に、中身の違う WRITE と読み返し・作成・RENAME・削除を同時に流し、最後の 1 つは unmount と mount を繰り返す。中身・数えが合うこと
+ *  (4) 1 つだけに負荷を掛け、ほかの FS の step が FS_IDLE_US ごとになること(noidle = 陰性対照: 毎回進めるので多い)
+ *  (5) 1 つずつ下ろし、残りが動くこと。全部の fsck が誤り 0、資源が全部返ること */
+#define MF_BLK  65536u
+#define MF_NF   4u
+#define MF_NQ   16u
+#define MF_N    4u       /* fsmfs と fsmff の FS の数(256 個は fsmax)*/
+typedef struct {
+    ufs_fs_t id;
+    blk_vol_t vol;
+    vfs_fh_t root, f[MF_NF];
+    sh_req_t q[MF_NQ], m;
+    uint32_t gen[MF_NQ];
+    uint8_t rd[MF_NQ];
+    char n1[24], n2[24];
+    uint32_t mn, mst;
+    uint64_t nw, nr, nmeta, nmnt;
+    int st, md, mstat;      /* st: 0 載っている、1 下ろす途中、2 載せる途中 */
+    int fail;               /* 障害を起こした FS: EIO を誤りにしない(fsmff)*/
+    uint8_t amb[MF_NQ];     /* EIO で終わった WRITE: 中身は前か後か分からない */
+    uint64_t neio, nok;
+} mf_t;
+static mf_t s_mf[FS_SHS];
+static uint32_t s_mf_nq = MF_NQ;   /* 1 つの FS の同時の READ / WRITE の数(fsmax では 4)*/
+static uint8_t s_mf_buf[FS_SHS * 4u][MF_BLK], s_mf_x[MF_BLK];
+static uint8_t *mf_b(uint32_t x, uint32_t j) { return s_mf_buf[x * s_mf_nq + j]; }
+static void mf_cb(void *a, int st) { mf_t *m = (mf_t *)a; m->mstat = st; __atomic_store_n(&m->md, 1, __ATOMIC_RELEASE); }
+static uint32_t mf_seed(const mf_t *m, uint32_t j) { return ((uint32_t)(m - s_mf) + 1u) * 1000003u + j * 97u + m->gen[j] * 7919u; }
+static int mf_bad;
+/* 1 つの FS を進める。戻り値: まだ出ている操作がある */
+static int mf_run(mf_t *m, int stop)
+{
+    const uint32_t x = (uint32_t)(m - s_mf);
+    int left = 0;
+    for (uint32_t j = 0; j < s_mf_nq; j++) {
+        sh_req_t *q = &m->q[j];
+        if (q->busy == 2 && m->fail && q->op.status != VFS_OK) {
+            m->neio++;
+            if (!m->rd[j]) m->amb[j] = 1;
+            q->busy = 0;
+        } else if (q->busy == 2) {
+            m->nok++;
+            if (!m->rd[j]) m->amb[j] = 0;
+            if (q->op.status != VFS_OK || q->op.count != MF_BLK) { mf_bad++; uart_printf("  NG FS %u の %s %u: %d\n", x, m->rd[j] ? "READ" : "WRITE", j, q->op.status); }
+            if (m->rd[j]) {
+                fill_pattern(s_mf_x, (uint64_t)j * MF_BLK, MF_BLK, mf_seed(m, j));
+                if (memcmp(s_mf_x, mf_b(x, j), MF_BLK) != 0) { if (mf_bad++ < 4) uart_printf("  NG FS %u の中身(%u)\n", x, j); }
+                m->nr++;
+            } else m->nw++;
+            q->busy = 0;
+        }
+        if (q->busy == 0 && !stop && !m->amb[j]) {
+            memset(&q->op, 0, sizeof(q->op));
+            m->rd[j] = m->gen[j] != 0u && !m->rd[j];
+            if (!m->rd[j]) { m->gen[j]++; fill_pattern(mf_b(x, j), (uint64_t)j * MF_BLK, MF_BLK, mf_seed(m, j)); }
+            else memset(mf_b(x, j), 0, MF_BLK);
+            q->op.type = m->rd[j] ? VFS_OP_READ : VFS_OP_WRITE;
+            q->op.fh = m->f[j % MF_NF]; q->op.off = (uint64_t)j * MF_BLK; q->op.len = MF_BLK; q->op.buf = mf_b(x, j);
+            q->op.done = sh_cb; q->op.ctx = q;
+            q->busy = 1;
+            if (vfs_submit(m->id, &q->op) != 0) { mf_bad++; q->busy = 0; }
+        }
+        left |= q->busy == 1;
+    }
+    sh_req_t *q = &m->m;
+    if (q->busy == 2) {
+        if (q->op.status != VFS_OK && m->fail) m->neio++;
+        else if (q->op.status != VFS_OK) { mf_bad++; uart_printf("  NG FS %u の %s %s: %d(fs_ops.c:%u)\n", x, vfs_op_name(q->op.type), m->n1, q->op.status, (unsigned)q->op.p.why); }
+        q->busy = 0; m->nmeta++; m->mst = (m->mst + 1u) % 3u;
+        if (m->mst == 0) m->mn++;
+    }
+    if (q->busy == 0 && !stop) {   /* 作る → 名前を変える → 消す(4 つに 1 つは残す)*/
+        if (m->mst == 2u && (m->mn & 3u) == 0u) { m->mst = 0; m->mn++; }
+        snprintf(m->n1, sizeof(m->n1), "%c%u", m->mst == 2u ? 'd' : 'c', m->mn);
+        snprintf(m->n2, sizeof(m->n2), "d%u", m->mn);
+        memset(&q->op, 0, sizeof(q->op));
+        q->op.type = m->mst == 0 ? VFS_OP_CREATE : m->mst == 1u ? VFS_OP_RENAME : VFS_OP_REMOVE;
+        q->op.fh = m->root; q->op.name = m->n1;
+        if (m->mst == 0) { q->op.sattr.mask = VFS_SA_MODE; q->op.sattr.mode = 0644; }
+        if (m->mst == 1u) { q->op.fh2 = m->root; q->op.name2 = m->n2; }
+        q->op.done = sh_cb; q->op.ctx = q;
+        q->busy = 1;
+        if (vfs_submit(m->id, &q->op) != 0) { mf_bad++; q->busy = 0; }
+    }
+    return left || q->busy == 1;
+}
+static int mf_wait(mf_t *m, uint32_t ms)
+{
+    const uint64_t t0 = timer_now();
+    while (!__atomic_load_n(&m->md, __ATOMIC_ACQUIRE)) { job_scheduler_tick(); if (timeout_ms(t0, ms)) return -999; }
+    return m->mstat;
+}
+static uint64_t mf_steps(uint32_t id)
+{
+    uint64_t s = 0;
+    for (uint32_t k = 0; k < fs_node_count(); k++) s += g_fs_core[k].use[id].st_steps;
+    return s;
+}
+static int mf_audit(void) { return fs_core_audit(&g_fs_core[0]); }   /* ほかのノードの組は、そのコアが変えているので下りた後に見る */
+int fs_mfs_test(int noidle)
+{
+    static vfs_op_t op;
+    int fails = 0;
+    mf_bad = 0;
+    uart_printf("[fsmfs] %u 個の FS を同時に mount する(%u ノード)%s\n", MF_N, fs_node_cfg_count(), noidle ? "(陰性対照: 暇な FS も毎回進める)" : "");
+    memset(s_mf, 0, sizeof(s_mf));
+    for (uint32_t i = 0; i < MF_N; i++) {
+        s_mf[i].vol = 3u + i;
+        blk_emul_vol_delete(s_mf[i].vol);
+        if (blk_emul_vol_create(s_mf[i].vol, 128) != 0 || fs_mkfs(blk_emul_ops(), s_mf[i].vol, &s_mkopt) != 0) { uart_printf("[fsmfs] 不合格(mkfs)\n"); return -1; }
+    }
+    fs_test_init();
+    /* (1) */
+    for (uint32_t i = 0; i < MF_N; i++) if (ufs_mount_ex(s_mf[i].vol, &s_mf[i].id, mf_cb, &s_mf[i]) != 0) { uart_printf("  NG mount %u を始められない\n", i); fails++; s_mf[i].md = 1; s_mf[i].mstat = -1; }
+    for (uint32_t i = 0; i < MF_N; i++) {
+        const int r = mf_wait(&s_mf[i], 30000);
+        if (r != 0) { uart_printf("  NG mount %u -> %d\n", i, r); fails++; }
+        for (uint32_t j = 0; j < i; j++) if (s_mf[j].id == s_mf[i].id) { uart_printf("  NG 番号 %u が重なる\n", s_mf[i].id); fails++; }
+    }
+    if (fails) { uart_printf("[fsmfs] 不合格(mount)\n"); return -1; }
+    const int same = ufs_mount_ex(s_mf[1].vol, NULL, mf_cb, &s_mf[0]);
+    if (same != -VFS_EBUSY) { uart_printf("  NG 同じボリュームの mount %d\n", same); fails++; }
+    for (uint32_t i = 0; i < MF_N; i++) {
+        mf_t *m = &s_mf[i];
+        (void)vfs_root(m->id, &m->root);
+        s_tfs = m->id;
+        for (uint32_t k = 0; k < MF_NF; k++) {
+            char nm[8];
+            snprintf(nm, sizeof(nm), "f%u", k);
+            memset(&op, 0, sizeof(op));
+            op.type = VFS_OP_CREATE; op.fh = m->root; op.name = nm; op.sattr.mask = VFS_SA_MODE; op.sattr.mode = 0644;
+            fails += run_op(&op) != 0;
+            m->f[k] = (vfs_fh_t){ m->root.fsid, op.attr.ino, op.attr.gen };
+        }
+    }
+    /* (2) */
+    int acc = 0;
+    for (uint32_t a = 0; a < MF_N; a++) for (uint32_t b = 0; b < MF_N; b++) {
+        if (a == b) continue;
+        s_tfs = s_mf[a].id;
+        for (int t = 0; t < 4; t++) {
+            memset(&op, 0, sizeof(op));
+            op.fh = t < 2 ? s_mf[b].f[0] : t == 2 ? s_mf[a].root : s_mf[a].f[0];
+            op.type = t == 0 ? VFS_OP_GETATTR : t == 1 ? VFS_OP_WRITE : t == 2 ? VFS_OP_RENAME : VFS_OP_LINK;
+            if (t == 1) { op.len = 4096; op.buf = s_mf_x; }
+            if (t == 2) { op.name = "f1"; op.fh2 = s_mf[b].root; op.name2 = "z"; }
+            if (t == 3) { op.name = "z"; op.fh2 = s_mf[b].root; }
+            const int r = run_op(&op);
+            if (r != VFS_ESTALE) { if (acc++ < 4) uart_printf("  NG FS %u が FS %u のハンドルを受けた(%s -> %d)\n", a, b, vfs_op_name(op.type), r); }
+        }
+        if (vfs_fsid_ok(s_mf[a].id, s_mf[b].root.fsid)) acc++;
+    }
+    fails += acc != 0;
+    /* (3) */
+    mf_t *const last = &s_mf[MF_N - 1u];
+    blk_emul_cmd("delay 100");
+    uint64_t t0 = timer_now();
+    uint32_t ticks = 0;
+    int audit = 0;
+    for (int stop = 0, left = 1; left && !mf_bad && !audit;) {
+        if (!stop && timeout_ms(t0, noidle ? 300 : 2500)) stop = 1;
+        left = !stop;
+        for (uint32_t i = 0; i < MF_N; i++) if (&s_mf[i] != last) left |= mf_run(&s_mf[i], stop);
+        if (last->st == 0) {
+            const int hold = stop || (last->nw + last->nr) / 100u > last->nmnt;   /* 100 回ごとに載せ直す */
+            const int l = mf_run(last, hold);
+            left |= l;
+            if (hold && !l && !stop) { last->md = 0; if (ufs_unmount_ex(last->id, mf_cb, last) != 0) mf_bad++; last->st = 1; }
+        } else if (__atomic_load_n(&last->md, __ATOMIC_ACQUIRE)) {
+            if (last->mstat != 0) { mf_bad++; uart_printf("  NG 載せ直し(%d): %d\n", last->st, last->mstat); }
+            else if (last->st == 1) {
+                const ufs_fs_t o = last->id;
+                last->md = 0;
+                const int r = ufs_mount_ex(last->vol, &last->id, mf_cb, last);
+                if (r != 0 || last->id != o) { mf_bad++; uart_printf("  NG 載せ直しの mount %d(番号 %u)\n", r, last->id); }
+                last->st = 2;
+            } else { last->st = 0; last->nmnt++; }
+            left = 1;
+        } else left = 1;
+        job_scheduler_tick();
+        if ((++ticks & 4095u) == 0) audit += mf_audit();
+        if (timeout_ms(t0, 30000)) { uart_printf("  NG 残った操作が終わらない\n"); mf_bad++; }
+    }
+    blk_emul_cmd("delay 0");
+    for (uint32_t i = 0; i < MF_N; i++)
+        uart_printf("  FS %u: WRITE %llu、READ %llu、作成など %llu、載せ直し %llu\n", s_mf[i].id, (unsigned long long)s_mf[i].nw,
+                    (unsigned long long)s_mf[i].nr, (unsigned long long)s_mf[i].nmeta, (unsigned long long)s_mf[i].nmnt);
+    for (uint32_t i = 0; i < MF_N; i++) if (s_mf[i].nw == 0 || s_mf[i].nr == 0 || s_mf[i].nmeta == 0) { uart_printf("  NG 進まない FS がある\n"); fails++; }
+    if (last->nmnt < 2u && !noidle) { uart_printf("  NG 載せ直しが起きていない\n"); fails++; }
+    /* (4) */
+    uint64_t s0[MF_N], idle_max = 0, busy_st = 0, ran_ms = 0;
+    if (!mf_bad && !audit) {
+        t0 = timer_now();
+        /* 先に負荷を掛けておく: 負荷の側がキャッシュを空けるために、ほかの FS に checkpoint を頼む(fs_core_press。初めの 1 秒ほどに 1〜3 回)。それは
+         * 本当の用事なので、0.8 秒の間どの FS にも用事が無かったのを見てから測る(6 秒まで)*/
+        for (int calm = 0; calm < 8 && !timeout_ms(t0, 6000);) {
+            const uint64_t tw = timer_now();
+            for (uint32_t i = 1; i < MF_N; i++) s0[i] = mf_steps(s_mf[i].id);
+            while (!timeout_ms(tw, 100)) { (void)mf_run(&s_mf[0], 0); job_scheduler_tick(); }
+            calm++;
+            for (uint32_t i = 1; i < MF_N; i++) if (mf_steps(s_mf[i].id) - s0[i] > 130u * fs_node_count()) calm = 0;
+        }
+        g_fs_test_noidle = noidle;
+        for (uint32_t i = 0; i < MF_N; i++) s0[i] = mf_steps(s_mf[i].id);
+        t0 = timer_now();
+        while (!timeout_ms(t0, 300)) { (void)mf_run(&s_mf[0], 0); job_scheduler_tick(); }
+        ran_ms = get_us_from(t0) / 1000u;
+        for (uint32_t i = 0; i < MF_N; i++) {
+            const uint64_t d = mf_steps(s_mf[i].id) - s0[i];
+            if (i == 0) busy_st = d; else if (d > idle_max) idle_max = d;
+        }
+        g_fs_test_noidle = 0;
+        while (mf_run(&s_mf[0], 1)) job_scheduler_tick();
+    }
+    const uint64_t lim = (ran_ms * 1000u / FS_IDLE_US + 1u) * fs_node_count() * 2u;   /* 1 回ずつの見込みの 2 倍まで */
+    uart_printf("  暇な FS の step: 最大 %llu 回(%llu ms、上限 %llu)、負荷のある FS は %llu 回\n", (unsigned long long)idle_max, (unsigned long long)ran_ms,
+                (unsigned long long)lim, (unsigned long long)busy_st);
+    const int idle_ok = idle_max <= lim;
+    /* (5) */
+    for (uint32_t i = 0; i < MF_N; i++) {
+        mf_t *m = &s_mf[i];
+        for (uint32_t j = i; j < MF_N && !mf_bad; j++) {   /* 残っている FS の中身を見る */
+            s_tfs = s_mf[j].id;
+            for (uint32_t b = 0; b < MF_NQ; b++) {
+                memset(&op, 0, sizeof(op));
+                op.type = VFS_OP_READ; op.fh = s_mf[j].f[b % MF_NF]; op.off = (uint64_t)b * MF_BLK; op.len = MF_BLK; op.buf = s_mf_buf[0];
+                fill_pattern(s_mf_x, op.off, MF_BLK, mf_seed(&s_mf[j], b));
+                if (run_op(&op) != 0 || memcmp(s_mf_x, s_mf_buf[0], MF_BLK) != 0) { mf_bad++; uart_printf("  NG FS %u を下ろす前の、FS %u の中身(%u)\n", i, j, b); }
+            }
+        }
+        m->md = 0;
+        const int u = ufs_unmount_ex(m->id, mf_cb, m) != 0 ? -1 : mf_wait(m, 30000);
+        if (u != 0) { uart_printf("  NG FS %u の unmount %d\n", i, u); fails++; }
+        audit += mf_audit();
+    }
+    s_tfs = 0;
+    t0 = timer_now();
+    for (uint32_t k = 0; k < fs_node_count(); k++) {
+        const fs_core_t *cr = &g_fs_core[k];
+        while (fs_core_active(cr) && !timeout_ms(t0, 5000)) job_scheduler_tick();
+        if (fs_core_active(cr) || cr->non || cr->rcb.used || cr->rslot.used || cr->rio.used) { uart_printf("  NG ノード %u の組に残り\n", k); fails++; }
+        audit += fs_core_audit(cr);
+    }
+    for (uint32_t i = 0; i < MF_N; i++) if (fsck_vol(s_mf[i].vol, 1, NULL) != 0) fails++;
+    /* 同じ fsid(写したボリューム)を 2 つ同時に mount しない */
+    s_snap_done = 0;
+    const blk_ops_t *bo = blk_emul_ops();
+    int dup = -1000;
+    blk_snap_t list[8];
+    blk_emul_vol_delete(s_mf[3].vol);   /* 置き場の番号を空ける */
+    if (bo->snap_create(s_mf[0].vol, "dup", snap_cb, NULL) == BLK_OK && wait_flag(&s_snap_done, 20000) == 0 && bo->snap_list(s_mf[0].vol, list, 8) == 1) {
+        s_mf[0].md = s_mf[1].md = 0;
+        if (ufs_mount_ex(s_mf[0].vol, &s_mf[0].id, mf_cb, &s_mf[0]) == 0 && mf_wait(&s_mf[0], 30000) == 0 &&
+            ufs_mount_ex(list[0].id, NULL, mf_cb, &s_mf[1]) == 0) dup = mf_wait(&s_mf[1], 30000);
+        s_mf[0].md = 0;
+        if (ufs_unmount_ex(s_mf[0].id, mf_cb, &s_mf[0]) != 0 || mf_wait(&s_mf[0], 30000) != 0) fails++;
+        blk_emul_vol_delete(list[0].id);
+    }
+    if (dup != -VFS_EBUSY) { uart_printf("  NG 同じ fsid の mount %d\n", dup); fails++; }
+    for (uint32_t i = 0; i < MF_N; i++) blk_emul_vol_delete(s_mf[i].vol);
+    const int base = fails == 0 && mf_bad == 0 && audit == 0;
+    if (!base) uart_printf("  NG 失敗 %d、中身と状態の誤り %d、数えの誤り %d\n", fails, mf_bad, audit);
+    if (!noidle) {
+        if (!idle_ok) uart_printf("  NG 暇な FS の step が多い\n");
+        uart_printf("[fsmfs] %s\n", base && idle_ok ? "合格" : "不合格");
+        return base && idle_ok ? 0 : -1;
+    }
+    uart_printf("[fsmfs] 暇な FS の step が多い -- %s\n", base && !idle_ok ? "陰性対照どおり" : "陰性対照にならない");
+    return base && !idle_ok ? 0 : -1;
+}
+
+static int sp_parse(const char *s);
+/* ---- (段階 17.1d)複数の FS での引き継ぎと障害 ----
+ *  fsmff stop <ノード> <点>  全部の FS に負荷を流し、最後の 1 つは載せ直しを繰り返しながら、ノードを止める。全部の FS が続き、中身が合うこと
+ *  fsmff lost <ノード> <点> 同じだが、1 つの FS は引き継ぐ前からボリュームが EIO を返す。引き継げない FS だけが EIO を返すこと
+ *  fsmff fail               1 つの FS のボリュームの I/O を全部 EIO にする。その FS だけが EIO を返し、ほかは続くこと。資源を返すこと。
+ *                           下ろして(EIO)載せ直すと、答えた WRITE の中身が残っていること */
+static int mf_fs_ready(mf_t *m)
+{
+    static vfs_op_t op;
+    int bad = vfs_root(m->id, &m->root) != 0;
+    s_tfs = m->id;
+    for (uint32_t k = 0; k < MF_NF; k++) {
+        char nm[8];
+        snprintf(nm, sizeof(nm), "f%u", k);
+        memset(&op, 0, sizeof(op));
+        op.type = VFS_OP_CREATE; op.fh = m->root; op.name = nm; op.sattr.mask = VFS_SA_MODE; op.sattr.mode = 0644;
+        bad += run_op(&op) != 0;
+        m->f[k] = (vfs_fh_t){ m->root.fsid, op.attr.ino, op.attr.gen };
+    }
+    s_tfs = 0;
+    return bad;
+}
+static int mf_check(mf_t *m, const char *when)
+{
+    static vfs_op_t op;
+    int bad = 0;
+    s_tfs = m->id;
+    for (uint32_t b = 0; b < s_mf_nq; b++) {
+        if (m->amb[b] || m->gen[b] == 0) continue;
+        memset(&op, 0, sizeof(op));
+        op.type = VFS_OP_READ; op.fh = m->f[b % MF_NF]; op.off = (uint64_t)b * MF_BLK; op.len = MF_BLK; op.buf = s_mf_buf[0];
+        fill_pattern(s_mf_x, op.off, MF_BLK, mf_seed(m, b));
+        const int r = run_op(&op);
+        if (r != 0 || memcmp(s_mf_x, s_mf_buf[0], MF_BLK) != 0) { bad++; uart_printf("  NG %s FS %u の中身(%u): %d\n", when, (uint32_t)(m - s_mf), b, r); }
+    }
+    s_tfs = 0;
+    return bad;
+}
+int fs_mff_test(const char *arg)
+{
+    char how[8] = "", pt[12] = "step";
+    unsigned node = 0;
+    (void)sscanf(arg, "%7s %u %11s", how, &node, pt);
+    const int lost = !strcmp(how, "lost"), stop = lost || !strcmp(how, "stop"), fail = lost || !strcmp(how, "fail");
+    if ((!stop && !fail) || (stop && (node == 0 || node >= fs_node_cfg_count()))) { uart_printf("fsmff stop|lost <ノード> <点> | fail\n"); return -1; }
+    int fails = 0;
+    mf_bad = 0;
+    memset(s_mf, 0, sizeof(s_mf));
+    uart_printf("[fsmff] FS %u 個、%u ノード、%s\n", MF_N, fs_node_cfg_count(), arg);
+    fs_test_init();
+    for (uint32_t i = 0; i < MF_N; i++) {
+        mf_t *m = &s_mf[i];
+        m->vol = 3u + i;
+        blk_emul_vol_delete(m->vol);
+        if (blk_emul_vol_create(m->vol, 128) != 0 || fs_mkfs(blk_emul_ops(), m->vol, &s_mkopt) != 0 || ufs_mount_ex(m->vol, &m->id, mf_cb, m) != 0) { uart_printf("[fsmff] 不合格(mkfs)\n"); return -1; }
+    }
+    for (uint32_t i = 0; i < MF_N; i++) fails += mf_wait(&s_mf[i], 30000) != 0 || mf_fs_ready(&s_mf[i]);
+    if (fails) { uart_printf("[fsmff] 不合格(mount)\n"); return -1; }
+    if (stop && g_fs_core[node].core == (unsigned)smp_core_index()) { uart_printf("[fsmff] 不合格(ノード %u は試験を流しているコアに載っている)\n", node); return -1; }
+    mf_t *const last = &s_mf[MF_N - 1u], *const vic = &s_mf[1];
+    blk_emul_cmd("delay 100");
+    const uint64_t t0 = timer_now();
+    uint64_t ok0[MF_N], t_hit = 0, mn0 = 0;
+    int hit = 0;
+    for (int end = 0, left = 1; left && !mf_bad;) {
+        if (!hit && timeout_ms(t0, 400)) {
+            hit = 1;
+            t_hit = timer_now();
+            for (uint32_t i = 0; i < MF_N; i++) ok0[i] = s_mf[i].nok;
+            mn0 = last->nmnt;
+            if (stop) fails += fs_node_stop(g_fs[s_mf[0].id].sh, node, sp_parse(pt)) != 0;
+            if (fail) {
+                char c[40];
+                vic->fail = 1;
+                snprintf(c, sizeof(c), "fail any 1000000 %u", vic->vol);
+                blk_emul_cmd(c);
+            }
+        }
+        if (!end && hit && timeout_ms(t_hit, 2500)) end = 1;
+        left = !end;
+        for (uint32_t i = 0; i < MF_N; i++) if (&s_mf[i] != last) left |= mf_run(&s_mf[i], end);
+        if (last->st == 0) {
+            const int hold = end || (last->nw + last->nr) / 50u > last->nmnt;
+            const int l = mf_run(last, hold);
+            left |= l;
+            if (hold && !l && !end) { last->md = 0; if (ufs_unmount_ex(last->id, mf_cb, last) != 0) mf_bad++; last->st = 1; }
+        } else {
+            left = 1;
+            if (__atomic_load_n(&last->md, __ATOMIC_ACQUIRE)) {
+                if (last->mstat != 0) { mf_bad++; uart_printf("  NG 載せ直し(%d): %d\n", last->st, last->mstat); }
+                else if (last->st == 1) { last->md = 0; const int r = ufs_mount_ex(last->vol, &last->id, mf_cb, last); if (r) { mf_bad++; uart_printf("  NG mount %d\n", r); } last->st = 2; }
+                else { last->st = 0; last->nmnt++; }
+            }
+        }
+        job_scheduler_tick();
+        if (timeout_ms(t0, 20000)) { uart_printf("  NG 残った操作が終わらない\n"); mf_bad++; for (uint32_t i = 0; i < MF_N; i++) { fs_node_dump(&g_fs_sh[i], uart_printf); fs_node_dump_wait(&g_fs_sh[i], uart_printf); } }
+    }
+    blk_emul_cmd("delay 0");
+    if (stop && fs_node_stop_pending(node)) { uart_printf("  NG 止める点に来なかった\n"); fails++; }
+    for (uint32_t i = 0; i < MF_N; i++) {
+        const uint64_t d = s_mf[i].nok - ok0[i];
+        uart_printf("  FS %u: 後に終わった操作 %llu、EIO %llu、載せ直し %llu\n", i, (unsigned long long)d, (unsigned long long)s_mf[i].neio, (unsigned long long)s_mf[i].nmnt);
+        if (s_mf[i].fail ? s_mf[i].neio == 0 : d < 100u) { uart_printf("  NG FS %u が続いていない / EIO を返さない\n", i); fails++; }
+    }
+    if (last->nmnt - mn0 < 2u) { uart_printf("  NG 後の載せ直しが %llu 回\n", (unsigned long long)(last->nmnt - mn0)); fails++; }
+    if (fail && !mf_bad) {
+        for (uint32_t k = 0; k < fs_node_count(); k++) {
+            const fs_use_t *u = &g_fs_core[k].use[vic->id];
+            if (u->on || u->cb.used || u->slot.used || u->io.used) { uart_printf("  NG 障害の FS が、ノード %u の資源を持ったまま(ブロック %u、枠 %u)\n", k, u->cb.used, u->slot.used); fails++; }
+        }
+        vic->md = 0;
+        const int u = ufs_unmount_ex(vic->id, mf_cb, vic) != 0 ? -1 : mf_wait(vic, 10000);
+        blk_emul_cmd("fail clear");
+        vic->md = 0;
+        const int r = u == -999 ? -1 : ufs_mount_ex(vic->vol, &vic->id, mf_cb, vic) != 0 ? -1 : mf_wait(vic, 10000);
+        uart_printf("  障害の FS: unmount %d、載せ直し %d(再生 %llu txn)\n", u, r, (unsigned long long)g_fs[vic->id].st.replay_txns);
+        if (u != -VFS_EIO || r != 0) { uart_printf("  NG 障害の FS を下ろして載せ直す\n"); fails++; }
+        vic->fail = 0;
+    }
+    uint64_t sm = 0, nm = 0;
+    for (uint32_t i = 0; i < MF_N && !mf_bad && !fails; i++) {
+        mf_bad += mf_check(&s_mf[i], "終わりの");
+        for (uint32_t k = 0; k < fs_node_count(); k++) {
+            const fs_t *f = fs_node_fs(&g_fs_sh[s_mf[i].id], k);
+            if (f->st.step_max_us > sm) sm = f->st.step_max_us;
+            if (f->ns.nstep_max_us > nm) nm = f->ns.nstep_max_us;
+            if (f->st.step_max_us > 50u) uart_printf("  FS %u ノード %u: step 最大 %llu us(%s、50 us 超 %llu 回)\n", i, k, (unsigned long long)f->st.step_max_us, f->st.slow_name, (unsigned long long)f->st.steps_over50);
+        }
+        fails += fs_node_violations(&g_fs_sh[s_mf[i].id]) != 0;
+    }
+    for (uint32_t i = 0; i < MF_N && !mf_bad; i++) {
+        s_mf[i].md = 0;
+        const int u = ufs_unmount_ex(s_mf[i].id, mf_cb, &s_mf[i]) != 0 ? -1 : mf_wait(&s_mf[i], 20000);
+        if (u != 0) { uart_printf("  NG FS %u の unmount %d\n", i, u); fails++; fs_node_dump(&g_fs_sh[s_mf[i].id], uart_printf); fs_node_dump_wait(&g_fs_sh[s_mf[i].id], uart_printf); }
+    }
+    const uint64_t t1 = timer_now();
+    int audit = 0;
+    for (uint32_t k = 0; k < fs_node_count() && !mf_bad; k++) {
+        const fs_core_t *cr = &g_fs_core[k];
+        while (fs_core_active(cr) && !timeout_ms(t1, 5000)) job_scheduler_tick();
+        if (fs_core_active(cr) || cr->non || cr->rcb.used || cr->rslot.used || cr->rio.used) { uart_printf("  NG ノード %u の組に残り\n", k); fails++; }
+        audit += fs_core_audit(cr);
+    }
+    for (uint32_t i = 0; i < MF_N && !mf_bad; i++) fails += fsck_vol(s_mf[i].vol, 1, NULL) != 0;
+    for (uint32_t i = 0; i < MF_N; i++) blk_emul_vol_delete(s_mf[i].vol);
+    const int ok = !fails && !mf_bad && !audit;
+    if (!ok) uart_printf("  NG 失敗 %d、中身と状態の誤り %d、数えの誤り %d\n", fails, mf_bad, audit);
+    uart_printf("  step 最大 %llu us、ノードの処理 最大 %llu us\n", (unsigned long long)sm, (unsigned long long)nm);
+    uart_printf("[fsmff] %s\n", ok ? "合格" : "不合格");
+    return ok ? 0 : -1;
+}
+
+/* ---- (段階 17.1e)FS を上限の数まで ----
+ *  fsmax <FS の数> <ms> [止めるノード]   全部を続けて mount し、全部に READ / WRITE・作成・RENAME・削除を流し、(ノードを止めて引き継ぎ、)中身を
+ *  見て、全部を unmount して fsck する。どの FS も進むこと、資源が返ること。メモリ・固定して持つブロック・step を出す */
+static uint64_t rss_kib(void)
+{
+    char ln[128];
+    uint64_t v = 0;
+    FILE *f = fopen("/proc/self/status", "r");
+    if (f == NULL) return 0;
+    while (fgets(ln, sizeof(ln), f)) if (sscanf(ln, "VmRSS: %lu", &v) == 1) break;
+    fclose(f);
+    return v;
+}
+static void mf_pins(uint32_t nfs, const char *when)
+{
+    uint64_t pin = 0, used = 0, mx = 0;
+    for (uint32_t k = 0; k < fs_node_count(); k++) {
+        uint64_t p = 0;
+        for (uint32_t i = 0; i < g_fs_core[k].ncb; i++) if (g_fs_core[k].cbs[i].state != CB_FREE) { used++; p += g_fs_core[k].cbs[i].pinned != 0; }
+        pin += p;
+        if (p > mx) mx = p;
+    }
+    uart_printf("  %s: 固定して持つブロック %llu(1 つの FS に %llu、全部で %llu MiB、1 ノードの最大 %llu / %u)、使っているブロック %llu、実メモリ %llu MiB\n", when,
+                (unsigned long long)pin, (unsigned long long)(pin / nfs), (unsigned long long)(pin * 4u / 1024u), (unsigned long long)mx, g_fs_core[0].ncb,
+                (unsigned long long)used, (unsigned long long)(rss_kib() / 1024u));
+}
+static void mf_job_steps(const char *when)
+{
+    for (uint32_t k = 0; k < fs_node_count(); k++) {
+        uart_printf("  %s: ノード %u のジョブ 1 回の最長 %llu us、50 us 超 %llu 回\n", when, k, (unsigned long long)ticks_to_us(g_fs_core[k].jstep_max), (unsigned long long)g_fs_core[k].jstep_over50);
+        g_fs_core[k].jstep_max = g_fs_core[k].jstep_over50 = 0;
+    }
+}
+static int mf_wait_all(uint32_t n, uint32_t ms, int want)
+{
+    int bad = 0;
+    for (uint32_t i = 0; i < n; i++) { const int r = mf_wait(&s_mf[i], ms); if (r != want) { if (bad++ < 4) uart_printf("  NG FS %u: %d\n", i, r); } }
+    return bad;
+}
+int fs_max_test(uint32_t nfs, uint32_t ms, int stop)
+{
+    int fails = 0;
+    if (nfs < 2u || nfs > FS_SHS) return -1;
+    mf_bad = 0;
+    s_mf_nq = 4;
+    memset(s_mf, 0, sizeof(s_mf));
+    fs_test_init();
+    uart_printf("[fsmax] FS %u 個、%u ノード、キャッシュ 1 ノード %u MiB、fs_t %u、固定の表(FS の状態 %u MiB、トークン %u MiB、AG %u MiB)\n", nfs, fs_node_cfg_count(), s_cache_mib,
+                (unsigned)sizeof(fs_t), (unsigned)((sizeof(fs_t) * FS_NODES_MAX * FS_SHS) >> 20), (unsigned)(((size_t)FS_TOK_CHUNKS * FS_TOK_CHUNK * 8u) >> 20),
+                (unsigned)(((size_t)FS_AGC_N * FS_AGC_AGS * (sizeof(fs_agt_t) + 1u)) >> 20));
+    uint64_t t = timer_now();
+    for (uint32_t i = 0; i < nfs; i++) {
+        s_mf[i].vol = 3u + i;
+        blk_emul_vol_delete(s_mf[i].vol);
+        if (blk_emul_vol_create_sparse(s_mf[i].vol, 256) != 0 || fs_mkfs(blk_emul_ops(), s_mf[i].vol, &s_mkopt) != 0) { uart_printf("[fsmax] 不合格(mkfs %u)\n", i); return -1; }
+    }
+    uart_printf("  mkfs %llu ms、実メモリ %llu MiB\n", (unsigned long long)(get_us_from(t) / 1000u), (unsigned long long)(rss_kib() / 1024u));
+    t = timer_now();
+    uint64_t call_max = 0;
+    for (uint32_t i = 0; i < nfs; i++) {
+        const uint64_t tc = timer_now();
+        const int r = ufs_mount_ex(s_mf[i].vol, &s_mf[i].id, mf_cb, &s_mf[i]);
+        const uint64_t c = get_us_from(tc);
+        if (c > call_max) call_max = c;
+        if (r != 0) { uart_printf("[fsmax] 不合格(mount %u を始められない %d)\n", i, r); return -1; }
+        job_scheduler_tick();
+    }
+    fails += mf_wait_all(nfs, 60000, 0);
+    uart_printf("  mount %llu ms(1 つの呼び出しの最長 %llu us)\n", (unsigned long long)(get_us_from(t) / 1000u), (unsigned long long)call_max);
+    if (fails) { uart_printf("[fsmax] 不合格(mount)\n"); return -1; }
+    if (nfs == FS_SHS) {
+        blk_emul_vol_delete(3u + nfs);
+        (void)blk_emul_vol_create(3u + nfs, 64);
+        const int r = ufs_mount_ex(3u + nfs, NULL, mf_cb, &s_mf[0]);
+        blk_emul_vol_delete(3u + nfs);
+        if (r != -VFS_ENOSPC) { uart_printf("  NG 上限を超えた mount %d\n", r); fails++; }
+    }
+    uint32_t tmin = 99, tmax = 0;
+    for (uint32_t i = 0; i < nfs; i++) { const uint32_t b = g_fs_sh[s_mf[i].id].tok_bits; if (b < tmin) tmin = b; if (b > tmax) tmax = b; }
+    uart_printf("  トークンの表 2^%u〜2^%u 枠\n", tmin, tmax);
+    mf_pins(nfs, "mount の後");
+    mf_job_steps("mount");
+    for (uint32_t i = 0; i < nfs; i++) fails += mf_fs_ready(&s_mf[i]);
+    /* 負荷 */
+    blk_emul_cmd("delay 100");
+    t = timer_now();
+    uint64_t t_stop = 0, t_up = 0, last_ok[2] = { 0, 0 };
+    (void)last_ok;
+    for (int end = 0, left = 1; left && !mf_bad;) {
+        if (!end && timeout_ms(t, ms)) end = 1;
+        if (stop > 0 && t_stop == 0 && timeout_ms(t, ms / 3u)) { fails += fs_node_stop(&g_fs_sh[0], (uint32_t)stop, FS_SP_STEP) != 0; t_stop = timer_now(); }
+        if (t_stop && !t_up && timeout_ms(t_stop, 300)) {
+            uint32_t up = 0;
+            for (uint32_t i = 0; i < nfs; i++) up += fs_node_up(&g_fs_sh[i], (uint32_t)stop) && fs_node_epoch(&g_fs_sh[i], (uint32_t)stop) != 0;
+            if (up == nfs) t_up = timer_now();
+        }
+        left = !end || (stop > 0 && !t_up);
+        for (uint32_t i = 0; i < nfs; i++) { left |= mf_run(&s_mf[i], end); if ((i & 31u) == 31u) job_scheduler_tick(); }
+        job_scheduler_tick();
+        if (timeout_ms(t, ms + 40000u)) { uart_printf("  NG 残った操作が終わらない\n"); mf_bad++; for (uint32_t i = 0; i < nfs; i++) if (mf_run(&s_mf[i], 1)) { fs_node_dump(&g_fs_sh[i], uart_printf); fs_node_dump_wait(&g_fs_sh[i], uart_printf); break; } }
+    }
+    const uint64_t el = get_us_from(t);
+    blk_emul_cmd("delay 0");
+    uint64_t io = 0, me = 0, lo = UINT64_MAX, hi = 0, w = 0, jw = 0, sm = 0, o50 = 0;
+    const char *sn = "";
+    for (uint32_t i = 0; i < nfs; i++) {
+        const uint64_t n = s_mf[i].nw + s_mf[i].nr;
+        io += n; me += s_mf[i].nmeta;
+        if (n < lo) lo = n;
+        if (n > hi) hi = n;
+        for (uint32_t k = 0; k < fs_node_count(); k++) {
+            const fs_t *f = fs_node_fs(&g_fs_sh[s_mf[i].id], k);
+            w += g_fs_core[k].use[s_mf[i].id].st_waits; jw += g_fs_core[k].use[s_mf[i].id].st_jwaits;
+            if (f->st.step_max_us > sm) { sm = f->st.step_max_us; sn = f->st.slow_name; }
+            o50 += f->st.steps_over50;
+        }
+    }
+    uart_printf("  負荷 %llu ms: READ / WRITE %llu 回(FS ごとに %llu〜%llu)、作成など %llu 回、資源の待ち %llu、組み立ての場所の待ち %llu、FS の step 最大 %llu us(%s)、50 us 超 %llu 回(mount を含む)\n",
+                (unsigned long long)(el / 1000u), (unsigned long long)io, (unsigned long long)lo, (unsigned long long)hi, (unsigned long long)me, (unsigned long long)w,
+                (unsigned long long)jw, (unsigned long long)sm, sn, (unsigned long long)o50);
+    if (lo == 0) { uart_printf("  NG 進まない FS がある\n"); fails++; }
+    if (t_stop) uart_printf("  ノード %d を止めてから、%u 個の FS の全部を引き継ぐまで %llu ms\n", stop, nfs, (unsigned long long)(t_up ? ticks_to_us(t_up - t_stop) / 1000u : 0u));
+    mf_pins(nfs, "負荷の後");
+    mf_job_steps("負荷");
+    for (uint32_t i = 0; i < nfs && !mf_bad; i++) { mf_bad += mf_check(&s_mf[i], "負荷の後の"); fails += fs_node_violations(&g_fs_sh[s_mf[i].id]) != 0; }
+    /* 暇なときに、見回りだけで使う時間 */
+    if (!mf_bad) {
+        tick_us(1500000);
+        uint64_t s0 = 0, s1 = 0;
+        for (uint32_t i = 0; i < nfs; i++) s0 += mf_steps(s_mf[i].id);
+        tick_us(200000);
+        for (uint32_t i = 0; i < nfs; i++) s1 += mf_steps(s_mf[i].id);
+        uart_printf("  暇なとき: FS の step は 1 ノード 1 ms に %llu 回\n", (unsigned long long)((s1 - s0) / 200u / fs_node_count()));
+    }
+    t = timer_now();
+    for (uint32_t i = 0; i < nfs && !mf_bad; i++) { s_mf[i].md = 0; if (ufs_unmount_ex(s_mf[i].id, mf_cb, &s_mf[i]) != 0) { fails++; s_mf[i].md = 1; s_mf[i].mstat = -1; } }
+    if (!mf_bad) fails += mf_wait_all(nfs, 60000, 0);
+    uart_printf("  unmount %llu ms\n", (unsigned long long)(get_us_from(t) / 1000u));
+    mf_job_steps("unmount");
+    t = timer_now();
+    int audit = 0;
+    for (uint32_t k = 0; k < fs_node_count() && !mf_bad; k++) {
+        const fs_core_t *cr = &g_fs_core[k];
+        while (fs_core_active(cr) && !timeout_ms(t, 10000)) job_scheduler_tick();
+        if (fs_core_active(cr) || cr->non || cr->rcb.used || cr->rslot.used || cr->rio.used) { uart_printf("  NG ノード %u の組に残り\n", k); fails++; }
+        audit += fs_core_audit(cr);
+    }
+    for (uint32_t i = 0; i < nfs && !mf_bad; i++) fails += fsck_vol(s_mf[i].vol, 1, NULL) != 0;
+    for (uint32_t i = 0; i < nfs; i++) blk_emul_vol_delete(s_mf[i].vol);
+    s_mf_nq = MF_NQ;
+    const int ok = !fails && !mf_bad && !audit;
+    if (!ok) uart_printf("  NG 失敗 %d、中身と状態の誤り %d、数えの誤り %d\n", fails, mf_bad, audit);
+    uart_printf("[fsmax] %s\n", ok ? "合格" : "不合格");
+    return ok ? 0 : -1;
+}
+
 /* ---- 段階 12: 複数コア ----
  * fsmulti <種> <ファイル> <回> [止めるノード 止める点 止める回]。fs nodes で決めたノードの数で fsconc を流す。
  * 止めるノードを与えると、その回の操作を出した直後にそのノードを止める(引き継いで全部が終わり、モデルと一致し、fsck が
@@ -2601,7 +3184,7 @@ int fs_multi_test(uint32_t seed, int nfiles, int rounds, int stop_node, int stop
 static uint64_t big_free(void)
 {
     uint64_t f = 0;
-    for (uint32_t k = 0; k < g_fs[0].sbc.ag_count; k++) f += FS_SH0->agt[k].free;
+    for (uint32_t k = 0; k < g_fs[0].sbc.ag_count; k++) f += fs_agt(FS_SH0, k)->free;
     return f;
 }
 static int big_io(const vfs_fh_t *fh, uint64_t off, uint32_t tag, int wr)
@@ -2708,10 +3291,10 @@ int fs_give_test(int node, int point)
     }
     for (uint32_t i = 0; i < n && !bad; i++) if (big_io(&fh, (uint64_t)i * 65536u, i, 0) != 0) { uart_printf("  NG 中身 %u\n", i); bad++; }
     uint64_t given = g_fs[0].ns.ag_given;
-    for (uint32_t k = 1; k < fs_node_count(); k++) given += g_fs_node[k].ns.ag_given;
+    for (uint32_t k = 1; k < fs_node_count(); k++) given += fs_node_fs(FS_SH0, k)->ns.ag_given;
     fs_node_dump(FS_SH0, uart_printf);
     uint32_t lost = 0;
-    for (uint32_t k = 0; k < g_fs[0].sbc.ag_count; k++) lost += FS_SH0->agt[k].cnt != fs_node_ag_own(FS_SH0, k) + 1u;
+    for (uint32_t k = 0; k < g_fs[0].sbc.ag_count; k++) lost += fs_agt(FS_SH0, k)->cnt != fs_node_ag_own(FS_SH0, k) + 1u;
     if (lost) { uart_printf("  NG 所有者が数えていない AG %u 個\n", lost); bad++; }
     if (given == 0) { uart_printf("  NG 譲り渡しが起きていない\n"); bad++; }
     if (do_unmount() != 0) bad++;
@@ -2908,12 +3491,12 @@ widen:
     const uint32_t bv = rz_verify();
     if (bv) { uart_printf("  NG 中身の違う 64 KiB %u 個\n", bv); bad++; }
     uint32_t lost = 0;
-    for (uint32_t k = 0; k < g_fs[0].sbc.ag_count; k++) lost += FS_SH0->agt[k].cnt != fs_node_ag_own(FS_SH0, k) + 1u;
+    for (uint32_t k = 0; k < g_fs[0].sbc.ag_count; k++) lost += fs_agt(FS_SH0, k)->cnt != fs_node_ag_own(FS_SH0, k) + 1u;
     if (lost) { uart_printf("  NG 所有者が数えていない AG %u 個\n", lost); bad++; }
     uint64_t sm = g_fs[0].st.step_max_us, nm_ = g_fs[0].ns.nstep_max_us;
     for (uint32_t k = 1; k < fs_node_count(); k++) {
-        if (g_fs_node[k].st.step_max_us > sm) sm = g_fs_node[k].st.step_max_us;
-        if (g_fs_node[k].ns.nstep_max_us > nm_) nm_ = g_fs_node[k].ns.nstep_max_us;
+        if (fs_node_fs(FS_SH0, k)->st.step_max_us > sm) sm = fs_node_fs(FS_SH0, k)->st.step_max_us;
+        if (fs_node_fs(FS_SH0, k)->ns.nstep_max_us > nm_) nm_ = fs_node_fs(FS_SH0, k)->ns.nstep_max_us;
     }
     uart_printf("  step の最大 %llu us、ノードの処理の最大 %llu us\n", (unsigned long long)sm, (unsigned long long)nm_);
     if (fs_node_violations(FS_SH0)) { uart_printf("  NG トークンの破れ\n"); bad++; }
@@ -3034,7 +3617,7 @@ int fs_many_test(uint32_t nfiles)
     const uint64_t t_m = get_us_from(t0), mr = g_fs[0].st.meta_reads;
     uint32_t rng = 1;
     uint64_t r0 = 0, r1 = 0;
-    for (uint32_t k = 0; k < fs_node_count(); k++) r0 += k ? g_fs_node[k].st.meta_reads : g_fs[0].st.meta_reads;
+    for (uint32_t k = 0; k < fs_node_count(); k++) r0 += k ? fs_node_fs(FS_SH0, k)->st.meta_reads : g_fs[0].st.meta_reads;
     t0 = timer_now();
     for (uint32_t i = 0; i < NL && !bad; i++) {
         rng = rng * 1664525u + 1013904223u;
@@ -3047,7 +3630,7 @@ int fs_many_test(uint32_t nfiles)
         if (run_op(&op) != VFS_OK) { uart_printf("  NG LOOKUP %s: %d\n", nm, op.status); bad++; }
     }
     const uint64_t t_l = get_us_from(t0);
-    for (uint32_t k = 0; k < fs_node_count(); k++) r1 += k ? g_fs_node[k].st.meta_reads : g_fs[0].st.meta_reads;
+    for (uint32_t k = 0; k < fs_node_count(); k++) r1 += k ? fs_node_fs(FS_SH0, k)->st.meta_reads : g_fs[0].st.meta_reads;
     if (do_unmount() != 0) bad++;
     if (fsck_vol(s_T, 0, &fr) != 0 || fr.files != nfiles) { uart_printf("  NG fsck(ファイル %u 個)\n", fr.files); bad++; }
     const uint32_t dcap = (FS_BLOCK - FS_BT_HDR) / (FS_BT_KEY + (uint32_t)sizeof(fs_dslot_t) + 24u), icap = fs_bt_leaf_cap(sizeof(fs_inode_t));
@@ -3089,7 +3672,7 @@ static uint64_t bal_used(uint64_t *jnl)
 static uint64_t fs_merges(void)
 {
     uint64_t c = g_fs[0].st.bt_merges;
-    for (uint32_t k = 1; k < fs_node_count(); k++) c += g_fs_node[k].st.bt_merges;
+    for (uint32_t k = 1; k < fs_node_count(); k++) c += fs_node_fs(FS_SH0, k)->st.bt_merges;
     return c;
 }
 int fs_bal_test(uint32_t nfiles, int mode)
@@ -3172,7 +3755,7 @@ int fs_bal_test(uint32_t nfiles, int mode)
             uint32_t nb = 1;
             while (nb && !timeout_us(ti, 6000000u)) {
                 nb = g_fs[0].nbusy + g_fs[0].norphan + (uint32_t)g_fs[0].orphan_ovf;
-                for (uint32_t k = 1; k < fs_node_count(); k++) nb += g_fs_node[k].nbusy + g_fs_node[k].norphan + (uint32_t)g_fs_node[k].orphan_ovf;
+                for (uint32_t k = 1; k < fs_node_count(); k++) nb += fs_node_fs(FS_SH0, k)->nbusy + fs_node_fs(FS_SH0, k)->norphan + (uint32_t)fs_node_fs(FS_SH0, k)->orphan_ovf;
                 tick_us(1000);
             }
             uart_printf("  暇になってから %llu ms で、UNMAP 待ちが %u 個\n", (unsigned long long)(get_us_from(ti) / 1000u), nb);
@@ -3464,6 +4047,7 @@ void fs_cmd(const char *args)
         if (!s_inited) s_cache_mib = (uint32_t)atoi(tok[1]);
         uart_printf("fs: キャッシュ 1 ノード %u MiB%s\n", s_cache_mib, s_inited ? "(最初の mount の後は変えられない)" : "");
     }
+    else if (!strcmp(tok[0], "replayshort")) { g_fs_test_replay_short = n > 1 ? atoi(tok[1]) : 1; uart_printf("fs: 再生の読みを出せないことにする %d\n", g_fs_test_replay_short); }
     else if (!strcmp(tok[0], "huge")) {   /* 段階 16.3: fs huge <TiB>(0 = 元の 64 MiB)[後ろから取り始める AG の数] */
         extern uint32_t g_fs_test_tail;
         s_huge_tib = n > 1 ? (uint32_t)atoi(tok[1]) : 0u;

@@ -132,8 +132,8 @@ int fs_core_init(uint32_t node, uint32_t ncb)
 
 void fs_core_bind(fs_t *fs, uint32_t node)
 {
-    const int snap = fs > &g_fs[0] && fs < &g_fs[FS_MAX_MOUNTS];
-    const uint32_t x = snap ? FS_SHS + (uint32_t)(fs - g_fs) - 1u : fs->sh->id;
+    /* 組の中の番号 = FS の番号(g_fs の番号。ノード 1.. は fs_sh_t の番号)*/
+    const uint32_t x = fs >= &g_fs[0] && fs < &g_fs[FS_MAX_MOUNTS] ? (uint32_t)(fs - g_fs) : fs->sh->id;
     fs_core_t *cr = &g_fs_core[node];
     fs->cr = cr;
     fs->use = &cr->use[x];
@@ -218,9 +218,9 @@ static void share_wait(fs_t *fs)
 /* ---- ハッシュ ---- */
 static inline uint32_t hslot(const fs_core_t *cr, const fs_use_t *u, uint64_t blkno)
 {
-    /* トークンの枠の番号から選ぶ: 同じ FS の同じ枠のブロックは必ず 1 本の鎖に並ぶ(トークンを返すときに枠から探す。
-     * fs_node.c の yield_one)。FS ごとにずらす(どの FS にもある番地の小さいブロックが 1 本に集まらない)*/
-    return (fs_tok_slot_blk(blkno) + u->hs) & (cr->nhash - 1u);
+    /* トークンの枠の番号(一番大きい表での)から選ぶ: 同じ FS の同じ枠のブロックは、続いた 2^(20 - tok_bits) 本の鎖に並ぶ
+     * (トークンを返すときに枠から探す。fs_node.c の yield_one)。FS ごとにずらす(どの FS にもある番地の小さいブロックが 1 本に集まらない)*/
+    return (fs_tok_fine(blkno) + u->hs) & (cr->nhash - 1u);
 }
 
 static int hfind(fs_t *fs, uint64_t blkno)
@@ -234,17 +234,25 @@ static int hfind(fs_t *fs, uint64_t blkno)
     return -1;
 }
 
-/* トークンの枠 slot のブロックを順に返す。*it は 0 から始める(返したものを捨ててもよい)。-1 = 終わり */
-int fs_cb_slot_next(fs_t *fs, uint32_t slot, uint32_t *it)
+/* トークンの枠 slot のブロックを順に返す。it は { 0, 0 } から始める(返したものを捨ててもよい)。-1 = 終わり。
+ * it[0] = 次に見る鎖、it[1] = 今の鎖の続き + 1(0 = 次の鎖へ)*/
+int fs_cb_slot_next(fs_t *fs, uint32_t slot, uint32_t it[2])
 {
-    uint32_t i = *it == 0 ? fs->hash[(slot + fs->use->hs) & (fs->nhash - 1u)] : *it - 1u;
-    while (i) {
-        const fs_cb_t *c = &fs->cbs[i - 1u];
-        const uint32_t cur = i - 1u;
-        i = c->hnext;
-        if (c->u == fs->use && fs_tok_slot_blk(c->blkno) == slot && fs_tok_blk_needed(fs, c->blkno)) { *it = i + 1u; return (int)cur; }
+    const uint32_t sft = FS_TOK_BITS - fs->sh->tok_bits;
+    for (;;) {
+        if (it[1] == 0) {
+            if (it[0] >> sft) return -1;
+            it[1] = fs->hash[((slot << sft) + it[0] + fs->use->hs) & (fs->nhash - 1u)] + 1u;
+            it[0]++;
+        }
+        for (uint32_t i = it[1] - 1u; i;) {
+            const fs_cb_t *c = &fs->cbs[i - 1u];
+            const uint32_t cur = i - 1u;
+            i = c->hnext;
+            if (c->u == fs->use && fs_tok_slot_blk(fs->sh, c->blkno) == slot && fs_tok_blk_needed(fs, c->blkno)) { it[1] = i + 1u; return (int)cur; }
+        }
+        it[1] = 0;
     }
-    return -1;
 }
 
 /* ---- FS ごとの列 ---- */
@@ -403,7 +411,7 @@ void fs_core_press(fs_t *fs)
         if (!u->on || u->ndirty == 0 || !u->fs->mounted || u->fs->rdonly || u->fs->failed || u->fs->frozen) continue;
         if (best == NULL || u->ndirty > best->ndirty) best = u;
     }
-    if (best) best->fs->ckpt_req = 1;
+    if (best) { best->fs->ckpt_req = 1; fs_hot(best->fs); }
     share_wait(fs);
 }
 int fs_core_dirty_over(const fs_t *fs) { return fs->use->ndirty > fs->use->cb.max / 2u || fs->cr->ndirty > fs->cr->ncb / 2u; }
@@ -426,6 +434,7 @@ int fs_core_release(fs_t *fs)
             if (cr->ios[u->rel_pos].in_use && cr->ios[u->rel_pos].fs == fs) fs_io_free(fs, &cr->ios[u->rel_pos]);
         if (u->io.used && u->rel_pos < FS_IOS) return 1;
     }
+    if (u->on && fs_alloc_detach(fs)) return 1;   /* 解放待ちの枠(コアの全部の FS で分け合う。段階 17.1c)*/
     u->rel_pos = 0;
     fs_jbuf_put(fs);
     if (cr->sw == u) cr->sw = NULL;
@@ -437,7 +446,8 @@ int fs_core_release(fs_t *fs)
     return 0;
 }
 
-/* mount の初め(ノードのコアで)。引き継ぎでは止まったコアが途中まで変えているので、組の全部を消す(ほかの FS は使っていないこと)*/
+/* mount の初め(ノードのコアで)。引き継ぎでは止まったコアが途中まで変えているので、初めに来た FS が組の全部を消す(ほかの FS も同じ
+ * コアで止まっていて、これから載せ直す)*/
 int fs_core_attach(fs_t *fs)
 {
     fs_core_t *cr = fs->cr;
@@ -470,10 +480,10 @@ int fs_core_attach(fs_t *fs)
         }
         kmemset(cr->jb_own, 0, sizeof(cr->jb_own));
         cr->jb_last = cr->sw = NULL;
+        cr->non = 0;
         cr->rcb.used = cr->rslot.used = cr->rio.used = 0;
         cr->io_free_head = cr->io_rotor = cr->clock_hand = cr->ndirty = cr->fly = 0;
         cr->lru_tick = 1;
-        cr->moving = 0;
         cr->wipe = 0;
         return 1;
     }
@@ -633,8 +643,9 @@ static void io_done(void *arg, int status)
                 if (e) {
                     if (e == 2) fs->st.self_err++; else fs->st.crc_err++;
                     c->state = CB_ERROR;
-                    osal_log(OSAL_LOG_WARN, "fs: ブロック %llu の頭が合わない(%s)\n", (unsigned long long)io->blkno,
-                             e == 2 ? "自分の番地" : "CRC32C");
+                    const fs_hdr_t *hd = (const fs_hdr_t *)(const void *)c->data;
+                    osal_log(OSAL_LOG_WARN, "fs%d: FS %u のブロック %llu の頭が合わない(%s。種類 %x、番地 %llu、世代 %llu)\n", fs->node, fs->sh ? fs->sh->id : 999u,
+                             (unsigned long long)io->blkno, e == 2 ? "自分の番地" : "CRC32C", hd->magic, (unsigned long long)hd->blkno, (unsigned long long)hd->gen);
                 } else {
                     c->state = CB_VALID;
                 }
@@ -734,7 +745,7 @@ int fs_bget(fs_t *fs, uint64_t blkno, vfs_op_t *op)
 {
     if (fs->multi && fs_tok_blk_needed(fs, blkno)) {
         /* 複数コア(段階 12): 揃える前にトークン(読み / 操作が変えるなら書き)。無ければ求めて待つ */
-        const int r = fs_tok_get(fs, fs_tok_slot_blk(blkno), fs->tok_intent, op);
+        const int r = fs_tok_get(fs, fs_tok_slot_blk(fs->sh, blkno), fs->tok_intent, op);
         if (r) return r;
     }
     if (blkno == 0 && fs->sb_cb != 0xFFFFFFFFu) {
