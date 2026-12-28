@@ -110,8 +110,22 @@ static uint32_t s_next_slot, s_gen;
 static uint32_t s_sq[2u * FWD_SLOTS + 1u];
 static uint32_t s_sq_h, s_sq_t;
 #define SQ_N (2u * FWD_SLOTS + 1u)
-/* 枠を待つ操作(op->p.fnext で繋ぐ)*/
-static vfs_op_t *s_wait_h, *s_wait_t;
+/* 待つ操作の列(op->p.fnext で繋ぐ)。s_wait = 枠か領域を待つ(来た順)、s_gate = ディレクトリの delegation の門が開くのを待つ */
+typedef struct { vfs_op_t *h, *t; } wq_t;
+static wq_t s_wait, s_gate;
+static uint32_t s_ngate, s_ngate_max;
+static int s_hol;               /* 試験の陰性対照: 門で待つ操作が後ろを止める(前の形)*/
+#define GATE_PER_STEP 8u        /* 1 step に門を見直す数・新しく門の列へ移す数 */
+static void wq_push(wq_t *q, vfs_op_t *op) { op->p.fnext = NULL; if (q->t) q->t->p.fnext = op; else q->h = op; q->t = op; }
+static void wq_push_front(wq_t *q, vfs_op_t *op) { op->p.fnext = q->h; q->h = op; if (q->t == NULL) q->t = op; }
+static vfs_op_t *wq_pop(wq_t *q)
+{
+    vfs_op_t *op = q->h;
+    q->h = op->p.fnext;
+    if (q->h == NULL) q->t = NULL;
+    op->p.fnext = NULL;
+    return op;
+}
 static struct { uint64_t fsid, ino; uint32_t origin, kind; } s_hq[FWD_HOOKQ];   /* kind: M_HOOK / M_LKNOTE / M_RECALL(origin = access)*/
 static vfs_op_t s_iop[FWD_IOPS];
 static uint32_t s_iop_free[FWD_IOPS], s_iop_nfree;
@@ -741,9 +755,7 @@ int vfs_fwd_submit(vfs_fs_t fs, vfs_op_t *op)
     op->status = 0;
     op->count = 0;
     op->eof = 0;
-    op->p.fnext = NULL;
-    if (s_wait_t) s_wait_t->p.fnext = op; else s_wait_h = op;
-    s_wait_t = op;
+    wq_push(&s_wait, op);
     s_st.ops++;
     s_st.by_type[op->type]++;
     if (op->type >= VFS_OP_LOCK && op->type <= VFS_OP_LOCKU) s_st.lk_fwd++;
@@ -751,11 +763,10 @@ int vfs_fwd_submit(vfs_fs_t fs, vfs_op_t *op)
     return 0;
 }
 
-/* 待っている操作に枠と領域を与える。0 = 進めない */
-static int start_one(void)
+/* 操作に枠と領域を与えて送る列へ入れる(op はどの列からも外してある)。1 = 済んだ(断ったものも)、0 = 枠か領域が無い、
+ * 2 = ディレクトリの delegation の門が閉じている */
+static int launch(vfs_op_t *op)
 {
-    vfs_op_t *op = s_wait_h;
-    if (op == NULL) return 0;
     const rfs_t *f = &s_rfs[op->p.fnode];
     if (!f->open) return 0;
     uint32_t i = FWD_SLOTS;
@@ -766,26 +777,18 @@ static int start_one(void)
     if (i == FWD_SLOTS) { s_st.waits_slot++; return 0; }
     const uint64_t in = op_in_bytes(op), out = op_out_cap(op);
     if (in + out > VFS_MAX_IO + 65536u || in + out > FWD_ARENA) {   /* 頼めない大きさ */
-        s_wait_h = op->p.fnext;
-        if (s_wait_h == NULL) s_wait_t = NULL;
         op->p.in_list = 0;
         op->status = VFS_EINVAL;
         if (op->done) op->done(op);
         return 1;
     }
+    /* ディレクトリの delegation の門(こちらの客の delegation)*/
+    if (fs_ops_gate_take(op) != 0) { s_st.waits_gate++; return 2; }
     uint8_t *area = NULL;
     if (in + out) {
         area = (uint8_t *)kbig_alloc(&s_peer_area, (uint32_t)(in + out), op);
-        if (area == NULL) { s_st.waits_area++; return 0; }
+        if (area == NULL) { fs_ops_gate_release(op); s_st.waits_area++; return 0; }
     }
-    /* ディレクトリの delegation の門(こちらの客の delegation)。止まっている間は待つ */
-    if (fs_ops_gate_take(op) != 0) {
-        if (area) kbig_free(&s_peer_area, area, (uint32_t)(in + out));
-        s_st.waits_gate++;
-        return 0;
-    }
-    s_wait_h = op->p.fnext;
-    if (s_wait_h == NULL) s_wait_t = NULL;
     s_next_slot = (i + 1u) % FWD_SLOTS;
     rq_t *r = &s_rq[i];
     kmemset(r, 0, sizeof(*r));
@@ -804,6 +807,30 @@ static int start_one(void)
     if (s_st.inflight > s_st.inflight_max) s_st.inflight_max = s_st.inflight;
     sq_push(i);
     return 1;
+}
+
+/* 待っている操作を始める(step ごと)。門で待つものは s_gate に移して後ろを先に送る(U18): 客は delegation を返す COMPOUND の
+ * 中で GETATTR を頼むので、後ろを止めると返却が来ず、lease が切れて取り消すまで(90 秒)こちらの客の全部が止まった */
+static void start_ops(void)
+{
+    for (uint32_t n = s_ngate < GATE_PER_STEP ? s_ngate : GATE_PER_STEP; n; n--) {   /* 先に待っていた方から */
+        vfs_op_t *op = wq_pop(&s_gate);
+        s_ngate--;
+        const int r = launch(op);
+        if (r == 1) continue;
+        s_ngate++;
+        if (r == 0) { wq_push_front(&s_gate, op); return; }
+        wq_push(&s_gate, op);
+    }
+    for (uint32_t parked = 0; s_wait.h && parked < GATE_PER_STEP;) {
+        vfs_op_t *op = wq_pop(&s_wait);
+        const int r = launch(op);
+        if (r == 1) continue;
+        if (r == 0 || s_hol) { wq_push_front(&s_wait, op); return; }
+        wq_push(&s_gate, op);
+        if (++s_ngate > s_ngate_max) s_ngate_max = s_ngate;
+        parked++;
+    }
 }
 
 /* ---- ジョブ ---- */
@@ -864,7 +891,7 @@ static job_result_t fwd_step(job_t *self)
         if (tx(&m, sizeof(m)) != 0) break;
         s_roota_n--;
     }
-    while (start_one()) { }
+    start_ops();
     while (budget && s_sq_h != s_sq_t) {
         const uint32_t v = s_sq[s_sq_h];
         const int r = (v & 0x80000000u) ? sv_send(v & 0x7FFFFFFFu) : rq_send(v);
@@ -921,7 +948,7 @@ void vfs_fwd_event(uint32_t type, uint64_t arg)
     (void)arg;
     if (!s_on || s_loop) return;
     osal_log(OSAL_LOG_WARN, "vfs-fwd: 相方の%s(転送中 %u、待ち %s)\n", type == UFS_EV_PEER_DOWN ? "死" : "復帰", s_st.inflight,
-             s_wait_h ? "あり" : "なし");
+             s_wait.h || s_gate.h ? "あり" : "なし");
     if (type == UFS_EV_PEER_DOWN) s_ev_down = 1u;   /* 転送のジョブ(送り手のコア)が拾う */
     if (type == UFS_EV_PEER_UP) s_ev_up = 1u;
 }
@@ -957,6 +984,7 @@ uint32_t vfs_fwd_takeover_wanted(void) { return s_take_req; }
 
 void vfs_fwd_set_ctl(void (*fn)(uint32_t kind, uint32_t arg)) { s_ctl_fn = fn; }
 void vfs_fwd_set_test(int hold_type, int nofix) { s_hold_type = hold_type; s_nofix = nofix; }
+void vfs_fwd_set_hol(int on) { s_hol = on; }
 
 void vfs_fwd_ctl_send(uint32_t kind, uint32_t arg)
 {
@@ -1082,19 +1110,20 @@ int vfs_fwd_takeover(vfs_fs_t fs, vfs_fs_t local)
         nre++;
         ncm += committed;
     }
-    /* 枠を待っていた操作 */
-    vfs_op_t *h = s_wait_h, *keep_h = NULL, *keep_t = NULL;
-    s_wait_h = s_wait_t = NULL;
+    /* 枠と門を待っていた操作。門は出し直した先(自分の FS)で見直す。出し直しがここの列へ戻ることはない(open を下ろしてある)*/
     uint32_t nw = 0;
-    while (h) {
-        vfs_op_t *nx = h->p.fnext;
-        h->p.fnext = NULL;
-        if (h->p.fnode == k) { h->p.in_list = 0; reissue(h, local, 0); nw++; }
-        else { if (keep_t) keep_t->p.fnext = h; else keep_h = h; keep_t = h; }
-        h = nx;
+    wq_t *const qs[2] = { &s_gate, &s_wait };
+    for (uint32_t i = 0; i < 2u; i++) {
+        vfs_op_t *h = qs[i]->h;
+        qs[i]->h = qs[i]->t = NULL;
+        while (h) {
+            vfs_op_t *nx = h->p.fnext;
+            h->p.fnext = NULL;
+            if (h->p.fnode == k) { h->p.in_list = 0; if (i == 0) s_ngate--; reissue(h, local, 0); nw++; }
+            else wq_push(qs[i], h);
+            h = nx;
+        }
     }
-    s_wait_h = keep_h;
-    s_wait_t = keep_t;
     const uint64_t us = s_t_down ? (timer_now() - s_t_down) * 1000000ull / timer_freq() : 0;
     osal_log(OSAL_LOG_WARN, "vfs-fwd: FS %u を引き継いだ(自分の FS %u へ。転送中 %u(うち前の所有者で確定済み %u)・待ち %u を出し直した。"
              "死を見てから %llu ms)\n", fs, local, nre, ncm, nw, (unsigned long long)(us / 1000u));
@@ -1137,8 +1166,8 @@ void vfs_fwd_show(void)
              (unsigned long long)s_st.tk_locks, (unsigned long long)s_st.tk_shares, (unsigned long long)s_st.tk_peer_locks,
              (unsigned long long)s_st.tk_dropped, (unsigned long long)s_st.held, s_dead ? "、相方は死んでいる" : "");
     vfs_share_show();
-    osal_log(OSAL_LOG_INFO, "vfs-fwd: 待ち 枠 %llu・領域 %llu・門 %llu。知らせ 送り %llu・受け %llu・捨てた %llu。古い答え %llu、壊れた %llu\n",
-             (unsigned long long)s_st.waits_slot, (unsigned long long)s_st.waits_area, (unsigned long long)s_st.waits_gate,
+    osal_log(OSAL_LOG_INFO, "vfs-fwd: 待ち 枠 %llu・領域 %llu・門 %llu(いま %u、最大 %u)。知らせ 送り %llu・受け %llu・捨てた %llu。古い答え %llu、壊れた %llu\n",
+             (unsigned long long)s_st.waits_slot, (unsigned long long)s_st.waits_area, (unsigned long long)s_st.waits_gate, s_ngate, s_ngate_max,
              (unsigned long long)s_st.hooks_tx, (unsigned long long)s_st.hooks_rx, (unsigned long long)s_st.hook_drop,
              (unsigned long long)s_st.stale, (unsigned long long)s_st.bad);
 }

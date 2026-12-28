@@ -15,6 +15,7 @@
 #include "blk_emul.h"
 #include "fs_int.h"
 #include "fs_tool.h"
+#include "vfs_fwd.h"
 #include "uart.h"
 #include "smp.h"
 
@@ -4202,6 +4203,99 @@ int fs_only_test(int nocond)
 #undef CHK
     if (nocond) uart_printf("[fsonly] 不合格 %d 件 -- %s\n", bad, bad ? "陰性対照どおり" : "!! 陰性対照で落ちない");
     else uart_printf("[fsonly] %s\n", bad ? "不合格" : "合格");
+    return bad ? -1 : 0;
+}
+
+/* U18: 転送(所有者でない側)で、ディレクトリの門で待つ操作が後ろの操作を止めないこと。自分へ折り返す形で、門は「そのディレクトリの
+ * GETATTR が終わるまで閉じている」(delegation を返す客の形)。hol = 陰性対照: 前の形(先頭が待つと全部待つ)にする。
+ * 転送を折り返しにしたままになるので、1 つのプロセスで 1 回、ほかの試験の後に流す */
+static int s_fg_open, s_fg_st;
+static void fg_open_cb(void *a, int st) { (void)a; s_fg_st = st; s_fg_open = 1; }
+static uint32_t s_fg_n;
+static void fg_done(vfs_op_t *op) { (void)op; s_fg_n++; }
+int fs_fwd_gate_test(int hol)
+{
+    enum { NG = 100, NW = 20 };
+    static vfs_op_t g[NG], w[NW], op;
+    static char nm[NG + NW][16];
+    uart_printf("[fwdgate] 転送の門で待つ操作が、後ろを止めない%s\n", hol ? "(陰性対照: 前の形)" : "");
+    if (vols_fresh(64) != 0) return -1;
+    if (fs_mkfs(blk_emul_ops(), s_T, &s_mkopt) != 0 || do_mount(s_T) != 0) { uart_printf("[fwdgate] !! mkfs / mount\n"); return -1; }
+    if (vfs_fwd_attach(blk_emul_ops(), 1, 0) != 0 || vfs_fwd_open(VFS_FWD_FS0, 0, fg_open_cb, NULL) != 0) { uart_printf("[fwdgate] !! 転送\n"); return -1; }
+    uint64_t t0 = timer_now();
+    while (!s_fg_open && !timeout_ms(t0, 5000)) job_scheduler_tick();
+    if (!s_fg_open || s_fg_st != 0) { uart_printf("[fwdgate] !! 根\n"); return -1; }
+    int bad = 0;
+#define CHK(cond, ...) do { if (!(cond)) { bad++; uart_printf("  NG " __VA_ARGS__); uart_printf("\n"); } } while (0)
+    vfs_fh_t root, d1, d2;
+    (void)vfs_root(VFS_FWD_FS0, &root);
+    const vfs_dir_gate_t og = vfs_set_dir_gate(g_gate);
+    s_g_block[0] = s_g_block[1] = 0;
+    vfs_fwd_set_hol(hol);
+    s_tfs = VFS_FWD_FS0;
+    memset(&op, 0, sizeof(op)); op.type = VFS_OP_MKDIR; op.fh = root; op.name = "d1";
+    CHK(run_op(&op) == VFS_OK, "MKDIR d1 %d", op.status);
+    d1 = op.out_fh;
+    memset(&op, 0, sizeof(op)); op.type = VFS_OP_MKDIR; op.fh = root; op.name = "d2";
+    CHK(run_op(&op) == VFS_OK, "MKDIR d2 %d", op.status);
+    d2 = op.out_fh;
+    /* 1. 門を閉じて d1 に NG 個、続けて d2 に NW 個を作り、d1 の GETATTR を出す: 後の 2 つが先に終わる */
+    s_g_block[0] = d1.ino;
+    s_fg_n = 0;
+    for (uint32_t i = 0; i < NG + NW; i++) {
+        vfs_op_t *o = i < NG ? &g[i] : &w[i - NG];
+        (void)snprintf(nm[i], sizeof(nm[i]), "f%u", i);
+        memset(o, 0, sizeof(*o));
+        o->type = VFS_OP_CREATE; o->flags = VFS_CF_EXCL; o->fh = i < NG ? d1 : d2; o->name = nm[i]; o->done = fg_done; o->status = -1;
+        CHK(vfs_submit(VFS_FWD_FS0, o) == 0, "CREATE を出せない");
+    }
+    memset(&op, 0, sizeof(op)); op.type = VFS_OP_GETATTR; op.fh = d1;
+    CHK(g_start(&op) == 0, "GETATTR を出せない");
+    t0 = timer_now();
+    while ((!s_done || s_fg_n < NW) && !timeout_ms(t0, 1000)) job_scheduler_tick();
+    CHK(s_done && op.status == VFS_OK, "門で待つ操作の後ろの GETATTR が終わらない(%d)", op.status);
+    CHK(s_fg_n == NW, "門で待たない CREATE が %u / %u", s_fg_n, (uint32_t)NW);
+    for (uint32_t i = 0; i < NW; i++) CHK(hol || w[i].status == VFS_OK, "d2 の CREATE %u が %d", i, w[i].status);
+    /* 2. 門を開ける: 全部終わる */
+    s_g_block[0] = 0;
+    t0 = timer_now();
+    while (s_fg_n < NG + NW && !timeout_ms(t0, 5000)) job_scheduler_tick();
+    CHK(s_fg_n == NG + NW, "門を開けても終わらない(%u / %u)", s_fg_n, (uint32_t)(NG + NW));
+    for (uint32_t i = 0; i < NG; i++) CHK(g[i].status == VFS_OK, "d1 の CREATE %u が %d", i, g[i].status);
+    CHK(!vfs_dir_busy(d1.fsid, d1.ino) && !vfs_dir_busy(d2.fsid, d2.ino), "変えている途中の印が残った");
+    /* 3. 門で待っている間に引き継ぐ: 自分の FS へ出し直し、門が開けば終わる */
+    if (!hol && !bad) {
+        s_g_block[0] = d1.ino;
+        s_fg_n = 0;
+        for (uint32_t i = 0; i < NG; i++) {
+            memset(&g[i], 0, sizeof(g[i]));
+            g[i].type = VFS_OP_REMOVE; g[i].fh = d1; g[i].name = nm[i]; g[i].done = fg_done; g[i].status = -1;
+            CHK(vfs_submit(VFS_FWD_FS0, &g[i]) == 0, "REMOVE を出せない");
+        }
+        t0 = timer_now();
+        while (!timeout_ms(t0, 50)) job_scheduler_tick();
+        CHK(s_fg_n == 0, "門が閉じているのに終わった(%u)", s_fg_n);
+        CHK(vfs_fwd_takeover(VFS_FWD_FS0, 0) == 0, "引き継げない");
+        t0 = timer_now();
+        while (!timeout_ms(t0, 50)) job_scheduler_tick();
+        CHK(s_fg_n == 0, "引き継いだ後、門が閉じているのに終わった(%u)", s_fg_n);
+        s_g_block[0] = 0;
+        t0 = timer_now();
+        while (s_fg_n < NG && !timeout_ms(t0, 5000)) job_scheduler_tick();
+        CHK(s_fg_n == NG, "引き継いだ後に終わらない(%u / %u)", s_fg_n, (uint32_t)NG);
+        for (uint32_t i = 0; i < NG; i++) CHK(g[i].status == VFS_OK, "引き継いだ REMOVE %u が %d", i, g[i].status);
+    }
+    vfs_fwd_show();
+    vfs_fwd_set_hol(0);
+    (void)vfs_set_dir_gate(og);
+    s_tfs = 0;
+    const int u = do_unmount();
+    fs_fsck_t fr;
+    const int fk = fsck_vol(s_T, 1, &fr);
+    CHK(u == 0 && fk == 0, "unmount %d fsck %d", u, fk);
+#undef CHK
+    if (hol) uart_printf("[fwdgate] 不合格 %d 件 -- %s\n", bad, bad ? "陰性対照どおり" : "!! 陰性対照で落ちない");
+    else uart_printf("[fwdgate] %s\n", bad ? "不合格" : "合格");
     return bad ? -1 : 0;
 }
 

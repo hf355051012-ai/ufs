@@ -73,6 +73,7 @@ void     vfs_fwd_ctl_send(uint32_t kind, uint32_t arg);
 /* 試験(段階 13.4 の確定済みの見分け): 所有者で、種類 type(VFS_OP_*)の転送された操作を実行して確定させても答えを返さない(0 = 止める)。
  * nofix = 1 は陰性対照(引き継いで出し直すときに「もう済んでいた」誤りを直さない)*/
 void     vfs_fwd_set_test(int hold_type, int nofix);
+void     vfs_fwd_set_hol(int on);   /* 試験の陰性対照(U18): 門で待つ操作が後ろを止める */
 void vfs_fwd_show(void);
 void vfs_fwd_clear(void);
 

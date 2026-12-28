@@ -26,6 +26,7 @@ int  fs_max_test(uint32_t nfs, uint32_t ms, int stop);   /* 段階 17.1e: FS を
 int  fs_mff_test(const char *arg);   /* 段階 17.1d: 複数の FS での引き継ぎ・障害 */
 int  fs_mfs_test(int noidle);    /* 段階 17.1c。複数の本体の FS を同時に(noidle = 陰性対照)*/
 int  fs_only_test(int nocond);   /* U16。同じファイルのときだけ消す(nocond = 陰性対照)*/
+int  fs_fwd_gate_test(int hol);  /* U18。転送の門で待つ操作が後ろを止めない(hol = 陰性対照)。1 つのプロセスで 1 回 */
 int  fs_gate_test(int nogate);   /* 段階 10。ディレクトリの門と口(nogate = 陰性対照)*/
 int  fs_order_test(uint32_t seed0, int count, int nops, uint32_t reorder_us);
 int  fs_fsckbad_test(void);              /* 段階 16.3。壊した像を fsck が見つけるか */

@@ -1574,6 +1574,8 @@ static void dispatch(char *line)
         tlssrv_cmd(arg);   /* 段階 8: 証明書の握手を Python の ssl と */
     } else if (!strcmp(line, "fsonly")) {
         (void)fs_only_test(!strcmp(arg, "nocond"));   /* U16: REMOVE / RENAME の条件 */
+    } else if (!strcmp(line, "fwdgate")) {
+        (void)fs_fwd_gate_test(!strcmp(arg, "hol"));   /* U18: 転送の門で待つ操作が後ろを止めない */
     } else if (!strcmp(line, "fsgate")) {
         (void)fs_gate_test(!strcmp(arg, "nogate"));   /* 段階 10: ディレクトリの門と口 */
     } else if (!strcmp(line, "fsbusy")) {
