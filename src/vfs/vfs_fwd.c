@@ -21,6 +21,7 @@
 #define FWD_HOOKQ    1024u
 #define FWD_LOOP     (8u << 20)
 #define FWD_PER_STEP 3u
+#define FWD_ROOTQ_US 1000000u   /* 根の問い合わせの答えが来なければ聞き直す間隔 */
 #define FWD_IOPS     2048u   /* 外しを送るための内側の操作(答えを待たない)*/
 #ifndef FWD_POSTS
 #define FWD_POSTS    65536u  /* それが足りないとき、外しを順に待たせる環(U19。所有者の表の 49,152 + ロック 16,384)*/
@@ -90,6 +91,7 @@ typedef struct {
 } sv_t;
 typedef struct {
     uint32_t    used, open, owner_fs, opening;
+    uint64_t    t_rootq;        /* 根を最後に聞いた時刻(U20: 所有者が転送を始める前に届いた問い合わせは捨てられる)*/
     uint32_t    taken, local;   /* 段階 13.4: 引き継いだ(以後は自分の FS local へ)*/
     vfs_fh_t    root;
     uint8_t     fh_key[16];
@@ -148,7 +150,7 @@ static struct {
     uint64_t ops, done, by_type[VFS_OP_MAX_], msgs_tx, msgs_rx, bytes_tx, bytes_rx, busy, waits_slot, waits_area, waits_gate,
              served, hooks_tx, hooks_rx, hook_drop, stale, bad, lk_fwd, lk_served, lk_unlock_sent, lk_unlock_drop, lk_notes,
              sh_fwd, sh_served, sh_denied, sh_post, sh_busy, dlg_granted, recall_tx, recall_rx,
-             downs, tk_reissued, tk_locks, tk_shares, tk_peer_locks, tk_dropped, tk_committed, tk_fixed, held;
+             downs, tk_reissued, tk_locks, tk_shares, tk_peer_locks, tk_dropped, tk_committed, tk_fixed, held, rootq_again;
     uint64_t lat_sum_ns, lat_max_ns;
     uint32_t inflight, inflight_max;
 } s_st;
@@ -561,7 +563,9 @@ void vfs_fwd_recv(const void *msg, uint32_t len)
     case M_RDATA: on_rdata((const m_data_t *)msg, len); break;
     case M_ROOTQ: {
         const m_root_t *m = (const m_root_t *)msg;
-        if (s_roota_n < VFS_FWD_NFS) s_roota_fs[s_roota_n++] = m->fs;
+        uint32_t k = 0;
+        while (k < s_roota_n && s_roota_fs[k] != m->fs) k++;   /* 聞き直しは 1 つにまとめる */
+        if (k == s_roota_n && s_roota_n < VFS_FWD_NFS) s_roota_fs[s_roota_n++] = m->fs;
         break;
     }
     case M_ROOTA: {
@@ -925,13 +929,17 @@ static job_result_t fwd_step(job_t *self)
         s_hq_h = (s_hq_h + 1u) % FWD_HOOKQ;
     }
     for (uint32_t k = 0; k < VFS_FWD_NFS; k++) {
-        if (!(s_rootq & (1u << k))) continue;
+        if (!(s_rootq & (1u << k))) {
+            const rfs_t *f = &s_rfs[k];
+            if (!f->used || !f->opening || f->taken || s_dead || get_us_from(f->t_rootq) < FWD_ROOTQ_US) continue;
+            s_st.rootq_again++;
+        }
         m_root_t m;
         kmemset(&m, 0, sizeof(m));
         m.h.type = M_ROOTQ;
         m.h.len = sizeof(m);
         m.fs = s_rfs[k].owner_fs;
-        if (tx(&m, sizeof(m)) == 0) s_rootq &= ~(1u << k);
+        if (tx(&m, sizeof(m)) == 0) { s_rootq &= ~(1u << k); s_rfs[k].t_rootq = timer_now(); }
     }
     while (s_roota_n) {
         m_root_t m;
@@ -1220,8 +1228,8 @@ void vfs_fwd_show(void)
              (unsigned long long)s_st.tk_locks, (unsigned long long)s_st.tk_shares, (unsigned long long)s_st.tk_peer_locks,
              (unsigned long long)s_st.tk_dropped, (unsigned long long)s_st.held, s_dead ? "、相方は死んでいる" : "");
     vfs_share_show();
-    osal_log(OSAL_LOG_INFO, "vfs-fwd: 待ち 枠 %llu・領域 %llu・門 %llu(いま %u、最大 %u)。知らせ 送り %llu・受け %llu・捨てた %llu。古い答え %llu、壊れた %llu\n",
+    osal_log(OSAL_LOG_INFO, "vfs-fwd: 待ち 枠 %llu・領域 %llu・門 %llu(いま %u、最大 %u)。知らせ 送り %llu・受け %llu・捨てた %llu。古い答え %llu、壊れた %llu。根を聞き直した %llu\n",
              (unsigned long long)s_st.waits_slot, (unsigned long long)s_st.waits_area, (unsigned long long)s_st.waits_gate, s_ngate, s_ngate_max,
              (unsigned long long)s_st.hooks_tx, (unsigned long long)s_st.hooks_rx, (unsigned long long)s_st.hook_drop,
-             (unsigned long long)s_st.stale, (unsigned long long)s_st.bad);
+             (unsigned long long)s_st.stale, (unsigned long long)s_st.bad, (unsigned long long)s_st.rootq_again);
 }
