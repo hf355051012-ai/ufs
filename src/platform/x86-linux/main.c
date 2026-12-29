@@ -1637,6 +1637,12 @@ static void dispatch(char *line)
         else if (!strcmp(line, "fsdir")) (void)fs_dir_test((uint32_t)seed, nops > 0 ? (int)nops : 100);
         else if (!strcmp(line, "fsconc")) (void)fs_conc_test((uint32_t)seed, nops > 0 ? (int)nops : 32, x > 0 ? (int)x : 10);
         else (void)fs_torn_test((uint32_t)seed, nops > 0 ? (int)nops : 60);
+    } else if (!strcmp(line, "fsnodechg")) {
+        unsigned long seed = 1;
+        long nops = 100, stride = 7;
+        char mode[8] = "";
+        (void)sscanf(arg, "%lu %ld %ld %7s", &seed, &nops, &stride, mode);
+        (void)fs_nodechg_test((uint32_t)seed, (int)nops, (int)stride, !strcmp(mode, "few"));
     } else if (!strcmp(line, "sharetest")) {
         (void)share_test_run(s_nfs_fs);   /* 段階 17.2 */
     } else if (!strcmp(line, "nfs")) {

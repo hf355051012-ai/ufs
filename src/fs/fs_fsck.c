@@ -240,7 +240,7 @@ static void ext_cb(fs_key_t k, const uint8_t *val, void *arg);
 static void inode_cb(fs_key_t k, const uint8_t *val, void *arg)
 {
     const fs_inode_t *ip = (const fs_inode_t *)(const void *)val;
-    if (ip->ino != k || !fs_ino_ok(k) || fs_ino_lane(k) != *(const uint32_t *)arg) err("fsck: inode の番号 %llu と key %llu が違う\n", (unsigned long long)ip->ino, (unsigned long long)k);
+    if (ip->ino != k || !fs_ino_ok(&s_sb, k) || fs_ino_lane(k) != *(const uint32_t *)arg) err("fsck: inode の番号 %llu と key %llu が違う\n", (unsigned long long)ip->ino, (unsigned long long)k);
     if (ip->type < FS_IT_REG || ip->type > FS_IT_MAX) err("fsck: inode %llu の種類 %u\n", (unsigned long long)ip->ino, ip->type);
     if (ip->gen == 0) err("fsck: inode %llu の世代が 0\n", (unsigned long long)ip->ino);
     if (s_nin >= FSCK_MAX_INODES) { err("fsck: inode が多すぎる(この fsck の上限)\n"); return; }
@@ -267,7 +267,7 @@ static uint32_t s_norph;
 static void orph_cb(fs_key_t k, const uint8_t *val, void *arg)
 {
     (void)val;
-    if (!fs_ino_ok(k) || fs_ino_lane(k) != *(const uint32_t *)arg) err("fsck: 消しかけの木の番号 %llu がレーンと合わない\n", (unsigned long long)k);
+    if (!fs_ino_ok(&s_sb, k) || fs_ino_lane(k) != *(const uint32_t *)arg) err("fsck: 消しかけの木の番号 %llu がレーンと合わない\n", (unsigned long long)k);
     if (s_norph < FSCK_MAX_INODES) s_orph[s_norph++] = k;
 }
 
@@ -343,15 +343,15 @@ int fs_fsck(const blk_ops_t *ops, blk_vol_t vol, fs_fsck_t *r)
     /* 固定の領域(SB・AG の先頭・ノードの記録・解放の記録・レーンの記録と根・ジャーナル)。mkfs が置いた木の根の葉は木として数える */
     for (uint32_t ag = 0; ag < s_sb.ag_count; ag++) r->used_blocks += fs_ag_head(&s_sb, ag);
     (void)mark(FS_SB2_BLK, "SB の控え");   /* SB(主)と AG の先頭は、表を作るときに使用中になる */
-    for (uint32_t i = 0; i < FS_NODES_MAX; i++) (void)mark(s_sb.nrec_start + i, "ノードの記録");
-    for (uint32_t i = 0; i < FS_NODES_MAX * FS_FI_BLOCKS; i++) (void)mark(s_sb.fi_start + i, "解放の記録");
-    for (uint32_t i = 0; i < FS_LANES; i++) { (void)mark(s_sb.lown_start + i, "レーンの記録"); (void)mark(s_sb.lroot_start + i, "レーンの根"); }
-    for (uint32_t j = 0; j < FS_NODES_MAX; j++) for (uint32_t i = 0; i < s_sb.jnl[j].len; i++) (void)mark(s_sb.jnl[j].start + i, "ジャーナル");
+    for (uint32_t i = 0; i < s_sb.nsets; i++) (void)mark(s_sb.nrec_start + i, "ノードの記録");
+    for (uint32_t i = 0; i < s_sb.nsets * FS_FI_BLOCKS; i++) (void)mark(s_sb.fi_start + i, "解放の記録");
+    for (uint32_t i = 0; i < s_sb.nlanes; i++) { (void)mark(s_sb.lown_start + i, "レーンの記録"); (void)mark(s_sb.lroot_start + i, "レーンの根"); }
+    for (uint32_t j = 0; j < s_sb.nsets; j++) for (uint32_t i = 0; i < s_sb.jnl[j].len; i++) (void)mark(s_sb.jnl[j].start + i, "ジャーナル");
     /* inode の木 */
     const fs_key_t zero = 0;
-    static uint64_t s_next[FS_LANES];
+    static uint64_t s_next[FS_LANES_MAX];
     s_norph = 0;
-    for (uint32_t l = 0; l < FS_LANES; l++) {
+    for (uint32_t l = 0; l < s_sb.nlanes; l++) {
         s_next[l] = 0;
         if (rd(s_sb.lown_start + l, b, FS_MAGIC_LOWN, "レーンの記録") == 0) {
             const fs_lown_t *lo = (const fs_lown_t *)(const void *)b;
@@ -459,20 +459,20 @@ int fs_fsck(const blk_ops_t *ops, blk_vol_t vol, fs_fsck_t *r)
         if (rd(fs_agd_blk(&s_sb, ag), b, FS_MAGIC_AGD, "AG の記述子") == 0) kmemcpy(&s_agd[ag], b + sizeof(fs_hdr_t), sizeof(s_agd[ag]));
         else s_agd[ag].flags = 0xFFFFFFFFu, s_agd[ag].len = 0;
     }
-    static uint64_t s_hw[FS_NODES_MAX][FS_NODES_MAX];   /* [所有者][出したノード] */
+    static uint64_t s_hw[FS_SETS_MAX][FS_SETS_MAX];   /* [持ち主の組][出した組] */
     kmemset(s_hw, 0, sizeof(s_hw));
-    for (uint32_t k = 0; k < FS_NODES_MAX; k++)
+    for (uint32_t k = 0; k < s_sb.nsets; k++)
         if (rd(s_sb.nrec_start + k, b, FS_MAGIC_NREC, "ノードの記録") == 0) kmemcpy(s_hw[k], ((const fs_nrec_t *)(const void *)b)->fi_hw, sizeof(s_hw[k]));
     /* まだ当てていない inode の記録(区切り 3。スナップショットや落ちた後の像に残りうる。次の mount が当てる): 「外した」は
      * nlink が項目の数より多い分として数える。「つないだ」は FS_IF_PEND が残っているだけなので見なくてよい */
-    for (uint32_t k = 0; k < FS_NODES_MAX * FS_FI_BLOCKS; k++) {
+    for (uint32_t k = 0; k < s_sb.nsets * FS_FI_BLOCKS; k++) {
         if (rd(s_sb.fi_start + k, b, FS_MAGIC_FI, "解放の記録") != 0) continue;
         const fs_fiblk_t *fb = (const fs_fiblk_t *)(const void *)b;
         const uint32_t node = k / FS_FI_BLOCKS;
         for (uint32_t i = 0; i < FS_FI_PER_BLOCK; i++) {
             const fs_fient_t *e = &fb->e[i];
             const uint32_t kind = FS_FI_KIND(e->meta), owner = (e->meta >> 8) & 0xFFu;
-            if (e->len == 0 || kind == FS_FI_K_BLK || owner >= FS_NODES_MAX) continue;
+            if (e->len == 0 || kind == FS_FI_K_BLK || owner >= s_sb.nsets) continue;
             if (e->seq <= s_hw[owner][node]) continue;
             s_r->fi_pending++;
             fi_t *t = find_ino(e->pblk);
@@ -522,7 +522,7 @@ int fs_fsck(const blk_ops_t *ops, blk_vol_t vol, fs_fsck_t *r)
     }
     /* 解放の記録(コアごと、段階 12): 持ち主の AG にまだ当てていない項目(番号が AG の fi_hw より後)は、ビットマップでは
      * 使用中のまま誰も指していない。落ちた後の像では残りうる(次の mount が当てる)ので、使っている扱いにして数える */
-    for (uint32_t k = 0; k < FS_NODES_MAX * FS_FI_BLOCKS; k++) {
+    for (uint32_t k = 0; k < s_sb.nsets * FS_FI_BLOCKS; k++) {
         if (rd(s_sb.fi_start + k, b, FS_MAGIC_FI, "解放の記録") != 0) continue;
         const fs_fiblk_t *fb = (const fs_fiblk_t *)(const void *)b;
         const uint32_t node = k / FS_FI_BLOCKS;
@@ -531,7 +531,7 @@ int fs_fsck(const blk_ops_t *ops, blk_vol_t vol, fs_fsck_t *r)
             if (e->len == 0 || FS_FI_KIND(e->meta) != FS_FI_K_BLK) continue;   /* inode の記録(区切り 3)はブロックを指さない */
             const uint32_t ag = (uint32_t)(e->pblk / s_sb.ag_blocks);
             const uint32_t owner = (e->meta >> 8) & 0xFFu;
-            if (ag >= s_sb.ag_count || owner >= FS_NODES_MAX || e->pblk + e->len > s_nblocks || (e->pblk + e->len - 1u) / s_sb.ag_blocks != ag) {
+            if (ag >= s_sb.ag_count || owner >= s_sb.nsets || e->pblk + e->len > s_nblocks || (e->pblk + e->len - 1u) / s_sb.ag_blocks != ag) {
                 err("fsck: 解放の記録の項目が範囲の外(%llu)\n", (unsigned long long)e->pblk);
                 continue;
             }
@@ -600,12 +600,13 @@ int fs_fsck(const blk_ops_t *ops, blk_vol_t vol, fs_fsck_t *r)
     }
     for (uint32_t i = 0; i < s_nin; i++) {
         const uint32_t l = fs_ino_lane(s_in[i].ino);
+        if (l >= s_sb.nlanes) continue;   /* 番号の誤りは木を降りるときに数えた */
         if ((s_in[i].ino & ((1ull << FS_LANE_SHIFT) - 1u)) >= s_next[l])
             err("fsck: inode %llu がレーン %u の次の番号 %llu 以上\n", (unsigned long long)s_in[i].ino, l, (unsigned long long)s_next[l]);
     }
     /* ジャーナルのスーパーブロック(どちらかの枠が読めること)*/
     r->sb_clean = s_sb.state == FS_SB_CLEAN;
-    for (int j = 0; j < (int)FS_NODES_MAX; j++) {
+    for (int j = 0; j < (int)s_sb.nsets; j++) {
         int ok = 0;
         uint64_t best = 0, tail = 0;
         for (int s = 0; s < 2; s++) {

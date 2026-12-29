@@ -57,6 +57,7 @@ static int run_op(vfs_op_t *op)
 }
 
 static int s_inited;
+static uint32_t s_sets;            /* `fs sets <n>`: mkfs の組の数(0 = 容量から決める。段階 29.1)*/
 static uint32_t s_cache_mib = 16;   /* `fs cache <MiB>`: 1 ノードのキャッシュ(最初の mount の前に指定する。段階 16.3)*/
 static void fs_test_init(void)
 {
@@ -640,6 +641,7 @@ static int vols_fresh(uint32_t mib)
 {
     blk_emul_vol_delete(s_T);
     blk_emul_vol_delete(s_R);
+    if (s_sets > FS_SETS_MIN) mib += (s_sets - FS_SETS_MIN + 2u) / 3u * 8u + 8u;   /* 増えたジャーナルの分(8 MiB の AG に 3 本ずつ)*/
     if (s_huge_tib ? blk_emul_vol_create_sparse(s_T, (uint64_t)s_huge_tib << 20) != 0 || blk_emul_vol_create_sparse(s_R, (uint64_t)s_huge_tib << 20) != 0
                    : blk_emul_vol_create(s_T, mib) != 0 || blk_emul_vol_create(s_R, mib) != 0) {
         uart_printf("[fs] !! 試験のボリューム %u / %u を作れない\n", s_T, s_R);
@@ -648,7 +650,7 @@ static int vols_fresh(uint32_t mib)
     return 0;
 }
 
-static fs_mkfs_opts_t s_mkopt = { 2048u, 520u, 0, 0 };   /* AG 8 MiB、ジャーナル 520 ブロック(checkpoint が頻繁に起きる)*/
+static fs_mkfs_opts_t s_mkopt = { 2048u, 520u, 0, 0, 0, 0 };   /* AG 8 MiB、ジャーナル 520 ブロック(checkpoint が頻繁に起きる)*/
 
 /* ---- (a) fsmodel ---- */
 int fs_model_test(uint32_t seed, int nops, int check_every)
@@ -805,6 +807,16 @@ static void bal_gen(const model_t *m, mop_t *o)
     o->a = e->dir;
     snprintf(o->n1, M_NAME, "%s", e->name);
 }
+/* 落とすときと、像を mount するときでノードの数を変える(段階 29.1)。0 = 変えない */
+static uint32_t s_crash_n1, s_crash_n2;
+static uint64_t s_chg_sets, s_chg_txns, s_chg_fi, s_chg_imgs;
+static int nodes_set(uint32_t n)
+{
+    unsigned cores[FS_NODES_MAX];
+    for (uint32_t k = 0; k < FS_NODES_MAX; k++) cores[k] = k;
+    for (uint32_t k = 1; k < n; k++) if (smp_boot_core(k) != 0 || blk_emul_done_on(k) != 0) return -1;
+    return fs_node_config(n, cores);
+}
 int fs_crash_test(uint32_t seed, int nops, int stride)
 {
     if (stride < 1) stride = 1;
@@ -860,6 +872,7 @@ int fs_crash_test(uint32_t seed, int nops, int stride)
                                                                       (unsigned long long)(lba / 8u), (unsigned long long)(nb / 8u));
         }
     }
+    if (s_crash_n2 && nodes_set(s_crash_n2) != 0) { uart_printf("  NG ノードの数を変えられない\n"); return -1; }
     const int save_nj = g_fs_test_nojournal, save_nw = g_fs_test_commit_nowait;
     g_fs_test_nojournal = 0;   /* 像を見る側(mount・fsck)はふつうに */
     g_fs_test_commit_nowait = 0;
@@ -882,6 +895,11 @@ int fs_crash_test(uint32_t seed, int nops, int stride)
             ufs_abandon(0);
             continue;
         }
+        const fs_stat_t *rs = &g_fs[0].st;
+        s_chg_imgs += rs->replay_sets != 0;
+        s_chg_txns += rs->replay_txns;
+        s_chg_fi += rs->fi_mount_applied;
+        if (rs->replay_sets > s_chg_sets) s_chg_sets = rs->replay_sets;
         if (s_crash_rsz && rz_check(k)) { fsck_fail++; if (first_bad == (uint64_t)-1) first_bad = k; }
         model_rebuild(&s_ma, idef);
         const uint64_t st_before = s_stale_blocks;
@@ -936,6 +954,36 @@ int fs_crash_test(uint32_t seed, int nops, int stride)
     return ok ? 0 : 1;
 }
 
+/* fsnodechg <種> <操作> <k の間隔> [few]: n1 ノードで使って落とした像を n2 ノードで mount する(段階 29.1)。few = 陰性対照: 今の
+ * ノードの数の組だけを再生すると、使われていた残りの組の確定した変更が消えること */
+int fs_nodechg_test(uint32_t seed, int nops, int stride, int few)
+{
+    static const uint8_t P[4][2] = { { 8, 1 }, { 8, 4 }, { 1, 8 }, { 4, 8 } };
+    extern int g_fs_test_replay_few;
+    int bad = 0;
+    for (int i = 0; i < (few ? 1 : 4); i++) {
+        s_chg_sets = s_chg_txns = s_chg_fi = s_chg_imgs = 0;
+        s_crash_n1 = P[i][0];
+        s_crash_n2 = P[i][1];
+        int r = nodes_set(s_crash_n1);
+        if (i == 0) fs_test_init();
+        if (r == 0) fs_nodes_prepare();
+        uart_printf("[fsnodechg] %u ノードで落として %u ノードで mount%s\n", s_crash_n1, s_crash_n2, few ? "(陰性対照: 今のノードの組だけを再生)" : "");
+        g_fs_test_replay_few = few;
+        if (r == 0) r = fs_crash_test(seed + (uint32_t)i, nops, stride);
+        g_fs_test_replay_few = 0;
+        uart_printf("  再生のあった像 %llu、txn %llu、1 つの像で再生した組 最大 %llu、mount で当てた解放の記録 %llu\n", (unsigned long long)s_chg_imgs,
+                    (unsigned long long)s_chg_txns, (unsigned long long)s_chg_sets, (unsigned long long)s_chg_fi);
+        if (few) bad += r == 0;
+        else if (r != 0) bad++;
+        else if (s_chg_imgs == 0 || (P[i][0] > 1 && s_chg_sets < 2u)) { uart_printf("  NG 再生するものがほとんど無い\n"); bad++; }
+    }
+    s_crash_n1 = s_crash_n2 = 0;
+    if (nodes_set(1) != 0) bad++;
+    uart_printf("[fsnodechg] %s\n", few ? bad ? "合格してしまった(陰性対照が効いていない)" : "不合格 -- 陰性対照どおり" : bad ? "不合格" : "合格");
+    return bad ? 1 : 0;
+}
+
 /* ---- (c) fstorn ---- */
 int fs_torn_test(uint32_t seed, int nops)
 {
@@ -954,7 +1002,7 @@ int fs_torn_test(uint32_t seed, int nops)
     }
     /* 複数ノード(段階 12): ルートのディレクトリで作る操作はルートのノードで動く(ファイルも同じノードに置かれる)ので、
      * そのノードのキャッシュから狙う */
-    fs_t *fs = fs_node_count() > 1u ? fs_node_fs(FS_SH0, fs_route_ino(1)) : &g_fs[0];
+    fs_t *fs = fs_node_count() > 1u ? fs_node_fs(FS_SH0, fs_route_ino(FS_SH0, 1)) : &g_fs[0];
     /* ルートのディレクトリの inode を持つ inode の木の葉(中身が 8 LBA 全部に広がる)を狙う。ルートを変える操作
      * (作る)を 1 つ確定させてから(= その葉が「確定済みで本来の場所に無い」になる)、本来の場所への書き込みを
      * 8 LBA の先頭 1 個だけで止める(D17: LBA の途中では切れない)*/
@@ -1082,7 +1130,7 @@ int fs_conc_test(uint32_t seed, int nfiles, int rounds)
             const int e = ent_find(&s_m, 0, o.n1);
             if (e < 0 || o.status != VFS_OK) continue;
             const int x = s_m.e[e].node;
-            const uint32_t k = fs_route_ino(s_m.n[x].ino);
+            const uint32_t k = fs_route_ino(FS_SH0, s_m.n[x].ino);
             if (k < FS_NODES_MAX && per[k] >= 3u) continue;   /* 多いノードのものは使わない */
             if (k < FS_NODES_MAX) per[k]++;
             dirs[ndir++] = x;
@@ -1529,6 +1577,9 @@ static void fp_compat(fs_sb_t *s) { s->feat_compat |= 1ull << 63; }
 static void fp_ver(fs_sb_t *s) { s->version = 3u; }
 static void fp_draft(fs_sb_t *s) { s->draft = FS_DRAFT + 1u; }
 static void fp_cfver(fs_sb_t *s) { s->feat_incompat |= FS_INCOMPAT_CASEFOLD; s->casefold_ver = FS_CASEFOLD_VER + 1u; }
+static void fp_sets(fs_sb_t *sb) { sb->nsets = 0; }
+static void fp_lanes(fs_sb_t *sb) { sb->nlanes = FS_LANES_MAX + 1u; }
+static void fp_jnl(fs_sb_t *sb) { sb->jnl[1].start = sb->nblocks - 1u; }
 static void fp_seed(fs_sb_t *s) { s->crc_seed ^= 1u; }
 
 int fs_feat_test(void)
@@ -1542,6 +1593,9 @@ int fs_feat_test(void)
         { "違う下書き", fp_draft, VFS_EINVAL, -1 },
         { "対応表の版が違う", fp_cfver, VFS_EINVAL, -1 },
         { "crc_seed が違う", fp_seed, VFS_EIO, 1 },
+        { "組の数が 0", fp_sets, VFS_EIO, -1 },
+        { "レーンの数が多い", fp_lanes, VFS_EIO, -1 },
+        { "ジャーナルが範囲の外", fp_jnl, VFS_EIO, -1 },
     };
     int bad = 0;
     for (unsigned i = 0; i < sizeof(C) / sizeof(C[0]); i++) {
@@ -1671,9 +1725,9 @@ int fs_lane_test(int nfiles, int phase)
         op.fh.ino |= 1ull << 63;
         if (run_op(&op) != VFS_ESTALE) { uart_printf("  NG レーンの外の番号: %d\n", op.status); bad++; }
     }
-    uint32_t cnt[FS_LANES] = { 0 }, used = 0, mx = 0;
-    for (int i = 0; i < s_lane_n; i++) cnt[fs_ino_lane(s_lane_fh[i].ino)]++;
-    for (uint32_t l = 0; l < FS_LANES; l++) { used += cnt[l] != 0; if (cnt[l] > mx) mx = cnt[l]; }
+    uint32_t cnt[FS_LANES_MAX] = { 0 }, used = 0, mx = 0;
+    for (int i = 0; i < s_lane_n; i++) cnt[fs_ino_lane(s_lane_fh[i].ino) % FS_LANES_MAX]++;
+    for (uint32_t l = 0; l < FS_LANES_MAX; l++) { used += cnt[l] != 0; if (cnt[l] > mx) mx = cnt[l]; }
     if (do_unmount() != 0) bad++;
     fs_fsck_t fr;
     if (fsck_vol(s_T, 1, &fr) != 0) bad++;
@@ -3217,7 +3271,7 @@ int fs_big_test(uint32_t gib, uint32_t ag)
     uart_printf("[fsbig] %u GiB、AG %u\n", gib, ag);
     blk_emul_vol_delete(s_T);
     blk_emul_vol_delete(s_R);
-    fs_mkfs_opts_t o = { ag, 1024u, 0, 0 };
+    fs_mkfs_opts_t o = { ag, 1024u, 0, 0, s_sets, 0 };
     uint64_t t0 = timer_now();
     if (blk_emul_vol_create_sparse(s_T, (uint64_t)gib << 10) != 0 || fs_mkfs(blk_emul_ops(), s_T, &o) != 0) { uart_printf("[fsbig] 不合格(mkfs)\n"); return -1; }
     const uint64_t t_mk = get_us_from(t0);
@@ -3228,7 +3282,7 @@ int fs_big_test(uint32_t gib, uint32_t ag)
     const uint64_t t_mo = get_us_from(t0), rd0 = g_fs[0].st.meta_reads;
     uart_printf("  mkfs %llu us、mount %llu us・メタデータの読み %llu、AG %u 個 x %u(ビットマップ %u 枚、要約 %u 枚)、step の最大 %llu us\n", (unsigned long long)t_mk,
                 (unsigned long long)t_mo, (unsigned long long)rd0, g_fs[0].sbc.ag_count, g_fs[0].sbc.ag_blocks, g_fs[0].sbc.ag_nbm, g_fs[0].sbc.ag_nsum, (unsigned long long)g_fs[0].st.step_max_us);
-    if (rd0 > (uint64_t)g_fs[0].sbc.ag_count + 600u) { uart_printf("  NG mount の読みが多い\n"); bad++; }
+    if (rd0 > (uint64_t)g_fs[0].sbc.ag_count + g_fs[0].sbc.nsets * (FS_FI_BLOCKS + 1u) + g_fs[0].sbc.nlanes * 2u + 40u) { uart_printf("  NG mount の読みが多い\n"); bad++; }
     const uint64_t free0 = big_free();
     (void)vfs_root(0, &root);
     for (int i = 0; i < NF; i++) {
@@ -3667,7 +3721,7 @@ static uint64_t bal_used(uint64_t *jnl)
     fs_sb_t sb;
     uint64_t j = 0;
     if (sb_get(s_T, &sb) != 0) return 0;
-    for (uint32_t k = 0; k < FS_NODES_MAX; k++) j += blk_emul_used(s_T, sb.jnl[k].start, sb.jnl[k].start + sb.jnl[k].len);
+    for (uint32_t k = 0; k < sb.nsets; k++) j += blk_emul_used(s_T, sb.jnl[k].start, sb.jnl[k].start + sb.jnl[k].len);
     for (uint32_t a = 0; a < sb.ag_count; a++) j += blk_emul_used(s_T, fs_agd_blk(&sb, a), (uint64_t)a * sb.ag_blocks + fs_ag_head(&sb, a));
     *jnl = j;
     return blk_emul_used(s_T, 0, ~0ull) - j;
@@ -3990,7 +4044,7 @@ static int sp_parse(const char *s)
 /* ---- シェル ---- */
 int fs_test_mkfs(uint32_t vol, int casefold)
 {
-    const fs_mkfs_opts_t o = { 0u, 0u, casefold ? 1u : 0u, 0u };   /* AG は容量から決める、ジャーナル 1,024 ブロック */
+    const fs_mkfs_opts_t o = { 0u, 0u, casefold ? 1u : 0u, 0u, s_sets, 0u };   /* AG は容量から決める、ジャーナル 1,024 ブロック */
     return fs_mkfs(blk_emul_ops(), (blk_vol_t)vol, &o);
 }
 /* プロトコルの見張りが長く返らない要求を見つけたとき(vfs_stall_hook)に、FS のノードの待ちを書き出す(調べ用)*/
@@ -4054,6 +4108,11 @@ void fs_cmd(const char *args)
     else if (!strcmp(tok[0], "cache") && n > 1) {   /* 段階 16.3: fs cache <MiB>(OSAL_ARENA_MIB も合わせてビルドする)*/
         if (!s_inited) s_cache_mib = (uint32_t)atoi(tok[1]);
         uart_printf("fs: キャッシュ 1 ノード %u MiB%s\n", s_cache_mib, s_inited ? "(最初の mount の後は変えられない)" : "");
+    }
+    else if (!strcmp(tok[0], "sets")) {   /* 段階 29.1: 次の mkfs の組の数(0 = 容量から決める)*/
+        const uint32_t v = n > 1 ? (uint32_t)atoi(tok[1]) : 0u;
+        if (v == 0 || (v >= FS_SETS_MIN && v <= FS_SETS_MAX)) s_sets = s_mkopt.sets = v;
+        uart_printf("fs: 組の数 %u\n", s_sets);
     }
     else if (!strcmp(tok[0], "replayshort")) { g_fs_test_replay_short = n > 1 ? atoi(tok[1]) : 1; uart_printf("fs: 再生の読みを出せないことにする %d\n", g_fs_test_replay_short); }
     else if (!strcmp(tok[0], "huge")) {   /* 段階 16.3: fs huge <TiB>(0 = 元の 64 MiB)[後ろから取り始める AG の数] */

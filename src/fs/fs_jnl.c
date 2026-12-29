@@ -31,11 +31,11 @@ volatile int g_fs_test_freeze_nostop;
 
 static inline uint8_t *jslot(fs_t *fs, uint32_t i) { return fs->jbuf + (size_t)i * SLOT_BYTES; }
 static inline uint64_t jblk(fs_t *fs, uint32_t pos) { return fs->jlog + pos; }
-/* 再生するジャーナル(段階 12: mount はコア 0 が全部のコアのジャーナルを順に、引き継ぎは止まったコアのものを再生する。
- * fs->replay_node で選ぶ)*/
-static inline uint64_t rjstart(fs_t *fs) { return fs->sbc.jnl[fs->replay_node].start; }
+/* 再生するジャーナル(段階 12: mount はコア 0 が全部の組のジャーナルを順に、引き継ぎは止まったコアの組のものを再生する。
+ * fs->replay_set で選ぶ)*/
+static inline uint64_t rjstart(fs_t *fs) { return fs->sbc.jnl[fs->replay_set].start; }
 static inline uint64_t rjblk(fs_t *fs, uint32_t pos) { return rjstart(fs) + 2u + pos; }
-static inline uint32_t rjlen(fs_t *fs) { return (uint32_t)fs->sbc.jnl[fs->replay_node].len - 2u; }
+static inline uint32_t rjlen(fs_t *fs) { return (uint32_t)fs->sbc.jnl[fs->replay_set].len - 2u; }
 
 uint32_t g_fs_test_no_jsbtag;   /* 試験(陰性対照、段階 13.4): jsb に転送された操作の番号を書かない(`fs jsbtag 0`)*/
 uint32_t g_fs_replay_verbose;   /* 試験: 再生した txn をログに出す(`fs rplog 1`、2 = 確定と答えも)*/
@@ -294,7 +294,7 @@ static void commit_close(fs_t *fs)
     d->fsid = fs->sbc.fsid;
     d->txn = t->seq;
     d->count = t->nblocks;
-    d->ctrl = (uint32_t)fs->node;
+    d->ctrl = fs->set;
     d->stamp = t->stamp;
     for (uint32_t i = 0; i < t->nblocks; i++) d->target[i] = fs->cbs[t->blk[i]].blkno;
     _Static_assert(FS_TXN_MAX_BLOCKS + FS_TXN_TAGS < FS_JDESC_MAX, "記述子の空いた場所に入ること");
@@ -363,7 +363,7 @@ static int write_jsb(fs_t *fs, int clean)
     kmemset(s_j, 0, FS_BLOCK);
     fs_jsb_t *j = (fs_jsb_t *)(void *)s_j;
     j->fsid = fs->sbc.fsid;
-    j->ctrl = (uint32_t)fs->node;
+    j->ctrl = fs->set;
     j->clean = (uint32_t)clean;
     j->stamp = fs_stamp_now(fs->sh);
     /* 次にジャーナルへ書かれる txn = **今走っている txn**(閉じたときに次の番号を開くので txn_seq は 1 つ先)。
@@ -394,17 +394,17 @@ static int write_jsb(fs_t *fs, int clean)
 int fs_jsb_write_now(fs_t *fs, int clean) { return write_jsb(fs, clean); }
 
 /* ほかのコアのジャーナルを空にした印(再生し終えた後。段階 12)。完了は再生の数(rp_pending)で待つ */
-int fs_jsb_write_other(fs_t *fs, int node, int slot, uint64_t gen, uint64_t tail)
+int fs_jsb_write_other(fs_t *fs, uint32_t set, int slot, uint64_t gen, uint64_t tail)
 {
     uint8_t *s_j = fs->cr->sc_j;
     kmemset(s_j, 0, FS_BLOCK);
     fs_jsb_t *j = (fs_jsb_t *)(void *)s_j;
     j->fsid = fs->sbc.fsid;
-    j->ctrl = (uint32_t)node;
+    j->ctrl = set;
     j->clean = 1;
     j->stamp = fs_stamp_now(fs->sh);
     j->tail_txn = tail;
-    const uint64_t blk = fs->sbc.jnl[node].start + (uint64_t)(slot & 1);
+    const uint64_t blk = fs->sbc.jnl[set].start + (uint64_t)(slot & 1);
     fs_bseal(fs, s_j, FS_MAGIC_JSB, blk, gen, 0);
     fs_io_t *io = fs_io_alloc(fs, 1);
     if (io == NULL) return -1;
@@ -551,7 +551,7 @@ void fs_jnl_io_done(fs_t *fs, fs_io_t *io, int status)
  *              5 = 確かめる(16 ブロックずつ)、6 = 本来の場所の頭を読む、7 = 読み終わりを待つ、8 = 本来の場所へ書く、
  *              9 = 書き終わりを待つ、10 = 終わり、11 = ほかのコアのジャーナルを空にした印を書き終わるのを待つ
  * 版 2(段階 12): 同じブロックの写しが複数のコアのジャーナルにありうるので、写しの stamp(頭の gen)が本来の場所の
- * 頭の gen より古ければ書かない(新しい写しを先に再生した・確定の後に本来の場所へ書いた)。fs->replay_node のものを再生する。*/
+ * 頭の gen より古ければ書かない(新しい写しを先に再生した・確定の後に本来の場所へ書いた)。fs->replay_set のものを再生する。*/
 enum { RP_JSB_READ = 0, RP_JSB_CHECK, RP_DESC_READ, RP_DESC_CHECK, RP_BODY_READ, RP_VERIFY, RP_HOME_READ, RP_HOME_WAIT,
        RP_APPLY, RP_APPLY_WAIT, RP_END, RP_RESET_WAIT, RP_BODY_SUB };
 
@@ -595,7 +595,7 @@ static int slot_block(fs_t *fs, uint32_t slot, uint64_t blk, uint32_t magic, uin
 int fs_replay_step(fs_t *fs, vfs_op_t *op)
 {
     uint8_t *s_tmp = fs->cr->sc_tmp;
-    const int own = fs->replay_node == fs->node;   /* 自分のジャーナル(続けて使う)*/
+    const int own = fs->replay_set == fs->set;   /* 自分のジャーナル(続けて使う)*/
     if (fs_jbuf_get(fs) != 0) return 0;   /* 再生はジャーナルの組み立ての場所に読む(段階 17.1b: 空くまで待つ)*/
     vfs_op_priv_t *p = &op->p;   /* a = 期待する txn、b = ログの位置、c = 数、d = 確かめた / 書いた位置、e = CRC */
     switch (p->state) {
@@ -623,12 +623,13 @@ int fs_replay_step(fs_t *fs, vfs_op_t *op)
             }
         }
         if (fs->rp_nftags && g_fs_replay_verbose)
-            osal_log(OSAL_LOG_INFO, "fs%d: ジャーナル %d のスーパーブロックから転送された操作の番号 %u 個(次の txn %llu)\n",
-                     fs->node, fs->replay_node, fs->rp_nftags, (unsigned long long)tail);
+            osal_log(OSAL_LOG_INFO, "fs%d: ジャーナル %u のスーパーブロックから転送された操作の番号 %u 個(次の txn %llu)\n",
+                     fs->node, fs->replay_set, fs->rp_nftags, (unsigned long long)tail);
         for (uint32_t i = 0; i < fs->rp_nftags; i++) fs->fwd_done[fs->fwd_done_n++ % FS_FWD_DONE] = fs->rp_ftags[i];
+        p->c = fs->rp_nftags;       /* 0 なら、再生するものが無いときに印を書かなくてよい */
         fs->rp_nftags = 0;
         if (!found) {
-            osal_log(OSAL_LOG_ERR, "fs: ジャーナル %d のスーパーブロックが 2 枠とも読めない\n", fs->replay_node);
+            osal_log(OSAL_LOG_ERR, "fs: ジャーナル %u のスーパーブロックが 2 枠とも読めない\n", fs->replay_set);
             return -VFS_EIO;
         }
         if (own) { fs->jsb_seq = best_gen; fs->jsb_slot = slot; }
@@ -649,16 +650,16 @@ int fs_replay_step(fs_t *fs, vfs_op_t *op)
         const uint64_t blk = rjblk(fs, (uint32_t)p->b);
         if (s_replay_err) return -VFS_EIO;   /* 読めないのは終わりではない: 確定した txn を黙って捨てない */
         if (slot_block(fs, 0, blk, FS_MAGIC_JDESC, s_tmp) != 0) {
-            if (g_fs_replay_verbose) osal_log(OSAL_LOG_INFO, "fs%d: ジャーナル %d は位置 %llu で終わり(記述子が読めない、次の txn %llu)\n",
-                                              fs->node, fs->replay_node, (unsigned long long)p->b, (unsigned long long)p->a);
+            if (g_fs_replay_verbose) osal_log(OSAL_LOG_INFO, "fs%d: ジャーナル %u は位置 %llu で終わり(記述子が読めない、次の txn %llu)\n",
+                                              fs->node, fs->replay_set, (unsigned long long)p->b, (unsigned long long)p->a);
             p->state = RP_END;
             return 0;
         }
         const fs_jdesc_t *d = (const fs_jdesc_t *)(void *)s_tmp;
         if (d->fsid != fs->sbc.fsid || d->txn != p->a || d->h.gen != p->a || d->count == 0 ||
             d->count > FS_TXN_MAX_BLOCKS || p->b + d->count + 2u > rjlen(fs)) {
-            if (g_fs_replay_verbose) osal_log(OSAL_LOG_INFO, "fs%d: ジャーナル %d は位置 %llu で終わり(txn %llu、期待 %llu)\n", fs->node,
-                                              fs->replay_node, (unsigned long long)p->b, (unsigned long long)d->txn, (unsigned long long)p->a);
+            if (g_fs_replay_verbose) osal_log(OSAL_LOG_INFO, "fs%d: ジャーナル %u は位置 %llu で終わり(txn %llu、期待 %llu)\n", fs->node,
+                                              fs->replay_set, (unsigned long long)p->b, (unsigned long long)d->txn, (unsigned long long)p->a);
             p->state = RP_END;
             return 0;
         }
@@ -801,8 +802,8 @@ int fs_replay_step(fs_t *fs, vfs_op_t *op)
         if (s_replay_err) return -VFS_EIO;
         fs->st.replay_txns++;
         if (g_fs_replay_verbose)
-            osal_log(OSAL_LOG_INFO, "fs%d: ジャーナル %d の txn %llu を再生(%llu ブロック、位置 %llu、累計の飛ばし %llu)\n", fs->node,
-                     fs->replay_node, (unsigned long long)p->a, (unsigned long long)p->c, (unsigned long long)p->b,
+            osal_log(OSAL_LOG_INFO, "fs%d: ジャーナル %u の txn %llu を再生(%llu ブロック、位置 %llu、累計の飛ばし %llu)\n", fs->node,
+                     fs->replay_set, (unsigned long long)p->a, (unsigned long long)p->c, (unsigned long long)p->b,
                      (unsigned long long)fs->st.replay_skips);
         p->a++;
         p->b += p->c + 2u;
@@ -811,14 +812,15 @@ int fs_replay_step(fs_t *fs, vfs_op_t *op)
     case RP_END:
         if (s_replay_pending) return 0;
         if (own) {
+            fs->st.replay_sets += p->b != 0;
             fs->txn_seq = p->a;
             fs->committed_seq = p->a ? p->a - 1u : 0;
             return 1;
         }
         /* ほかのコアのジャーナル: 再生し終えたので空にする(次に使うコアは tail から始める)*/
-        p->c = p->a;   /* 最後の txn の次 */
-        if (fs->rdonly) return 1;
-        if (fs_jsb_write_other(fs, fs->replay_node, (int)(p->g ^ 1u), p->f + 1u, p->a) != 0) return 0;
+        if (fs->rdonly || (p->b == 0 && p->c == 0)) return 1;   /* 初めから空: 書かない(組が 64 あるので、使っていない分の書きを省く)*/
+        if (fs_jsb_write_other(fs, fs->replay_set, (int)(p->g ^ 1u), p->f + 1u, p->a) != 0) return 0;
+        fs->st.replay_sets += p->b != 0;
         p->state = RP_RESET_WAIT;
         return 0;
     case RP_RESET_WAIT:

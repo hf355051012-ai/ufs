@@ -73,7 +73,7 @@ int g_fs_test_mkfs_noclear;          /* 陰性対照: 古い SB を消さずに�
 static uint8_t s_b[FS_BLOCK];
 
 static fs_sument_t s_sum[FS_SUM_PER_BLOCK];
-static struct { uint64_t b, n; } s_rg[20];   /* 固定の領域の並び(最後に控えのスーパーブロック)*/
+static struct { uint64_t b, n; } s_rg[FS_SETS_MAX + 8u];   /* 固定の領域の並び(最後に控えのスーパーブロック)*/
 static uint32_t s_nrg;
 static uint64_t s_cur;                       /* 次に置く位置 */
 
@@ -188,22 +188,22 @@ static int mk_build(uint64_t *blk)
         *blk = k ? FS_SB2_BLK : 0u;
         return 1;
     case MK_NREC:    /* ノードの記録: 空 */
-        if (k >= FS_NODES_MAX) return -1;
+        if (k >= sb->nsets) return -1;
         ((fs_nrec_t *)(void *)s_b)->node = k;
         *blk = s_mk.nrec0 + k;
         fs_hdr_seal(seed, s_b, FS_MAGIC_NREC, *blk, 0, 0);
         return 1;
-    case MK_FI: {    /* 解放の記録(コアごと、段階 12): 空 */
-        if (k >= FS_NODES_MAX * FS_FI_BLOCKS) return -1;
+    case MK_FI: {    /* 解放の記録(組ごと): 空 */
+        if (k >= sb->nsets * FS_FI_BLOCKS) return -1;
         fs_fiblk_t *fb = (fs_fiblk_t *)(void *)s_b;
         fb->node = k / FS_FI_BLOCKS;
-        for (uint32_t o = 0; o < FS_NODES_MAX; o++) fb->next_seq[o] = 1;
+        for (uint32_t o = 0; o < FS_SETS_MAX; o++) fb->next_seq[o] = 1;
         *blk = s_mk.fi0 + k;
         fs_hdr_seal(seed, s_b, FS_MAGIC_FI, *blk, 0, 0);
         return 1;
     }
-    case MK_JNL: {   /* ジャーナル(コアごと)のスーパーブロック(2 枠)。ログの頭は 0 にしておく(読み違いを減らす。fsid でも弾く)*/
-        if (k >= FS_NODES_MAX * 3u) return -1;
+    case MK_JNL: {   /* ジャーナル(組ごと)のスーパーブロック(2 枠)。ログの頭は 0 にしておく(読み違いを減らす。fsid でも弾く)*/
+        if (k >= sb->nsets * 3u) return -1;
         const uint32_t s = k % 3u;
         *blk = sb->jnl[k / 3u].start + s;
         if (s == 2u) return 1;
@@ -216,7 +216,7 @@ static int mk_build(uint64_t *blk)
         return 1;
     }
     case MK_LANE: {  /* レーンの記録と木の根。ルートのディレクトリ(番号 1)はレーン 0 */
-        if (k >= FS_LANES * 3u) return -1;
+        if (k >= sb->nlanes * 3u) return -1;
         const uint32_t l = k / 3u;
         if (k % 3u == 0) {
             fs_lown_t *lo = (fs_lown_t *)(void *)s_b;
@@ -344,8 +344,8 @@ static job_result_t mk_step(job_t *self)
     const fs_sb_t *sb = &s_mk.sb;
     const int rc = s_mk.err ? -VFS_EIO : 0;
     if (rc) osal_log(OSAL_LOG_ERR, "mkfs: ボリューム %u に書けない\n", s_mk.vol);
-    else osal_log(OSAL_LOG_INFO, "mkfs: %llu ブロック(4 KiB)、AG %u 個 x %u、ジャーナル %u x %u、固定 %llu、上限 %llu ブロック、fsid %llx\n",
-                  (unsigned long long)sb->nblocks, sb->ag_count, sb->ag_blocks, sb->jnl[0].len, FS_NODES_MAX, (unsigned long long)sb->fixed_blocks,
+    else osal_log(OSAL_LOG_INFO, "mkfs: %llu ブロック(4 KiB)、AG %u 個 x %u、ジャーナル %u x %u、レーン %u、固定 %llu、上限 %llu ブロック、fsid %llx\n",
+                  (unsigned long long)sb->nblocks, sb->ag_count, sb->ag_blocks, sb->jnl[0].len, sb->nsets, sb->nlanes, (unsigned long long)sb->fixed_blocks,
                   (unsigned long long)sb->max_blocks, (unsigned long long)sb->fsid);
     const blk_done_fn cb = s_mk.cb;
     void *arg = s_mk.arg;
@@ -363,8 +363,10 @@ static int mk_plan(const blk_ops_t *ops, blk_vol_t vol, const fs_mkfs_opts_t *o)
     const uint32_t jlen = o && o->jnl_blocks ? o->jnl_blocks : 1024u;
     if (jlen < 2u * (FS_TXN_MAX_BLOCKS + 2u) + 2u || jlen > 8192u) return -VFS_EINVAL;
     if (nblocks <= FS_SB2_BLK) return -VFS_ENOSPC;
+    const uint32_t nsets = o && o->sets ? o->sets : nblocks >= FS_SETS_BIG_BLOCKS ? FS_SETS_MAX : FS_SETS_MIN, nlanes = o && o->lanes ? o->lanes : FS_LANES_DEF;
+    if (nsets < FS_SETS_MIN || nsets > FS_SETS_MAX || nlanes < FS_LANES_MIN || nlanes > FS_LANES_MAX) return -VFS_EINVAL;
     /* AG の大きさ(PLAN.md 3.6 の (2))*/
-    uint64_t maxb = o && o->max_blocks ? o->max_blocks : nblocks * 1024u;
+    uint64_t maxb = o && o->max_blocks ? o->max_blocks : nblocks * 128u;
     const uint64_t tenp = 10ull << 38;   /* 10 PiB */
     if (!(o && o->max_blocks) && maxb > tenp) maxb = nblocks > tenp ? nblocks : tenp;
     uint32_t agb = o ? o->ag_blocks : 0u;
@@ -377,6 +379,7 @@ static int mk_plan(const blk_ops_t *ops, blk_vol_t vol, const fs_mkfs_opts_t *o)
         while ((maxb + a - 1u) / a > FS_MAX_AGS) a *= 2u;
         if (a > (1ull << 31) || nblocks / a < 16u) return -VFS_EINVAL;   /* 上限が大きすぎる: AG が少なくてノードで分けられない */
         agb = (uint32_t)a;
+        maxb = a * FS_MAX_AGS;   /* 実際に広げられる上限(拡張は AG の数で断る)*/
     } else {
         const uint32_t k = agb / FS_BMAP_BITS;
         if (agb < FS_BMAP_BITS ? agb < FS_AG_MIN_BLOCKS || (agb & 63u) : agb % FS_BMAP_BITS || (k & (k - 1u))) return -VFS_EINVAL;
@@ -408,16 +411,18 @@ static int mk_plan(const blk_ops_t *ops, blk_vol_t vol, const fs_mkfs_opts_t *o)
     sb.ag_nbm = nbm;
     sb.ag_nsum = nsum;
     sb.max_blocks = maxb;
+    sb.nsets = nsets;
+    sb.nlanes = nlanes;
     sb.state = FS_SB_CLEAN;
     /* 固定の領域: AG の先頭と控えのスーパーブロックを避けて、前から置く */
     s_nrg = 0;
     s_cur = 0;
-    const uint64_t nrec0 = place(&sb, FS_NODES_MAX), fi0 = place(&sb, FS_NODES_MAX * FS_FI_BLOCKS);
-    const uint64_t lown0 = place(&sb, FS_LANES), lroot0 = place(&sb, FS_LANES);   /* レーン(版 4)*/
+    const uint64_t nrec0 = place(&sb, nsets), fi0 = place(&sb, nsets * FS_FI_BLOCKS);
+    const uint64_t lown0 = place(&sb, nlanes), lroot0 = place(&sb, nlanes);   /* レーン(版 4)*/
     const uint64_t iroot = place(&sb, 1);         /* レーン 0 の木の根(ルートのディレクトリ)*/
-    const uint64_t orph0 = place(&sb, FS_LANES);  /* 消しかけの木の根の葉(レーンごとに 1 枚)*/
+    const uint64_t orph0 = place(&sb, nlanes);  /* 消しかけの木の根の葉(レーンごとに 1 枚)*/
     uint64_t fixed = 0;
-    for (uint32_t j = 0; j < FS_NODES_MAX; j++) sb.jnl[j].start = place(&sb, jlen);
+    for (uint32_t j = 0; j < nsets; j++) sb.jnl[j].start = place(&sb, jlen);
     for (uint32_t i = 0; i < s_nrg; i++) {
         if (s_rg[i].b == 0) return -VFS_ENOSPC;   /* 入らない */
         fixed += s_rg[i].n;
@@ -430,7 +435,7 @@ static int mk_plan(const blk_ops_t *ops, blk_vol_t vol, const fs_mkfs_opts_t *o)
     sb.fixed_blocks = fixed + 1u + 1u + (uint64_t)head * ag_count + (nblocks - covered);
     if (sb.fixed_blocks + 16u >= nblocks) return -VFS_ENOSPC;
     sb.nrec_start = nrec0;
-    for (uint32_t j = 0; j < FS_NODES_MAX; j++) {
+    for (uint32_t j = 0; j < nsets; j++) {
         sb.jnl[j].len = jlen;
         sb.jnl[j].ctrl = j;
     }

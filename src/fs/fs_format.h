@@ -34,17 +34,30 @@
  *   下書き 4: ディレクトリの項目を可変長に。extent 10 個までを inode に置く。inode の欄を 3 つ足す
  *   下書き 5: AG を 32,512 x 2^k ブロックに広げ、記述子・要約・ビットマップを AG の先頭に置く。当てた番号はノードの記録へ。
  *             スーパーブロックの控えをブロック 4,095 へ
- *   下書き 6: 容量の上限(cap_blocks)と、大きさを変えた回数(resize_seq)を足す(拡張と縮小、段階 16.4)*/
-#define FS_DRAFT        7u
+ *   下書き 6: 容量の上限(cap_blocks)と、大きさを変えた回数(resize_seq)を足す(拡張と縮小、段階 16.4)
+ *   下書き 7: ファイルハンドルの検査値の鍵(fh_key、段階 17.2)
+ *   下書き 8: 組の数(nsets)とレーンの数(nlanes)をスーパーブロックに持つ。解放の記録とノードの記録の通し番号を 64 個にする。
+ *             拡張の上限の既定を初めの容量の 128 倍にして、AG の数を増やす(段階 29.1)*/
+#define FS_DRAFT        8u
 #define FS_SB2_BLK      4095u
-#define FS_LANES        64u       /* inode のレーンの数(固定)。レーン l はノード l * ノードの数 / 64 が受け持つ */
+/* inode のレーンの数(スーパーブロックの nlanes)。レーン l はノード l * ノードの数 / nlanes が受け持つ */
+#define FS_LANES_MIN    64u
+#define FS_LANES_MAX    256u
+#define FS_LANES_DEF    256u
 /* 版 3(段階 12、2026-12-12): inode の木の鍵を番号のハッシュの順にした(版 4 でレーンごとの木に替えた)*/
 /* 版 2(段階 12、2026-12-11): 同じ FS を複数のコアで変える(PLAN.md 5.3 の 4 本の柱をコアに当てはめた)ため、
- * ジャーナルと解放の記録をコアごとに FS_NODES_MAX 本持ち、AG の記述子を 1 ブロックに 1 つにした(AG の持ち主のコアだけが書く)。
+ * ジャーナルと解放の記録をコアごとに持ち、AG の記述子を 1 ブロックに 1 つにした(AG の持ち主のコアだけが書く)。
  * メタデータのブロックの頭の gen は**全部のコアで通しの番号(stamp)**にした: 同じブロックの写しが複数のジャーナルに残っても、
  * 番号の大きいほうが新しい(5.3 の「6c の前に解くこと」の (4))。版 1 のボリュームは mount で断る(mkfs し直す)*/
-#define FS_NODES_MAX    8u
-#define FS_FI_BLOCKS    4u        /* コアごとの解放の記録(ほかのコアの AG のブロックを解放した印)のブロック数 */
+#define FS_NODES_MAX    8u        /* 同時に動くノードの数の上限(メモリの中の表の大きさ。ディスクの形とは関係が無い)*/
+/* 組(段階 29.1)= ジャーナル 1 本 + ノードの記録 1 ブロック + 解放の記録 FS_FI_BLOCKS ブロック。数(nsets)は mkfs が決める。
+ * 組の番号はノードの番号ではない: mount のたびに割り当てる(fs_int.h の fs_set_of)。mount は、ノードの数に関係なく
+ * 全部の組を再生して空にするので、ノードの数を変えて mount してよい */
+#define FS_SETS_MIN     8u
+#define FS_SETS_MAX     64u
+#define FS_SETS_BIG_BLOCKS (1ull << 23)   /* 32 GiB 以上のボリュームは初めから 64 組 */
+#define FS_FI_BLOCKS    4u        /* 1 組の解放の記録(ほかのコアの AG のブロックを解放した印)のブロック数 */
+_Static_assert(FS_NODES_MAX <= FS_SETS_MIN, "ノードは 1 つずつ組を持つ");
 
 /* ---- メタデータのブロックの頭 ---- */
 typedef struct {
@@ -101,13 +114,15 @@ typedef struct {
     uint32_t  ag_blocks;      /* FS_BMAP_BITS x 2^k。4 GiB 未満のボリュームではビットマップ 1 枚より小さい 64 の倍数もある */
     uint32_t  ag_nbm;         /* 1 つの AG のビットマップの枚数 */
     uint32_t  ag_nsum;        /* 1 つの AG の要約の枚数 */
-    uint32_t  rsv0;
+    uint32_t  nsets;          /* 組の数(FS_SETS_MIN〜FS_SETS_MAX)*/
     uint32_t  state;          /* FS_SB_CLEAN / FS_SB_DIRTY */
-    uint64_t  max_blocks;     /* 拡張できる上限(ブロック数)。AG の大きさはこれから決めた */
-    uint64_t  nrec_start;     /* ノードの記録: ノード k は nrec_start + k */
-    fs_jloc_t jnl[FS_NODES_MAX];   /* コアごと(版 2。1 コアでも全部を作る)*/
-    uint64_t  fi_start;       /* 解放の記録: コア k は fi_start + k * FS_FI_BLOCKS から FS_FI_BLOCKS 個 */
-    uint64_t  lown_start;     /* レーンの記録 FS_LANES 個。すぐ後ろに木の根のブロックが FS_LANES 個(lroot_start)*/
+    uint64_t  max_blocks;     /* 拡張できる上限(ブロック数)= ag_blocks x FS_MAX_AGS */
+    uint32_t  nlanes;         /* レーンの数(FS_LANES_MIN〜FS_LANES_MAX)*/
+    uint32_t  rsv0;
+    uint64_t  nrec_start;     /* ノードの記録: 組 k は nrec_start + k */
+    fs_jloc_t jnl[FS_SETS_MAX];    /* 組ごと(nsets 本。残りは 0)*/
+    uint64_t  fi_start;       /* 解放の記録: 組 k は fi_start + k * FS_FI_BLOCKS から FS_FI_BLOCKS 個 */
+    uint64_t  lown_start;     /* レーンの記録 nlanes 個。木の根のブロックは lroot_start から nlanes 個 */
     uint64_t  root_ino;       /* ルートのディレクトリ */
     uint64_t  created_ns;     /* inode の時刻と同じ形(1901-12-13 からの ns。vfs.h の VFS_TIME_UNIX0)*/
     uint64_t  mount_count;
@@ -124,6 +139,7 @@ typedef struct {
     uint8_t   fh_key[16];     /* NFS のファイルハンドルの検査値の鍵(mkfs の乱数。起動し直しても、引き継いだコントローラでも同じ値になる
                                * ように FS に置く)。外へ見せない(段階 17.2)*/
 } fs_sb_t;
+_Static_assert(sizeof(fs_sb_t) <= FS_BLOCK, "fs_sb_t");
 
 /* ---- 割り当て群(AG)の先頭: 記述子・要約・ビットマップ(PLAN.md 3.6 の (2)(3))---- */
 #define FS_MAX_AGS     65536u
@@ -163,13 +179,13 @@ static inline uint64_t fs_ag_calc(uint64_t nblocks, uint32_t agb, uint32_t head)
     return nblocks / agb + (nblocks % agb >= 2u * head ? 1u : 0u);
 }
 
-/* ノードの記録(1 ノード 1 ブロック。そのノードだけが書く): 解放の記録をどこまで当てたか(段階 12)。
+/* ノードの記録(1 組 1 ブロック。その組を割り当てたノードだけが書く。下の番号は全部、組の番号): 解放の記録をどこまで当てたか(段階 12)。
  * ノード k が、このノードへ出した記録のうち番号が fi_hw[k] 以下のものは当てた。ビットを空けるのと同じ txn で進める。
  * 記録を出したノードが落ちて送り直しても 2 度は空けない */
 typedef struct {
     fs_hdr_t h;
-    uint32_t node, rsv;
-    uint64_t fi_hw[FS_NODES_MAX];
+    uint32_t node, rsv;      /* 組の番号 */
+    uint64_t fi_hw[FS_SETS_MAX];
 } fs_nrec_t;
 
 /* ---- 解放の記録(コアごと、段階 12)----
@@ -183,7 +199,7 @@ typedef struct {
 typedef struct {
     uint64_t pblk;
     uint32_t len;            /* 0 = 空き */
-    uint32_t meta;           /* ビット 0 = メタデータ、ビット 1〜2 = 種類(FS_FI_K_*)、ビット 8〜15 = 持ち主のコア */
+    uint32_t meta;           /* ビット 0 = メタデータ、ビット 1〜2 = 種類(FS_FI_K_*)、ビット 8〜15 = 持ち主の組 */
     uint64_t seq;            /* (このコア, 持ち主) の通し番号(1 から)*/
 } fs_fient_t;
 /* 記録の種類(段階 12 の区切り 3)。BLK 以外は pblk = inode の番号、len = 1 で、持ち主 = その inode を受け持つノード */
@@ -192,12 +208,12 @@ enum { FS_FI_K_BLK = 0,      /* ブロックの解放(上の通り)*/
        FS_FI_K_DROP = 2,     /* 名前の項目を外した(nlink を 1 減らす。0 なら orphan)*/
        FS_FI_K_DROPDIR = 3 };/* 同じ(ディレクトリ。nlink を 0 に)*/
 #define FS_FI_KIND(meta) (((meta) >> 1) & 3u)
-#define FS_FI_PER_BLOCK ((FS_BLOCK - sizeof(fs_hdr_t) - 8u - 8u * FS_NODES_MAX) / sizeof(fs_fient_t))   /* 124 */
+#define FS_FI_PER_BLOCK ((FS_BLOCK - sizeof(fs_hdr_t) - 8u - 8u * FS_SETS_MAX) / sizeof(fs_fient_t))   /* 147 */
 typedef struct {
     fs_hdr_t   h;
     uint32_t   node;
     uint32_t   count;        /* (使わない)*/
-    uint64_t   next_seq[FS_NODES_MAX];   /* 持ち主ごとに次に払い出す番号(書いたブロックだけが進む。読むときは最大を取る)*/
+    uint64_t   next_seq[FS_SETS_MAX];    /* 持ち主の組ごとに次に払い出す番号(書いたブロックだけが進む。読むときは最大を取る)*/
     fs_fient_t e[FS_FI_PER_BLOCK];
 } fs_fiblk_t;
 
@@ -254,8 +270,8 @@ typedef struct {
 typedef uint64_t fs_key_t;
 /* inode の番号とレーン(版 4)。レーンの木の鍵は番号そのもの */
 #define FS_LANE_SHIFT 48u
-static inline uint32_t fs_ino_lane(uint64_t ino) { return (uint32_t)(ino >> FS_LANE_SHIFT) % FS_LANES; }
-static inline int fs_ino_ok(uint64_t ino) { return (ino >> FS_LANE_SHIFT) < FS_LANES && (ino << 16) != 0; }
+static inline uint32_t fs_ino_lane(uint64_t ino) { return (uint32_t)(ino >> FS_LANE_SHIFT); }
+static inline int fs_ino_ok(const fs_sb_t *sb, uint64_t ino) { return (ino >> FS_LANE_SHIFT) < sb->nlanes && (ino << 16) != 0; }
 /* レーンの記録: 受け持つノードだけが読み書きする(トークンは要らない)。作るたびに変わる番号を、ほかのノードも読む木の根と
  * 同じブロックに置くと、作るたびに根のトークンが往復する */
 typedef struct {

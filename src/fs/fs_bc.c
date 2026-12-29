@@ -67,6 +67,14 @@ int fs_sb_check(const fs_sb_t *sb, int rdonly)
                  (unsigned long long)(sb->feat_ro_compat & ~FS_RO_COMPAT_KNOWN));
         return -VFS_EROFS;
     }
+    /* 組とレーンの数は表の大きさと番地の計算に使う: 範囲の外なら使わない(段階 29.1)*/
+    int bad = sb->nsets < FS_SETS_MIN || sb->nsets > FS_SETS_MAX || sb->nlanes < FS_LANES_MIN || sb->nlanes > FS_LANES_MAX;
+    for (uint32_t k = 0; !bad && k < sb->nsets; k++)
+        bad = sb->jnl[k].len <= 4u || sb->jnl[k].start == 0 || sb->jnl[k].start >= sb->nblocks || sb->jnl[k].len > sb->nblocks - sb->jnl[k].start;
+    if (bad) {
+        osal_log(OSAL_LOG_ERR, "fs: 組の数 %u・レーンの数 %u・ジャーナルの場所のどれかが範囲の外\n", sb->nsets, sb->nlanes);
+        return -VFS_EIO;
+    }
     return 0;
 }
 

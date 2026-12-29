@@ -118,8 +118,8 @@ int fs_node_ag_map(fs_sh_t *sh, uint32_t nag)
     }
     return 0;
 }
-/* スーパーブロック・解放の記録・ノードの記録・受け持つレーンの記録と、割り当て中の組(最低 4 枚と要約・記述子)*/
-uint32_t fs_pin_est(void) { return 1u + FS_FI_BLOCKS + 1u + (FS_LANES + s_cfg_n - 1u) / s_cfg_n + 12u; }
+/* スーパーブロック・解放の記録・ノードの記録と、割り当て中の組(最低 4 枚と要約・記述子)*/
+uint32_t fs_pin_est(void) { return 1u + FS_FI_BLOCKS + 1u + 12u; }
 
 enum { NS_OFF = 0, NS_JOIN, NS_UP, NS_RECOVER, NS_LOST /* 引き継げなかった */ };
 static const char *const s_nsname[] = { "off", "join", "up", "recover", "lost" };
@@ -249,10 +249,11 @@ unsigned fs_node_cfg_core(uint32_t k) { return k < FS_NODES_MAX ? s_cfg_core[k] 
 
 /* 送り先: inode の番号のレーンで決まる(全部のノードで同じ計算。版 4)。レーンごとに木が分かれているので、葉をほかのノードと
  * 分け合わない */
-uint32_t fs_route_lane(uint32_t lane) { return s_nn <= 1 ? 0u : lane * s_nn / FS_LANES; }
-uint32_t fs_route_ino(uint64_t ino)
+/* レーンの外の番号(客のハンドル)はどこへ送ってもよい: 受けたノードが断る */
+uint32_t fs_route_lane(const fs_sh_t *sh, uint32_t lane) { return s_nn <= 1 || lane >= sh->nlanes ? 0u : lane * s_nn / sh->nlanes; }
+uint32_t fs_route_ino(const fs_sh_t *sh, uint64_t ino)
 {
-    return fs_route_lane(fs_ino_lane(ino));
+    return fs_route_lane(sh, fs_ino_lane(ino));
 }
 
 /* ---- stamp(写しの頭の gen。全部のノードで通し)---- */
@@ -312,8 +313,9 @@ int fs_tok_blk_needed(fs_t *fs, uint64_t blk)
     if (sb->ag_blocks == 0) return 0;   /* スーパーブロックを読む前(主が読めず、控えを読む)*/
     const uint32_t ag = (uint32_t)(blk / sb->ag_blocks);
     if (blk - (uint64_t)ag * sb->ag_blocks < fs_ag_head(sb, ag)) return 0;
-    if (blk - sb->nrec_start < FS_NODES_MAX || blk - sb->fi_start < FS_NODES_MAX * FS_FI_BLOCKS || blk - sb->lown_start < FS_LANES) return 0;
-    for (uint32_t k = 0; k < FS_NODES_MAX; k++) if (blk - sb->jnl[k].start < sb->jnl[k].len) return 0;
+    if (blk >= fs->fix_end) return 1;   /* ほとんどはここ(組が 64 あるので、毎回ジャーナルの場所と比べない)*/
+    if (blk - sb->nrec_start < sb->nsets || blk - sb->fi_start < sb->nsets * FS_FI_BLOCKS || blk - sb->lown_start < sb->nlanes) return 0;
+    for (uint32_t k = 0; k < sb->nsets; k++) if (blk - sb->jnl[k].start < sb->jnl[k].len) return 0;
     return 1;
 }
 
@@ -789,9 +791,9 @@ int fs_fi_add(fs_t *fs, uint64_t pblk, uint32_t len, int meta, uint32_t owner)
         const uint64_t seq = fs->fi_next[owner]++;
         fb->e[s].pblk = pblk;
         fb->e[s].len = len;
-        fb->e[s].meta = ((uint32_t)meta & 7u) | (owner << 8);   /* ビット 0 = メタデータ、1〜2 = 種類 */
+        fb->e[s].meta = ((uint32_t)meta & 7u) | (fs_set_of(fs, owner) << 8);   /* ビット 0 = メタデータ、1〜2 = 種類 */
         fb->e[s].seq = seq;
-        fb->next_seq[owner] = fs->fi_next[owner];
+        fb->next_seq[fs_set_of(fs, owner)] = fs->fi_next[owner];
         fs_fiq_t *q = &fs->fiq_out[fs->nfiq_out++];
         kmemset(q, 0, sizeof(*q));
         q->pblk = pblk;
@@ -1038,13 +1040,13 @@ int fs_fi_load(fs_t *fs, vfs_op_t *op)
         return 0;
     }
     for (uint32_t b = 0; b < FS_FI_BLOCKS; b++) {
-        const uint64_t blk = fs->sbc.fi_start + (uint64_t)fs->node * FS_FI_BLOCKS + b;
+        const uint64_t blk = fs->sbc.fi_start + (uint64_t)fs->set * FS_FI_BLOCKS + b;
         const int r = fs_bget(fs, blk, op);
         if (r == FS_MISS) { miss = 1; continue; }
         if (r < 0) return r;
         if (fs_bcheck(fs, fs_bdata(fs, (uint32_t)r), FS_MAGIC_FI, blk) != 0 && !fs->cbs[r].txn) return -VFS_EIO;
     }
-    const uint64_t nb = fs->sbc.nrec_start + (uint64_t)fs->node;
+    const uint64_t nb = fs->sbc.nrec_start + (uint64_t)fs->set;
     const int nr = fs_bget(fs, nb, op);
     if (nr == FS_MISS) miss = 1;
     else if (nr < 0 || (fs_bcheck(fs, fs_bdata(fs, (uint32_t)nr), FS_MAGIC_NREC, nb) != 0 && !fs->cbs[nr].txn)) return -VFS_EIO;
@@ -1052,23 +1054,23 @@ int fs_fi_load(fs_t *fs, vfs_op_t *op)
     if (fs->fi_lpos == 0) {
         fs->cbs[nr].pinned = 1;
         fs->nrec_cb = (uint32_t)nr;
-        for (uint32_t k = 0; k < FS_NODES_MAX; k++) fs->fi_applied[k] = ((const fs_nrec_t *)(const void *)fs_bdata(fs, (uint32_t)nr))->fi_hw[k];
+        for (uint32_t k = 0; k < FS_NODES_MAX; k++) fs->fi_applied[k] = ((const fs_nrec_t *)(const void *)fs_bdata(fs, (uint32_t)nr))->fi_hw[fs_set_of(fs, k)];
         fs->nfiq_out = 0;
         kmemset(fs->fi_slot_bits, 0, sizeof(fs->fi_slot_bits));
         for (uint32_t o = 0; o < FS_NODES_MAX; o++) fs->fi_next[o] = 1;
     }
     {
         const uint32_t b = fs->fi_lpos;
-        const uint64_t blk = fs->sbc.fi_start + (uint64_t)fs->node * FS_FI_BLOCKS + b;
+        const uint64_t blk = fs->sbc.fi_start + (uint64_t)fs->set * FS_FI_BLOCKS + b;
         const int r = fs_bget(fs, blk, op);
         fs->cbs[r].pinned = 1;
         fs->fi_cb[b] = (uint32_t)r;
         const fs_fiblk_t *fb = fi_blk(fs, b);
-        for (uint32_t o = 0; o < FS_NODES_MAX; o++) if (fb->next_seq[o] > fs->fi_next[o]) fs->fi_next[o] = fb->next_seq[o];
+        for (uint32_t o = 0; o < FS_NODES_MAX; o++) { const uint64_t q = fb->next_seq[fs_set_of(fs, o)]; if (q > fs->fi_next[o]) fs->fi_next[o] = q; }
         for (uint32_t s = 0; s < FS_FI_PER_BLOCK; s++) {
             const fs_fient_t *e = &fb->e[s];
             if (e->len == 0 || fs->nfiq_out >= FS_FIQ) continue;
-            const uint32_t owner = (e->meta >> 8) & 0xFFu;
+            const uint32_t owner = fs_node_of_set(fs, (e->meta >> 8) & 0xFFu);
             if (owner >= s_nn) continue;
             fs_fiq_t *q = &fs->fiq_out[fs->nfiq_out++];
             kmemset(q, 0, sizeof(*q));
@@ -1416,7 +1418,7 @@ int fs_node_submit(fs_sh_t *sh, vfs_op_t *op, uint32_t snap)
     op->p.sh = sh;
     /* .snapshot(仮想のディレクトリ)はノード 0: スナップショットの FS を知っているのはノード 0 だけ */
     op->p.snap = (uint8_t)snap;
-    op->p.fnode = snap || op->fh.ino == FS_SNAPDIR_INO ? 0u : (uint8_t)fs_route_ino(op->fh.ino);
+    op->p.fnode = snap || op->fh.ino == FS_SNAPDIR_INO ? 0u : (uint8_t)fs_route_ino(sh, op->fh.ino);
     op->p.in_list = 1;
     pend_push(sh, op, 0);
     sub_dispatch(sh);

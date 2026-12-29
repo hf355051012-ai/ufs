@@ -161,6 +161,7 @@ typedef struct {
     uint64_t wr_seg[4];
     uint64_t lat_sum_us[2], lat_n[2], lat_max_us[2];   /* READ / WRITE の受けてから答えるまで(区切り J の調べ)*/
     uint64_t nops_sum, nops_samples;                    /* 仕事をした step の始めの操作の数 */                       /* WRITE の区間の種類(1 書いてある / 2 書いてない印 / 3 穴)*/   /* データの I/O の数(1 回あたりのブロック数を見る。区切り J)*/
+    uint64_t replay_sets;   /* 再生するものがあった組の数(段階 29.1)*/
     uint64_t replay_txns, replay_blocks, replay_skips, orph_scanned, fi_mount_applied, pend_dropped, enospc_waits;
     uint64_t reaped;
     uint64_t hot_loads, free_deferred;   /* 割り当て中の組に入れたビットマップ・記録に回した自分の AG の解放(版 4)*/
@@ -328,6 +329,7 @@ typedef struct fs_sh {
     uint32_t          agc_n;                       /* AG の表の区画の数 */
     uint16_t          agc[FS_MAX_AGS / FS_AGC_AGS];/* 区画の番号(0 = 無い)*/
     fs_own_t          own[FS_NODES_MAX];           /* ノードごとの空きの合計 */
+    uint32_t          set0, nlanes;                /* mount ごと: ノード 0 の組の番号、レーンの数(段階 29.1。ノード 0 の mount が決める)*/
     /* 通しの番号(全部のノードが CAS / 加算で変える)*/
     volatile uint64_t stamp __attribute__((aligned(64)));   /* 写しの頭の gen */
     volatile uint64_t tkt __attribute__((aligned(64)));     /* 操作の古さの番号(1 = mount)*/
@@ -499,9 +501,9 @@ typedef struct fs {
     uint64_t        gv_ck, ckpt_n;   /* 待つ checkpoint の番号・終えた数 */
     uint32_t        gp_pos, gp_free; /* 譲る AG を探す位置と、一番多い空き */
     int32_t         gp_best;
-    fs_bt_t         itree[FS_LANES];     /* レーンごとの inode の木(版 4)*/
-    fs_bt_t         otree[FS_LANES];     /* レーンごとの消しかけの木(版 4)*/
-    uint32_t        lown_cb[FS_LANES];   /* 受け持つレーンの記録のキャッシュの番号(0xFFFFFFFF = 受け持たない)*/
+    fs_bt_t         itree, otree;    /* レーンの inode の木・消しかけの木。どのレーンかは fs_itree() / fs_otree() が決める */
+    uint32_t        set;             /* このノードの組(ジャーナル・ノードの記録・解放の記録)の番号 */
+    uint64_t        fix_end;         /* 固定の領域の終わり */
     /* キャッシュ(下の 4 つは cr の写し)*/
     fs_cb_t        *cbs;
     uint32_t        ncb;
@@ -618,7 +620,7 @@ typedef struct fs {
     volatile int    abandon;         /* 捨てる(ufs_abandon): 操作を捨て、I/O が終わったらジョブを終える */
     uint64_t        replay_stamp;    /* 再生で見た stamp の最大 */
     uint64_t        replayed_seq;    /* 再生し終えた最後の txn(引き継ぎ: これ以下は確定している。段階 12)*/
-    int             replay_node;     /* 再生するジャーナル(ノードの番号)*/
+    uint32_t        replay_set;      /* 再生するジャーナル(組の番号)*/
     /* 前は関数の中の static だった置き場(コアごとに分けた)*/
     uint32_t        jw_pending;
     int             jw_err;
@@ -740,7 +742,15 @@ int      fs_bt_pop_leftmost(fs_bt_t *bt, vfs_op_t *op, int (*leaf_fn)(fs_bt_t *,
 const uint8_t *fs_bt_dname(fs_bt_t *bt, const fs_cur_t *c);          /* ディレクトリの葉の項目の名前 */
 void     fs_bt_dent(fs_bt_t *bt, const fs_cur_t *c, fs_dent_t *out); /* 項目を写す */
 static inline int fs_key_cmp(fs_key_t x, fs_key_t y) { return x < y ? -1 : x > y; }
-static inline fs_bt_t *fs_itree(fs_t *fs, uint64_t ino) { return &fs->itree[fs_ino_lane(ino)]; }
+/* レーンの木。違うのは根のブロックの番地だけで、根は降りるたびに引き直すので、1 つを使い回す(前はレーンの数だけ持っていた)。
+ * 返したものは、同じ種類の木の別のレーンを引くまで使える */
+static inline fs_bt_t *fs_lane_itree(fs_t *fs, uint32_t lane) { fs->itree.root_blk = fs->sbc.lroot_start + lane % fs->sbc.nlanes; return &fs->itree; }
+static inline fs_bt_t *fs_lane_otree(fs_t *fs, uint32_t lane) { fs->otree.root_blk = fs->sbc.lroot_start + lane % fs->sbc.nlanes; return &fs->otree; }
+static inline fs_bt_t *fs_itree(fs_t *fs, uint64_t ino) { return fs_lane_itree(fs, fs_ino_lane(ino)); }
+static inline fs_bt_t *fs_otree(fs_t *fs, uint64_t ino) { return fs_lane_otree(fs, fs_ino_lane(ino)); }
+/* ノードの組の番号と、その逆(段階 29.1)。ディスクの上の番号は全部これで直す */
+static inline uint32_t fs_set_of(const fs_t *fs, uint32_t node) { return (fs->sh->set0 + node) % fs->sbc.nsets; }
+static inline uint32_t fs_node_of_set(const fs_t *fs, uint32_t set) { return (set + fs->sbc.nsets - fs->sh->set0) % fs->sbc.nsets; }
 uint32_t fs_bt_leaf_cap(uint16_t vsize);
 
 /* ---- fs_alloc.c: 割り当て ---- */
@@ -758,8 +768,9 @@ void     fs_free(fs_t *fs, uint64_t pblk, uint32_t len, int meta);
 /* 新しい inode の番号(版 4): 自分の受け持つレーンの次の番号。lane は fs_lane_pick() で選ぶ */
 #define FS_INO_ANY 0xFFFFFFFFu   /* make_target: ノードを選ばない(1 ノード)*/
 uint32_t fs_lane_pick(const fs_t *fs, uint64_t parent, uint64_t cookie);
-int      fs_alloc_ino(fs_t *fs, uint64_t *ino, uint32_t lane);
-int      fs_peek_ino(fs_t *fs, uint64_t *ino, uint32_t lane);
+/* どちらも 0 / FS_MISS(レーンの記録を読んでいる)/ -VFS_ENOSPC / -VFS_EIO。fs_peek_ino が 0 の後、同じ step の fs_alloc_ino は待たない */
+int      fs_alloc_ino(fs_t *fs, uint64_t *ino, uint32_t lane, vfs_op_t *op);
+int      fs_peek_ino(fs_t *fs, uint64_t *ino, uint32_t lane, vfs_op_t *op);
 uint64_t fs_free_blocks(fs_t *fs);
 /* root のために残すブロックの数(ext4 の reserved blocks と同じく全体の 5%。段階 5)*/
 uint64_t fs_reserved_blocks(fs_t *fs);
@@ -867,7 +878,7 @@ void     fs_alloc_grown(fs_t *fs);
 
 /* ---- fs_jnl.c(段階 12)---- */
 int      fs_home_write(fs_t *fs, uint32_t cbi, int kind);
-int      fs_jsb_write_other(fs_t *fs, int node, int slot, uint64_t gen, uint64_t tail);
+int      fs_jsb_write_other(fs_t *fs, uint32_t set, int slot, uint64_t gen, uint64_t tail);
 
 /* ---- fs_bc.c(段階 12)---- */
 void     fs_cb_drop(fs_t *fs, uint32_t i);
@@ -923,8 +934,8 @@ void     fs_node_sub_move(unsigned core);
 int      fs_node_config(uint32_t n, const unsigned *cores);
 fs_t    *fs_node_fs(fs_sh_t *sh, uint32_t k);
 int      fs_node_up(fs_sh_t *sh, uint32_t k);
-uint32_t fs_route_ino(uint64_t ino);
-uint32_t fs_route_lane(uint32_t lane);
+uint32_t fs_route_ino(const fs_sh_t *sh, uint64_t ino);
+uint32_t fs_route_lane(const fs_sh_t *sh, uint32_t lane);
 uint64_t fs_stamp_next(fs_sh_t *sh);
 uint64_t fs_stamp_now(fs_sh_t *sh);
 void     fs_stamp_raise(fs_sh_t *sh, uint64_t v);

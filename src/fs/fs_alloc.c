@@ -856,37 +856,49 @@ void fs_busy_unmap_done(fs_t *fs, uint64_t blk, uint32_t len)
  * 同じディレクトリのファイルの inode が少ない葉に続いて入り、ノードの数を変えて mount しても 1 つのノードに寄らない */
 uint32_t fs_lane_pick(const fs_t *fs, uint64_t parent, uint64_t cookie)
 {
-    uint32_t lo = 0, n = FS_LANES;
-    if (fs->multi) {
-        while (lo < FS_LANES && fs_route_lane(lo) != (uint32_t)fs->node) lo++;
-        n = 0;
-        while (lo + n < FS_LANES && fs_route_lane(lo + n) == (uint32_t)fs->node) n++;
-        if (n == 0) return 0;   /* 起きない(ノードは 8 まで)*/
+    uint32_t lo = 0, n = fs->sbc.nlanes;
+    if (fs->multi) {   /* fs_route_lane が自分になる範囲(レーンはノードより多いので空にならない)*/
+        const uint32_t nn = fs_node_count(), k = (uint32_t)fs->node;
+        lo = (k * n + nn - 1u) / nn;
+        n = ((k + 1u) * n + nn - 1u) / nn - lo;
     }
     const uint32_t h = (uint32_t)((parent * 0x9E3779B97F4A7C15ull) >> 40);
     return lo + (h + (uint32_t)((cookie >> 16) & 7u)) % n;
 }
 
-static fs_lown_t *lown_of(fs_t *fs, uint32_t lane)
+/* レーンの記録(受け持つノードだけが読み書きする)を揃える。キャッシュの番号 / FS_MISS / -VFS_EIO。前は mount で全部を読んで固定していた。
+ * 256 本になると、FS を 256 個 mount したときに固定の分だけでキャッシュが埋まる(段階 29.1)*/
+static int lown_get(fs_t *fs, uint32_t lane, vfs_op_t *op)
 {
-    const uint32_t cb = lane < FS_LANES ? fs->lown_cb[lane] : 0xFFFFFFFFu;
-    return cb == 0xFFFFFFFFu ? NULL : (fs_lown_t *)(void *)fs_bdata(fs, cb);
+    if (lane >= fs->sbc.nlanes || (fs->multi && fs_route_lane(fs->sh, lane) != (uint32_t)fs->node)) return -VFS_EIO;
+    const int cb = fs_bget(fs, fs->sbc.lown_start + lane, op);
+    if (cb < 0) return cb;
+    const fs_lown_t *lo = (const fs_lown_t *)(const void *)fs_bdata(fs, (uint32_t)cb);
+    if (lo->h.magic == FS_MAGIC_LOWN && lo->lane == lane) return cb;
+    FS_SET_RO(fs);
+    fs->st.self_err++;
+    return -VFS_EIO;
 }
 
-/* 次に割り当てる番号(変えない)。0 = 見えた、-1 = 番号が尽きた / 受け持たないレーン */
-int fs_peek_ino(fs_t *fs, uint64_t *ino, uint32_t lane)
+/* 次に割り当てる番号(変えない)*/
+int fs_peek_ino(fs_t *fs, uint64_t *ino, uint32_t lane, vfs_op_t *op)
 {
-    const fs_lown_t *lo = lown_of(fs, lane);
-    if (lo == NULL || lo->next_seq == 0 || (lo->next_seq >> FS_LANE_SHIFT) != 0) return -1;
+    const int cb = lown_get(fs, lane, op);
+    if (cb < 0) return cb;
+    const fs_lown_t *lo = (const fs_lown_t *)(const void *)fs_bdata(fs, (uint32_t)cb);
+    if (lo->next_seq == 0 || (lo->next_seq >> FS_LANE_SHIFT) != 0) return -VFS_ENOSPC;
     *ino = ((uint64_t)lane << FS_LANE_SHIFT) | lo->next_seq;
     return 0;
 }
 
-int fs_alloc_ino(fs_t *fs, uint64_t *ino, uint32_t lane)
+int fs_alloc_ino(fs_t *fs, uint64_t *ino, uint32_t lane, vfs_op_t *op)
 {
-    if (fs_peek_ino(fs, ino, lane) != 0) return -VFS_ENOSPC;
-    fs_dirty(fs, fs->lown_cb[lane]);
-    lown_of(fs, lane)->next_seq++;
+    const int r = fs_peek_ino(fs, ino, lane, op);
+    if (r != 0) return r;
+    const int cb = lown_get(fs, lane, op);
+    if (cb < 0) return cb;
+    fs_dirty(fs, (uint32_t)cb);
+    ((fs_lown_t *)(void *)fs_bdata(fs, (uint32_t)cb))->next_seq++;
     return 0;
 }
 
@@ -1079,10 +1091,11 @@ void fs_fi_hw_set(fs_t *fs, uint32_t src, uint64_t seq)
 {
     fs_nrec_t *n = (fs_nrec_t *)(void *)fs_bdata(fs, fs->nrec_cb);
     fs_dirty(fs, fs->nrec_cb);
-    if (seq > n->fi_hw[src]) n->fi_hw[src] = seq;
+    const uint32_t s = fs_set_of(fs, src);
+    if (seq > n->fi_hw[s]) n->fi_hw[s] = seq;
 }
 
-/* ノード 0 が 1 つで動く段の終わり: 組を空にし、受け持たないレーンの記録を外す。要約・ビットマップ・記述子の残りは、この後の
+/* ノード 0 が 1 つで動く段の終わり: 割り当て中の組を空にする。要約・ビットマップ・記述子の残りは、この後の
  * fs_bc_drop_unpinned が捨てる(所有者のノードが変えるので、残すと古い中身を見る)*/
 void fs_alloc_own_only(fs_t *fs)
 {
@@ -1090,12 +1103,6 @@ void fs_alloc_own_only(fs_t *fs)
     fs->rf_ag = rf_first(fs);
     fs->rf_j = fs->rf_seen = 0;
     fs->rf_dry = fs->rf_part = fs->rf_win = fs->rf_nowin = 0;
-    for (uint32_t l = 0; l < FS_LANES; l++) {
-        if (fs->lown_cb[l] == 0xFFFFFFFFu || fs_route_lane(l) == (uint32_t)fs->node) continue;
-        fs->cbs[fs->lown_cb[l]].pinned = 0;
-        fs_cb_forget_clean(fs, fs->sbc.lown_start + l);
-        fs->lown_cb[l] = 0xFFFFFFFFu;
-    }
 }
 
 /* ---- AG の譲り受け(段階 12)----
