@@ -240,6 +240,7 @@ typedef struct {
     struct vfs_op *fnext, *fprev;
     uint8_t  routed;         /* ノードへ送った(完了は送り手へ返す)*/
     uint8_t  fnode;          /* 送ったノード */
+    uint64_t fseq;           /* 転送を頼んだ順の番号(vfs_fwd.c。U19)*/
     uint8_t  snap;           /* 送ったスナップショットの番号 + 1(0 = 本体。段階 17.1d)*/
     void    *sh;             /* 送った FS の共有の状態(fs_sh_t)*/
     void    *mk;             /* 段階 12 の区切り 3: inode の作成を頼んでいる枠(fs_mkslot_t)*/

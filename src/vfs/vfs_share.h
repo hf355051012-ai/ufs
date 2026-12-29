@@ -40,8 +40,8 @@
 #include <stdint.h>
 #include "vfs_lock.h"
 
-#define VFS_SHARES      16384u
-#define VFS_SHARE_HASH  4096u
+#define VFS_SHARES      49152u   /* 相方の客の SMB の開いたもの 16,384 × 2(共有モードと持ち主。U17)+ NFSv4・NLM の 16,384 */
+#define VFS_SHARE_HASH  16384u
 #define VFS_SOWN_NLM    (1ull << 56)
 #define VFS_SOWN_NFS4   (2ull << 56)
 #define VFS_SOWN_NFS4D  (3ull << 56)

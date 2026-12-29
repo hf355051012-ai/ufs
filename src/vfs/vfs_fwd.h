@@ -74,6 +74,7 @@ void     vfs_fwd_ctl_send(uint32_t kind, uint32_t arg);
  * nofix = 1 は陰性対照(引き継いで出し直すときに「もう済んでいた」誤りを直さない)*/
 void     vfs_fwd_set_test(int hold_type, int nofix);
 void     vfs_fwd_set_hol(int on);   /* 試験の陰性対照(U18): 門で待つ操作が後ろを止める */
+void     vfs_fwd_test_post(vfs_fs_t fs, uint64_t fsid, uint64_t ino, uint64_t owner, uint32_t lk_type);   /* 試験(U19): 共有の予約を、答えを待たずに置く / 外す */
 void vfs_fwd_show(void);
 void vfs_fwd_clear(void);
 

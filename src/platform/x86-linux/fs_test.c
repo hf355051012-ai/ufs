@@ -16,6 +16,7 @@
 #include "fs_int.h"
 #include "fs_tool.h"
 #include "vfs_fwd.h"
+#include "vfs_share.h"
 #include "uart.h"
 #include "smp.h"
 
@@ -4263,6 +4264,18 @@ int fs_fwd_gate_test(int hol)
     CHK(s_fg_n == NG + NW, "門を開けても終わらない(%u / %u)", s_fg_n, (uint32_t)(NG + NW));
     for (uint32_t i = 0; i < NG; i++) CHK(g[i].status == VFS_OK, "d1 の CREATE %u が %d", i, g[i].status);
     CHK(!vfs_dir_busy(d1.fsid, d1.ino) && !vfs_dir_busy(d2.fsid, d2.ino), "変えている途中の印が残った");
+    /* 2b. 共有の予約を NP 個置いて、続けて全部外す(答えを待たない)。後から頼んだ操作は追い越さず、1 つも残らない(U19)*/
+    if (!hol) {
+        enum { NP = 20000 };
+        for (uint32_t i = 0; i < 2u * NP; i++) vfs_fwd_test_post(VFS_FWD_FS0, root.fsid, 1000000u + i % NP, VFS_SOWN_SMB | (i % NP + 1u), i < NP ? 1u : 0u);
+        memset(&op, 0, sizeof(op)); op.type = VFS_OP_GETATTR; op.fh = d1;
+        CHK(g_start(&op) == 0, "GETATTR を出せない");
+        uint32_t mx = 0;
+        t0 = timer_now();
+        while (!s_done && !timeout_ms(t0, 10000)) { job_scheduler_tick(); const uint32_t c = vfs_share_count(); if (c > mx) mx = c; }
+        CHK(s_done && op.status == VFS_OK, "外しの後ろの GETATTR が終わらない(%d)", op.status);
+        CHK(vfs_share_count() == 0 && mx == NP, "共有の予約が %u 残った(最大 %u / %u)", vfs_share_count(), mx, (uint32_t)NP);
+    }
     /* 3. 門で待っている間に引き継ぐ: 自分の FS へ出し直し、門が開けば終わる */
     if (!hol && !bad) {
         s_g_block[0] = d1.ino;
