@@ -1006,6 +1006,9 @@ static int set_netmt(unsigned n)
     /* 受信キューを持たせるコアを先に起こす(起きていないコアの RQ は誰も見ない)*/
     if (n > 1u && smp_boot_cores_upto(n) != 0) { uart_printf("[!] netmt: core1..core%u の起動に失敗\n", n); return -1; }
     if (mlx5_net_set_rss(n) != 0) { uart_printf("[!] netmt: RSS の切り替えに失敗\n"); return -1; }
+    g_net_rss_table_step = mlx5_net_rss_table_step;
+    g_net_rss_adopt = mlx5_cmd_async_adopt;
+    net_rss_place_reset(n);
     g_net_mt_cores = n;
     for (unsigned c = 0; c < SMP_MAX_CORES; c++) g_net_mt_consumed[c].v = 0;
     return 0;
@@ -1018,7 +1021,9 @@ static int set_blkcore(unsigned n)
 {
     if (n >= SMP_MAX_CORES) { uart_printf("usage: blkcore [0..%u]\n", SMP_MAX_CORES - 1u); return -1; }
     if (n != 0u && smp_boot_core(n) != 0) { uart_printf("[!] blkcore: core%u を起こせない\n", n); return -1; }
-    return blk_emul_set_exec_core(n);
+    const int r = blk_emul_set_exec_core(n);
+    if (r == 0) for (unsigned c = 0; c < SMP_MAX_CORES; c++) net_core_duty(c, NET_DUTY_BLK, c == n);
+    return r;
 }
 
 static int nic_start_rest(void);
@@ -1448,12 +1453,25 @@ static void dispatch(char *line)
     } else if (!strcmp(line, "netmt")) {
         if (*arg) (void)set_netmt((unsigned)atoi(arg));
         uart_printf("netmt: %u(1 = コア 0 だけ、N = 受信を core1..coreN へ)\n", g_net_mt_cores);
+    } else if (!strcmp(line, "rssplace")) {   /* 段階 29.0b: 新しい接続を空いているコアへ向ける(0 = 元の表。陰性対照)*/
+        if (*arg) { g_net_rss_place = atoi(arg) != 0; net_rss_place_dirty(); }
+        net_rss_place_show();
     } else if (!strcmp(line, "tcpq")) {
         if (!strcmp(arg, "clear")) tcpq_stat_clear();
         else if (!strncmp(arg, "inflight", 8)) {   /* 段階 10: 1 本の接続で ACK を待つ量の上限(0 = 決めない)*/
             extern uint32_t g_tcpq_inflight;
             if (arg[8]) g_tcpq_inflight = (uint32_t)strtoul(arg + 8, NULL, 0);
             uart_printf("tcpq: 1 本の接続で ACK を待つ量の上限 = %u バイト(0 = 決めない)\n", g_tcpq_inflight);
+        }
+        else if (!strncmp(arg, "deep", 4)) {   /* 段階 29.0b: たまりがこれ以下なら ACK 待ちの上限を 128 KiB にする(0 = 分けない)*/
+            extern uint32_t g_tcpq_deep;
+            if (arg[4]) g_tcpq_deep = (uint32_t)strtoul(arg + 4, NULL, 0);
+            uart_printf("tcpq: ACK 待ちの上限を 128 KiB にするたまりの境 = %u バイト(0 = 分けない)\n", g_tcpq_deep);
+        }
+        else if (!strncmp(arg, "huge", 4)) {   /* 段階 29.0b: 特に大きい受信のリングを渡す接続の数(0 = 渡さない)。次に確立する接続から */
+            extern uint32_t g_tcpq_huge;
+            if (arg[4]) g_tcpq_huge = (uint32_t)strtoul(arg + 4, NULL, 0);
+            uart_printf("tcpq: 特に大きい受信のリングを渡す接続の数 = %u\n", g_tcpq_huge);
         }
         else {
             tcpq_show();

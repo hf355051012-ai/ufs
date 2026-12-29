@@ -19,6 +19,7 @@
 #include "vfs_share.h"
 #include "uart.h"
 #include "smp.h"
+#include "netif.h"   /* net_core_duty()(段階 29.0b)*/
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -4040,6 +4041,11 @@ void fs_cmd(const char *args)
         for (uint32_t k = 1; k < nn && k < FS_NODES_MAX; k++)
             if (smp_boot_core(cores[k]) != 0 || blk_emul_done_on(cores[k]) != 0) bad = 1;   /* NIC なしではワーカが起きていない */
         const int r = bad ? -1 : fs_node_config(nn, cores);
+        for (unsigned c = 0; r == 0 && c < SMP_MAX_CORES; c++) {   /* 段階 29.0b: ノードの載ったコアには新しい接続を後回しにする */
+            int on = 0;
+            for (uint32_t k = 1; k < nn && k < FS_NODES_MAX; k++) on |= cores[k] == c;
+            net_core_duty(c, NET_DUTY_FS, on);
+        }
         fs_test_init();   /* キャッシュの大きさを先に決める(fs cache)*/
         if (r == 0) fs_nodes_prepare();   /* ノードのキャッシュの置き場に先に触る(参加の step で page fault を出さない)*/
         uart_printf("fs nodes: %u(%d)\n", fs_node_cfg_count(), r);

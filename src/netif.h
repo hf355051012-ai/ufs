@@ -418,6 +418,34 @@ extern const uint8_t g_net_rss_key[40];
  * ===============================================================*/
 int net_rss_core_v4(uint32_t sip, uint32_t dip, uint16_t sport, uint16_t dport);
 
+/* ---- 新しい接続を空いているコアへ向ける(段階 29.0b)----
+ * 接続の持ち主のコアは RSS の表(64 マス)で決まり、確立した後は動かせない。ハッシュのままだと、空いているコアがあるのに、
+ * FS のノードやほかの接続で忙しいコアへ新しい接続が載る。そこで **接続が 1 本も無いマスだけ**を、いちばん空いているコアへ
+ * 向け直しておき、次の SYN がそのコアに届くようにする。接続のあるマスは動かさない。
+ *   空き具合 = 接続の数 x 2 + (ほかの役があれば 1)。小さいコアから使い、同点のコアには均等に配る。
+ *   マス 0 は動かさない(ハッシュの立たないフレーム = ARP・UDP・IPv6 がここに落ちる)。
+ * 書き換えと SYN の行き違いは、書き換え中のマスに来た SYN と、別のコアの受信キューに残っていた SYN を預かり(tcp.c の
+ * tcp_syn_defer())、終わってから正しいコアが受けることで防ぐ。 */
+extern volatile uint32_t g_net_rss_place;          /* 1 = 向け直す、0 = 元の表(陰性対照。`rssplace 0`)*/
+/* NIC の表を書き換える(プラットフォームが入れる)。初めは core_of を渡し、1(途中)が返る間は NULL で呼ぶ。0 = 済んだ、-1 = 失敗 */
+extern int (*g_net_rss_table_step)(unsigned n, const uint8_t *core_of);
+extern int (*g_net_rss_adopt)(unsigned dead, unsigned me);   /* 書き換えの途中で止まったコアの命令を引き継ぐ。0 = 返事を待つものは無い */
+#define NET_DUTY_FS   1u                           /* FS のノード */
+#define NET_DUTY_BLK  2u                           /* ブロック側の模擬 */
+void net_core_duty(unsigned core, uint32_t bit, int on);   /* 接続の受け持ちのほかの役 */
+void net_rss_place_reset(unsigned n);              /* 本数を決めたとき(接続が無いとき)。表を元の形に戻す */
+void net_rss_place_dirty(void);                    /* コアが止まった・戻った */
+void net_rss_place_show(void);
+int  net_rss_bucket_v4(const uint8_t *remote, const uint8_t *local, uint16_t rport, uint16_t lport);   /* -1 = RSS なし */
+void net_rss_conn_add(unsigned b, unsigned core);  /* 接続を表に入れた / 外した(tcp.c)*/
+void net_rss_conn_del(unsigned b, unsigned core);
+int  net_rss_syn_enter(unsigned b, unsigned qcore);   /* SYN を受ける前。0 = 受けてよい(net_rss_syn_leave() を呼ぶ)、-1 = 預ける */
+void net_rss_syn_leave(unsigned b);
+int  net_rss_queue_of(unsigned b);                 /* いまのマスの向き先(コア番号)。書き換え中なら -1 */
+/* tcp.c: 預かった SYN(数と、このコアが受けるべきものを受ける処理)*/
+extern volatile uint32_t g_tcp_syn_deferred;
+void tcp_syn_defer_service(void);
+
 /* フレームを担当コアへ渡した回数と、リング満杯で捨てた数(`netmt` で表示)。 */
 extern volatile uint64_t g_net_mt_handoff;
 extern volatile uint64_t g_net_mt_dropped;

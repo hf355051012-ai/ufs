@@ -761,14 +761,19 @@ static int mlx5_cmdq_init(mlx5_dev_t *dev) {
 static smp_spinlock_t s_mlx5_cmd_lock;
 static int mlx5_cmd_exec_locked(mlx5_dev_t *dev, const uint8_t *in_buf, uint32_t in_len, void *out_buf, uint32_t out_len);
 
+static int mlx5_cmd_async_poll(int wait);
+static int mlx5_cmd_async_mine(void);
+
 static int mlx5_cmd_exec(mlx5_dev_t *dev, const uint8_t *in_buf, uint32_t in_len, void *out_buf, uint32_t out_len) {
+    if (__builtin_expect(mlx5_cmd_async_mine(), 0)) (void)mlx5_cmd_async_poll(1);
     smp_spin_lock(&s_mlx5_cmd_lock);
     int rc = mlx5_cmd_exec_locked(dev, in_buf, in_len, out_buf, out_len);
     smp_spin_unlock(&s_mlx5_cmd_lock);
     return rc;
 }
 
-static int mlx5_cmd_exec_locked(mlx5_dev_t *dev, const uint8_t *in_buf, uint32_t in_len, void *out_buf, uint32_t out_len) {
+/* 命令を書いて FW に渡す(返事は待たない)。0=渡した */
+static int mlx5_cmd_start(mlx5_dev_t *dev, const uint8_t *in_buf, uint32_t in_len, uint32_t out_len) {
     /* **死んだと判定した HCA にはコマンドを出さない**(R5)。出すと 1 回ごとに 2 秒待ち、
      * 作り直しの前に全コアを止めるのが間に合わなくなる。 */
     if (dev->hca_dead) return -1;
@@ -794,7 +799,6 @@ static int mlx5_cmd_exec_locked(mlx5_dev_t *dev, const uint8_t *in_buf, uint32_t
             dst[i] = (i < in_len) ? in_buf[i] : 0;
         }
     }
-    uint32_t opcode = ((uint32_t)in_buf[0] << 8) | in_buf[1];
 
     if (in_len > 16u) {
         uint32_t remaining = in_len - 16u;
@@ -857,15 +861,18 @@ static int mlx5_cmd_exec_locked(mlx5_dev_t *dev, const uint8_t *in_buf, uint32_t
 
     if (dev->cmd_drop) dev->cmd_drop--;               /* 試験用(hcafault cmdto): 鳴らさずに待ち切れさせる */
     else mlx5_write32(dev, MLX5_ISEG_CMD_DBELL, 1u << 0); // entry 0
+    return 0;
+}
 
-    uint64_t start = timer_now();
-    while (lay->status_own & MLX5_CMD_OWNER_HW) {
-        if (timeout_ms(start, MLX5_CMD_TIMEOUT_MS)) {
-            uart_printf("mlx5: cmd_exec: opcode=0x%x timed out waiting for completion\n", opcode);
-            dev->cmd_timeouts++;
-            return -1;
-        }
-    }
+static int mlx5_cmd_pending(mlx5_dev_t *dev)
+{
+    return (((volatile mlx5_cmd_layout_t *)(void *)S_CMDQ(dev))->status_own & MLX5_CMD_OWNER_HW) != 0;
+}
+
+/* 返事が来た命令の結果を写す */
+static int mlx5_cmd_finish(mlx5_dev_t *dev, uint32_t opcode, void *out_buf, uint32_t out_len) {
+    volatile mlx5_cmd_layout_t *lay = (volatile mlx5_cmd_layout_t *)(void *)S_CMDQ(dev);
+    const uint32_t out_nblocks = out_len > 16u ? (out_len - 16u + 511u) / 512u : 0u;
     dev->cmd_timeouts = 0;
 
     uint8_t delivery_status = (uint8_t)(lay->status_own >> 1);
@@ -896,6 +903,89 @@ static int mlx5_cmd_exec_locked(mlx5_dev_t *dev, const uint8_t *in_buf, uint32_t
     }
 
     return 0;
+}
+
+static int mlx5_cmd_exec_locked(mlx5_dev_t *dev, const uint8_t *in_buf, uint32_t in_len, void *out_buf, uint32_t out_len) {
+    const uint32_t opcode = ((uint32_t)in_buf[0] << 8) | in_buf[1];
+    if (mlx5_cmd_start(dev, in_buf, in_len, out_len) != 0) return -1;
+    const uint64_t start = timer_now();
+    while (mlx5_cmd_pending(dev)) {
+        if (timeout_ms(start, MLX5_CMD_TIMEOUT_MS)) {
+            uart_printf("mlx5: cmd_exec: opcode=0x%x timed out waiting for completion\n", opcode);
+            dev->cmd_timeouts++;
+            return -1;
+        }
+    }
+    return mlx5_cmd_finish(dev, opcode, out_buf, out_len);
+}
+
+/* ---- 返事を待たない命令(段階 29.0b。同時に 1 つ)----
+ * 命令の口は 1 つなので、出してから結果を受け取るまで s_mlx5_cmd_lock を持ったままにする。**出したコアの別の処理が普通の命令を
+ * 出すと自分のロックを待って止まる**ので、mlx5_cmd_exec() はその前に出してある命令の返事を待って片付ける。 */
+static struct {
+    mlx5_dev_t *dev;        /* NULL = 出していない */
+    uint32_t    opcode;
+    uint64_t    t0;
+    volatile uint32_t core1;   /* 出したコア + 1(ロックを持っている間)*/
+    int         done, rc;
+    uint8_t     out[16];
+} s_cmd_async;
+
+static int mlx5_cmd_async_begin(mlx5_dev_t *dev, const uint8_t *in, uint32_t in_len)
+{
+    const uint32_t me = smp_core_index() + 1u;
+    uint32_t e = 0u;
+    if (s_cmd_async.dev != NULL) return -1;
+    if (!__atomic_compare_exchange_n(&s_mlx5_cmd_lock, &e, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 1;   /* ほかの命令が出ている: 後で */
+    if (mlx5_cmd_start(dev, in, in_len, sizeof(s_cmd_async.out)) != 0) { smp_spin_unlock(&s_mlx5_cmd_lock); return -1; }
+    s_cmd_async.opcode = ((uint32_t)in[0] << 8) | in[1];
+    s_cmd_async.t0 = timer_now();
+    s_cmd_async.done = 0;
+    s_cmd_async.dev = dev;
+    __atomic_store_n(&s_cmd_async.core1, me, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static int mlx5_cmd_async_mine(void) { return __atomic_load_n(&s_cmd_async.core1, __ATOMIC_ACQUIRE) == smp_core_index() + 1u; }
+
+/* 1 = まだ、0 = 成功、-1 = 失敗。出したコア(か引き継いだコア)から呼ぶ */
+static int mlx5_cmd_async_poll(int wait)
+{
+    mlx5_dev_t *dev = s_cmd_async.dev;
+    if (dev == NULL) return -1;
+    if (!s_cmd_async.done) {
+        int late = 0;
+        while (mlx5_cmd_pending(dev) && !(late = timeout_ms(s_cmd_async.t0, MLX5_CMD_TIMEOUT_MS))) if (!wait) return 1;
+        if (late) {
+            uart_printf("mlx5: cmd_async: opcode=0x%x timed out waiting for completion\n", s_cmd_async.opcode);
+            dev->cmd_timeouts++;
+            s_cmd_async.rc = -1;
+        } else {
+            s_cmd_async.rc = mlx5_cmd_finish(dev, s_cmd_async.opcode, s_cmd_async.out, sizeof(s_cmd_async.out));
+            if (s_cmd_async.rc == 0 && s_cmd_async.out[0] != 0) {
+                const uint8_t *o = s_cmd_async.out;
+                uart_printf("mlx5: cmd_async: opcode=0x%x status=0x%02x syndrome=0x%08x\n", s_cmd_async.opcode, o[0],
+                            ((uint32_t)o[4] << 24) | ((uint32_t)o[5] << 16) | ((uint32_t)o[6] << 8) | o[7]);
+                s_cmd_async.rc = -1;
+            }
+        }
+        s_cmd_async.done = 1;
+        __atomic_store_n(&s_cmd_async.core1, 0u, __ATOMIC_RELEASE);
+        smp_spin_unlock(&s_mlx5_cmd_lock);
+        if (wait) return 1;   /* 結果は出した側が次の poll で受け取る */
+    }
+    s_cmd_async.dev = NULL;
+    return s_cmd_async.rc;
+}
+
+/* 出したコア d が止まった: 返事を待っている命令があれば me が受け取る(ロックの持ち主も移す)。戻り値 1 = 引き継いだ、
+ * 0 = 待っているものは無い(受け取っていない結果は捨てる。呼び手が初めから出し直す)*/
+int mlx5_cmd_async_adopt(unsigned d, unsigned me)
+{
+    if (__atomic_load_n(&s_cmd_async.core1, __ATOMIC_ACQUIRE) != d + 1u) { s_cmd_async.dev = NULL; return 0; }
+    __atomic_store_n(&s_mlx5_cmd_lock, me + 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_cmd_async.core1, me + 1u, __ATOMIC_RELEASE);
+    return 1;
 }
 
 #define MLX5_CMD_OP_ENABLE_HCA   0x104u
@@ -2582,6 +2672,47 @@ int mlx5_set_rss_enable(mlx5_dev_t *dev, unsigned ncores) {
     }
     return mlx5_set_fte_fwd_tir(dev, dev->rx_ft_table_id, dev->rx_ft_group_id, tirn, 1);
 }
+
+/*=================================================================
+ * MODIFY_RQT で RSS の表の中身を書き換える(段階 29.0b)。1 マス = ハッシュの下位 6 ビットの 1 つの値。
+ *
+ * **オフセットの根拠**(OptiPlex のカーネルヘッダ mlx5_ifc.h の mlx5_ifc_modify_rqt_in_bits): rqtn = byte 9-11、
+ * bitmask(64 ビット)= byte 16-23 で rqn_list は最後のビット、rqtc = byte 32 から(CREATE_RQT と同じ形)。
+ *
+ * 引数:
+ *   dev     - 対象 HCA
+ *   ncores  - 使っている RSS の本数(その本数の RQT を書き換える)
+ *   core_of - マスごとのコア番号(1..ncores。コア c は rxq[c-1] を見る)
+ * 戻り値:
+ *   0=命令を出した(結果は mlx5_set_rss_table_poll())、1=ほかの命令が出ている(後でやり直す)、-1=失敗(表は元のまま)
+ * コール元:
+ *   mlx5_net_rss_table_step()
+ * ===============================================================*/
+#define MLX5_CMD_OP_MODIFY_RQT 0x917u
+int mlx5_set_rss_table_begin(mlx5_dev_t *dev, unsigned ncores, const uint8_t *core_of)
+{
+    if (!dev || ncores < 2u || ncores > MLX5_NUM_RXQ || !dev->rss_ready[ncores]) return -1;
+    uint8_t in[272 + 4u * MLX5_RSS_TABLE_SIZE];
+    for (unsigned i = 0; i < sizeof(in); i++) in[i] = 0;
+    in[0]  = (uint8_t)(MLX5_CMD_OP_MODIFY_RQT >> 8);
+    in[1]  = (uint8_t)(MLX5_CMD_OP_MODIFY_RQT & 0xffu);
+    in[9]  = (uint8_t)(dev->rqtn[ncores] >> 16);
+    in[10] = (uint8_t)(dev->rqtn[ncores] >> 8);
+    in[11] = (uint8_t)dev->rqtn[ncores];
+    in[23] = 1u;                                          /* bitmask.rqn_list */
+    in[32 + 26] = (uint8_t)(MLX5_RSS_TABLE_SIZE >> 8);    /* rqt_actual_size */
+    in[32 + 27] = (uint8_t)MLX5_RSS_TABLE_SIZE;
+    for (unsigned i = 0; i < MLX5_RSS_TABLE_SIZE; i++) {
+        if (core_of[i] < 1u || core_of[i] > ncores) return -1;
+        const uint32_t rqn = dev->rxq[core_of[i] - 1u].rqn;
+        const unsigned off = 32u + 240u + 4u * i;
+        in[off + 1] = (uint8_t)(rqn >> 16);
+        in[off + 2] = (uint8_t)(rqn >> 8);
+        in[off + 3] = (uint8_t)rqn;
+    }
+    return mlx5_cmd_async_begin(dev, in, sizeof(in));
+}
+int mlx5_set_rss_table_poll(void) { return mlx5_cmd_async_poll(0); }
 
 #define MLX5_CMD_OP_CREATE_SQ 0x904u
 

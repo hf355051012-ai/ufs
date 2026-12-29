@@ -1318,8 +1318,15 @@ static tcp_priv_t *tcp_slot_take(unsigned core, unsigned i)
     return p;
 }
 
+/* 段階 29.0b: 枠の接続が載っている RSS の表のマス + 1(0 = 数えていない: IPv6、受信を散らしていない)*/
+static uint8_t s_slot_rss[SMP_MAX_CORES][TCP_MAX_CONNS];
+
 static void tcp_slot_set(unsigned core, unsigned i, tcp_conn_t *c)
 {
+    if (c->remote_ip.family == NETADDR_V4) {
+        const int rb = net_rss_bucket_v4((const uint8_t *)c->remote_ip.a, (const uint8_t *)c->local_ip.a, c->remote_port, c->local_port);
+        if (rb >= 0) { s_slot_rss[core][i] = (uint8_t)(rb + 1); net_rss_conn_add((unsigned)rb, core); }
+    }
     const unsigned b = tcp_hash4((const netaddr_t *)&c->remote_ip, c->remote_port, c->local_port);
     s_hbkt[core][i] = (uint16_t)b;
     s_hnext[core][i] = s_hhead[core][b];
@@ -1333,6 +1340,10 @@ static void tcp_ooo_release_all(tcp_priv_t *priv);
 
 static void tcp_slot_clear(unsigned core, unsigned i)
 {
+    if (s_slot_rss[core][i] != 0u) {
+        net_rss_conn_del(s_slot_rss[core][i] - 1u, core);
+        s_slot_rss[core][i] = 0;
+    }
     if (s_conns[core][i] != NULL) {
         /* ハッシュの鎖から外す */
         const unsigned b = s_hbkt[core][i];
@@ -5350,6 +5361,15 @@ static void tcp_connect_begin_addr(tcp_conn_t *conn, const netaddr_t *local_ip,
     conn->rxq_core = 0;   /* 張った接続の応答はどのキューに来るか分からない(段階 12)*/
     tcp_slot_set(core, (unsigned)slot, conn);
 
+    if (core >= 1u && dst->family == NETADDR_V4) {   /* ポートを選んだ後、数に入れる前に、表が書き換わった(段階 29.0b)。呼び手がやり直す */
+        const int rb = net_rss_bucket_v4(dst->a, local_ip->a, dst_port, lport);
+        if (rb >= 0 && net_rss_queue_of((unsigned)rb) != (int)core) {
+            conn->state = TCP_CLOSED;
+            tcp_slot_clear(core, (unsigned)slot);
+            return;
+        }
+    }
+
     if (dst->family == NETADDR_V6) {
         uart_printf("[TCP] connect: [IPv6]:%u へSYN送信 (local_port=%u, isn=%u, slot=%d)\n",
                     dst_port, conn->local_port, isn, slot);
@@ -7725,6 +7745,98 @@ static int tcp_input_listen(unsigned core, const volatile uint8_t *in, uint16_t 
     return 1;
 }
 
+/* ---- 預かった SYN(段階 29.0b。netif.h の「新しい接続を空いているコアへ向ける」)---- */
+#define TCP_SYN_DEFER_N   64u
+#define TCP_SYN_DEFER_LEN 128u
+typedef struct {
+    int       used;
+    uint8_t   b;                 /* RSS の表のマス */
+    uint16_t  len;
+    netaddr_t src, dst;
+    netif_t  *ni;
+    uint8_t   seg[TCP_SYN_DEFER_LEN];
+} tcp_syn_defer_t;
+static tcp_syn_defer_t s_syn_defer[TCP_SYN_DEFER_N];
+static smp_spinlock_t  s_syn_defer_lock;
+volatile uint32_t g_tcp_syn_deferred;                    /* 預かっている数 */
+volatile uint32_t g_tcp_syn_defer_total, g_tcp_syn_defer_drop;
+
+/* 入らなければ捨てる(客が SYN を送り直す)*/
+static void tcp_syn_defer(unsigned b, const volatile uint8_t *in, uint16_t len, const netaddr_t *src, const netaddr_t *dst)
+{
+    int ok = 0;
+    smp_spin_lock(&s_syn_defer_lock);
+    for (unsigned i = 0; len <= TCP_SYN_DEFER_LEN && i < TCP_SYN_DEFER_N; i++) {
+        tcp_syn_defer_t *e = &s_syn_defer[i];
+        if (e->used) continue;
+        e->b = (uint8_t)b;
+        e->len = len;
+        e->src = *src;
+        e->dst = *dst;
+        e->ni = g_active_ctx;
+        for (unsigned k = 0; k < len; k++) e->seg[k] = in[k];
+        e->used = 1;
+        __atomic_add_fetch(&g_tcp_syn_deferred, 1u, __ATOMIC_RELEASE);
+        g_tcp_syn_defer_total++;
+        ok = 1;
+        break;
+    }
+    if (!ok) g_tcp_syn_defer_drop++;
+    smp_spin_unlock(&s_syn_defer_lock);
+}
+
+/* 預かった SYN のうち、このコアが(止まったコアの分も含めて)受信キューを見ているマスのものを受ける。
+ * コール元: net_poll_all_and_dispatch()(1 回に 4 個まで)*/
+void tcp_syn_defer_service(void)
+{
+    const unsigned me = smp_core_index();
+    for (unsigned done = 0; done < 4u; done++) {
+        tcp_syn_defer_t t;
+        int q = -1;
+        smp_spin_lock(&s_syn_defer_lock);
+        for (unsigned i = 0; i < TCP_SYN_DEFER_N; i++) {
+            tcp_syn_defer_t *e = &s_syn_defer[i];
+            if (!e->used) continue;
+            const int c = net_rss_queue_of(e->b);
+            if (c < 0 || (c != (int)me && !(g_net_adopt[me] & (1u << c)))) continue;
+            q = c;
+            t = *e;
+            e->used = 0;
+            __atomic_sub_fetch(&g_tcp_syn_deferred, 1u, __ATOMIC_RELEASE);
+            break;
+        }
+        smp_spin_unlock(&s_syn_defer_lock);
+        if (q < 0) return;
+        netif_t *prev = g_active_ctx;
+        if (t.ni) netif_activate(t.ni);
+        t_net_rxq = q == (int)me ? -1 : q - 1;
+        tcp_input_addr(t.seg, t.len, &t.src, &t.dst);
+        t_net_rxq = -1;
+        if (prev) netif_activate(prev);
+    }
+}
+
+/* SYN を受ける。RSS の表が書き換わっている途中か、向き先が変わった後に前のコアの受信キューに残っていたものは預ける
+ * (ここで接続を作ると、後のセグメントが別のコアに届いて RST になる)。戻り値は tcp_input_listen() と同じ */
+static int tcp_input_syn(unsigned core, const volatile uint8_t *in, uint16_t len, uint8_t hdr_len,
+                         const netaddr_t *src, const netaddr_t *dst, uint16_t src_port, uint16_t dst_port)
+{
+    int rb = -1;
+    netaddr_t self;
+    if (g_net_mt_cores > 1u && core != 0u && src->family == NETADDR_V4) {
+        if (dst == NULL) { self = netaddr_v4(NET_SELF_IP); dst = &self; }
+        rb = net_rss_bucket_v4(src->a, dst->a, src_port, dst_port);
+    }
+    if (rb < 0) return tcp_input_listen(core, in, len, hdr_len, src, dst, src_port, dst_port);
+    if (net_rss_syn_enter((unsigned)rb, t_net_rxq >= 0 ? (unsigned)t_net_rxq + 1u : core) != 0) {
+        tcp_syn_defer((unsigned)rb, in, len, src, dst);
+        return 1;
+    }
+    const int rc = tcp_input_listen(core, in, len, hdr_len, src, dst, src_port, dst_port);
+    net_rss_syn_leave((unsigned)rb);
+    return rc;
+}
+
 /*=================================================================
  * どの接続にも一致しないセグメント(冷たい経路)。
  *   - 待ち受けのポートへの SYN(ACK / RST / FIN の無いもの)は受動 open
@@ -7741,7 +7853,7 @@ static void tcp_input_noconn(unsigned core, const volatile uint8_t *in, uint16_t
                              uint16_t src_port, uint16_t dst_port)
 {
     const int pure_syn = ((flags & (TCP_FLAG_SYN | TCP_FLAG_ACK | TCP_FLAG_RST | TCP_FLAG_FIN)) == TCP_FLAG_SYN);
-    if (pure_syn && tcp_input_listen(core, in, len, hdr_len, src, dst, src_port, dst_port)) return;
+    if (pure_syn && tcp_input_syn(core, in, len, hdr_len, src, dst, src_port, dst_port)) return;
 
     /* TIME_WAIT は 4-tuple 一致だけで先に判定する(FIN のときだけ引くのでは
      * なく)。閉じた直後の相手から届く遅延セグメントを「閉じたポート宛」と

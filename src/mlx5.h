@@ -285,6 +285,12 @@ int mlx5_net_register_single(mlx5_dev_t *dev, uint32_t ip);   /* 段階 13: 装�
 /* catch-all の FTE の転送先を直接 TIR / RSS TIR で張り替える(受信の分散)。 */
 int mlx5_set_rss_enable(mlx5_dev_t *dev, unsigned ncores);
 int mlx5_net_set_rss(unsigned ncores);
+/* RSS の表の中身を書き換える(段階 29.0b。core_of = マスごとのコア番号、長さ MLX5_RSS_TABLE_SIZE)。 */
+int mlx5_set_rss_table_begin(mlx5_dev_t *dev, unsigned ncores, const uint8_t *core_of);
+int mlx5_set_rss_table_poll(void);
+int mlx5_cmd_async_adopt(unsigned d, unsigned me);
+/* 両 PF の表を順に書き換える。最初は core_of を渡し、1 が返る間は NULL で呼び続ける。1=途中、0=全部成功、-1=失敗 */
+int mlx5_net_rss_table_step(unsigned ncores, const uint8_t *core_of);
 /* キュー単位の立ち直り(PLAN_recovery.md の R3)。`qerr` の表示と、試験用に SQ / RQ を ERR にする。 */
 void mlx5_net_recover_stats_dump(void);
 /* HCA を作り直した後(R5)に、その PF の送受信の数え方を戻す(近隣キャッシュは消さない)。 */

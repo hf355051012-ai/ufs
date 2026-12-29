@@ -686,6 +686,7 @@ static void net_core_give_back(unsigned d, unsigned me)
     __atomic_store_n(&s_net_claim[d], 0u, __ATOMIC_RELEASE);
     __atomic_and_fetch(&g_net_dead_mask, ~(1u << d), __ATOMIC_ACQ_REL);
     __atomic_and_fetch(&s_net_back_req, ~(1u << d), __ATOMIC_ACQ_REL);
+    net_rss_place_dirty();
     uart_printf("[網のコア] core%u が戻った。core%u が受信キューを返した(そのキューから受けた接続 %u 本を RST で閉じた)\n", d, me, n);
 }
 
@@ -697,6 +698,8 @@ unsigned net_core_live(unsigned core)
     }
     return core;
 }
+
+static void net_rss_place_adopt(unsigned d, unsigned me);   /* 段階 29.0b */
 
 /* 止まったのを確かめた後の引き継ぎ(me のコアで)。 */
 static void net_core_take(unsigned d, unsigned me)
@@ -711,6 +714,8 @@ static void net_core_take(unsigned d, unsigned me)
     __atomic_or_fetch(&g_net_adopt[me], (1u << d) | moved, __ATOMIC_ACQ_REL);
     s_net_lost_at[d] = timer_now();
     s_net_lost_conns[d] = nconn;
+    net_rss_place_adopt(d, me);
+    net_rss_place_dirty();
     uart_printf("[網のコア] core%u を引き継いだ(core%u。受信キュー 0x%x を見る、捨てた TCP の接続 %u)\n",
                 d, me, (unsigned)g_net_adopt[me], nconn);
 }
@@ -1213,10 +1218,8 @@ const uint8_t g_net_rss_key[40] = {
     0x6au, 0x42u, 0xb7u, 0x3bu, 0xbeu, 0xacu, 0x01u, 0xfau,
 };
 
-int net_rss_core_v4(uint32_t sip, uint32_t dip, uint16_t sport, uint16_t dport)
+static unsigned rss_hash_idx(uint32_t sip, uint32_t dip, uint16_t sport, uint16_t dport)
 {
-    unsigned n = g_net_mt_cores;
-    if (n <= 1u) return -1;
     /* ハッシュに入れる順は 送信元 IP / 宛先 IP / 送信元ポート / 宛先ポート(どれもネットワークのバイト順)。 */
     uint8_t in[12] = {
         (uint8_t)(sip >> 24), (uint8_t)(sip >> 16), (uint8_t)(sip >> 8), (uint8_t)sip,
@@ -1234,9 +1237,216 @@ int net_rss_core_v4(uint32_t sip, uint32_t dip, uint16_t sport, uint16_t dport)
             if (g_net_rss_key[i + 4u] & (0x80u >> b)) v |= 1u;
         }
     }
-    /* 表はハッシュの下位ビットで引く。表の中身は rxq[0..n-1] の繰り返しで、コア c は rxq[c-1] を見る。 */
-    unsigned idx = h & (NET_RSS_TABLE_SIZE - 1u);
-    return (int)(idx % n) + 1;
+    return h & (NET_RSS_TABLE_SIZE - 1u);   /* 表はハッシュの下位ビットで引く */
+}
+
+/* RSS の表の今の中身(マス -> コア番号。コア c は rxq[c-1] を見る)。書き換えるのは net_rss_place_poll() だけ */
+static volatile uint8_t s_rss_tbl[NET_RSS_TABLE_SIZE];
+
+int net_rss_core_v4(uint32_t sip, uint32_t dip, uint16_t sport, uint16_t dport)
+{
+    if (g_net_mt_cores <= 1u) return -1;
+    return s_rss_tbl[rss_hash_idx(sip, dip, sport, dport)];
+}
+
+/* ---- 新しい接続を空いているコアへ向ける(段階 29.0b。netif.h の説明)---- */
+volatile uint32_t g_net_rss_place = 1u;
+int (*g_net_rss_table_step)(unsigned n, const uint8_t *core_of);
+int (*g_net_rss_adopt)(unsigned dead, unsigned me);
+_Static_assert(NET_RSS_TABLE_SIZE == 64u, "s_rss_moving は 64 ビット");
+static volatile uint64_t s_rss_moving;                       /* 書き換えている途中のマス */
+static volatile uint32_t s_rss_cnt[NET_RSS_TABLE_SIZE];      /* マスごとの接続の数(受けている途中の SYN を含む)*/
+static volatile uint32_t s_rss_conns[SMP_MAX_CORES];         /* コアごとの接続の数 */
+static volatile uint32_t s_core_duty[SMP_MAX_CORES];
+static volatile uint32_t s_rss_dirty;                        /* 接続の数か役が変わった(配り直しを考える)*/
+static smp_spinlock_t    s_rss_lock;
+static uint64_t s_rss_last, s_rss_n, s_rss_fail, s_rss_busy, s_rss_max_us;   /* s_rss_lock の中で書く */
+static uint32_t s_rss_credit;
+#define RSS_MOVE_BURST  16u     /* 続けて書き換えてよい回数。使い切ったら 1 ms に 1 回(SYN が大量に来ても命令を出し続けない)*/
+
+void net_rss_place_dirty(void) { __atomic_store_n(&s_rss_dirty, 1u, __ATOMIC_RELEASE); }
+
+void net_core_duty(unsigned core, uint32_t bit, int on)
+{
+    if (core >= SMP_MAX_CORES) return;
+    if (on) __atomic_or_fetch(&s_core_duty[core], bit, __ATOMIC_ACQ_REL);
+    else __atomic_and_fetch(&s_core_duty[core], ~bit, __ATOMIC_ACQ_REL);
+    net_rss_place_dirty();
+}
+
+int net_rss_bucket_v4(const uint8_t *remote, const uint8_t *local, uint16_t rport, uint16_t lport)
+{
+    if (g_net_mt_cores <= 1u) return -1;
+    const uint32_t s = ((uint32_t)remote[0] << 24) | ((uint32_t)remote[1] << 16) | ((uint32_t)remote[2] << 8) | remote[3];
+    const uint32_t d = ((uint32_t)local[0] << 24) | ((uint32_t)local[1] << 16) | ((uint32_t)local[2] << 8) | local[3];
+    return (int)rss_hash_idx(s, d, rport, lport);
+}
+
+void net_rss_conn_add(unsigned b, unsigned core)
+{
+    __atomic_add_fetch(&s_rss_cnt[b], 1u, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&s_rss_conns[core], 1u, __ATOMIC_ACQ_REL);
+    net_rss_place_dirty();
+}
+
+void net_rss_conn_del(unsigned b, unsigned core)
+{
+    __atomic_sub_fetch(&s_rss_conns[core], 1u, __ATOMIC_ACQ_REL);
+    __atomic_sub_fetch(&s_rss_cnt[b], 1u, __ATOMIC_SEQ_CST);
+    net_rss_place_dirty();
+}
+
+/* 数えてから「書き換え中か」を見る。書き換える側は「書き換え中」を立ててから数を見る。どちらかが必ず相手に気付く */
+int net_rss_syn_enter(unsigned b, unsigned qcore)
+{
+    __atomic_add_fetch(&s_rss_cnt[b], 1u, __ATOMIC_SEQ_CST);
+    if ((__atomic_load_n(&s_rss_moving, __ATOMIC_SEQ_CST) & (1ull << b)) == 0u && s_rss_tbl[b] == qcore) return 0;
+    __atomic_sub_fetch(&s_rss_cnt[b], 1u, __ATOMIC_SEQ_CST);
+    return -1;
+}
+void net_rss_syn_leave(unsigned b) { __atomic_sub_fetch(&s_rss_cnt[b], 1u, __ATOMIC_SEQ_CST); }
+
+int net_rss_queue_of(unsigned b)
+{
+    if (__atomic_load_n(&s_rss_moving, __ATOMIC_SEQ_CST) & (1ull << b)) return -1;
+    return s_rss_tbl[b];
+}
+
+void net_rss_place_reset(unsigned n)
+{
+    if (n < 2u) return;
+    uint8_t t[NET_RSS_TABLE_SIZE];
+    for (unsigned i = 0; i < NET_RSS_TABLE_SIZE; i++) s_rss_tbl[i] = t[i] = (uint8_t)(i % n + 1u);
+    if (g_net_rss_table_step) {   /* 起動の途中(接続なし)なので、ここでは待つ */
+        int r = g_net_rss_table_step(n, t);
+        while (r > 0) r = g_net_rss_table_step(n, NULL);
+        if (r != 0) {
+            uart_printf("[!] RSS の表を戻せない。新しい接続の向け直しをやめる\n");
+            g_net_rss_table_step = NULL;
+        }
+    }
+    s_rss_credit = RSS_MOVE_BURST;
+    net_rss_place_dirty();
+}
+
+/* 今いちばん空いている網のコアの集まり(ビット = コア番号)。止まったコアは入れない */
+static uint32_t rss_best_cores(unsigned n)
+{
+    const uint32_t dead = __atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE);
+    uint32_t best = ~0u, set = 0;
+    for (unsigned c = 1u; c <= n && c < SMP_MAX_CORES; c++) {
+        if (dead & (1u << c)) continue;
+        const uint32_t s = s_rss_conns[c] * 2u + (s_core_duty[c] != 0u ? 1u : 0u);
+        if (s < best) { best = s; set = 0; }
+        if (s == best) set |= 1u << c;
+    }
+    return set;
+}
+
+/* 書き換えの途中の状態。s_rss_lock を持ったまま周回をまたぐ(持ち主が止まったら net_rss_place_adopt() が移す)*/
+static uint8_t  s_rss_cur[NET_RSS_TABLE_SIZE], s_rss_want[NET_RSS_TABLE_SIZE];
+static uint64_t s_rss_t0;
+static volatile uint32_t s_rss_busy_core;   /* NIC の返事を待っているコア(0 = 途中のものは無い)*/
+static int      s_rss_undo;                 /* 失敗して元の表を書き戻している */
+
+/* 途中の書き換えを進める(返事を受け取れたら終える)*/
+static void net_rss_place_step(unsigned n)
+{
+    const int r = g_net_rss_table_step(n, NULL);
+    if (r > 0) return;
+    if (r < 0 && !s_rss_undo) {   /* 片方のポートだけ書けたかもしれない: 元の表を書き戻す */
+        s_rss_undo = 1;
+        s_rss_fail++;
+        if (g_net_rss_table_step(n, s_rss_cur) > 0) return;
+    }
+    if (s_rss_undo) {
+        g_net_rss_table_step = NULL;
+        uart_printf("[!] RSS の表を書き換えられない。新しい接続の向け直しをやめる\n");
+    } else {
+        for (unsigned b = 0; b < NET_RSS_TABLE_SIZE; b++) s_rss_tbl[b] = s_rss_want[b];
+    }
+    s_rss_n++;
+    s_rss_last = timer_now();
+    const uint64_t us = get_us_from(s_rss_t0);
+    if (us > s_rss_max_us) s_rss_max_us = us;
+    __atomic_store_n(&s_rss_moving, 0u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&s_rss_busy_core, 0u, __ATOMIC_RELEASE);
+    smp_spin_unlock(&s_rss_lock);
+}
+
+/* 網のコア d が書き換えの途中で止まった: me が続ける(net_core_take() から)*/
+static void net_rss_place_adopt(unsigned d, unsigned me)
+{
+    if (__atomic_load_n(&s_rss_lock, __ATOMIC_ACQUIRE) != d + 1u) return;
+    if (__atomic_load_n(&s_rss_busy_core, __ATOMIC_ACQUIRE) != d) {   /* 命令を出す前(か、終えた後)に止まった */
+        __atomic_store_n(&s_rss_moving, 0u, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&s_rss_lock, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    __atomic_store_n(&s_rss_lock, me + 1u, __ATOMIC_RELEASE);
+    if (g_net_rss_adopt && g_net_rss_adopt(d, me) == 0 && g_net_rss_table_step)   /* 出し直す(同じ表を 2 回書いても同じ)*/
+        (void)g_net_rss_table_step(g_net_mt_cores, s_rss_undo ? s_rss_cur : s_rss_want);
+    __atomic_store_n(&s_rss_busy_core, me, __ATOMIC_RELEASE);
+}
+
+/*=================================================================
+ * 接続の数か役が変わっていれば、接続の無いマスをいちばん空いているコアへ向け直す。いちばん空いているコア自身が行う。
+ * NIC の返事(1〜2 ms かかることがある)は待たず、後の周回で受け取る。
+ * コール元:
+ *   net_poll_all_and_dispatch()(網のコアだけ)
+ * ===============================================================*/
+static void net_rss_place_poll(unsigned me, unsigned n)
+{
+    const uint32_t bc = __atomic_load_n(&s_rss_busy_core, __ATOMIC_ACQUIRE);
+    if (bc != 0u) { if (bc == me) net_rss_place_step(n); return; }
+    if (g_net_rss_table_step == NULL) return;
+    const uint32_t best = rss_best_cores(n);
+    if (best == 0u || (unsigned)__builtin_ctz(best) != me) return;
+    uint32_t e = 0u;
+    if (!__atomic_compare_exchange_n(&s_rss_lock, &e, me + 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    s_rss_t0 = timer_now();
+    if (s_rss_credit < RSS_MOVE_BURST && s_rss_last != 0u) {
+        const uint64_t ms = (s_rss_t0 - s_rss_last) / 1000000u;
+        if (ms != 0u) { s_rss_credit = ms > RSS_MOVE_BURST - s_rss_credit ? RSS_MOVE_BURST : s_rss_credit + (uint32_t)ms; s_rss_last = s_rss_t0; }
+    }
+    if (s_rss_credit == 0u) { smp_spin_unlock(&s_rss_lock); return; }   /* 印は残す: 回数が戻ったら行う */
+    __atomic_store_n(&s_rss_dirty, 0u, __ATOMIC_SEQ_CST);
+
+    uint64_t mask = 0;
+    uint32_t m = best;
+    for (unsigned b = 0; b < NET_RSS_TABLE_SIZE; b++) {
+        s_rss_cur[b] = s_rss_want[b] = s_rss_tbl[b];
+        if (b == 0u || __atomic_load_n(&s_rss_cnt[b], __ATOMIC_SEQ_CST) != 0u) continue;
+        if (!g_net_rss_place) s_rss_want[b] = (uint8_t)(b % n + 1u);
+        else {
+            if (m == 0u) m = best;
+            s_rss_want[b] = (uint8_t)__builtin_ctz(m);
+            m &= m - 1u;
+        }
+        if (s_rss_want[b] != s_rss_cur[b]) mask |= 1ull << b;
+    }
+    if (mask == 0u) { smp_spin_unlock(&s_rss_lock); return; }
+    __atomic_store_n(&s_rss_moving, mask, __ATOMIC_SEQ_CST);
+    for (uint64_t k = mask; k != 0u; k &= k - 1u) {   /* 印を立てる前に SYN を受け始めたマスは動かさない */
+        const unsigned b = (unsigned)__builtin_ctzll(k);
+        if (__atomic_load_n(&s_rss_cnt[b], __ATOMIC_SEQ_CST) != 0u) { s_rss_want[b] = s_rss_cur[b]; s_rss_busy++; }
+    }
+    s_rss_undo = 0;
+    s_rss_credit--;
+    __atomic_store_n(&s_rss_busy_core, me, __ATOMIC_RELEASE);
+    if (g_net_rss_table_step(n, s_rss_want) <= 0) net_rss_place_step(n);   /* 装置が 1 台も無いなど、その場で終わった */
+}
+
+void net_rss_place_show(void)
+{
+    uart_printf("rssplace: %u(1 = 新しい接続を空いているコアへ)、書き換え %llu 回(最大 %llu us、失敗 %llu、SYN と重なって残したマス %llu)、預かっている SYN %u\n",
+                (unsigned)g_net_rss_place, (unsigned long long)s_rss_n, (unsigned long long)s_rss_max_us, (unsigned long long)s_rss_fail,
+                (unsigned long long)s_rss_busy, (unsigned)g_tcp_syn_deferred);
+    for (unsigned c = 1u; c <= g_net_mt_cores && c < SMP_MAX_CORES && g_net_mt_cores > 1u; c++) {
+        unsigned k = 0, u = 0;
+        for (unsigned b = 0; b < NET_RSS_TABLE_SIZE; b++) if (s_rss_tbl[b] == c) { k++; u += s_rss_cnt[b] != 0u; }
+        uart_printf("  core%u: 接続 %u 本、ほかの役 0x%x、マス %u(接続あり %u)\n", c, (unsigned)s_rss_conns[c], (unsigned)s_core_duty[c], k, u);
+    }
 }
 volatile net_mt_counter_t g_net_mt_consumed[SMP_MAX_CORES];
 
@@ -1313,6 +1523,11 @@ int net_poll_all_and_dispatch(void)
         static uint32_t s_watch_div[SMP_MAX_CORES];
         if (((++s_watch_div[core]) & 0x3FFu) == 0u) net_core_watch(core);
         if (__builtin_expect(g_net_stop_lock == core, 0)) { g_net_stop_lock = 0; tcp_test_stop_holding_lock(); }
+    }
+    /* 段階 29.0b: 新しい接続の向き先を直す。預かった SYN のうち、このコアが受けるべきものを受ける */
+    if (n > 1u) {
+        if (__builtin_expect((s_rss_dirty | s_rss_busy_core) != 0u, 0)) net_rss_place_poll(core, n);
+        if (__builtin_expect(g_tcp_syn_deferred != 0u, 0)) tcp_syn_defer_service();
     }
     uint32_t adopt = (n > 1u) ? __atomic_load_n(&g_net_adopt[core], __ATOMIC_ACQUIRE) : 0u;
     for (;;) {   /* 自分のキュー、続けて引き継いだキュー(段階 12)*/

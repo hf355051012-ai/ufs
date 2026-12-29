@@ -1438,6 +1438,38 @@ int mlx5_net_set_rss(unsigned ncores)
     return rc;
 }
 
+/* 両 PF の RSS の表を書き換える(段階 29.0b、netif.c の net_rss_place_poll() から)。FW の返事は 1〜2 ms かかることがあるので
+ * 待たない。mlx5.h の説明を参照 */
+int mlx5_net_rss_table_step(unsigned ncores, const uint8_t *core_of)
+{
+    static uint8_t  s_tbl[MLX5_RSS_TABLE_SIZE];
+    static unsigned s_i, s_wait;   /* 何台目か、命令を出して返事を待っているか */
+    static int      s_rc;
+    if (core_of != NULL) {
+        for (unsigned k = 0; k < MLX5_RSS_TABLE_SIZE; k++) s_tbl[k] = core_of[k];
+        s_i = s_wait = 0;
+        s_rc = 0;
+    }
+    while (s_i < 2u) {
+        mlx5_dev_t *dev = s_i == 0u ? s_state_pf0.dev : s_state_pf1.dev;
+        int r = 0;
+        if (dev != NULL) {
+            if (s_wait) {
+                r = mlx5_set_rss_table_poll();
+                if (r > 0) return 1;
+                s_wait = 0;
+            } else {
+                r = mlx5_set_rss_table_begin(dev, ncores, s_tbl);
+                if (r > 0) return 1;
+                if (r == 0) { s_wait = 1; return 1; }
+            }
+        }
+        if (r != 0) s_rc = -1;
+        s_i++;
+    }
+    return s_rc;
+}
+
 /* 両 PF の promisc_mc を切り替える(シェルの `mcpromisc`)。 */
 int mlx5_net_set_allmulti(int on)
 {
