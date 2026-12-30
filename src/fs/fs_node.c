@@ -1044,6 +1044,7 @@ static void fi_free_in(fs_t *fs, uint32_t src, uint64_t pblk, uint64_t seq, uint
     q->meta = (uint32_t)(d >> 32) & 7u;
     q->src = (uint16_t)src;
     q->st = 1;   /* 当てるのを待つ */
+    q->t_sent_t = timer_now();   /* 受けた時刻(試験の遅らせだけが見る)*/
     fs->ns.fi_in++;
 }
 
@@ -1145,12 +1146,17 @@ static void fi_apply_done(vfs_op_t *op)
     fs_wake(fs);
 }
 
+volatile uint32_t g_fs_test_filate_us;
 static void fi_apply_kick(fs_t *fs)
 {
     if (fs->fi_busy || !fs->mounted) return;
     int any = 0;
     for (uint32_t i = 0; i < fs->nfiq_in; i++)
-        if (fs->fiq_in[i].st == 1 && fs->fiq_in[i].seq == fs->fi_applied[fs->fiq_in[i].src] + 1u) { any = 1; break; }
+        if (fs->fiq_in[i].st == 1 && fs->fiq_in[i].seq == fs->fi_applied[fs->fiq_in[i].src] + 1u) {
+            if (g_fs_test_filate_us && get_us_from(fs->fiq_in[i].t_sent_t) < g_fs_test_filate_us) continue;
+            any = 1;
+            break;
+        }
     if (!any) return;
     kmemset(&fs->fi_op, 0, sizeof(fs->fi_op));
     fs->fi_op.type = VFS_OP_FI_;

@@ -252,6 +252,8 @@ extern volatile int g_fs_test_noseed;          /* 1 = mkfs が crc_seed を 0 �
 extern volatile int g_fs_test_nometaunmap;     /* 1 = 解放したメタデータを UNMAP しない(16.5 の前の形)*/
 extern volatile int g_fs_test_nounmap;         /* 1 = 解放したデータを UNMAP しない(古い中身が残る。見えたら分かる)*/
 extern volatile int g_fs_test_freeze_nostop;   /* 1 = freeze が新しい変更を止めない(段階 7 の陰性対照)*/
+extern int g_fs_test_nordrop;                  /* 1 = スナップショットの nlink から、残っている「外した」の記録を引かない(U22 の陰性対照)*/
+extern volatile uint32_t g_fs_test_filate_us;  /* 受けた記録を当てるのを、この時間だけ遅らせる(U22 を必ず起こす)*/
 extern volatile int g_fs_test_busy_nowake;     /* 1 = ブロック側に断られた待ちを起こさない(段階 7 で踏んだ止まりの陰性対照)*/
 
 /* どの FS の I/O でも完了するたびに増える。ブロック側(待ち行列)は全部の FS で共有なので、ほかの FS の完了が
@@ -1053,6 +1055,7 @@ int      fs_tok_steady(fs_t *fs, uint64_t blk);
 void     fs_tok_check_dirty(fs_t *fs, uint32_t cb);
 int      fs_pool_ready(fs_t *fs, uint32_t est);
 int      fs_pool_take(fs_t *fs, uint64_t *blk);
+uint32_t fs_nlink_of(const fs_t *fs, const fs_inode_t *ip);   /* fs_ops.c: 見せる nlink(U22)*/
 int      fs_fi_room(fs_t *fs, uint32_t n);
 int      fs_fi_add(fs_t *fs, uint64_t pblk, uint32_t len, int meta, uint32_t owner);
 void     fs_fi_commit_done(fs_t *fs, uint64_t committed);

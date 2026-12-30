@@ -156,6 +156,53 @@ int fs_iget(fs_t *fs, uint64_t ino, fs_inode_t **ip, uint32_t *cb, vfs_op_t *op)
     return 0;
 }
 
+/* ---- スナップショットに残る「外した」の記録(U22)----
+ * ほかのノードが受け持つ inode の名前を外すと、nlink は記録が届いてから減る。その間に freeze した像には、当てていない記録が残る
+ * (本体を mount すれば当てる)。読み出し専用の mount は書けないので、残りを数えておき、見せる nlink から引く */
+#define RD_MAX   (FS_SETS_MAX * FS_FI_BLOCKS * (uint32_t)FS_FI_PER_BLOCK)
+#define RD_HASH  4096u
+_Static_assert(RD_MAX < 65535u, "鎖は 16 ビットの番号 + 1");
+typedef struct { uint64_t ino; uint16_t next, n; } rdrop_t;
+static struct { uint32_t n; uint16_t head[RD_HASH]; rdrop_t e[RD_MAX]; } s_rd[FS_SNAP_MOUNTS];
+int g_fs_test_nordrop;   /* 陰性対照: 引かない(直す前の形)*/
+static inline uint32_t rd_hash(uint64_t ino) { return (uint32_t)((ino * 0x9E3779B97F4A7C15ull) >> 52); }
+static uint32_t rd_idx(const fs_t *fs) { return (uint32_t)(fs - g_fs) - FS_SHS; }   /* 本体なら FS_SNAP_MOUNTS 以上 */
+static rdrop_t *rd_find(uint32_t k, uint64_t ino)
+{
+    for (uint32_t i = s_rd[k].head[rd_hash(ino)]; i; i = s_rd[k].e[i - 1u].next) if (s_rd[k].e[i - 1u].ino == ino) return &s_rd[k].e[i - 1u];
+    return NULL;
+}
+static void rd_clear(const fs_t *fs)
+{
+    const uint32_t k = rd_idx(fs);
+    if (k >= FS_SNAP_MOUNTS) return;
+    kmemset(s_rd[k].head, 0, sizeof(s_rd[k].head));
+    s_rd[k].n = 0;
+}
+static void rd_add(const fs_t *fs, uint64_t ino)
+{
+    const uint32_t k = rd_idx(fs);
+    if (k >= FS_SNAP_MOUNTS) return;
+    rdrop_t *e = rd_find(k, ino);
+    if (e != NULL) { e->n++; return; }
+    if (s_rd[k].n >= RD_MAX) return;   /* 記録の枠の全部と同じ数なので、起こらない */
+    e = &s_rd[k].e[s_rd[k].n++];
+    e->ino = ino;
+    e->n = 1;
+    e->next = s_rd[k].head[rd_hash(ino)];
+    s_rd[k].head[rd_hash(ino)] = (uint16_t)s_rd[k].n;
+}
+/* 見せる nlink(0 = 消えている)*/
+uint32_t fs_nlink_of(const fs_t *fs, const fs_inode_t *ip)
+{
+    if (!fs->rdonly) return ip->nlink;
+    const uint32_t k = rd_idx(fs);
+    if (k >= FS_SNAP_MOUNTS || s_rd[k].n == 0 || g_fs_test_nordrop) return ip->nlink;
+    const rdrop_t *e = rd_find(k, ip->ino);
+    if (e == NULL) return ip->nlink;
+    return ip->type == FS_IT_DIR || ip->nlink <= e->n ? 0u : ip->nlink - e->n;
+}
+
 /* ハンドルから引く(世代が違えば ESTALE)*/
 static int iget_fh(fs_t *fs, const vfs_fh_t *fh, fs_inode_t **ip, uint32_t *cb, vfs_op_t *op)
 {
@@ -167,7 +214,7 @@ static int iget_fh(fs_t *fs, const vfs_fh_t *fh, fs_inode_t **ip, uint32_t *cb, 
             osal_log(OSAL_LOG_WARN, "fs%d: ESTALE(inode %llx が無い、%s)\n", fs->node, (unsigned long long)fh->ino, vfs_op_name(op ? op->type : 0));
         return r;
     }
-    if ((*ip)->gen != fh->gen || (*ip)->nlink == 0) {
+    if ((*ip)->gen != fh->gen || fs_nlink_of(fs, *ip) == 0) {
         static uint32_t s_n2;
         if (fs->multi && s_n2++ < 8u)
             osal_log(OSAL_LOG_WARN, "fs%d: ESTALE(inode %llx の世代 %llu / ハンドル %llu、nlink %u、flags %x)\n", fs->node,
@@ -181,7 +228,7 @@ void fs_attr_of(fs_t *fs, const fs_inode_t *ip, vfs_attr_t *a)
 {
     a->type = ip->type;
     a->mode = ip->mode;
-    a->nlink = ip->nlink;
+    a->nlink = fs_nlink_of(fs, ip);
     a->uid = ip->uid;
     a->gid = ip->gid;
     a->size = ip->size;
@@ -2215,7 +2262,7 @@ full:
 
 /* ---- mount / unmount ---- */
 enum { MS_SB = 0, MS_REPLAY, MS_LOAD, MS_JSB, MS_ORPHAN, MS_DIRTY, MS_DIRTY_WAIT, MS_ROOT,
-       MS_FI_READ, MS_FI_APPLY, MS_FI_CLEAR, MS_FI_NEXT, MS_CKPT, MS_CKPT_WAIT, MS_FI_LOAD0, MS_BC_RESET, MS_FI_DROP, MS_AGMAP, MS_JSB_PUT };
+       MS_FI_READ, MS_FI_APPLY, MS_FI_CLEAR, MS_FI_NEXT, MS_CKPT, MS_CKPT_WAIT, MS_FI_LOAD0, MS_BC_RESET, MS_FI_DROP, MS_AGMAP, MS_JSB_PUT, MS_FI_RO };
 #define FI_CHUNK 32u   /* 解放の記録とノードの記録を 1 step に見る数(64 組なら 256 + 64 ブロックある)*/
 
 int g_fs_test_replay_few;   /* 陰性対照: 今のノードの数の組だけを再生する(段階 29.1)*/
@@ -2415,7 +2462,9 @@ static int op_mount(fs_t *fs, vfs_op_t *op)
             fs->fsid_disk = fs->sbc.fsid;
             fs->sbc.fsid = fs->fsid_view;
             FS_SET_RO(fs);
-            op->off = MS_ROOT;
+            rd_clear(fs);
+            op->off = MS_FI_READ;   /* 残っている記録を数えてから(U22)*/
+            op->p.d = 0;
             return 0;
         }
         op->off = MS_JSB_PUT;
@@ -2499,7 +2548,28 @@ static int op_mount(fs_t *fs, vfs_op_t *op)
         }
         if (miss) WAIT_EVENT(fs, op);
         op->p.d = x1;
-        if (x1 >= end) { op->off = MS_FI_APPLY; op->p.d = 0; }
+        if (x1 >= end) { op->off = fs->rdonly ? MS_FI_RO : MS_FI_APPLY; op->p.d = 0; }
+        return 0;
+    }
+    case MS_FI_RO: {
+        /* 読み出し専用(スナップショット): 当てていない「外した」の記録を数える(書かない)。1 step に 512 枠まで */
+        const uint64_t total = (uint64_t)fs->sbc.nsets * FS_FI_BLOCKS * FS_FI_PER_BLOCK;
+        for (uint32_t n = 0; op->p.d < total && n < 512u;) {
+            const uint32_t b = (uint32_t)(op->p.d / FS_FI_PER_BLOCK);
+            const int cb = fiblk_get(fs, b, op);
+            TRY(fs, op, cb);
+            const fs_fiblk_t *fb = (const fs_fiblk_t *)(const void *)fs_bdata(fs, (uint32_t)cb);
+            for (; op->p.d / FS_FI_PER_BLOCK == b && n < 512u; op->p.d++, n++) {
+                const fs_fient_t e = fb->e[op->p.d % FS_FI_PER_BLOCK];
+                const uint32_t kind = FS_FI_KIND(e.meta), owner = (e.meta >> 8) & 0xFFu;
+                if (e.len == 0 || (kind != FS_FI_K_DROP && kind != FS_FI_K_DROPDIR) || owner >= fs->sbc.nsets) continue;
+                const int dn = fi_done(fs, owner, b / FS_FI_BLOCKS, e.seq, op);
+                TRY(fs, op, dn);
+                if (!dn) rd_add(fs, e.pblk);
+                n += 3u;
+            }
+        }
+        if (op->p.d >= total) op->off = MS_ROOT;
         return 0;
     }
     case MS_FI_APPLY: {

@@ -2144,7 +2144,8 @@ int fs_order_test(uint32_t seed0, int count, int nops, uint32_t reorder_us)
  * 終わっていなければ「入らない」(止められて txn に入れない)とモデルから正しい中身を決める。像ごとに:
  *   fsck が誤り 0、SB が clean、ジャーナルに再生する txn が無い(= 再生が要らない)、
  *   読み出し専用で mount でき(再生が要る像は断る)、中身がモデルと一致する。
- * mode 1 = freeze せずに取る、mode 2 = freeze が新しい変更を止めない(陰性対照: 再生が要る像が出る)。*/
+ * mode 1 = freeze せずに取る、mode 2 = freeze が新しい変更を止めない(陰性対照: 再生が要る像が出る)。
+ * mode 3 = ほかのノードから受けた記録を当てるのを 100 ms 遅らせる(像に当てていない記録が残る。U22。複数ノードで流す)。*/
 static volatile int s_snap_done;
 static int s_snap_st;
 static void snap_cb(void *arg, int st) { (void)arg; s_snap_st = st; s_snap_done = 1; }
@@ -2167,9 +2168,11 @@ static void tick_us(uint32_t us)
 
 int fs_snap_test(uint32_t seed, int nops, int every, int mode)
 {
-    static const char *const s_modename[] = { "", "(陰性対照: freeze せずに取る)", "(陰性対照: freeze が新しい変更を止めない)" };
+    static const char *const s_modename[] = { "", "(陰性対照: freeze せずに取る)", "(陰性対照: freeze が新しい変更を止めない)", "(記録を当てるのを遅らせる)" };
     if (every < 2) every = 2;
-    uart_printf("[fssnap] 種 %u、操作 %d 回、%d 回ごとにスナップショット%s\n", seed, nops, every, s_modename[mode & 3]);
+    uart_printf("[fssnap] 種 %u、操作 %d 回、%d 回ごとにスナップショット%s\n", seed, nops, every, s_modename[mode]);
+    const int neg = mode == 1 || mode == 2;
+    int recs = 0, pend_imgs = 0;
     if (vols_fresh(64) != 0) return -1;
     if (fs_mkfs(blk_emul_ops(), s_T, &s_mkopt) != 0) { uart_printf("[fssnap] !! mkfs\n"); return -1; }
     if (do_mount(s_T) != 0) { uart_printf("[fssnap] !! mount\n"); return -1; }
@@ -2177,6 +2180,7 @@ int fs_snap_test(uint32_t seed, int nops, int every, int mode)
     model_reset(&s_m);
     s_rng = seed ? seed : 1u;
     g_fs_test_freeze_nostop = mode == 2;
+    g_fs_test_filate_us = mode == 3 ? 100000u : 0u;
     const blk_ops_t *bo = blk_emul_ops();
     static vfs_op_t bop;
     static uint8_t bbuf[M_FMAX + 4096];
@@ -2255,6 +2259,8 @@ int fs_snap_test(uint32_t seed, int nops, int every, int mode)
         fs_fsck_t fr;
         const int fk = fsck_vol(sv, 1, &fr);
         int ok = fk == 0 && fr.sb_clean && fr.jnl_pending == 0;
+        recs += (int)fr.fi_pending;
+        pend_imgs += fr.fi_pending != 0;
         if (fk != 0) fsck_bad++;
         if (fr.jnl_pending || !fr.sb_clean) replay_need++;
         s_done = 0;
@@ -2267,14 +2273,14 @@ int fs_snap_test(uint32_t seed, int nops, int every, int mode)
             ok = 0;
         } else {
             s_tfs = sid;
-            const int e = compare_fs(&s_ma, in ? NULL : &s_mb, (!in && data_op) ? o.b : -1, mode != 0);
+            const int e = compare_fs(&s_ma, in ? NULL : &s_mb, (!in && data_op) ? o.b : -1, neg);
             s_tfs = 0;
-            if (e) { cmp_bad++; ok = 0; if (mode == 0) uart_printf("  NG 像 %s(操作 %d %s、%s)の中身がモデルと %d 個違う\n", name, i, s_mkname[o.kind], in ? "入った" : "入らない", e); }
+            if (e) { cmp_bad++; ok = 0; if (!neg) uart_printf("  NG 像 %s(操作 %d %s、%s)の中身がモデルと %d 個違う\n", name, i, s_mkname[o.kind], in ? "入った" : "入らない", e); }
             s_done = 0;
             if (ufs_unmount_ex(sid, blk_cb, NULL) != 0 || wait_done(30000) != 0 || s_status != 0) { uart_printf("  NG 像の unmount\n"); fails++; }
         }
         if (ok) clean++;
-        else if (mode == 0) {
+        else if (!neg) {
             uart_printf("  NG 像 %s(操作 %d %s、%s): fsck %s、SB %s、再生の要る txn %u、mount %d\n", name, i, s_mkname[o.kind],
                         in ? "入った" : "入らない", fk == 0 ? "誤り無し" : "誤りあり", fr.sb_clean ? "clean" : "dirty", fr.jnl_pending, ms);
             fails++;
@@ -2282,6 +2288,7 @@ int fs_snap_test(uint32_t seed, int nops, int every, int mode)
         blk_emul_vol_delete(sv);
     }
     g_fs_test_freeze_nostop = 0;
+    if (g_fs_test_filate_us) { g_fs_test_filate_us = 0; tick_us(20000); }   /* 遅らせた分を当て終える */
     const int e = compare_fs(&s_m, NULL, -1, 0);
     if (e) { uart_printf("  NG 最後の比較で差 %d 個\n", e); fails++; }
     const fs_stat_t *st = &g_fs[0].st;
@@ -2292,19 +2299,134 @@ int fs_snap_test(uint32_t seed, int nops, int every, int mode)
     const int fk = fsck_vol(s_T, 0, NULL);
     uart_printf("  像 %d 個: きれい %d、再生が要る %d、読み出し専用の mount を断った %d、中身が違う %d、fsck の誤り %d、"
                 "操作が像に入った %d / 入らない %d\n", rounds, clean, replay_need, mount_refused, cmp_bad, fsck_bad, inc, notinc);
+    uart_printf("  当てていない記録の残る像 %d 個(記録 %d 件)\n", pend_imgs, recs);
     uart_printf("  入った操作:");
     for (int k = 1; k <= MK_SEEK; k++) if (kinds_in[k]) uart_printf(" %s %d", s_mkname[k], kinds_in[k]);
     uart_printf("、入らない操作:");
     for (int k = 1; k <= MK_SEEK; k++) if (kinds_out[k]) uart_printf(" %s %d", s_mkname[k], kinds_out[k]);
     uart_printf("\n");
-    if (mode == 0) {
-        const int pass = fails == 0 && rounds > 0 && clean == rounds && u == 0 && fk == 0;
+    if (!neg) {
+        const int pass = fails == 0 && rounds > 0 && clean == rounds && u == 0 && fk == 0 && (mode != 3 || pend_imgs > 0);
         uart_printf("[fssnap] %s\n", pass ? "合格" : "不合格");
         return pass ? 0 : -1;
     }
     const int det = fails == 0 && u == 0 && fk == 0 && clean < rounds;
     uart_printf("[fssnap] 像 %d 個のうち %d 個がきれいでない -- %s\n", rounds, rounds - clean, det ? "陰性対照どおり" : "陰性対照にならない");
     return det ? 0 : -1;
+}
+
+/* ---- ハードリンクを消した直後の像の nlink(U22)----
+ * ファイル 32 個に名前を 3 つずつ付け、1・2・3 個を消した直後(受け持ちのノードが記録を当てる前)に像を取る。読み出し専用で mount し、
+ * nlink が 2・1・消えた(ESTALE)・3 と見えること。残りの記録を引かない形(陰性対照)では合わないこと。複数ノードで流す(参加の数を固定しないと、
+ * 1 つのノードが全部を受け持って記録が残らない回がある。陰性対照の数は tools/selftest_nonic.sh が見る)*/
+#define SL_N 32
+static vfs_fh_t s_sl[SL_N];
+static int sl_check(uint64_t fsid, int show)
+{
+    int ng = 0;
+    for (int i = 0; i < SL_N; i++) {
+        const int left = i % 4 == 3 ? 3 : 2 - i % 4;
+        vfs_op_t op;
+        memset(&op, 0, sizeof(op));
+        op.type = VFS_OP_GETATTR; op.fh = s_sl[i]; op.fh.fsid = fsid;
+        const int st = run_op(&op);
+        if (left == 0 ? st == VFS_ESTALE : st == VFS_OK && (int)op.attr.nlink == left) continue;
+        ng++;
+        if (show) uart_printf("  NG ファイル %d: %d、nlink %u(正しくは %d)\n", i, st, st == VFS_OK ? op.attr.nlink : 0u, left);
+    }
+    return ng;
+}
+int fs_snap_link_test(void)
+{
+    static const char pre[3] = { 'f', 'l', 'm' };
+    int bad = 0;
+    vfs_fh_t root, dir;
+    char nm[16];
+    uart_printf("[fssnaplink] ファイル %d 個、ノード %u\n", SL_N, fs_node_cfg_count());
+    if (vols_fresh(64) != 0 || fs_mkfs(blk_emul_ops(), s_T, &s_mkopt) != 0 || do_mount(s_T) != 0) { uart_printf("[fssnaplink] 不合格(用意)\n"); return -1; }
+    (void)vfs_root(0, &root);
+    if (lane_create(&root, "d", 1, &dir) != VFS_OK) bad++;
+    for (int i = 0; i < SL_N && !bad; i++) {
+        snprintf(nm, sizeof(nm), "f%d", i);
+        if (lane_create(&dir, nm, 0, &s_sl[i]) != VFS_OK) bad++;
+        for (int k = 1; k < 3 && !bad; k++) {
+            vfs_op_t op;
+            memset(&op, 0, sizeof(op));
+            snprintf(nm, sizeof(nm), "%c%d", pre[k], i);
+            op.type = VFS_OP_LINK; op.fh = s_sl[i]; op.fh2 = dir; op.name = nm;
+            if (run_op(&op) != VFS_OK) bad++;
+        }
+    }
+    if (bad) uart_printf("  NG 用意\n");
+    tick_us(20000);
+    g_fs_test_filate_us = 5000000u;
+    for (int i = 0; i < SL_N; i++)
+        for (int k = 0; k < 3 && i % 4 != 3 && k <= i % 4; k++) {
+            vfs_op_t op;
+            memset(&op, 0, sizeof(op));
+            snprintf(nm, sizeof(nm), "%c%d", pre[k], i);
+            op.type = VFS_OP_REMOVE; op.fh = dir; op.name = nm;
+            if (run_op(&op) != VFS_OK) { uart_printf("  NG 削除 %s\n", nm); bad++; }
+        }
+    /* 像を取る */
+    const blk_ops_t *bo = blk_emul_ops();
+    blk_snap_t list[8];
+    blk_vol_t sv = 0;
+    ufs_fs_t sid = 0;
+    fs_fsck_t fr;
+    s_snap_done = 0;
+    if (ufs_freeze(0, snap_cb, NULL) != 0 || wait_flag(&s_snap_done, 20000) != 0 || s_snap_st != 0) { uart_printf("  NG freeze\n"); bad++; }
+    s_snap_done = 0;
+    if (bo->snap_create(s_T, "sl", snap_cb, NULL) != BLK_OK || wait_flag(&s_snap_done, 20000) != 0 || s_snap_st != 0) { uart_printf("  NG スナップショット\n"); bad++; }
+    s_snap_done = 0;
+    if (ufs_thaw_ex(0, snap_cb, NULL) != 0 || wait_flag(&s_snap_done, 20000) != 0 || s_snap_st != 0) { uart_printf("  NG thaw\n"); bad++; }
+    g_fs_test_filate_us = 0;
+    const int ns = bo->snap_list(s_T, list, 8);
+    for (int k = 0; k < ns; k++) if (!strcmp(list[k].name, "sl")) (void)bo->snap_open(s_T, list[k].id, &sv);
+    memset(&fr, 0, sizeof(fr));
+    if (fsck_vol(sv, 1, &fr) != 0) { uart_printf("  NG 像の fsck\n"); bad++; }
+    s_done = 0;
+    s_status = -999;
+    const uint64_t view = g_fs[0].sbc.fsid ^ 0x5300000000000001ull;
+    if (ufs_mount_snap(sv, 0, "sl", view, &sid, blk_cb, NULL) != 0 || wait_done(30000) != 0 || s_status != 0) { uart_printf("  NG 像の mount %d\n", s_status); bad++; }
+    else {
+        s_tfs = sid;
+        bad += sl_check(view, 1);
+        g_fs_test_nordrop = 1;
+        const int neg = sl_check(view, 0);
+        g_fs_test_nordrop = 0;
+        s_tfs = 0;
+        uart_printf("  像に残った記録 %u 件。引かない形で合わないもの %d 個\n", fr.fi_pending, neg);
+        s_done = 0;
+        if (ufs_unmount_ex(sid, blk_cb, NULL) != 0 || wait_done(30000) != 0 || s_status != 0) { uart_printf("  NG 像の unmount\n"); bad++; }
+    }
+    blk_emul_vol_delete(sv);
+    tick_us(20000);
+    bad += sl_check(g_fs[0].sbc.fsid, 1);   /* 本体: 当て終えれば合う */
+    /* 参考: 本体で、消した答えの直後に見た nlink(記録が届く前なら 1 多い)と、合うまでの時間 */
+    int stale = 0, tries = 0;
+    uint64_t wmax = 0;
+    for (int i = 3; i < SL_N; i += 4, tries++) {
+        vfs_op_t op;
+        memset(&op, 0, sizeof(op));
+        snprintf(nm, sizeof(nm), "f%d", i);
+        op.type = VFS_OP_REMOVE; op.fh = dir; op.name = nm;
+        if (run_op(&op) != VFS_OK) { bad++; continue; }
+        const uint64_t t0 = timer_now();
+        for (int n = 0;; n++) {
+            memset(&op, 0, sizeof(op));
+            op.type = VFS_OP_GETATTR; op.fh = s_sl[i];
+            if (run_op(&op) != VFS_OK || timeout_ms(t0, 2000)) { uart_printf("  NG ファイル %d の nlink が減らない\n", i); bad++; break; }
+            if (op.attr.nlink == 2u) break;
+            if (n == 0) stale++;
+        }
+        const uint64_t us = get_us_from(t0);
+        if (us > wmax) wmax = us;
+    }
+    uart_printf("  (参考)本体で消した直後に nlink が古かった %d / %d 個、合うまで最長 %llu us\n", stale, tries, (unsigned long long)wmax);
+    if (do_unmount() != 0 || fsck_vol(s_T, 1, &fr) != 0) { uart_printf("  NG unmount / fsck\n"); bad++; }
+    uart_printf("[fssnaplink] %s\n", bad == 0 ? "合格" : "不合格");
+    return bad == 0 ? 0 : 1;
 }
 
 /* ---- (段階 7)ブロック側に断られた読みが止まらないこと ----

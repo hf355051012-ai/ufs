@@ -36,7 +36,7 @@ static int iget_fh(fs_t *fs, const vfs_fh_t *fh, fs_inode_t **ip, uint32_t *cb, 
     if (fh->fsid != fs->sbc.fsid) return -VFS_ESTALE;
     const int r = fs_iget(fs, fh->ino, ip, cb, op);
     if (r < 0) return r;
-    if ((*ip)->gen != fh->gen || (*ip)->nlink == 0) return -VFS_ESTALE;
+    if ((*ip)->gen != fh->gen || fs_nlink_of(fs, *ip) == 0) return -VFS_ESTALE;
     return 0;
 }
 

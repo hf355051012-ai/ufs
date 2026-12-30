@@ -8,6 +8,7 @@ int  fs_crash_test(uint32_t seed, int nops, int stride);
 int  fs_nodechg_test(uint32_t seed, int nops, int stride, int few, int big);   /* 段階 29.1。落とした後にノードの数を変えて mount する */
 int  fs_lane_test(int nfiles, int phase);   /* レーン(段階 16.2)*/
 int  fs_orph_test(int nfiles);
+int  fs_snap_link_test(void);   /* U22 */
 int  fs_name_test(uint32_t seed, int rounds);
 int  fs_ext_test(uint32_t seed, int rounds);
 int  fs_big_test(uint32_t gib, uint32_t ag);     /* 大きいボリューム(版 4)*/

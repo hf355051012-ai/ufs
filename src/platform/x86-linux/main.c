@@ -1674,14 +1674,16 @@ static void dispatch(char *line)
         (void)fs_mff_test(arg);
     } else if (!strcmp(line, "fsmfs")) {
         (void)fs_mfs_test(!strcmp(arg, "noidle"));   /* 段階 17.1c: 複数の本体の FS */
+    } else if (!strcmp(line, "fssnaplink")) {
+        (void)fs_snap_link_test();   /* U22 */
     } else if (!strcmp(line, "fssnap")) {
-        /* fssnap <種> <回数> <間隔> [nofreeze|nostop](段階 7)*/
+        /* fssnap <種> <回数> <間隔> [nofreeze|nostop|late](段階 7。late は U22 で、複数ノードで流す)*/
         unsigned long seed = 1;
         long nops = 400, every = 10;
         char mode[16] = "";
         (void)sscanf(arg, "%lu %ld %ld %15s", &seed, &nops, &every, mode);
         (void)fs_snap_test((uint32_t)seed, nops > 0 ? (int)nops : 400, every > 1 ? (int)every : 10,
-                           !strcmp(mode, "nofreeze") ? 1 : !strcmp(mode, "nostop") ? 2 : 0);
+                           !strcmp(mode, "nofreeze") ? 1 : !strcmp(mode, "nostop") ? 2 : !strcmp(mode, "late") ? 3 : 0);
     } else if (!strcmp(line, "fsmodel") || !strcmp(line, "fscrash") || !strcmp(line, "fsreuse") || !strcmp(line, "fstorn") || !strcmp(line, "fsconc") || !strcmp(line, "fsdir") || !strcmp(line, "fssb") || !strcmp(line, "fsorder")) {
         char *e1;
         const unsigned long seed = strtoul(arg, &e1, 0);
