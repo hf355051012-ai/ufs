@@ -154,6 +154,7 @@ void fs_core_bind(fs_t *fs, uint32_t node)
     const uint32_t x = fs >= &g_fs[0] && fs < &g_fs[FS_MAX_MOUNTS] ? (uint32_t)(fs - g_fs) : fs->sh->id;
     fs_core_t *cr = &g_fs_core[node];
     fs->cr = cr;
+    fs->cn = node;
     fs->use = &cr->use[x];
     fs->use->fs = fs;
     fs->use->hs = x * 0x9E3779B1u;

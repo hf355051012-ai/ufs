@@ -212,7 +212,9 @@ int fs_resize_step(fs_t *fs, vfs_op_t *op)
     switch (op->off) {
     case RS_START: {
         blk_vol_info_t vi;
+        if (fs->multi && !fs->frozen && !fs->ro && !fs->sh->unmounting && (fs->sh->nn != fs->sh->nt || fs->sh->pt_chg)) POLL(op);   /* 参加・離脱の途中は待つ。引き継ぎの途中と取り違えて断らない(段階 29.3c)*/
         if (fs->frozen || (fs->multi && !fs_node_all_up(fs->sh))) FAIL(op, VFS_EBUSY);
+        if (fs->multi && !fs->ro && !fs_part_ready(fs->sh)) POLL(op);
         if (ld(&fs->sh->live.seq) != ld(&fs->sh->sz.seq) || fs_size_pending(fs->sh)) FAIL(op, VFS_EBUSY);   /* 前の変更がまだ行き渡っていない(引き継ぎの後)*/
         if (fs->ops->vol_info(fs->vol, &vi) != BLK_OK) FAIL(op, VFS_EIO);
         const uint64_t vb = vi.nblk / FS_BLOCK_LBAS, t = fs->rsz_arg ? fs->rsz_arg / FS_BLOCK_LBAS : vb;
@@ -248,7 +250,7 @@ int fs_resize_step(fs_t *fs, vfs_op_t *op)
         if (mr < 0) FAIL(op, -mr);
         if (g_fs_test_rsz_nodesc) fs->rsz_pos = fs->sh->rq.ag_count;
         const int fin = write_agds(fs, op);
-        for (uint32_t ag = p0; ag < fs->rsz_pos; ag++) fs_alloc_clear_ag(fs->sh, ag);
+        for (uint32_t ag = p0; ag < fs->rsz_pos; ag++) { fs_alloc_clear_ag(fs->sh, ag); __atomic_store_n(fs_ago(fs->sh, ag), (uint8_t)(ag % fs->sh->nn), __ATOMIC_RELEASE); }   /* 参加するノードは変わる(段階 29.3c)*/
         if (fin) op->off = RS_AGD_WAIT;
         POLL(op);
     }
@@ -280,6 +282,9 @@ int fs_resize_step(fs_t *fs, vfs_op_t *op)
                  (unsigned long long)get_us_from(fs->rsz_t0));
         FAIL(op, VFS_OK);
     case RS_CAP: {
+        if (fs->failed || fs->sh->shut) FAIL(op, VFS_EIO);
+        if (fs->sh->unmounting) FAIL(op, VFS_EBUSY);
+        if (fs->multi && !fs_node_all_up(fs->sh)) POLL(op);   /* 引き継ぎの間は、止まったノードの AG の空きを数え直している: 使用量が多く見える */
         /* 先に見せる空きを減らしてから使用量を見る(並行する書きが、見た後に上限を超えないように)*/
         fs->rsz_hid = fs_size_hidden(fs);
         if (fs->rsz_arg <= sb->fixed_blocks) FAIL(op, VFS_ENOSPC);
@@ -292,6 +297,7 @@ int fs_resize_step(fs_t *fs, vfs_op_t *op)
         uint32_t cb2 = 0;
         if (cap < sb->cap_blocks && fr < hid) {
             st(&fs->sh->live.hidden, fs->rsz_hid);
+            if (fs->multi && !fs_node_all_up(fs->sh)) { op->off = RS_CAP; POLL(op); }   /* 見ている間に引き継ぎが始まった: 済んでから見直す */
             osal_log(OSAL_LOG_WARN, "fs: 縮小を断る: 使用量が %llu MiB で、新しい上限 %llu MiB を超えている\n",
                      (unsigned long long)((sb->nblocks - fr) / mib), (unsigned long long)(cap / mib));
             FAIL(op, VFS_ENOSPC);
@@ -332,5 +338,5 @@ void fs_size_event_poll(fs_t *fs)
     if (v == 0 || !fs->mounted || fs->frozen || fs->ctl_op.p.in_list || (fs->sh->sz_ev_t && !timeout_ms(fs->sh->sz_ev_t, 20))) return;
     fs->sh->sz_ev_t = timer_now();
     fs->sh->sz_ev_run = v;
-    (void)ufs_resize(fs->sh->id, v - 1u, ev_done, fs->sh);
+    (void)fs_ctl_resize(fs, v - 1u, ev_done, fs->sh);
 }

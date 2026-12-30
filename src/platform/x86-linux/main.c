@@ -1658,6 +1658,11 @@ static void dispatch(char *line)
         unsigned d = 64, ms = 2000, nf = 4096;
         (void)sscanf(arg, "%u %u %u", &d, &ms, &nf);
         (void)fs_load_test(d, ms, nf);
+    } else if (!strcmp(line, "fspart")) {
+        unsigned nf = 256, nl = 8;
+        (void)sscanf(arg, "%u %u", &nf, &nl);
+        if (!strncmp(arg, "stop", 4)) (void)fs_part_stop_test();
+        else (void)fs_part_test(nf, nl);
     } else if (!strcmp(line, "fsmax")) {
         unsigned nf = 256, ms = 4000;
         int st = 0;

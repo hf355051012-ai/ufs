@@ -78,7 +78,7 @@ uint32_t fs_bm_lrun(const uint8_t *m, uint32_t nbits)
 /* ---- 解放待ちの枠 ---- */
 /* 枠はノードごとで、そのノードの全部の FS が分け合う(段階 17.1b)。鍵は(FS の番号、ビットマップの通し番号)*/
 typedef struct { uint32_t key, n; uint16_t hn, fsi; uint8_t hot, rsv[3]; } bfm_t;   /* key = ビットマップの通し番号 + 1(0 = 空き)、fsi = FS の番号 */
-static uint64_t (*s_bfb)[FS_BFR_WORDS];      /* [ノード * FS_BFR + 枠] */
+static uint64_t (*s_bfb)[FS_BFR_WORDS];      /* [組 * FS_BFR + 枠] */
 static bfm_t     *s_bfm;
 static uint16_t (*s_bfh)[1024];              /* [ノード] */
 #define FS_BFR g_fs_sz.bfr
@@ -90,20 +90,20 @@ void fs_alloc_cmem(cmem_t *m, const fs_sizes_t *z)
 }
 /* ノードごとの空きの鎖の先頭(番号 + 1)と数。隣のノードとキャッシュラインを分ける(同じラインだと、同時の mount で 1 step 130 us)*/
 static struct { uint32_t head, n; } __attribute__((aligned(64))) s_bfc[FS_NODES_MAX];
-#define BFM(fs, i)  (&s_bfm[(size_t)(fs)->node * FS_BFR + (i)])
-#define BFB(fs, i)  ((uint8_t *)(void *)s_bfb[(size_t)(fs)->node * FS_BFR + (i)])
+#define BFM(fs, i)  (&s_bfm[(size_t)(fs)->cn * FS_BFR + (i)])
+#define BFB(fs, i)  ((uint8_t *)(void *)s_bfb[(size_t)(fs)->cn * FS_BFR + (i)])
 static uint8_t s_bf_init[FS_NODES_MAX];   /* 空きの鎖を作ってある */
 static inline uint32_t bf_h(uint32_t fsi, uint32_t g) { return ((g + fsi * 0x01000193u) * 0x9E3779B1u) >> 22; }
 
 static int bf_find(fs_t *fs, uint32_t g)
 {
-    for (uint32_t i = s_bfh[fs->node][bf_h(fs->sh->id, g)]; i; i = BFM(fs, i - 1u)->hn)
+    for (uint32_t i = s_bfh[fs->cn][bf_h(fs->sh->id, g)]; i; i = BFM(fs, i - 1u)->hn)
         if (BFM(fs, i - 1u)->key == g + 1u && BFM(fs, i - 1u)->fsi == fs->sh->id) return (int)(i - 1u);
     return -1;
 }
 static void bf_link(fs_t *fs, uint32_t i)
 {
-    uint16_t *h = &s_bfh[fs->node][bf_h(BFM(fs, i)->fsi, BFM(fs, i)->key - 1u)];
+    uint16_t *h = &s_bfh[fs->cn][bf_h(BFM(fs, i)->fsi, BFM(fs, i)->key - 1u)];
     BFM(fs, i)->hn = *h;
     *h = (uint16_t)(i + 1u);
 }
@@ -111,11 +111,11 @@ static int bf_get(fs_t *fs, uint32_t g)
 {
     const int f = bf_find(fs, g);
     if (f >= 0) return f;
-    const uint32_t h = s_bfc[fs->node].head;
+    const uint32_t h = s_bfc[fs->cn].head;
     if (h == 0) return -1;
     bfm_t *m = BFM(fs, h - 1u);
-    s_bfc[fs->node].head = m->hn;
-    s_bfc[fs->node].n--;
+    s_bfc[fs->cn].head = m->hn;
+    s_bfc[fs->cn].n--;
     m->n = 0;
     m->hot = 0;
     m->fsi = (uint16_t)fs->sh->id;
@@ -127,23 +127,23 @@ static void bf_free1(fs_t *fs, uint32_t i)
 {
     bfm_t *m = BFM(fs, i);
     __atomic_store_n(&m->key, 0u, __ATOMIC_RELEASE);
-    m->hn = s_bfc[fs->node].head;
-    s_bfc[fs->node].head = (uint16_t)(i + 1u);
-    s_bfc[fs->node].n++;
+    m->hn = s_bfc[fs->cn].head;
+    s_bfc[fs->cn].head = (uint16_t)(i + 1u);
+    s_bfc[fs->cn].n++;
 }
 /* 使わなくなった枠を返す(n = 0 のときビットは全部 0)*/
 static void bf_put(fs_t *fs, uint32_t i)
 {
     bfm_t *m = BFM(fs, i);
     if (m->n || m->hot) return;
-    uint16_t *pp = &s_bfh[fs->node][bf_h(m->fsi, m->key - 1u)];
+    uint16_t *pp = &s_bfh[fs->cn][bf_h(m->fsi, m->key - 1u)];
     while (*pp && *pp != i + 1u) pp = &BFM(fs, *pp - 1u)->hn;
     if (*pp) *pp = m->hn;
     bf_free1(fs, i);
 }
 static void bf_mark(fs_t *fs, uint32_t i, uint32_t off, uint32_t len, int v)
 {
-    uint64_t *b = s_bfb[(size_t)fs->node * FS_BFR + (i)];
+    uint64_t *b = s_bfb[(size_t)fs->cn * FS_BFR + (i)];
     uint32_t d = 0;
     while (len) {
         const uint32_t sh = off & 63u;
@@ -203,7 +203,9 @@ static inline int ag_mine(const fs_t *fs, uint32_t ag)
 {
     return fs_node_ag_own(fs->sh, ag) == (uint32_t)fs->node && fs_agt(fs->sh, ag)->cnt == (uint32_t)fs->node + 1u;
 }
-static inline int ag_alloc_ok(const fs_t *fs, uint32_t ag) { return ag_mine(fs, ag) && (int32_t)ag != fs->giving; }
+/* 渡す途中(1 個ずつの譲り渡しか、まとめて渡す分。段階 29.3c)*/
+static inline int gv_hit(const fs_t *fs, uint32_t ag) { return (int32_t)ag == fs->giving || (fs->gv_nt != 0u && ag % fs->gv_nt != (uint32_t)fs->node); }
+static inline int ag_alloc_ok(const fs_t *fs, uint32_t ag) { return ag_mine(fs, ag) && !gv_hit(fs, ag); }
 static inline uint64_t own_get(const fs_t *fs, uint32_t k) { return __atomic_load_n(&fs->sh->own[k].v, __ATOMIC_RELAXED); }
 
 uint64_t fs_free_blocks_total(fs_t *fs)
@@ -211,14 +213,15 @@ uint64_t fs_free_blocks_total(fs_t *fs)
     if (fs->rdonly) return fs->ro_free;
     uint64_t n = 0;
     for (uint32_t k = 0; k < fs->sh->nn; k++) n += own_get(fs, k);
-    return n;
+    const int64_t tr = __atomic_load_n(&fs->sh->own_tr, __ATOMIC_ACQUIRE);   /* まとめて渡す途中の分(段階 29.3c)*/
+    return tr > 0 ? n + (uint64_t)tr : n;
 }
 uint64_t fs_free_blocks(fs_t *fs)
 {
     if (!fs->multi) return fs_free_blocks_total(fs);
     /* 自分が割り当てられる分。メタデータの予備は空きに数えられているがデータには使えないので引く
      * (引かないと、予備しか残っていないときに AG を求めず、割り当てが空き無しになった。2026-12-13)*/
-    const uint64_t n = own_get(fs, (uint32_t)fs->node), g = (fs->giving >= 0 ? fs_agt(fs->sh, (uint32_t)fs->giving)->free : 0u) + (uint64_t)fs->npool;
+    const uint64_t n = own_get(fs, (uint32_t)fs->node), g = (fs->giving >= 0 ? fs_agt(fs->sh, (uint32_t)fs->giving)->free : 0u) + (fs->gv_nt ? fs->gv_free : 0u) + (uint64_t)fs->npool;
     return n > g ? n - g : 0u;
 }
 uint64_t fs_reserved_blocks(fs_t *fs) { return fs_size_total(fs) / 20u; }
@@ -622,12 +625,12 @@ static inline int free_local(const fs_t *fs, uint32_t ag) { return !fs->multi ||
 /* その場で空けられるか(ビットマップと要約がメモリにあり、枠・一覧・txn に余地がある)。cb は 3 つの番号(NULL 可)*/
 static int free_direct(fs_t *fs, uint32_t ag, uint32_t g, uint32_t cb[3])
 {
-    if ((int32_t)ag == fs->giving || (fs->multi && !ag_mine(fs, ag))) return 0;
+    if ((fs->multi && !ag_mine(fs, ag)) || gv_hit(fs, ag)) return 0;
     const uint32_t j = g % fs->sbc.ag_nbm;
     const int b = cb_valid(fs, fs_bmap_blk(&fs->sbc, ag, j));
     const int s = b < 0 ? -1 : cb_valid(fs, fs_sum_blk(&fs->sbc, ag, j / (uint32_t)FS_SUM_PER_BLOCK));
     if (s < 0 || fs->nbusy >= FS_BUSY_MAX) return 0;
-    if (s_bfc[fs->node].n == 0 && bf_find(fs, g) < 0) return 0;
+    if (s_bfc[fs->cn].n == 0 && bf_find(fs, g) < 0) return 0;
     if (fs->tx[fs->run].nblocks + 3u > (fs->fi_loaded ? TXN_FREE_LIM : FS_TXN_MAX_BLOCKS)) return 0;
     fs->cbs[b].lru = fs->cbs[s].lru = fs->cr->lru_tick;
     const int d = agd_res(fs, ag);
@@ -650,11 +653,11 @@ int fs_free_prep(fs_t *fs, uint64_t pblk, uint32_t len, vfs_op_t *op)
         pblk += c;
         len -= c;
         if (!free_local(fs, ag)) continue;
-        if ((int32_t)ag == fs->giving || (fs->multi && !ag_mine(fs, ag))) { ret = FS_POLL; continue; }
-        if (s_bfc[fs->node].n < 40u && s_bfc[fs->node].n < g_fs_bfr_max / 4u && bf_find(fs, g) < 0) {
+        if ((fs->multi && !ag_mine(fs, ag)) || gv_hit(fs, ag)) { ret = FS_POLL; continue; }
+        if (s_bfc[fs->cn].n < 40u && s_bfc[fs->cn].n < g_fs_bfr_max / 4u && bf_find(fs, g) < 0) {
             fs_busy_release(fs, fs->committed_seq, 0);
             if (fs->multi) fs_node_round_want(fs->sh, fs_node_round(fs->sh) + 2u); else if (!fs->ckpt_state && fs->nbusy) fs->ckpt_req = 1;
-            if (s_bfc[fs->node].n == 0) { ret = FS_POLL; continue; }
+            if (s_bfc[fs->cn].n == 0) { ret = FS_POLL; continue; }
         }
         const int s = sum_res(fs, ag, j / (uint32_t)FS_SUM_PER_BLOCK, op);
         const int b = s < 0 ? s : bm_res(fs, ag, j, (uint32_t)s, op);
@@ -865,8 +868,10 @@ uint32_t fs_lane_pick(fs_t *fs, uint64_t parent, uint64_t cookie)
 {
     const uint32_t h = (uint32_t)((parent * 0x9E3779B97F4A7C15ull) >> 40) + (uint32_t)((cookie >> 16) & 7u);
     if (!fs->multi) return h % fs->sbc.nlanes;
-    fs_lanes_sync(fs);   /* 受け持ちは変わる(段階 29.3b)。最後の 1 本は渡さないので空にならない */
-    return fs->nmyl ? fs->mylane[h % fs->nmyl] : 0u;
+    fs_lanes_sync(fs);   /* 受け持ちは変わる(段階 29.3b)*/
+    if (fs->nmyl) return fs->mylane[h % fs->nmyl];
+    /* 抜けるノードが最後のレーンを渡している(段階 29.3c): 受けた操作が終わるまでは、まだ自分のもの。1 本も無ければ範囲の外を返す */
+    return fs->nlg ? fs->lg[h % fs->nlg].lane : FS_LANES_MAX;
 }
 
 /* レーンの記録(受け持つノードだけが読み書きする)を揃える。キャッシュの番号 / FS_MISS / -VFS_EIO。前は mount で全部を読んで固定していた。
@@ -921,24 +926,24 @@ static int bf_alone(const fs_t *fs)
 static void bf_rebuild(fs_t *fs)
 {
     fs->bf_all = 1;
-    s_bf_own[fs->node] = (uint16_t)(fs->sh->id + 1u);
-    s_bf_init[fs->node] = 0;
-    kmemset(s_bfh[fs->node], 0, sizeof(s_bfh[0]));
-    s_bfc[fs->node].head = 0;
-    s_bfc[fs->node].n = 0;
+    s_bf_own[fs->cn] = (uint16_t)(fs->sh->id + 1u);
+    s_bf_init[fs->cn] = 0;
+    kmemset(s_bfh[fs->cn], 0, sizeof(s_bfh[0]));
+    s_bfc[fs->cn].head = 0;
+    s_bfc[fs->cn].n = 0;
 }
 /* 下りる: 持っている枠を返す(返さないと、同じ番号の FS を次に mount するまで、ほかの FS が使えない)。1 = 続きがある */
 int fs_alloc_detach(fs_t *fs)
 {
     if (fs->rdonly) return 0;   /* スナップショットは枠を持たない(番号は本体と同じ)*/
-    const uint32_t nd = (uint32_t)fs->node;
+    const uint32_t nd = fs->cn;
     fs->cr->rset[fs->sh->id / 64u] &= ~(1ull << (fs->sh->id & 63u));
     if (s_bf_own[nd] == fs->sh->id + 1u) { s_bf_own[nd] = 0; return 0; }   /* 作り直しの途中で終わった: 次の FS が作り直す */
     if (!s_bf_init[nd]) return 0;
     for (unsigned k = 0, n = 0; fs->bf_rel < FS_BFR && k < 256u && n < 16u; k++, fs->bf_rel++) {
         bfm_t *m = BFM(fs, fs->bf_rel);
         if (m->key == 0 || m->fsi != fs->sh->id) continue;
-        kmemset(s_bfb[(size_t)fs->node * FS_BFR + (fs->bf_rel)], 0, sizeof(s_bfb[0]));
+        kmemset(s_bfb[(size_t)fs->cn * FS_BFR + (fs->bf_rel)], 0, sizeof(s_bfb[0]));
         n++;
         m->n = 0;
         m->hot = 0;
@@ -968,7 +973,7 @@ void fs_alloc_reset(fs_t *fs)
     fs->ro_free = 0;
     if (fs->rdonly) return;   /* 読み出し専用(スナップショット)は割り当てない(枠と表は本体のもの)*/
     fs->bf_all = 0;
-    if (s_bf_own[fs->node] == 0u && (!s_bf_init[fs->node] || (!fs->recover && bf_alone(fs)))) bf_rebuild(fs);
+    if (s_bf_own[fs->cn] == 0u && (!s_bf_init[fs->cn] || (!fs->recover && bf_alone(fs)))) bf_rebuild(fs);
     for (uint32_t k = 0; k < FS_NODES_MAX; k++)
         if (fs->recover ? k == (uint32_t)fs->node : (fs->node == 0)) __atomic_store_n(&fs->sh->own[k].v, 0u, __ATOMIC_RELAXED);
 }
@@ -979,16 +984,16 @@ int fs_agt_load(fs_t *fs, vfs_op_t *op)
 {
     /* 枠を区切って消す(前の mount の残り)*/
     if (!fs->rdonly && fs->bf_pos < FS_BFR) {
-        const uint32_t ow = s_bf_own[fs->node];
+        const uint32_t ow = s_bf_own[fs->cn];
         if (ow != 0u && ow != fs->sh->id + 1u) return FS_POLL;   /* ほかの FS が鎖を作り直している */
-        if (!fs->bf_all && !s_bf_init[fs->node]) bf_rebuild(fs);   /* 作り直していた FS が途中で終わった */
+        if (!fs->bf_all && !s_bf_init[fs->cn]) bf_rebuild(fs);   /* 作り直していた FS が途中で終わった */
         if (!fs->bf_all && fs->recover) { fs->bf_pos = FS_BFR; return FS_POLL; }   /* 引き継ぎ: ほかの FS が作り直したときに残してある */
-        const int keep = s_bf_keep[fs->node];
+        const int keep = s_bf_keep[fs->cn];
         for (unsigned k = 0, n = 0; fs->bf_pos < FS_BFR && k < 256u && n < 16u; k++, fs->bf_pos++) {
             bfm_t *m = BFM(fs, fs->bf_pos);
             if (!fs->bf_all) {
                 if (m->key == 0 || m->fsi != fs->sh->id) continue;
-                kmemset(s_bfb[(size_t)fs->node * FS_BFR + (fs->bf_pos)], 0, sizeof(s_bfb[0]));
+                kmemset(s_bfb[(size_t)fs->cn * FS_BFR + (fs->bf_pos)], 0, sizeof(s_bfb[0]));
                 n++;
                 m->n = 0;
                 m->hot = 0;
@@ -997,7 +1002,7 @@ int fs_agt_load(fs_t *fs, vfs_op_t *op)
             }
             if (m->key) {
                 if (keep && (fs->cr->rset[m->fsi / 64u] >> (m->fsi & 63u) & 1u)) { m->hot = 0; m->n = 0; bf_link(fs, fs->bf_pos); n++; continue; }
-                kmemset(s_bfb[(size_t)fs->node * FS_BFR + (fs->bf_pos)], 0, sizeof(s_bfb[0]));
+                kmemset(s_bfb[(size_t)fs->cn * FS_BFR + (fs->bf_pos)], 0, sizeof(s_bfb[0]));
                 n++;
             }
             m->key = 0;
@@ -1005,7 +1010,7 @@ int fs_agt_load(fs_t *fs, vfs_op_t *op)
             m->hot = 0;
             if (fs->bf_pos < g_fs_bfr_max || keep) bf_free1(fs, fs->bf_pos);
         }
-        if (fs->bf_pos >= FS_BFR && fs->bf_all) { s_bf_init[fs->node] = 1; s_bf_own[fs->node] = 0; s_bf_keep[fs->node] = 0; }
+        if (fs->bf_pos >= FS_BFR && fs->bf_all) { s_bf_init[fs->cn] = 1; s_bf_own[fs->cn] = 0; s_bf_keep[fs->cn] = 0; }
         return FS_POLL;
     }
     const uint32_t nag = fs->sbc.ag_count;
@@ -1030,10 +1035,12 @@ int fs_agt_load(fs_t *fs, vfs_op_t *op)
         if (fs->rdonly) fs->ro_free += d->free;
         else {
             const uint32_t o = fs_node_ag_own(fs->sh, pos);
+            const int64_t tr = fs_agt(fs->sh, pos)->cnt == FS_CNT_TR ? (int64_t)fs_agt(fs->sh, pos)->free : 0;   /* 渡す途中だったものを、自分の合計に移す */
             fs_agt(fs->sh, pos)->free = d->free;
             fs_agt(fs->sh, pos)->flags = d->flags;
             fs_agt(fs->sh, pos)->cnt = o + 1u;
             __atomic_fetch_add(&fs->sh->own[o].v, d->free, __ATOMIC_RELAXED);
+            if (tr) __atomic_fetch_sub(&fs->sh->own_tr, tr, __ATOMIC_ACQ_REL);
         }
         fs->agl_pos = pos + 1u;
     }
@@ -1053,7 +1060,7 @@ int fs_alloc_recover(fs_t *fs, vfs_op_t *op)
         if (f->key == 0 || f->fsi != fs->sh->id) { fs->rec_pos++; continue; }
         if (++n > 2u) return FS_POLL;   /* 断片の多い枠は 1 枚 10 us を超える(段階 17.1d)*/
         const uint32_t g = f->key - 1u, ag = g / fs->sbc.ag_nbm, j = g % fs->sbc.ag_nbm;
-        uint64_t *b = s_bfb[(size_t)fs->node * FS_BFR + (fs->rec_pos)];
+        uint64_t *b = s_bfb[(size_t)fs->cn * FS_BFR + (fs->rec_pos)];
         const int own = ag < fs->sbc.ag_count && fs_node_ag_own(fs->sh, ag) == (uint32_t)fs->node;
         const uint8_t *m = NULL;
         if (own) {
@@ -1117,6 +1124,7 @@ void fs_alloc_own_only(fs_t *fs)
 static int space_wait(fs_t *fs, uint64_t need, int busy)
 {
     if (fs_free_blocks_total(fs) < need) { fs_node_ag_dump(fs, "全体でも空きが足りない", need); return -1; }
+    if (fs->sh->nn == 1u && fs->sh->nt == 1u && fs->gv_nt == 0u) return busy || fs->nfiq_out || fs->nfiq_in ? 1 : -1;   /* 譲ってくれるノードは居ない(段階 29.3c)*/
     const uint64_t now = timer_now();
     /* 時計は割り当てが取れたとき(take_in)に戻す。空きの数が足りたときに戻すと、数は足りるのに取れない(ほかの操作の予備や
      * 解放待ちを数えている)間、待ち始めが毎回新しくなって終わらない */
@@ -1278,27 +1286,27 @@ void fs_alloc_grow(fs_t *fs, uint32_t ag, uint64_t nblocks)
  *   0: 組と予備から外す  1: 解放待ちが無くなるのを待ち、checkpoint を求める  2: それが終わるのを待つ(変わったブロックは
  *   全部、本来の場所に書けた)  3: キャッシュに残ったその AG の表を捨てる
  * メモリの中身は渡さない(受け取る側は要る分だけ読む)。0 = 譲ってよい、FS_MISS = まだ */
-int fs_alloc_release_ag(fs_t *fs, uint32_t ag)
+static int release_step(fs_t *fs, uint32_t one)   /* one = 1 個だけのときの番号(まとめてのときは使わない)*/
 {
     const uint32_t nbm = fs->sbc.ag_nbm;
     switch (fs->gv_st) {
     case 0:
         for (uint32_t i = 0; i < fs->npool;) {
             const uint64_t b = fs->pool[i].blk;
-            if (b / fs->sbc.ag_blocks != ag) { i++; continue; }
+            if (!gv_hit(fs, (uint32_t)(b / fs->sbc.ag_blocks))) { i++; continue; }
             uint32_t off;
             fs_hot_t *h = hot_find(fs, g_of(fs, b, &off));
             if (h) h->rsv--;
             busy_clear(fs, b, 1);
             fs->pool[i] = fs->pool[--fs->npool];
         }
-        for (uint32_t i = 0; i < fs->nhot;) { if (fs->hot[i].g / nbm == ag) hot_drop(fs, &fs->hot[i]); else i++; }
+        for (uint32_t i = 0; i < fs->nhot;) { if (gv_hit(fs, fs->hot[i].g / nbm)) hot_drop(fs, &fs->hot[i]); else i++; }
         fs->gv_st = 1;
         /* fallthrough */
     case 1:
         fs_busy_release(fs, fs->committed_seq, 0);
         for (uint32_t i = 0; i < fs->nbusy; i++)
-            if (fs->busy[i].blk / fs->sbc.ag_blocks == ag) {
+            if (gv_hit(fs, (uint32_t)(fs->busy[i].blk / fs->sbc.ag_blocks))) {
                 if (fs->busy[i].meta) fs_node_round_want(fs->sh, fs_node_round(fs->sh) + 2u);
                 return FS_MISS;
             }
@@ -1311,10 +1319,20 @@ int fs_alloc_release_ag(fs_t *fs, uint32_t ag)
         fs->gv_pos = 0;
         /* fallthrough */
     default: {
-        const uint32_t n = 1u + fs->sbc.ag_nsum + nbm;
-        const uint64_t b0 = fs_agd_blk(&fs->sbc, ag);
-        for (uint32_t k = 0; k < 512u && fs->gv_pos < n; k++, fs->gv_pos++) {
-            const int i = fs_cb_find(fs, b0 + fs->gv_pos);
+        /* 1 個だけなら、その AG の表の番地を順に。まとめてのときは、キャッシュのブロックを順に見る */
+        const uint32_t nh = 1u + fs->sbc.ag_nsum + nbm, n = fs->gv_nt ? fs->ncb : nh;
+        const uint64_t b0 = fs->gv_nt ? 0u : fs_agd_blk(&fs->sbc, one);
+        for (uint32_t k = 0; k < (fs->gv_nt ? 2048u : 512u) && fs->gv_pos < n; k++, fs->gv_pos++) {
+            int i;
+            if (fs->gv_nt) {
+                i = (int)fs->gv_pos;
+                const fs_cb_t *c = &fs->cbs[i];
+                if (c->state == CB_FREE || c->u != fs->use) continue;
+                const uint32_t ag = (uint32_t)(c->blkno / fs->sbc.ag_blocks);
+                if (ag >= fs->sbc.ag_count || !gv_hit(fs, ag)) continue;
+                const uint64_t h0 = fs_agd_blk(&fs->sbc, ag);
+                if (c->blkno < h0 || c->blkno >= h0 + nh) continue;
+            } else i = fs_cb_find(fs, b0 + fs->gv_pos);
             if (i < 0) continue;
             const fs_cb_t *c = &fs->cbs[i];
             if (c->state == CB_READING) return FS_MISS;
@@ -1324,6 +1342,53 @@ int fs_alloc_release_ag(fs_t *fs, uint32_t ag)
         return fs->gv_pos < n ? FS_MISS : 0;
     }
     }
+}
+int fs_alloc_release_ag(fs_t *fs, uint32_t ag) { return release_step(fs, ag); }
+
+/* ---- AG をまとめて渡す(段階 29.3c)----
+ * 参加するノードの数を変えたとき、AG ag をノード ag % nt のものにする。1 個ずつ渡す(上)と、checkpoint が AG の数だけ要る。
+ *  (1) 渡す AG の空きを数える。(2) gv_nt を立てる = そこからの割り当てを止める。解放待ちが無くなり、checkpoint が済み、表の写しを
+ *  キャッシュから捨てるまで待つ(上と同じ手順)。(3) 所有者の表を書き換える。渡した空きは、受ける側が数えるまで sh->own_tr に入れる
+ *  (どちらの合計にも無い間に、空き無しと答えないように)。(4) ad_gen を進め、受ける側が表を見て自分のものを数える。
+ * 途中で止まったら: 表が自分のままの AG は、引き継いだノードが読み直してやり直す。書き換えた AG は、受ける側のもの */
+#define BULK_N 4096u
+int fs_alloc_bulk_count(fs_t *fs, uint32_t nt)
+{
+    if (fs->gv_pos == 0) fs->gv_free = fs->gv_n = 0;
+    for (uint32_t k = 0; k < BULK_N && fs->gv_pos < fs->sbc.ag_count; k++, fs->gv_pos++)
+        if (fs->gv_pos % nt != (uint32_t)fs->node && ag_mine(fs, fs->gv_pos)) { fs->gv_free += fs_agt(fs->sh, fs->gv_pos)->free; fs->gv_n++; }
+    return fs->gv_pos < fs->sbc.ag_count;
+}
+int fs_alloc_release_bulk(fs_t *fs) { return release_step(fs, 0); }
+int fs_alloc_bulk_flip(fs_t *fs)
+{
+    fs_sh_t *const sh = fs->sh;
+    uint32_t n = 0;
+    for (uint32_t k = 0; k < BULK_N && n < 512u && fs->gv_pos < fs->sbc.ag_count; k++, fs->gv_pos++) {
+        const uint32_t ag = fs->gv_pos;
+        if (!gv_hit(fs, ag) || !ag_mine(fs, ag)) continue;
+        const uint32_t f = fs_agt(sh, ag)->free;
+        __atomic_fetch_add(&sh->own_tr, (int64_t)f, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&fs_agt(sh, ag)->cnt, FS_CNT_TR, __ATOMIC_RELEASE);
+        __atomic_fetch_sub(&sh->own[fs->node].v, f, __ATOMIC_RELAXED);
+        fs->gv_free -= f < fs->gv_free ? f : fs->gv_free;
+        __atomic_store_n(fs_ago(sh, ag), (uint8_t)(ag % fs->gv_nt), __ATOMIC_RELEASE);
+        fs->ns.ag_given++;
+        n++;
+    }
+    return fs->gv_pos < fs->sbc.ag_count;
+}
+int fs_alloc_adopt_scan(fs_t *fs)
+{
+    fs_sh_t *const sh = fs->sh;
+    for (uint32_t k = 0; k < BULK_N && fs->ad_pos < fs->sbc.ag_count; k++, fs->ad_pos++) {
+        const uint32_t ag = fs->ad_pos;
+        if (fs_node_ag_own(sh, ag) != (uint32_t)fs->node || __atomic_load_n(&fs_agt(sh, ag)->cnt, __ATOMIC_ACQUIRE) != FS_CNT_TR) continue;
+        fs_alloc_adopt_ag(fs, ag);
+        __atomic_fetch_sub(&sh->own_tr, (int64_t)fs_agt(sh, ag)->free, __ATOMIC_ACQ_REL);
+        fs->ns.ag_got++;
+    }
+    return fs->ad_pos < fs->sbc.ag_count;
 }
 /* 所有者の表を書き換えた後(譲った側)*/
 void fs_alloc_given(fs_t *fs, uint32_t ag)
