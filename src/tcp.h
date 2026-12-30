@@ -486,4 +486,7 @@ void tcp_debug_inject_to(const netaddr_t *from, uint16_t from_port,
 /* 段階 13.4(ufs): tickle ACK(tcp.c)*/
 void tcp_send_tickle(const netaddr_t *local_ip, uint16_t local_port, const netaddr_t *remote_ip, uint16_t remote_port);
 
+#include "kcmem.h"
+void tcp_cmem(cmem_t *m);   /* 段階 29.2: コアごとの大きい表を、起動時に受け取る領域から取る */
+
 #endif /* TCP_H */

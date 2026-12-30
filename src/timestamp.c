@@ -14,7 +14,11 @@
 #define NVME_TCP_PDU_R2T        0x09u
 #include "smp.h"
 
-static ts_entry_t s_ts_buf[SMP_MAX_CORES][TS_LOG_COUNT] __attribute__((aligned(64)));
+/* 総量 8 MiB をコアの数で分ける(1 コア 1 MiB まで。段階 29.2)。1 コアの項目の数は 2 の冪 */
+#define TS_LOG_TOTAL (8u * TS_LOG_COUNT)
+static ts_entry_t *s_ts_buf;
+static uint32_t    s_ts_n = TS_LOG_COUNT;
+#define TS_ENT(core, idx) s_ts_buf[(size_t)(core) * s_ts_n + (idx)]
 static uint64_t   s_ts_total[SMP_MAX_CORES];  // 単調増加、ts_log*()の累計呼び出し回数
 static volatile int s_ts_paused[SMP_MAX_CORES];  // 1の間はts_log*()系が即座に何もせず返る
 
@@ -58,8 +62,8 @@ void ts_log(uint32_t tag, uint32_t arg)
 {
     unsigned core = smp_core_index();
     if (s_ts_paused[core]) return;
-    uint32_t   idx = (uint32_t)(s_ts_total[core] & (TS_LOG_COUNT - 1));
-    volatile ts_entry_t *e = &s_ts_buf[core][idx];
+    uint32_t   idx = (uint32_t)(s_ts_total[core] & (s_ts_n - 1u));
+    volatile ts_entry_t *e = &TS_ENT(core, idx);
 
     e->ticks = timer_now();
     e->tag   = tag;
@@ -73,8 +77,8 @@ void ts_log_nvme_tcp_pdu(uint32_t tag, const volatile ts_nvme_pdu_t *info)
 {
     unsigned core = smp_core_index();
     if (s_ts_paused[core]) return;
-    uint32_t   idx = (uint32_t)(s_ts_total[core] & (TS_LOG_COUNT - 1));
-    volatile ts_entry_t *e = &s_ts_buf[core][idx];
+    uint32_t   idx = (uint32_t)(s_ts_total[core] & (s_ts_n - 1u));
+    volatile ts_entry_t *e = &TS_ENT(core, idx);
 
     e->ticks = timer_now();
     e->tag   = tag;
@@ -102,8 +106,8 @@ void ts_log_rdma(uint32_t tag, const volatile ts_rdma_t *info)
 {
     unsigned core = smp_core_index();
     if (s_ts_paused[core]) return;
-    uint32_t   idx = (uint32_t)(s_ts_total[core] & (TS_LOG_COUNT - 1));
-    volatile ts_entry_t *e = &s_ts_buf[core][idx];
+    uint32_t   idx = (uint32_t)(s_ts_total[core] & (s_ts_n - 1u));
+    volatile ts_entry_t *e = &TS_ENT(core, idx);
 
     e->ticks = timer_now();
     e->tag   = tag;
@@ -139,8 +143,8 @@ void ts_log_tcp_ack(uint32_t tag, uint8_t conn_slot, uint32_t seq,
 {
     unsigned core = smp_core_index();
     if (s_ts_paused[core]) return;
-    uint32_t   idx = (uint32_t)(s_ts_total[core] & (TS_LOG_COUNT - 1));
-    volatile ts_entry_t *e = &s_ts_buf[core][idx];
+    uint32_t   idx = (uint32_t)(s_ts_total[core] & (s_ts_n - 1u));
+    volatile ts_entry_t *e = &TS_ENT(core, idx);
 
     e->ticks = timer_now();
     e->tag   = tag;
@@ -393,7 +397,7 @@ static void ts_print_entry(uint64_t n, const ts_entry_t *e, uint32_t delta_us)
  * ===============================================================*/
 static uint64_t ts_first_valid(uint64_t total)
 {
-    uint32_t avail = (total < TS_LOG_COUNT) ? (uint32_t)total : (uint32_t)TS_LOG_COUNT;
+    uint32_t avail = (total < s_ts_n) ? (uint32_t)total : s_ts_n;
     return total - avail;
 }
 
@@ -410,7 +414,7 @@ static uint64_t ts_first_valid(uint64_t total)
  * ===============================================================*/
 uint64_t ts_log_query_start_last_n(unsigned core, uint32_t count)
 {
-    if (core >= SMP_MAX_CORES) core = 0;
+    if (core >= smp_ncores()) core = 0;
     uint64_t total = s_ts_total[core];
     uint64_t first = ts_first_valid(total);
     uint64_t avail = total - first;
@@ -433,7 +437,7 @@ uint64_t ts_log_query_start_last_n(unsigned core, uint32_t count)
  * ===============================================================*/
 uint64_t ts_log_query_start_last_n_matching(unsigned core, uint32_t mask, uint32_t value, uint32_t count)
 {
-    if (core >= SMP_MAX_CORES) core = 0;
+    if (core >= smp_ncores()) core = 0;
     uint64_t total = s_ts_total[core];
     uint64_t first = ts_first_valid(total);
     if (count == 0) return total;
@@ -442,8 +446,8 @@ uint64_t ts_log_query_start_last_n_matching(unsigned core, uint32_t mask, uint32
     uint64_t n = total;
     while (n > first) {
         n--;
-        uint32_t idx = (uint32_t)(n & (TS_LOG_COUNT - 1));
-        if ((s_ts_buf[core][idx].tag & mask) == value) {
+        uint32_t idx = (uint32_t)(n & (s_ts_n - 1u));
+        if ((TS_ENT(core, idx).tag & mask) == value) {
             remaining--;
             if (remaining == 0) return n;
         }
@@ -465,7 +469,7 @@ uint64_t ts_log_query_start_last_n_matching(unsigned core, uint32_t mask, uint32
  * ===============================================================*/
 void ts_log_dump_core(unsigned core, uint64_t start, uint32_t count, uint32_t mask, uint32_t value)
 {
-    if (core >= SMP_MAX_CORES) core = 0;
+    if (core >= smp_ncores()) core = 0;
     uint64_t total = s_ts_total[core];
     uint64_t first = ts_first_valid(total);
     if (start < first) start = first;
@@ -482,8 +486,8 @@ void ts_log_dump_core(unsigned core, uint64_t start, uint32_t count, uint32_t ma
     int      have_prev  = 0;
     uint32_t shown       = 0;
     for (uint64_t n = start; n < total && shown < count; n++) {
-        uint32_t   idx = (uint32_t)(n & (TS_LOG_COUNT - 1));
-        ts_entry_t e   = s_ts_buf[core][idx];
+        uint32_t   idx = (uint32_t)(n & (s_ts_n - 1u));
+        ts_entry_t e   = TS_ENT(core, idx);
         if (mask != 0 && (e.tag & mask) != value) {
             continue;  // mask絞り込み中は不一致をスキップ(deltaの基準にもしない)
         }
@@ -504,7 +508,7 @@ void ts_log_dump_core(unsigned core, uint64_t start, uint32_t count, uint32_t ma
     }
 }
 
-static ts_entry_t s_ts_frozen[SMP_MAX_CORES][TS_FREEZE_COUNT] __attribute__((aligned(64)));
+static ts_entry_t (*s_ts_frozen)[TS_FREEZE_COUNT];
 static uint64_t   s_ts_frozen_start_n[SMP_MAX_CORES];  // フリーズした先頭エントリの通し番号
 static uint32_t   s_ts_frozen_count[SMP_MAX_CORES];    // 実際にフリーズした件数(TS_FREEZE_COUNT以下)
 static int        s_ts_frozen_valid[SMP_MAX_CORES];
@@ -528,8 +532,8 @@ void ts_log_freeze(void)
     uint64_t start    = total - count;
 
     for (uint32_t i = 0; i < count; i++) {
-        uint32_t idx = (uint32_t)((start + i) & (TS_LOG_COUNT - 1));
-        s_ts_frozen[core][i] = s_ts_buf[core][idx];
+        uint32_t idx = (uint32_t)((start + i) & (s_ts_n - 1u));
+        s_ts_frozen[core][i] = TS_ENT(core, idx);
     }
     s_ts_frozen_start_n[core] = start;
     s_ts_frozen_count[core]   = count;
@@ -547,7 +551,7 @@ void ts_log_freeze(void)
  * ===============================================================*/
 void ts_log_set_paused_core(unsigned core, int paused)
 {
-    if (core >= SMP_MAX_CORES) core = 0;
+    if (core >= smp_ncores()) core = 0;
     s_ts_paused[core] = paused;
 }
 
@@ -569,4 +573,18 @@ inline uint32_t ts_log_mode(void)
 void  ts_log_mode_set(uint32_t mode)
 {
     g_ts_log_mode = mode;
+}
+
+static uint32_t ts_per_core(unsigned n)
+{
+    uint32_t v = TS_LOG_COUNT;
+    while (v > TS_FREEZE_COUNT && (uint64_t)v * n > TS_LOG_TOTAL) v >>= 1;
+    return v;
+}
+void ts_cmem(cmem_t *m)
+{
+    const uint32_t per = ts_per_core(m->ncores);
+    if (m->base) s_ts_n = per;
+    CMEM(m, s_ts_buf, (size_t)per * m->ncores, "時刻の記録");
+    CMEM(m, s_ts_frozen, m->ncores, "時刻の記録の控え");
 }

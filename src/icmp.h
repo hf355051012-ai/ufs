@@ -46,4 +46,7 @@ extern volatile uint32_t g_icmp_err_rate;
 extern volatile uint32_t g_icmp_err_sent;
 extern volatile uint32_t g_icmp_err_limited;
 
+#include "kcmem.h"
+void icmp_cmem(cmem_t *m);   /* 段階 29.2: コアごとの大きい表を、起動時に受け取る領域から取る */
+
 #endif /* ICMP_H */

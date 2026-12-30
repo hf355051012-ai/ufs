@@ -87,4 +87,7 @@ void ipfrag_mem_stats(uint32_t *used, uint32_t *peak, uint32_t *refused);
 /* 組み立て中のものを全部捨てる(テストの後始末用)。 */
 void ipfrag_reset(void);
 
+#include "kcmem.h"
+void ipfrag_cmem(cmem_t *m);   /* 段階 29.2: コアごとの大きい表を、起動時に受け取る領域から取る */
+
 #endif /* IPFRAG_H */

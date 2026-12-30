@@ -391,8 +391,8 @@ extern volatile int g_net_hw_dead;
  *   (3) 上の層へ知らせる(g_net_core_lost_hook。tcpq が枠を自分へ付け替え、切れた扱いにする)。
  * 止まったコアがコアの間のロックを持っていたら、待った側がコントローラの障害にする(smp.h)。 */
 extern volatile uint32_t g_net_dead_ms;            /* 心拍が止まったとみなす時間(0 = 見張らない)*/
-extern volatile uint32_t g_net_dead_mask;          /* 引き継ぎ終えた網のコア(bit = コア番号)*/
-extern volatile uint32_t g_net_adopt[SMP_MAX_CORES];   /* bit d = このコアが止まったコア d の受信キューも見る */
+extern volatile uint64_t g_net_dead_mask;          /* 引き継ぎ終えた網のコア(bit = コア番号)*/
+extern volatile uint64_t g_net_adopt[SMP_MAX_CORES];   /* bit d = このコアが止まったコア d の受信キューも見る */
 extern volatile uint8_t  g_net_alias[SMP_MAX_CORES];   /* 止まったコア -> 引き継いだコア */
 extern volatile uint32_t g_net_stop_lock;          /* 試験: このコアがロックを取ったまま自分を止める(`netstop <コア> lock`)*/
 /* 上の層への知らせ(引き継いだコアで呼ぶ。again = 1 は 10 ms ごとの掃き直し: 止める前に始まった受け付けの取りこぼしを拾う)*/

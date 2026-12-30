@@ -432,7 +432,7 @@ static job_result_t tcpq_step(job_t *self)
  * ===============================================================*/
 static void tcpq_core_lost(unsigned d, unsigned me, int again)
 {
-    if (d >= SMP_MAX_CORES || me >= SMP_MAX_CORES || d == me) return;
+    if (d >= smp_ncores() || me >= smp_ncores() || d == me) return;
     unsigned moved = 0;
     for (unsigned i = 0; i < TCPQ_CONNS; i++) {
         tcpq_conn_t *q = &s_q[i];
@@ -492,12 +492,9 @@ void tcpq_init(void)
 {
     q_init_all();
     g_net_core_lost_hook = tcpq_core_lost;
-    for (unsigned c = 0; c < SMP_MAX_CORES; c++) {
+    for (unsigned c = 0; c < smp_ncores(); c++) {
         if (s_job[c] != NULL) continue;
-        static const char *const names[] = { "tcpq-0", "tcpq-1", "tcpq-2", "tcpq-3", "tcpq-4",
-                                             "tcpq-5", "tcpq-6", "tcpq-7", "tcpq-8" };
-        _Static_assert(sizeof(names) / sizeof(names[0]) >= SMP_MAX_CORES, "名前を足すこと");
-        s_job[c] = job_spawn(tcpq_step, (void *)(uintptr_t)c, names[c]);
+        s_job[c] = job_spawn(tcpq_step, (void *)(uintptr_t)c, "tcpq");
         if (s_job[c] == NULL) { uart_printf("[!] tcpq: core%u のジョブを作れない\n", c); continue; }
         job_pin_to_core(s_job[c], c);
     }
@@ -526,7 +523,7 @@ static void q_go_live(tcpq_conn_t *q)
 {
     /* 段階 12: 受けた網のコアが止まって引き継がれていれば、引き継いだコアに持たせる(TCP の接続は捨てられて CLOSED なので、
      * そのコアの最初の step で切れた扱いになる)*/
-    q->core = q->tcp.owner_core < SMP_MAX_CORES ? net_core_live(q->tcp.owner_core) : 0u;
+    q->core = q->tcp.owner_core < smp_ncores() ? net_core_live(q->tcp.owner_core) : 0u;
     q->local = q->tcp.local_ip;
     q->remote = q->tcp.remote_ip;
     q->lport = q->tcp.local_port;
@@ -748,7 +745,7 @@ void tcpq_addr(const tcpq_conn_t *q, netaddr_t *local, uint16_t *lport, netaddr_
 unsigned tcpq_live(void)
 {
     unsigned n = 0;
-    for (unsigned c = 0; c < SMP_MAX_CORES; c++) n += ld_acq(&s_core_n[c]);
+    for (unsigned c = 0; c < smp_ncores(); c++) n += ld_acq(&s_core_n[c]);
     return n;
 }
 
@@ -767,7 +764,7 @@ void tcpq_show(void)
                 TCPQ_CONNS - TCPQ_BIG_N, TCPQ_RING_RX_H / 1024u, g_tcpq_huge, (unsigned)__builtin_popcountll(s_huge_used), s_arm_wait, g_tcp_stale_reg + s_arm_stale);
     uart_printf("tcpq: 枠の番地 %p から %u バイトずつ(TCP の記録の conn と比べる)\n", (void *)&s_q[0], (unsigned)sizeof(s_q[0]));
     /* 区切り F: コアごとの数(s_core_n)と、実際にそのコアが持つ LIVE / CLOSING の枠の数を比べる(食い違えば止まりの元)*/
-    for (unsigned c = 0; c < SMP_MAX_CORES; c++) {
+    for (unsigned c = 0; c < smp_ncores(); c++) {
         unsigned real = 0;
         for (unsigned i = 0; i < TCPQ_CONNS; i++) {
             const uint32_t st = ld_acq(&s_q[i].st);
@@ -775,7 +772,7 @@ void tcpq_show(void)
         }
         if (real != s_core_n[c]) uart_printf("[!] tcpq: core%u の数 %u が実際の枠の数 %u と違う\n", c, s_core_n[c], real);
     }
-    for (unsigned c = 0; c < SMP_MAX_CORES; c++) {
+    for (unsigned c = 0; c < smp_ncores(); c++) {
         const tcpq_core_stat_t *cs = &s_cst[c];
         if (cs->steps == 0u && cs->accepted == 0u) continue;
         uart_printf("  core%u: いま %u 本、受けた %llu 本 / 閉じた %llu 本、受信 %llu B / 送信 %llu B(うち写さずに参照で %llu B)、送信の待ち %llu(ACK を待つ量の上限で %llu)、"
@@ -788,7 +785,7 @@ void tcpq_show(void)
 
 void tcpq_stat_clear(void)
 {
-    for (unsigned c = 0; c < SMP_MAX_CORES; c++) {
+    for (unsigned c = 0; c < smp_ncores(); c++) {
         s_cst[c].steps = s_cst[c].over50 = s_cst[c].max_us = 0;
         s_cst[c].rx_bytes = s_cst[c].tx_bytes = s_cst[c].tx_wait = s_cst[c].tx_ref_bytes = s_cst[c].inflight_wait = 0;
         s_cst[c].accepted = s_cst[c].closed = 0;

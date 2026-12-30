@@ -115,7 +115,7 @@ void dif_copy_blocks(volatile uint8_t *disk, uint64_t dst_lba, uint64_t src_lba,
 void dif_stat_show(void)
 {
     uint64_t t[8] = {0};
-    for (unsigned c = 0; c < SMP_MAX_CORES; c++) {
+    for (unsigned c = 0; c < smp_ncores(); c++) {
         const dif_stat_t *s = &g_dif_stat[c];
         t[0] += s->gen_blocks; t[1] += s->chk_blocks; t[2] += s->hw_gen_blocks; t[3] += s->hw_chk_blocks;
         t[4] += s->err_guard; t[5] += s->err_ref; t[6] += s->hw_err; t[7] += s->sig_wait;
@@ -130,7 +130,7 @@ void dif_stat_show(void)
 
 void dif_stat_clear(void)
 {
-    for (unsigned c = 0; c < SMP_MAX_CORES; c++) {
+    for (unsigned c = 0; c < smp_ncores(); c++) {
         dif_stat_t *s = &g_dif_stat[c];
         s->gen_blocks = s->chk_blocks = s->hw_gen_blocks = s->hw_chk_blocks = 0;
         s->err_guard = s->err_ref = s->hw_err = s->sig_wait = 0;

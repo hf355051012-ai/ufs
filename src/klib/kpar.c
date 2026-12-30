@@ -6,7 +6,7 @@
  *
  *   ファイル側のコア 0 : kpar_pi_copy_in() で仕事を手伝いごとのリング(書き手 1・読み手 1)へ入れ、
  *                        呼び出し側の数(left) が 0 になるのを待つ(FS は毎 step で待っている要求の条件を見る)。
- *   手伝いのコア        : ジョブ "kpar-N" がリングから取って kpi_copy_in を行い、left を atomic に 1 減らす。
+ *   手伝いのコア        : ジョブ "kpar" がリングから取って kpi_copy_in を行い、left を atomic に 1 減らす。
  *
  * 写し元(受信のリングに留めた要求のデータ)と写し先(入出力の置き場)は、left が 0 になるまで呼び出し側が持つ。
  * 手伝いを立てない(kpar_start を呼ばない、`kpar 0`)ときは kpar_workers() = 0 で、呼び出し側は今までどおり自分で写す。
@@ -14,8 +14,9 @@
 #include "klib.h"
 #include "osal.h"
 #include "job.h"
+#include "smp.h"
+#include "kcmem.h"
 
-#define KPAR_MAX   4u
 #define KPAR_RING  256u          /* 2 の冪 */
 #define KPAR_STEP_US 40u
 
@@ -35,7 +36,9 @@ typedef struct {
     uint64_t          tasks, blocks;                     /* 手伝いが書く(表示だけ)*/
 } kpar_q_t;
 
-static kpar_q_t s_q[KPAR_MAX];
+static kpar_q_t *s_q;          /* 手伝いはコアの数まで(kpar_cmem)*/
+static unsigned s_cap;         /* 置き場の数 = コアの数 */
+void kpar_cmem(cmem_t *m) { if (m->base) s_cap = m->ncores; CMEM(m, s_q, m->ncores, "写しの手伝いの待ち行列"); }
 static unsigned s_n;           /* 立てた手伝いの数 */
 static unsigned s_rr;          /* 次に入れる手伝い(コア 0 だけが使う)*/
 static uint64_t s_full;        /* リングが一杯で断った数 */
@@ -64,12 +67,11 @@ static job_result_t kpar_step(job_t *self)
 int kpar_start(const unsigned *cores, unsigned n)
 {
     if (s_n != 0u) return s_n == n ? 0 : -1;   /* 立て直しはしない(試作) */
-    if (n > KPAR_MAX) n = KPAR_MAX;
-    static const char *const names[KPAR_MAX] = { "kpar-0", "kpar-1", "kpar-2", "kpar-3" };
+    if (n > s_cap) n = s_cap;
     for (unsigned i = 0; i < n; i++) {
         kpar_q_t *q = &s_q[i];
         q->w = q->r = 0;
-        q->job = job_spawn(kpar_step, q, names[i]);
+        q->job = job_spawn(kpar_step, q, "kpar");
         if (q->job == NULL) return -1;
         job_pin_to_core(q->job, cores[i]);
         s_n = i + 1u;

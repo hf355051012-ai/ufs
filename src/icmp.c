@@ -26,6 +26,7 @@ volatile uint32_t g_icmp_echo_request_count[SMP_MAX_CORES];
 volatile uint32_t g_icmp_echo_reply_sent_count[SMP_MAX_CORES];
 volatile uint64_t g_icmp_echo_reply_time[SMP_MAX_CORES];
 
+static uint8_t (*s_echo_buf)[IPFRAG_MAX_LEN];   /* コアごと(icmp_cmem)*/
 static volatile int      s_echo_reply_ready[SMP_MAX_CORES];
 static volatile uint16_t s_echo_reply_ident[SMP_MAX_CORES];
 static volatile uint16_t s_echo_reply_seq[SMP_MAX_CORES];
@@ -72,7 +73,7 @@ static int icmp_send_error(uint8_t type, uint8_t code,
     if (quote > 60u + 8u) quote = 60u + 8u;
 
     unsigned core = smp_core_index();
-    if (core >= SMP_MAX_CORES) core = 0;
+    if (core >= smp_ncores()) core = 0;
     static uint8_t msg[SMP_MAX_CORES][ICMP_HDR_LEN + 60u + 8u];
 
     uint8_t *out = msg[core];
@@ -338,7 +339,7 @@ void icmp_handle(const uint8_t *data, size_t len,
 
     /* 要求のデータは全部そのまま返す(RFC 1122 3.2.2.6 の MUST)。断片を組み立てた
      * 64KB 近い要求にも答えられる大きさを持つ(送りは ip_send() が分割する)。 */
-    static uint8_t reply[SMP_MAX_CORES][IPFRAG_MAX_LEN];
+    uint8_t (*const reply)[IPFRAG_MAX_LEN] = s_echo_buf;
 
     for (size_t i = 0; i < len; i++) reply[core][i] = in[i];
 
@@ -357,3 +358,5 @@ void icmp_handle(const uint8_t *data, size_t len,
         uart_printf("[!] ICMP: Echo Reply 送信失敗 (id=%u seq=%u)\n", ident, seq);
     }
 }
+
+void icmp_cmem(cmem_t *m) { CMEM(m, s_echo_buf, m->ncores, "icmp エコーの返事"); }

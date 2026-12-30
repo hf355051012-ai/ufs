@@ -110,7 +110,7 @@ static inline unsigned mlx5_net_rxq_index(void)
     unsigned c = smp_core_index();
     if (c == 0u) return 0u;
     unsigned q = c - 1u;
-    return (q < MLX5_NUM_RXQ) ? q : 0u;
+    return (q < mlx5_rxqs()) ? q : 0u;
 }
 
 static volatile int s_sq_halted[2][MLX5_NUM_TXQ];
@@ -143,16 +143,13 @@ static mlx5_net_swstat_slot_t s_swstat[2][MLX5_NUM_TXQ];
 
 void mlx5_net_sw_stats_get(int pf, unsigned q, mlx5_net_sw_stats_t *out)
 {
-    if (pf < 0 || pf > 1 || q >= MLX5_NUM_TXQ) { out->sq_full_waits = out->sq_full_wait_ns = out->rx_nobuf = out->rx_bad_cqe = 0; return; }
+    if (pf < 0 || pf > 1 || q >= mlx5_txqs()) { out->sq_full_waits = out->sq_full_wait_ns = out->rx_nobuf = out->rx_bad_cqe = 0; return; }
     const mlx5_net_swstat_slot_t *s = &s_swstat[pf][q];
     out->sq_full_waits   = s->sq_full_waits;
     out->sq_full_wait_ns = s->sq_full_wait_ns;
     out->rx_nobuf        = s->rx_nobuf;
     out->rx_bad_cqe      = s->rx_bad_cqe;
 }
-
-_Static_assert(MLX5_NUM_TXQ == SMP_MAX_CORES,
-               "TX キューの添字は smp_core_index() そのものなので本数を合わせること");
 
 /*=================================================================
  * このコアが使う送信キューの番号。
@@ -170,7 +167,7 @@ _Static_assert(MLX5_NUM_TXQ == SMP_MAX_CORES,
 static inline unsigned mlx5_net_txq_index(void)
 {
     unsigned c = smp_core_index();
-    return (c < MLX5_NUM_TXQ) ? c : 0u;
+    return (c < mlx5_txqs()) ? c : 0u;
 }
 
 #define MLX5_NET_SQ_RECOVER_WINDOW_MS    10000u
@@ -708,7 +705,7 @@ static int mlx5_net_sq_wait_room(int pf_index, unsigned q, mlx5_dev_t *dev, mlx5
         }
     }
     /* 満杯で待ったときだけ数える(待たなかった呼び出しに時刻の読み出しを足さない)。 */
-    if (full && pf_index >= 0 && pf_index <= 1 && q < MLX5_NUM_TXQ) {
+    if (full && pf_index >= 0 && pf_index <= 1 && q < mlx5_txqs()) {
         s_swstat[pf_index][q].sq_full_waits++;
         s_swstat[pf_index][q].sq_full_wait_ns += timer_now() - start;
     }
@@ -875,7 +872,7 @@ void mlx5_net_dump_sq_debug(int pf_index)
         return;
     }
 
-    for (unsigned q = 0; q < MLX5_NUM_TXQ; q++) {
+    for (unsigned q = 0; q < mlx5_txqs(); q++) {
     uint64_t cq_buf   = (uint64_t)dev->txq[q].cq_buf_cpu;
     uint64_t wqe_ring = (uint64_t)dev->txq[q].wqe_cpu;
 
@@ -1268,12 +1265,12 @@ static net_buf_t *mlx5_net_poll_recv(void *priv)
         } else {
             uart_printf("[mlx5net] poll: net_bufプール枯渇、フレーム破棄\n");
             unsigned c = smp_core_index();
-            if (c < MLX5_NUM_TXQ) s_swstat[mlx5_net_pf_index(st) & 1][c].rx_nobuf++;
+            if (c < mlx5_txqs()) s_swstat[mlx5_net_pf_index(st) & 1][c].rx_nobuf++;
         }
     } else if (opcode != MLX5_CQE_OP_INVALID) {
         {
             unsigned c = smp_core_index();
-            if (c < MLX5_NUM_TXQ) s_swstat[mlx5_net_pf_index(st) & 1][c].rx_bad_cqe++;
+            if (c < mlx5_txqs()) s_swstat[mlx5_net_pf_index(st) & 1][c].rx_bad_cqe++;
         }
         uart_printf("[mlx5net] poll: 想定外のCQE (opcode=0x%x byte_cnt=%u wqe_idx=%u) 破棄\n",
                     opcode, byte_cnt, wqe_idx);
@@ -1385,14 +1382,14 @@ static void mlx5_netif_setup(netif_t *ctx, mlx5_net_state_t *st, mlx5_dev_t *dev
     for (unsigned i = 0; i < NDP_CACHE_SIZE; i++) ctx->ndp_cache[i].valid = 0;
 
     st->dev = dev;
-    for (unsigned q = 0; q < MLX5_NUM_RXQ; q++) {
+    for (unsigned q = 0; q < mlx5_rxqs(); q++) {
         st->rq_cc[q] = 0;
         st->rq_posted_ctr[q] = MLX5_RQ_NUM_WQES; // mlx5_create_rq()が既にこの値でドアベルへ書き込み済み
         st->rq_rearm_pending[q] = 0u;            // 受信ゼロコピーの遅延再武装カウンタ
     }
     {
         int pfi = mlx5_net_pf_index(st);
-        for (unsigned q = 0; q < MLX5_NUM_TXQ; q++) {
+        for (unsigned q = 0; q < mlx5_txqs(); q++) {
             st->sq_pc[q] = 0;
             st->sq_cc[q] = 0;
             st->sq_cq_cc[q] = 0;   // CQ consumer(setup/再ブリングアップ時は CQ も新規なので 0 起点)
@@ -1523,12 +1520,12 @@ void mlx5_net_hca_reset_state(mlx5_dev_t *dev)
                            (s_state_pf1.dev == dev) ? &s_state_pf1 : NULL;
     if (!st) return;
     const int pfi = mlx5_net_pf_index(st);
-    for (unsigned q = 0; q < MLX5_NUM_RXQ; q++) {
+    for (unsigned q = 0; q < mlx5_rxqs(); q++) {
         st->rq_cc[q] = 0;
         st->rq_posted_ctr[q] = MLX5_RQ_NUM_WQES;   /* mlx5_create_rq() がこの値でドアベルを書いた */
         st->rq_rearm_pending[q] = 0u;
     }
-    for (unsigned q = 0; q < MLX5_NUM_TXQ; q++) {
+    for (unsigned q = 0; q < mlx5_txqs(); q++) {
         st->sq_pc[q] = 0;
         st->sq_cc[q] = 0;
         st->sq_cq_cc[q] = 0;
@@ -1553,7 +1550,7 @@ void mlx5_net_recover_stats_dump(void)
                     "RQ エラー CQE %u、立て直し 成功 %u / 失敗 %u(最後の syndrome 0x%02x vendor 0x%02x)\n",
                     pf, r->sq_recover_ok, r->sq_recover_fail, r->sq_halts, r->sq_halt_retries,
                     r->rq_err_cqe, r->rq_recover_ok, r->rq_recover_fail, r->rq_last_synd, r->rq_last_vsynd);
-        for (unsigned q = 0; q < MLX5_NUM_TXQ; q++) {
+        for (unsigned q = 0; q < mlx5_txqs(); q++) {
             if (s_sq_halted[pf][q]) uart_printf("  !! PF%d の SQ%u(core%u)は止めてある\n", pf, q, q);
         }
     }

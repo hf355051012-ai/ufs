@@ -651,8 +651,8 @@ void netif_unregister(netif_t *ctx)
 /* ---- 段階 12: 網のコアの停止の引き継ぎ(netif.h の説明)---- */
 #include "smp.h"
 volatile uint32_t g_net_dead_ms = 500u;
-volatile uint32_t g_net_dead_mask;
-volatile uint32_t g_net_adopt[SMP_MAX_CORES];
+volatile uint64_t g_net_dead_mask;
+volatile uint64_t g_net_adopt[SMP_MAX_CORES];
 volatile uint8_t  g_net_alias[SMP_MAX_CORES];
 volatile uint32_t g_net_stop_lock;
 void (*g_net_core_lost_hook)(unsigned dead, unsigned adopter, int again);
@@ -662,38 +662,38 @@ static volatile uint64_t s_net_lost_at[SMP_MAX_CORES];   /* 引き継いだ時�
 static volatile uint32_t s_net_lost_conns[SMP_MAX_CORES];
 typedef struct {
     uint64_t hb[SMP_MAX_CORES], t[SMP_MAX_CORES], last;
-    uint32_t pending;   /* 止めた、止まるのを待っている */
+    uint64_t pending;   /* 止めた、止まるのを待っている */
 } __attribute__((aligned(64))) net_watch_t;
 static net_watch_t s_watch[SMP_MAX_CORES];
-static volatile uint32_t s_net_back_req;   /* 戻ったコア(預かっているコアが受信キューを返す)*/
+static volatile uint64_t s_net_back_req;   /* 戻ったコア(預かっているコアが受信キューを返す)*/
 
 int net_core_back(unsigned d)
 {
-    if (d == 0u || d >= SMP_MAX_CORES || !(__atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE) & (1u << d))) return -1;
-    __atomic_or_fetch(&s_net_back_req, 1u << d, __ATOMIC_ACQ_REL);
+    if (d == 0u || d >= smp_ncores() || !(__atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE) & smp_bit(d))) return -1;
+    __atomic_or_fetch(&s_net_back_req, smp_bit(d), __ATOMIC_ACQ_REL);
     return 0;
 }
-int net_core_back_done(unsigned d) { return d < 32u && !(__atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE) & (1u << d)); }
+int net_core_back_done(unsigned d) { return d < smp_ncores() && !(__atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE) & smp_bit(d)); }
 
 /* 預かっているコア me が、戻ったコア d に受信キューを返す(me のコアで、受信のポーリングの外)。d のキューから受けた自分の接続は RST で閉じる
  * (d はその接続を知らないので、残すと客の次のセグメントに d が RST を返すまで宙に浮く)。客は張り直し、d が受ける */
 static void net_core_give_back(unsigned d, unsigned me)
 {
-    __atomic_and_fetch(&g_net_adopt[me], ~(1u << d), __ATOMIC_ACQ_REL);
+    __atomic_and_fetch(&g_net_adopt[me], ~smp_bit(d), __ATOMIC_ACQ_REL);
     const unsigned n = tcp_core_rxq_abort(d);
-    for (unsigned c = 0; c < SMP_MAX_CORES; c++) s_watch[c].t[d] = 0;
+    for (unsigned c = 0; c < smp_ncores(); c++) s_watch[c].t[d] = 0;
     g_net_alias[d] = (uint8_t)d;
     __atomic_store_n(&s_net_claim[d], 0u, __ATOMIC_RELEASE);
-    __atomic_and_fetch(&g_net_dead_mask, ~(1u << d), __ATOMIC_ACQ_REL);
-    __atomic_and_fetch(&s_net_back_req, ~(1u << d), __ATOMIC_ACQ_REL);
+    __atomic_and_fetch(&g_net_dead_mask, ~smp_bit(d), __ATOMIC_ACQ_REL);
+    __atomic_and_fetch(&s_net_back_req, ~smp_bit(d), __ATOMIC_ACQ_REL);
     net_rss_place_dirty();
     uart_printf("[網のコア] core%u が戻った。core%u が受信キューを返した(そのキューから受けた接続 %u 本を RST で閉じた)\n", d, me, n);
 }
 
 unsigned net_core_live(unsigned core)
 {
-    for (unsigned i = 0; i < SMP_MAX_CORES && core < SMP_MAX_CORES; i++) {
-        if ((__atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE) & (1u << core)) == 0u) return core;
+    for (unsigned i = 0; i < smp_ncores() && core < smp_ncores(); i++) {
+        if ((__atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE) & smp_bit(core)) == 0u) return core;
         core = g_net_alias[core];
     }
     return core;
@@ -705,19 +705,19 @@ static void net_rss_place_adopt(unsigned d, unsigned me);   /* 段階 29.0b */
 static void net_core_take(unsigned d, unsigned me)
 {
     g_net_alias[d] = (uint8_t)me;
-    for (unsigned c = 0; c < SMP_MAX_CORES; c++)   /* d が前に引き継いでいたものも me へ */
-        if (c != d && (__atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE) & (1u << c)) && g_net_alias[c] == d) g_net_alias[c] = (uint8_t)me;
-    __atomic_or_fetch(&g_net_dead_mask, 1u << d, __ATOMIC_ACQ_REL);
+    for (unsigned c = 0; c < smp_ncores(); c++)   /* d が前に引き継いでいたものも me へ */
+        if (c != d && (__atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE) & smp_bit(c)) && g_net_alias[c] == d) g_net_alias[c] = (uint8_t)me;
+    __atomic_or_fetch(&g_net_dead_mask, smp_bit(d), __ATOMIC_ACQ_REL);
     const unsigned nconn = tcp_core_abandon(d);
     if (g_net_core_lost_hook) g_net_core_lost_hook(d, me, 0);
-    const uint32_t moved = __atomic_exchange_n(&g_net_adopt[d], 0u, __ATOMIC_ACQ_REL);
-    __atomic_or_fetch(&g_net_adopt[me], (1u << d) | moved, __ATOMIC_ACQ_REL);
+    const uint64_t moved = __atomic_exchange_n(&g_net_adopt[d], 0u, __ATOMIC_ACQ_REL);
+    __atomic_or_fetch(&g_net_adopt[me], smp_bit(d) | moved, __ATOMIC_ACQ_REL);
     s_net_lost_at[d] = timer_now();
     s_net_lost_conns[d] = nconn;
     net_rss_place_adopt(d, me);
     net_rss_place_dirty();
-    uart_printf("[網のコア] core%u を引き継いだ(core%u。受信キュー 0x%x を見る、捨てた TCP の接続 %u)\n",
-                d, me, (unsigned)g_net_adopt[me], nconn);
+    uart_printf("[網のコア] core%u を引き継いだ(core%u。受信キュー 0x%llx を見る、捨てた TCP の接続 %u)\n",
+                d, me, (unsigned long long)g_net_adopt[me], nconn);
 }
 
 /*=================================================================
@@ -734,11 +734,11 @@ static void net_core_watch(unsigned me)
     w->last = now;
     const uint32_t lim = g_net_dead_ms;
     const unsigned n = g_net_mt_cores;
-    for (uint32_t b = __atomic_load_n(&s_net_back_req, __ATOMIC_ACQUIRE) & __atomic_load_n(&g_net_adopt[me], __ATOMIC_ACQUIRE); b != 0u; b &= b - 1u)
-        net_core_give_back((unsigned)__builtin_ctz(b), me);
-    const uint32_t dead = __atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE);
-    for (unsigned k = 1u; k <= n && k < SMP_MAX_CORES; k++) {
-        if (k == me || (dead & (1u << k)) || s_net_claim[k] != 0u) continue;
+    for (uint64_t b = __atomic_load_n(&s_net_back_req, __ATOMIC_ACQUIRE) & __atomic_load_n(&g_net_adopt[me], __ATOMIC_ACQUIRE); b != 0u; b &= b - 1u)
+        net_core_give_back((unsigned)__builtin_ctzll(b), me);
+    const uint64_t dead = __atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE);
+    for (unsigned k = 1u; k <= n && k < smp_ncores(); k++) {
+        if (k == me || (dead & smp_bit(k)) || s_net_claim[k] != 0u) continue;
         uint64_t hb = 0;
         (void)smp_core_progress(k, &hb);
         if (w->t[k] == 0u || hb != w->hb[k]) { w->hb[k] = hb; w->t[k] = now; continue; }
@@ -747,17 +747,17 @@ static void net_core_watch(unsigned me)
         if (!__atomic_compare_exchange_n(&s_net_claim[k], &exp, me, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
         uart_printf("[網のコア] core%u の心拍が %u ms 進まない。core%u が止めて引き継ぐ\n", k, (unsigned)lim, me);
         smp_core_halt(k);
-        w->pending |= 1u << k;
+        w->pending |= smp_bit(k);
     }
-    for (uint32_t p = w->pending; p != 0u; p &= p - 1u) {
-        const unsigned d = (unsigned)__builtin_ctz(p);
+    for (uint64_t p = w->pending; p != 0u; p &= p - 1u) {
+        const unsigned d = (unsigned)__builtin_ctzll(p);
         if (!smp_core_halted(d)) continue;
-        w->pending &= ~(1u << d);
+        w->pending &= ~smp_bit(d);
         net_core_take(d, me);
     }
     if (dead != 0u && g_net_core_lost_hook) {
-        for (uint32_t m = dead; m != 0u; m &= m - 1u) {
-            const unsigned d = (unsigned)__builtin_ctz(m);
+        for (uint64_t m = dead; m != 0u; m &= m - 1u) {
+            const unsigned d = (unsigned)__builtin_ctzll(m);
             if (net_core_live(d) == me) g_net_core_lost_hook(d, me, 1);
         }
     }
@@ -765,14 +765,14 @@ static void net_core_watch(unsigned me)
 
 void net_core_watch_dump(void)
 {
-    const uint32_t dead = __atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE);
-    uart_printf("網のコア: 見張り %u ms、止まって引き継いだ 0x%x\n", (unsigned)g_net_dead_ms, (unsigned)dead);
-    for (unsigned d = 1u; d < SMP_MAX_CORES; d++) {
-        if (dead & (1u << d))
+    const uint64_t dead = __atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE);
+    uart_printf("網のコア: 見張り %u ms、止まって引き継いだ 0x%llx\n", (unsigned)g_net_dead_ms, (unsigned long long)dead);
+    for (unsigned d = 1u; d < smp_ncores(); d++) {
+        if (dead & smp_bit(d))
             uart_printf("  core%u -> core%u(捨てた TCP の接続 %u)\n", d, net_core_live(d), (unsigned)s_net_lost_conns[d]);
     }
-    for (unsigned c = 1u; c < SMP_MAX_CORES; c++)
-        if (g_net_adopt[c]) uart_printf("  core%u が見る止まったコアの受信キュー: 0x%x\n", c, (unsigned)g_net_adopt[c]);
+    for (unsigned c = 1u; c < smp_ncores(); c++)
+        if (g_net_adopt[c]) uart_printf("  core%u が見る止まったコアの受信キュー: 0x%llx\n", c, (unsigned long long)g_net_adopt[c]);
 }
 
 int net_core_has_rx(unsigned core)
@@ -1162,7 +1162,7 @@ static inline unsigned rxstat_bucket(unsigned k)
 void netif_rxstat_show(int clear)
 {
     if (clear) {
-        for (unsigned c = 0; c < SMP_MAX_CORES; c++) {
+        for (unsigned c = 0; c < smp_ncores(); c++) {
             volatile uint8_t *p = (volatile uint8_t *)&s_rxstat[c];
             for (unsigned i = 0; i < sizeof(rxstat_t); i++) p[i] = 0;
         }
@@ -1172,7 +1172,7 @@ void netif_rxstat_show(int clear)
     }
     uint64_t ns = timer_now() - s_rxstat_t0_ns;
     uart_printf("rxstat: 計数 %s、基準から %llu ms\n", g_rxstat_on ? "on" : "off", (unsigned long long)(ns / 1000000u));
-    for (unsigned c = 0; c < SMP_MAX_CORES; c++) {
+    for (unsigned c = 0; c < smp_ncores(); c++) {
         rxstat_t *s = &s_rxstat[c];
         if (!s->polls) continue;
         uint64_t span = s->tsc_last - s->tsc_first;
@@ -1268,7 +1268,7 @@ void net_rss_place_dirty(void) { __atomic_store_n(&s_rss_dirty, 1u, __ATOMIC_REL
 
 void net_core_duty(unsigned core, uint32_t bit, int on)
 {
-    if (core >= SMP_MAX_CORES) return;
+    if (core >= smp_ncores()) return;
     if (on) __atomic_or_fetch(&s_core_duty[core], bit, __ATOMIC_ACQ_REL);
     else __atomic_and_fetch(&s_core_duty[core], ~bit, __ATOMIC_ACQ_REL);
     net_rss_place_dirty();
@@ -1330,15 +1330,16 @@ void net_rss_place_reset(unsigned n)
 }
 
 /* 今いちばん空いている網のコアの集まり(ビット = コア番号)。止まったコアは入れない */
-static uint32_t rss_best_cores(unsigned n)
+static uint64_t rss_best_cores(unsigned n)
 {
-    const uint32_t dead = __atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE);
-    uint32_t best = ~0u, set = 0;
-    for (unsigned c = 1u; c <= n && c < SMP_MAX_CORES; c++) {
-        if (dead & (1u << c)) continue;
+    const uint64_t dead = __atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE);
+    uint32_t best = ~0u;
+    uint64_t set = 0;
+    for (unsigned c = 1u; c <= n && c < smp_ncores(); c++) {
+        if (dead & smp_bit(c)) continue;
         const uint32_t s = s_rss_conns[c] * 2u + (s_core_duty[c] != 0u ? 1u : 0u);
         if (s < best) { best = s; set = 0; }
-        if (s == best) set |= 1u << c;
+        if (s == best) set |= smp_bit(c);
     }
     return set;
 }
@@ -1400,8 +1401,8 @@ static void net_rss_place_poll(unsigned me, unsigned n)
     const uint32_t bc = __atomic_load_n(&s_rss_busy_core, __ATOMIC_ACQUIRE);
     if (bc != 0u) { if (bc == me) net_rss_place_step(n); return; }
     if (g_net_rss_table_step == NULL) return;
-    const uint32_t best = rss_best_cores(n);
-    if (best == 0u || (unsigned)__builtin_ctz(best) != me) return;
+    const uint64_t best = rss_best_cores(n);
+    if (best == 0u || (unsigned)__builtin_ctzll(best) != me) return;
     uint32_t e = 0u;
     if (!__atomic_compare_exchange_n(&s_rss_lock, &e, me + 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
     s_rss_t0 = timer_now();
@@ -1413,14 +1414,14 @@ static void net_rss_place_poll(unsigned me, unsigned n)
     __atomic_store_n(&s_rss_dirty, 0u, __ATOMIC_SEQ_CST);
 
     uint64_t mask = 0;
-    uint32_t m = best;
+    uint64_t m = best;
     for (unsigned b = 0; b < NET_RSS_TABLE_SIZE; b++) {
         s_rss_cur[b] = s_rss_want[b] = s_rss_tbl[b];
         if (b == 0u || __atomic_load_n(&s_rss_cnt[b], __ATOMIC_SEQ_CST) != 0u) continue;
         if (!g_net_rss_place) s_rss_want[b] = (uint8_t)(b % n + 1u);
         else {
             if (m == 0u) m = best;
-            s_rss_want[b] = (uint8_t)__builtin_ctz(m);
+            s_rss_want[b] = (uint8_t)__builtin_ctzll(m);
             m &= m - 1u;
         }
         if (s_rss_want[b] != s_rss_cur[b]) mask |= 1ull << b;
@@ -1442,7 +1443,7 @@ void net_rss_place_show(void)
     uart_printf("rssplace: %u(1 = 新しい接続を空いているコアへ)、書き換え %llu 回(最大 %llu us、失敗 %llu、SYN と重なって残したマス %llu)、預かっている SYN %u\n",
                 (unsigned)g_net_rss_place, (unsigned long long)s_rss_n, (unsigned long long)s_rss_max_us, (unsigned long long)s_rss_fail,
                 (unsigned long long)s_rss_busy, (unsigned)g_tcp_syn_deferred);
-    for (unsigned c = 1u; c <= g_net_mt_cores && c < SMP_MAX_CORES && g_net_mt_cores > 1u; c++) {
+    for (unsigned c = 1u; c <= g_net_mt_cores && c < smp_ncores() && g_net_mt_cores > 1u; c++) {
         unsigned k = 0, u = 0;
         for (unsigned b = 0; b < NET_RSS_TABLE_SIZE; b++) if (s_rss_tbl[b] == c) { k++; u += s_rss_cnt[b] != 0u; }
         uart_printf("  core%u: 接続 %u 本、ほかの役 0x%x、マス %u(接続あり %u)\n", c, (unsigned)s_rss_conns[c], (unsigned)s_core_duty[c], k, u);
@@ -1529,7 +1530,7 @@ int net_poll_all_and_dispatch(void)
         if (__builtin_expect((s_rss_dirty | s_rss_busy_core) != 0u, 0)) net_rss_place_poll(core, n);
         if (__builtin_expect(g_tcp_syn_deferred != 0u, 0)) tcp_syn_defer_service();
     }
-    uint32_t adopt = (n > 1u) ? __atomic_load_n(&g_net_adopt[core], __ATOMIC_ACQUIRE) : 0u;
+    uint64_t adopt = (n > 1u) ? __atomic_load_n(&g_net_adopt[core], __ATOMIC_ACQUIRE) : 0u;
     for (;;) {   /* 自分のキュー、続けて引き継いだキュー(段階 12)*/
     for (unsigned i = 0; i < s_registered_count; i++) {
         netif_t *ctx = s_registered[i];
@@ -1569,7 +1570,7 @@ int net_poll_all_and_dispatch(void)
         }
     }
     if (adopt == 0u) break;
-    const unsigned d = (unsigned)__builtin_ctz(adopt);
+    const unsigned d = (unsigned)__builtin_ctzll(adopt);
     adopt &= adopt - 1u;
     t_net_rxq = (int)d - 1;
     }

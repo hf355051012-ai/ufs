@@ -815,9 +815,10 @@ typedef struct {
     uint64_t connect_sent_at;
 } tcp_priv_t;
 
-static tcp_conn_t *s_conns[SMP_MAX_CORES][TCP_MAX_CONNS];
+/* コアごとの大きい表は、起動時に受け取る領域からコアの数だけ取る(tcp_cmem。段階 29.2)*/
+static tcp_conn_t *(*s_conns)[TCP_MAX_CONNS];
 /* ufs(段階 10): 表の枠の私的な状態。表に入れるとき(tcp_slot_take())に s_priv_pool から借り、外すとき(tcp_slot_clear())に返す */
-static tcp_priv_t *s_privp[SMP_MAX_CORES][TCP_MAX_CONNS];
+static tcp_priv_t *(*s_privp)[TCP_MAX_CONNS];
 static tcp_priv_t  s_priv_pool[TCP_PRIV_N] __attribute__((aligned(64)));
 static uint16_t    s_priv_free[TCP_PRIV_N];
 static unsigned    s_priv_nfree;
@@ -825,9 +826,9 @@ static int         s_priv_ready;
 static smp_spinlock_t s_priv_lock;
 volatile uint32_t  g_tcp_priv_empty;     /* 置き場が尽きて断った回数 */
 /* コアごとの 4 つ組のハッシュ(持ち主のコアだけが書く)。値は枠の番号 + 1(0 = 無し) */
-static uint16_t    s_hhead[SMP_MAX_CORES][TCP_HASH_N];
-static uint16_t    s_hnext[SMP_MAX_CORES][TCP_MAX_CONNS];
-static uint16_t    s_hbkt[SMP_MAX_CORES][TCP_MAX_CONNS];
+static uint16_t    (*s_hhead)[TCP_HASH_N];
+static uint16_t    (*s_hnext)[TCP_MAX_CONNS];
+static uint16_t    (*s_hbkt)[TCP_MAX_CONNS];
 /* 使っている枠の番号の上限(全部を巡る冷たい経路が見る範囲)。持ち主のコアだけが書く */
 static unsigned    s_high[SMP_MAX_CORES];
 /* 再送・RACK・閉じる途中で毎周見る枠(tcp_poll_once_ex())と、借りた ACK を返す枠(tcp_ack_flush_deferred())の印 */
@@ -1048,8 +1049,8 @@ typedef struct {
     volatile uint8_t pending_estab[TCP_BACKLOG];  /* 1=ESTABLISHED(引き渡し待ち) */
 } tcp_listener_slot_t;
 
-#define TCP_LISTENER_TOTAL (TCP_MAX_LISTENERS * SMP_MAX_CORES)
-static tcp_listener_slot_t s_listeners[TCP_LISTENER_TOTAL];
+#define TCP_LISTENER_TOTAL (TCP_MAX_LISTENERS * smp_ncores())
+static tcp_listener_slot_t *s_listeners;
 static smp_spinlock_t      s_listener_lock;
 
 /* 待ち行列の実効深さ。0 にすると backlog を使わず「受け皿が用意されている
@@ -1120,9 +1121,9 @@ static void tcp_backlog_release(tcp_listener_slot_t *l, unsigned p)
 {
     tcp_conn_t *c = &l->pending[p];
     unsigned    core = c->owner_core;
-    if (l->pending_estab[p] && core < SMP_MAX_CORES)
+    if (l->pending_estab[p] && core < smp_ncores())
         (void)__atomic_sub_fetch(&s_backlog_estab_cnt[core], 1u, __ATOMIC_ACQ_REL);
-    if (core < SMP_MAX_CORES) {
+    if (core < smp_ncores()) {
         for (unsigned i = 0; i < TCP_MAX_CONNS; i++) {
             if (s_conns[core][i] == c) { tcp_slot_clear(core, (unsigned)i); break; }
         }
@@ -1216,7 +1217,7 @@ static tcp_listener_slot_t *tcp_listener_for(int listener)
 static tcp_priv_t *tcp_priv_for(tcp_conn_t *conn)
 {
     unsigned core = conn->owner_core;
-    if (core >= SMP_MAX_CORES) return NULL;
+    if (core >= smp_ncores()) return NULL;
     /* ufs: 表に入れたときに conn->tslot へ枠の番号 + 1 を書いてある(1,024 本で毎回の線形探索を避ける)*/
     const unsigned ts = conn->tslot;
     if (ts != 0u && ts <= TCP_MAX_CONNS && s_conns[core][ts - 1u] == conn) return s_privp[core][ts - 1u];
@@ -1262,7 +1263,7 @@ static unsigned tcp_conn_slot(const tcp_conn_t *conn)
 {
     /* tcp_priv_for()と同じ理由でconn->owner_coreを使う(上記コメント参照)。 */
     unsigned core = conn->owner_core;
-    if (core >= SMP_MAX_CORES) return TCP_MAX_CONNS;
+    if (core >= smp_ncores()) return TCP_MAX_CONNS;
     const unsigned ts = conn->tslot;
     if (ts != 0u && ts <= TCP_MAX_CONNS && s_conns[core][ts - 1u] == conn) return ts - 1u;
     for (unsigned i = 0; i < s_high[core]; i++) {
@@ -1319,7 +1320,7 @@ static tcp_priv_t *tcp_slot_take(unsigned core, unsigned i)
 }
 
 /* 段階 29.0b: 枠の接続が載っている RSS の表のマス + 1(0 = 数えていない: IPv6、受信を散らしていない)*/
-static uint8_t s_slot_rss[SMP_MAX_CORES][TCP_MAX_CONNS];
+static uint8_t (*s_slot_rss)[TCP_MAX_CONNS];
 
 static void tcp_slot_set(unsigned core, unsigned i, tcp_conn_t *c)
 {
@@ -1373,14 +1374,14 @@ unsigned tcp_priv_free_count(void) { return s_priv_ready ? s_priv_nfree : TCP_PR
 static inline void tcp_busy_mark(const tcp_conn_t *conn)
 {
     const unsigned core = conn->owner_core, ts = conn->tslot;
-    if (core < SMP_MAX_CORES && ts != 0u && ts <= TCP_MAX_CONNS)
+    if (core < smp_ncores() && ts != 0u && ts <= TCP_MAX_CONNS)
         s_busy[core][(ts - 1u) / 64u] |= 1ull << ((ts - 1u) & 63u);
 }
 
 static inline void tcp_ackdef_mark(const tcp_conn_t *conn, unsigned core)
 {
     const unsigned ts = conn->tslot;
-    if (core < SMP_MAX_CORES && ts != 0u && ts <= TCP_MAX_CONNS)
+    if (core < smp_ncores() && ts != 0u && ts <= TCP_MAX_CONNS)
         s_ackdef[core][(ts - 1u) / 64u] |= 1ull << ((ts - 1u) & 63u);
 }
 
@@ -2020,8 +2021,7 @@ static void tcp_rtt_update(tcp_priv_t *priv, uint64_t measured_ticks, uint64_t n
 #define TCP_SEG_BUF_SIZE (((TCP_SEG_BUF_RAW) + 63u) & ~63u)
 
 /* [コア][送信キュー(PF)][スロット]。**送信キューでも分ける**(netif.h の txq_index)。 */
-static uint8_t s_seg_bufs[SMP_MAX_CORES][NETIF_TXQ_MAX][ETH_TX_RING_SIZE][TCP_SEG_BUF_SIZE]
-    __attribute__((aligned(64)));
+static uint8_t (*s_seg_bufs)[NETIF_TXQ_MAX][ETH_TX_RING_SIZE][TCP_SEG_BUF_SIZE];
 
 /*=================================================================
  * seg_buf 内で TCP ヘッダが始まるオフセットを返す(L2+L3 ヘッダ長)。
@@ -2113,7 +2113,7 @@ void tcp_pmtu_update(const netaddr_t *dst, uint16_t pmtu)
      * 送った範囲に入っていた)ときだけ pmtu_learn() に進む(RFC 5927 の検査)。ここでは下限だけ守る。 */
     if (mss < TCP_MSS_MIN) mss = TCP_MSS_MIN;
 
-    for (unsigned c = 0; c < SMP_MAX_CORES; c++) {
+    for (unsigned c = 0; c < smp_ncores(); c++) {
         for (unsigned i = 0; i < TCP_MAX_CONNS; i++) {
             tcp_conn_t *cn = s_conns[c][i];
             if (!cn || cn->state == TCP_CLOSED) continue;
@@ -3289,7 +3289,7 @@ static int tcp_port_has_listener(uint16_t port)
  * ===============================================================*/
 static int tcp_conn_exists_any_core(const netaddr_t *src, uint16_t src_port, uint16_t dst_port, const netaddr_t *dst)
 {
-    for (unsigned c = 0; c < SMP_MAX_CORES; c++) {
+    for (unsigned c = 0; c < smp_ncores(); c++) {
         for (unsigned i = 0; i < s_high[c]; i++) {
             tcp_conn_t *cn = s_conns[c][i];
             if (cn != NULL &&
@@ -3436,7 +3436,7 @@ static uint16_t tcp_pick_port(unsigned core, const netaddr_t *local, const netad
 static void tcp_conn_unregister(tcp_conn_t *conn)
 {
     const unsigned core = conn->owner_core;
-    if (core >= SMP_MAX_CORES) return;
+    if (core >= smp_ncores()) return;
     for (unsigned i = 0; i < TCP_MAX_CONNS; i++) {
         if (s_conns[core][i] == conn) { tcp_slot_clear(core, (unsigned)i); break; }
     }
@@ -3555,7 +3555,7 @@ int tcp_icmp_error(const netaddr_t *local, const netaddr_t *remote,
     tcp_conn_t *cn = NULL;
     tcp_priv_t *priv = NULL;
     unsigned    owner = 0;
-    for (unsigned c = 0; c < SMP_MAX_CORES && !cn; c++) {
+    for (unsigned c = 0; c < smp_ncores() && !cn; c++) {
         for (unsigned i = 0; i < TCP_MAX_CONNS; i++) {
             tcp_conn_t *x = s_conns[c][i];
             if (x == NULL || x->state == TCP_CLOSED) continue;
@@ -5029,7 +5029,7 @@ static int tcp_input_options(tcp_conn_t *conn, tcp_priv_t *priv,
 }
 
 typedef tcp_async_slot_t tcp_async_mlx5_extra_t[TCP_ASYNC_SLOTS_MLX5_EXTRA];
-static tcp_async_mlx5_extra_t s_async_mlx5_overflow[SMP_MAX_CORES][TCP_ASYNC_MLX5_OVERFLOW_CONNS];
+static tcp_async_mlx5_extra_t (*s_async_mlx5_overflow)[TCP_ASYNC_MLX5_OVERFLOW_CONNS];
 static uint8_t s_async_mlx5_overflow_used[SMP_MAX_CORES][TCP_ASYNC_MLX5_OVERFLOW_CONNS];
 
 /*=================================================================
@@ -7012,7 +7012,7 @@ void tcp_close_begin(tcp_conn_t *conn)
 volatile uint32_t g_tcp_stale_reg;
 int tcp_conn_registered_any(const tcp_conn_t *conn, unsigned *core, unsigned *slot)
 {
-    for (unsigned c = 0; c < SMP_MAX_CORES; c++) {
+    for (unsigned c = 0; c < smp_ncores(); c++) {
         const unsigned hi = __atomic_load_n(&s_high[c], __ATOMIC_RELAXED);
         for (unsigned i = 0; i < hi && i < TCP_MAX_CONNS; i++) {
             if (__atomic_load_n(&s_conns[c][i], __ATOMIC_RELAXED) != conn) continue;
@@ -7174,7 +7174,7 @@ int tcp_window_scaling_enabled(const tcp_conn_t *conn)
  * ===============================================================*/
 void tcp_conns_show(void)
 {
-    for (unsigned core = 0; core < SMP_MAX_CORES; core++) {
+    for (unsigned core = 0; core < smp_ncores(); core++) {
         for (unsigned i = 0; i < TCP_MAX_CONNS; i++) {
             const tcp_conn_t *c = s_conns[core][i];
             if (!c || c->state != TCP_ESTABLISHED) continue;
@@ -7415,7 +7415,7 @@ static int tcp_backlog_handoff(tcp_listener_slot_t *l, unsigned core)
 void tcp_backlog_service(void)
 {
     unsigned core = smp_core_index();
-    if (core >= SMP_MAX_CORES || !s_backlog_estab_cnt[core]) return;
+    if (core >= smp_ncores() || !s_backlog_estab_cnt[core]) return;
     for (unsigned li = 0; li < TCP_LISTENER_TOTAL; li++) {
         tcp_listener_slot_t *l = &s_listeners[li];
         if (l->in_use && l->accept_conn != NULL) (void)tcp_backlog_handoff(l, core);
@@ -7535,7 +7535,7 @@ int tcp_conn_ts_info(const tcp_conn_t *conn, uint64_t *srtt_us, uint32_t *rto_ms
  * ===============================================================*/
 void tcp_rack_show(void)
 {
-    for (unsigned c = 0; c < SMP_MAX_CORES; c++) {
+    for (unsigned c = 0; c < smp_ncores(); c++) {
         for (unsigned i = 0; i < TCP_MAX_CONNS; i++) {
             const tcp_conn_t *cn = s_conns[c][i];
             if (cn == NULL || cn->state != TCP_ESTABLISHED) continue;
@@ -7798,7 +7798,7 @@ void tcp_syn_defer_service(void)
             tcp_syn_defer_t *e = &s_syn_defer[i];
             if (!e->used) continue;
             const int c = net_rss_queue_of(e->b);
-            if (c < 0 || (c != (int)me && !(g_net_adopt[me] & (1u << c)))) continue;
+            if (c < 0 || (c != (int)me && !(g_net_adopt[me] & smp_bit((unsigned)c)))) continue;
             q = c;
             t = *e;
             e->used = 0;
@@ -8620,7 +8620,7 @@ void tcp_input(const uint8_t *pkt, uint16_t len, uint32_t src_ip, uint32_t dst_i
  * ===============================================================*/
 unsigned tcp_core_abandon(unsigned d)
 {
-    if (d >= SMP_MAX_CORES) return 0;   /* 0 も(段階 12: コア 0 の停止。クライアントとして張った接続)*/
+    if (d >= smp_ncores()) return 0;   /* 0 も(段階 12: コア 0 の停止。クライアントとして張った接続)*/
     smp_spin_lock(&s_listener_lock);
     for (unsigned li = 0; li < TCP_LISTENER_TOTAL; li++) {
         tcp_listener_slot_t *l = &s_listeners[li];
@@ -8650,7 +8650,7 @@ unsigned tcp_core_abandon(unsigned d)
 unsigned tcp_core_rxq_abort(unsigned d)
 {
     const unsigned me = smp_core_index();
-    if (me >= SMP_MAX_CORES || d == 0u || d >= SMP_MAX_CORES) return 0;
+    if (me >= smp_ncores() || d == 0u || d >= smp_ncores()) return 0;
     unsigned n = 0;
     for (unsigned i = 0; i < s_high[me]; i++) {
         tcp_conn_t *c = s_conns[me][i];
@@ -8669,4 +8669,19 @@ void tcp_test_stop_holding_lock(void)
     uart_printf("[試験] core%u が受け付けの表のロックを取ったまま止まる\n", smp_core_index());
     smp_core_halt(smp_core_index());
     for (;;) __builtin_ia32_pause();
+}
+
+/* コアごとの大きい表を切り分ける(段階 29.2。起動時に 1 度)*/
+void tcp_cmem(cmem_t *m)
+{
+    const unsigned n = m->ncores;
+    CMEM(m, s_conns, n, "tcp 接続の表");
+    CMEM(m, s_privp, n, "tcp 私的な状態の表");
+    CMEM(m, s_hhead, n, "tcp ハッシュ");
+    CMEM(m, s_hnext, n, "tcp ハッシュの鎖");
+    CMEM(m, s_hbkt, n, "tcp ハッシュの逆引き");
+    CMEM(m, s_slot_rss, n, "tcp RSS のマス");
+    CMEM(m, s_listeners, (size_t)TCP_MAX_LISTENERS * n, "tcp 待ち受け");
+    CMEM(m, s_async_mlx5_overflow, n, "tcp 非同期送信の予備");
+    CMEM(m, s_seg_bufs, n, "tcp 送信のヘッダとデータの置き場");
 }

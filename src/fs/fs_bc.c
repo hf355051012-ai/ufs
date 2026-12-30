@@ -79,11 +79,13 @@ int fs_sb_check(const fs_sb_t *sb, int rdonly)
 }
 
 /* ---- 分け合う資源の組(段階 17.1b。説明は fs_int.h)---- */
-fs_core_t g_fs_core[FS_NODES_MAX];
+fs_core_t *g_fs_core;
 uint32_t g_fs_use_max_pct = 75;
-uint32_t g_fs_jbufs = FS_JBUFS;
+uint32_t g_fs_jbufs = FS_JBUFS_MAX;
 volatile int g_fs_test_share_nowake;
 #define JBUF_BYTES ((size_t)(FS_TXN_MAX_BLOCKS + 2u) * IO_SLOT_BYTES)
+
+size_t fs_core_io_bytes(const fs_sizes_t *z) { return (size_t)z->slots * IO_SLOT_BYTES + z->slots + (size_t)z->jbufs * JBUF_BYTES; }
 
 int fs_core_init(uint32_t node, uint32_t ncb)
 {
@@ -91,20 +93,25 @@ int fs_core_init(uint32_t node, uint32_t ncb)
     static uint8_t *s_node_mem;
     static size_t s_node_each;
     static uint32_t s_node_n;
-    if (node >= FS_NODES_MAX) return -1;
+    if (node >= g_fs_sz.nodes) return -1;
     fs_core_t *cr = &g_fs_core[node];
     if (cr->ready) return 0;
     uint32_t nhash = 1;
     while (nhash < ncb * 2u) nhash <<= 1;
     const size_t need = (size_t)ncb * FS_BLOCK + (size_t)ncb * sizeof(fs_cb_t) + (size_t)nhash * 4u +
-                        (size_t)FS_IO_SLOTS * IO_SLOT_BYTES + FS_IO_SLOTS + (size_t)FS_JBUFS * JBUF_BYTES + 3u * 4096u;
+                        fs_core_io_bytes(&g_fs_sz) + 3u * 4096u;
     uint8_t *m;
     if (node == 0) {
         m = (uint8_t *)osal_region(OSAL_REGION_FS_CACHE, need);
     } else {
         if (s_node_mem == NULL) {
-            s_node_n = fs_node_cfg_count() > 1u ? fs_node_cfg_count() - 1u : 1u;   /* 設定の数(mount の前に取る)*/
+            /* 後からノードを増やせるように、ノードの数の上限まで取る(段階 29.2)。領域が足りなければ入るだけ。ただし設定の数より減らさない */
+            const uint32_t cfg = fs_node_cfg_count() > 1u ? fs_node_cfg_count() - 1u : 1u;
             s_node_each = (need + 4095u) & ~(size_t)4095u;
+            const size_t fit = osal_region_avail() / s_node_each;
+            s_node_n = g_fs_sz.nodes - 1u;
+            if (s_node_n > fit) s_node_n = (uint32_t)fit;
+            if (s_node_n < cfg) s_node_n = cfg;
             s_node_mem = (uint8_t *)osal_region(OSAL_REGION_FS_NODE, s_node_each * s_node_n);
             if (s_node_mem == NULL)
                 osal_log(OSAL_LOG_ERR, "fs: コア %u 個分のキャッシュの置き場(%llu MiB)を取れない\n", s_node_n,
@@ -121,19 +128,22 @@ int fs_core_init(uint32_t node, uint32_t ncb)
     m = (uint8_t *)(((uintptr_t)m + 63u) & ~(uintptr_t)63u);
     cr->hash = (uint32_t *)(void *)m; m += (size_t)nhash * 4u;
     m = (uint8_t *)(((uintptr_t)m + 4095u) & ~(uintptr_t)4095u);
-    cr->io_mem = m; m += (size_t)FS_IO_SLOTS * IO_SLOT_BYTES;
-    cr->io_used = m; m += FS_IO_SLOTS;
+    cr->io_mem = m; m += (size_t)g_fs_sz.slots * IO_SLOT_BYTES;
+    cr->io_used = m; m += g_fs_sz.slots;
     m = (uint8_t *)(((uintptr_t)m + 4095u) & ~(uintptr_t)4095u);
     cr->jmem = m;
     cr->ncb = ncb;
+    cr->nslots = g_fs_sz.slots;
+    cr->nios = g_fs_sz.ios;
+    cr->njb = g_fs_sz.jbufs;
     cr->nhash = nhash;
     /* data は消すときも残すので、書くのは 1 度だけ(468 MiB のキャッシュでは 12 万個で、ノードの参加の step には長い。段階 16.3)*/
     for (uint32_t i = 0; i < ncb; i++) cr->cbs[i].data = cache_mem + (size_t)i * FS_BLOCK;
-    for (uint32_t i = 0; i < FS_IOS; i++) cr->ios[i].next_free = i + 1u;
+    for (uint32_t i = 0; i < cr->nios; i++) cr->ios[i].next_free = i + 1u;
     cr->lru_tick = 1;
     cr->rcb.total = ncb;
-    cr->rslot.total = FS_IO_SLOTS;
-    cr->rio.total = FS_IOS;
+    cr->rslot.total = cr->nslots;
+    cr->rio.total = cr->nios;
     cr->ready = 1;
     return 0;
 }
@@ -162,8 +172,8 @@ void fs_core_prefault(uint32_t node)
     cr->touched = 1;
     for (uint32_t i = 0; i < cr->ncb; i++) cr->cbs[i].data[0] = 0;
     for (size_t o = 0; o < (size_t)cr->nhash * 4u; o += 4096u) ((volatile uint8_t *)cr->hash)[o] = 0;
-    for (size_t o = 0; o < (size_t)FS_IO_SLOTS * IO_SLOT_BYTES + FS_IO_SLOTS; o += 4096u) cr->io_mem[o] = 0;
-    for (size_t o = 0; o < (size_t)FS_JBUFS * JBUF_BYTES; o += 4096u) cr->jmem[o] = 0;
+    for (size_t o = 0; o < (size_t)cr->nslots * IO_SLOT_BYTES + cr->nslots; o += 4096u) cr->io_mem[o] = 0;
+    for (size_t o = 0; o < (size_t)cr->njb * JBUF_BYTES; o += 4096u) cr->jmem[o] = 0;
 }
 
 /* ---- 使った数・上限・最低限の取り分 ---- */
@@ -438,9 +448,9 @@ int fs_core_release(fs_t *fs)
     fs_use_t *u = fs->use;
     if (fs_bc_drop_all(fs)) return 1;   /* 出した I/O の完了も待つ(完了は組の中の io を指す)*/
     if (u->io.used) {   /* 捨てた操作が持っていた枠 */
-        for (uint32_t n = 0; n < 128u && u->rel_pos < FS_IOS; n++, u->rel_pos++)
+        for (uint32_t n = 0; n < 128u && u->rel_pos < cr->nios; n++, u->rel_pos++)
             if (cr->ios[u->rel_pos].in_use && cr->ios[u->rel_pos].fs == fs) fs_io_free(fs, &cr->ios[u->rel_pos]);
-        if (u->io.used && u->rel_pos < FS_IOS) return 1;
+        if (u->io.used && u->rel_pos < cr->nios) return 1;
     }
     if (u->on && fs_alloc_detach(fs)) return 1;   /* 解放待ちの枠(コアの全部の FS で分け合う。段階 17.1c)*/
     u->rel_pos = 0;
@@ -473,8 +483,8 @@ int fs_core_attach(fs_t *fs)
         kmemset(&cr->hash[h0], 0, (size_t)(h1 - h0) * 4u);
         cr->wipe_pos = to;
         if (to < cr->ncb) return 1;
-        kmemset(cr->io_used, 0, FS_IO_SLOTS);
-        for (uint32_t i = 0; i < FS_IOS; i++) {
+        kmemset(cr->io_used, 0, cr->nslots);
+        for (uint32_t i = 0; i < cr->nios; i++) {
             kmemset(&cr->ios[i], 0, sizeof(fs_io_t));
             cr->ios[i].next_free = i + 1u;
         }
@@ -509,7 +519,7 @@ int fs_jbuf_get(fs_t *fs)
     fs_core_t *cr = fs->cr;
     fs_use_t *u = fs->use;
     if (fs->jbuf) return 0;
-    const uint32_t nb = g_fs_jbufs < 1u ? 1u : g_fs_jbufs > FS_JBUFS ? FS_JBUFS : g_fs_jbufs;
+    const uint32_t nb = g_fs_jbufs < 1u ? 1u : g_fs_jbufs > cr->njb ? cr->njb : g_fs_jbufs;
     uint32_t fr = nb, nfree = 0, others = 0;
     for (uint32_t i = 0; i < nb; i++) if (cr->jb_own[i] == NULL) { nfree++; fr = i; }
     /* 返したばかりの FS は、待っている FS の分を残して取る(続けて確定する FS が独り占めしない)*/
@@ -527,7 +537,7 @@ int fs_jbuf_get(fs_t *fs)
 void fs_jbuf_put(fs_t *fs)
 {
     fs_core_t *cr = fs->cr;
-    for (uint32_t i = 0; i < FS_JBUFS; i++) if (cr->jb_own[i] == fs->use) { cr->jb_own[i] = NULL; cr->jb_last = fs->use; }
+    for (uint32_t i = 0; i < cr->njb; i++) if (cr->jb_own[i] == fs->use) { cr->jb_own[i] = NULL; cr->jb_last = fs->use; }
     fs->jbuf = NULL;
 }
 
@@ -562,21 +572,21 @@ fs_io_t *fs_io_alloc(fs_t *fs, uint32_t nblocks)
 {
     fs_core_t *cr = fs->cr;
     fs_use_t *u = fs->use;
-    if (cr->io_free_head >= FS_IOS || !res_ok(&cr->rio, &u->io, 1)) return slot_short(fs, 0);
+    if (cr->io_free_head >= cr->nios || !res_ok(&cr->rio, &u->io, 1)) return slot_short(fs, 0);
     uint32_t start = 0xFFFFFFFFu;
     if (nblocks) {
         if (!res_ok(&cr->rslot, &u->slot, nblocks) || slot_yield(fs, nblocks)) return slot_short(fs, nblocks);
         /* 続いた nblocks 個の枠を探す(最初に合うもの)*/
         /* 前に取った所の後ろから探し、端まで行ったら先頭から(続いた枠は端をまたがない)*/
         uint32_t run = 0;
-        const uint32_t from = cr->io_rotor < FS_IO_SLOTS ? cr->io_rotor : 0u;
-        for (uint32_t i = from; i < FS_IO_SLOTS; i++) {
+        const uint32_t from = cr->io_rotor < cr->nslots ? cr->io_rotor : 0u;
+        for (uint32_t i = from; i < cr->nslots; i++) {
             if (cr->io_used[i]) { run = 0; continue; }
             if (++run == nblocks) { start = i + 1u - nblocks; break; }
         }
         if (start == 0xFFFFFFFFu) {
             run = 0;
-            const uint32_t to = from + nblocks - 1u < FS_IO_SLOTS ? from + nblocks - 1u : FS_IO_SLOTS;
+            const uint32_t to = from + nblocks - 1u < cr->nslots ? from + nblocks - 1u : cr->nslots;
             for (uint32_t i = 0; i < to; i++) {
                 if (cr->io_used[i]) { run = 0; continue; }
                 if (++run == nblocks) { start = i + 1u - nblocks; break; }
@@ -860,7 +870,7 @@ int fs_bc_drop_unpinned(fs_t *fs)
 
 void fs_core_test_slots(fs_core_t *cr, uint32_t total, int nomin)
 {
-    cr->rslot.total = total ? total : FS_IO_SLOTS;
+    cr->rslot.total = total ? total : cr->nslots;
     s_test_nomin = nomin;
     share_update(cr);
 }
@@ -903,8 +913,8 @@ int fs_core_audit(const fs_core_t *cr)
     for (uint32_t i = 0; i < cr->ncb; i++) if (cr->cbs[i].state != CB_FREE) used--;
     AUD(used == 0, "どの列にも無いブロック", used, 0);
     AUD(dirty == cr->ndirty, "変えたブロックの合計", dirty, cr->ndirty);
-    for (uint32_t i = 0; i < FS_IO_SLOTS; i++) sl += cr->io_used[i];
-    for (uint32_t i = 0; i < FS_IOS; i++) io += cr->ios[i].in_use != 0;
+    for (uint32_t i = 0; i < cr->nslots; i++) sl += cr->io_used[i];
+    for (uint32_t i = 0; i < cr->nios; i++) io += cr->ios[i].in_use != 0;
     AUD(sl == cr->rslot.used && sl == rs[1].used, "枠の数", sl, cr->rslot.used);
     AUD(io == cr->rio.used && io == rs[2].used, "I/O の管理表の数", io, cr->rio.used);
     AUD(rs[0].rsv == cr->rcb.rsv && rs[1].rsv == cr->rslot.rsv && rs[2].rsv == cr->rio.rsv, "取り分の残り", rs[0].rsv, cr->rcb.rsv);

@@ -1148,12 +1148,12 @@ static void make_fill(fs_t *fs, const vfs_op_t *op, const fs_inode_t *dp, int ty
  *    世代は必ず fs_route_ino(ino) の表にあり、作り直せば同じ場所が書き換わる。
  *  - 照らす側は名前の項目のトークンを持つので、その間に ino が作り直されることはない(書きかけを見るのは別の番号のときだけ)。
  *  - 合えば確か。無い・違うときは分からないだけなので inode を読む(確定しなかった作成の覚えが残ることがある)*/
-#define IG_BITS 15u
+#define IG_BITS g_fs_sz.ig_bits
 typedef struct { uint64_t ino, gen, mid, pad; } ig_t;
-static ig_t s_ig[FS_NODES_MAX][1u << IG_BITS] __attribute__((aligned(64)));
+static ig_t *s_ig;   /* [ノード << IG_BITS + 位置] */
 static ig_t *ig_at(uint32_t node, uint64_t ino, uint64_t mid)
 {
-    return &s_ig[node][((ino + mid * 0x632BE59BD9B4E019ull) * 0x9E3779B97F4A7C15ull) >> (64u - IG_BITS)];
+    return &s_ig[((size_t)node << IG_BITS) + (((ino + mid * 0x632BE59BD9B4E019ull) * 0x9E3779B97F4A7C15ull) >> (64u - IG_BITS))];
 }
 static void ig_put(fs_t *fs, uint64_t ino, uint64_t gen)
 {
@@ -1224,7 +1224,12 @@ static int make_inode(fs_t *fs, vfs_op_t *op, fs_inode_t *ni, uint64_t ino, cons
  * 1 つの txn で書く。記録は D の確定の後に T へ届き、T が FS_IF_PEND を下ろす。D が名前を書く前に落ちたら、inode は
  * FS_IF_PEND のまま残り、次の mount(全部の記録を当てた後)で捨てる。同じ名前を同時に作らせないよう、頼んでいる間の
  * (ディレクトリ, クッキー)を枠に持ち、同じものを作る操作を待たせる */
-static fs_mkslot_t s_mk[FS_NODES_MAX][FS_MKSLOTS];
+static fs_mkslot_t (*s_mk)[FS_MKSLOTS];   /* [ノード] */
+void fs_ops_cmem(cmem_t *m, const fs_sizes_t *z)
+{
+    CMEM(m, s_ig, (size_t)m->nnodes << z->ig_bits, "FS: inode の世代の覚え");
+    CMEM(m, s_mk, m->nnodes, "FS: ほかのノードへの作成の頼み");
+}
 
 /* 頼んだ操作が出し直された(引き継ぎ)などで、枠を見ている操作が居ない */
 static int mk_orphan(const fs_mkslot_t *m) { return m->parent == NULL || m->parent->p.mk != (const void *)m; }
@@ -2261,7 +2266,7 @@ static int op_mount(fs_t *fs, vfs_op_t *op)
     }
     case MS_LOAD: {
         /* 枠を消す・AG の表を読む途中は、SB を毎回は見直さない。終わりに 1 度見直す */
-        const int mid = fs->sb_cb != 0xFFFFFFFFu && ((fs->bf_pos > 0u && fs->bf_pos < FS_BFR) || (fs->agl_pos > 0u && fs->agl_pos < fs->sbc.ag_count));
+        const int mid = fs->sb_cb != 0xFFFFFFFFu && ((fs->bf_pos > 0u && fs->bf_pos < g_fs_sz.bfr) || (fs->agl_pos > 0u && fs->agl_pos < fs->sbc.ag_count));
         const int r = mid ? 0 : load_static(fs, op);
         if (r == FS_MISS) WAIT_EVENT(fs, op);
         if (r < 0) FAIL(op, -r);
@@ -3367,7 +3372,7 @@ int ufs_init(const blk_ops_t *ops, const ufs_config_t *cfg)
     fs_sh_init();
     /* mount していない間に見られても(状態の表示など)辿れるように */
     for (uint32_t i = 0; i < FS_MAX_MOUNTS; i++) if (g_fs[i].sh == NULL) { g_fs[i].sh = i < FS_SHS ? &g_fs_sh[i] : FS_SH0; fs_core_bind(&g_fs[i], 0); }
-    FS_SH_EACH(sh) for (uint32_t k = 1; k < FS_NODES_MAX; k++) if (sh->fsn[k]->sh == NULL) { sh->fsn[k]->sh = sh; fs_core_bind(sh->fsn[k], k); }
+    FS_SH_EACH(sh) for (uint32_t k = 1; k < g_fs_sz.nodes; k++) if (sh->fsn[k]->sh == NULL) { sh->fsn[k]->sh = sh; fs_core_bind(sh->fsn[k], k); }
     return 0;
 }
 
@@ -3569,7 +3574,7 @@ static int boot_step(fs_core_t *cr, uint32_t x)
 
 int fs_mount_node(fs_sh_t *sh, uint32_t node, unsigned core, int recover, blk_done_fn cb, void *arg)
 {
-    if (node >= FS_NODES_MAX || (node == 0 && !recover)) return -VFS_EINVAL;
+    if (node >= g_fs_sz.nodes || (node == 0 && !recover)) return -VFS_EINVAL;
     fs_t *fs = sh->fsn[node];
     if (!recover && (fs->mounted || __atomic_load_n(&fs->jon, __ATOMIC_ACQUIRE))) return -VFS_EBUSY;
     fs_boot_t *b = &sh->boot[node];
@@ -3664,7 +3669,7 @@ int ufs_mount_ex(blk_vol_t v, ufs_fs_t *out, blk_done_fn cb, void *arg)
             continue;
         }
         int gone = 1;   /* ほかのノードが下りきっている */
-        for (uint32_t k = 1; k < FS_NODES_MAX; k++) if (__atomic_load_n(&g_fs_sh[i].fsn[k]->jon, __ATOMIC_ACQUIRE) || g_fs_sh[i].boot[k].busy) gone = 0;
+        for (uint32_t k = 1; k < g_fs_sz.nodes; k++) if (__atomic_load_n(&g_fs_sh[i].fsn[k]->jon, __ATOMIC_ACQUIRE) || g_fs_sh[i].boot[k].busy) gone = 0;
         if (!gone) continue;
         if (id == FS_SHS) id = i;
         if ((g_fs_sh[i].tok_cn || g_fs_sh[i].agc_n) && !__atomic_load_n(&f->jon, __ATOMIC_ACQUIRE)) fs_node_tables_free(&g_fs_sh[i]);   /* 下りきった FS の表を返す */

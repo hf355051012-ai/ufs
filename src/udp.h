@@ -60,4 +60,7 @@ int udp_send6(const uint8_t dst[16], const uint8_t dst_mac[6],
               uint16_t src_port, uint16_t dst_port,
               const uint8_t *payload, uint16_t payload_len);
 
+#include "kcmem.h"
+void udp_cmem(cmem_t *m);   /* 段階 29.2: コアごとの大きい表を、起動時に受け取る領域から取る */
+
 #endif /* UDP_H */

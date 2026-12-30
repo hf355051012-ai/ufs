@@ -45,7 +45,8 @@ static struct {
     smp_spinlock_t    lock;
     volatile uint32_t w, r;
     udpq_ent_t        e[UDPQ_DEPTH];
-} s_udpq[SMP_MAX_CORES];
+} *s_udpq;   /* コアごと(udp_cmem)*/
+static uint8_t (*s_buf)[NET_BUF_SIZE], (*s_buf6)[NET_BUF_SIZE];   /* コアごとの、送信の組み立ての場所 */
 static volatile uint32_t s_udpq_queued, s_udpq_drop;
 
 static void udpq_push(unsigned target, unsigned bi, const uint8_t *data, size_t len, const netaddr_t *src,
@@ -79,7 +80,7 @@ static void udpq_push(unsigned target, unsigned bi, const uint8_t *data, size_t 
 void udp_deliver_poll(void)
 {
     unsigned core = smp_core_index();
-    if (core >= SMP_MAX_CORES) return;
+    if (core >= smp_ncores()) return;
     __typeof__(&s_udpq[0]) q = &s_udpq[core];
     uint32_t r = q->r;
     if (__atomic_load_n(&q->w, __ATOMIC_ACQUIRE) == r) return;   /* 普段はここだけ */
@@ -99,7 +100,7 @@ void udp_deliver_poll(void)
 
 unsigned udp_rebind_core(unsigned from, unsigned to)
 {
-    if (from >= SMP_MAX_CORES || to >= SMP_MAX_CORES) return 0;
+    if (from >= smp_ncores() || to >= smp_ncores()) return 0;
     unsigned n = 0;
     for (unsigned i = 0; i < UDP_MAX_BINDINGS; i++)
         if (s_bindings[i].used && s_bindings[i].core == from) { __atomic_store_n(&s_bindings[i].core, to, __ATOMIC_RELEASE); n++; }
@@ -286,7 +287,7 @@ int udp_input_addr(const uint8_t *data, size_t len,
 
     for (unsigned i = 0; i < UDP_MAX_BINDINGS; i++) {
         if (s_bindings[i].used && s_bindings[i].port == dst_port) {
-            if (s_bindings[i].core != smp_core_index() && s_bindings[i].core < SMP_MAX_CORES) {
+            if (s_bindings[i].core != smp_core_index() && s_bindings[i].core < smp_ncores()) {
                 /* ufs(SMP): バインドしたコアへ渡す */
                 udpq_push(s_bindings[i].core, i, data + UDP_HDR_LEN, (size_t)udp_len - UDP_HDR_LEN,
                           src, src_port, dst, src_mac);
@@ -339,9 +340,8 @@ int udp_send(const uint8_t dst_ip[4], const uint8_t dst_mac[6],
              uint16_t src_port, uint16_t dst_port,
              const uint8_t *payload, uint16_t payload_len)
 {
-    static uint8_t s_buf[SMP_MAX_CORES][NET_BUF_SIZE];
     unsigned core = smp_core_index();
-    if (core >= SMP_MAX_CORES) core = 0;
+    if (core >= smp_ncores()) core = 0;
 
     uint32_t total = (uint32_t)UDP_HDR_LEN + payload_len;
     if (total > NET_BUF_SIZE) {
@@ -385,9 +385,8 @@ int udp_send6(const uint8_t dst[16], const uint8_t dst_mac[6],
               uint16_t src_port, uint16_t dst_port,
               const uint8_t *payload, uint16_t payload_len)
 {
-    static uint8_t s_buf6[SMP_MAX_CORES][NET_BUF_SIZE];
     unsigned core = smp_core_index();
-    if (core >= SMP_MAX_CORES) core = 0;
+    if (core >= smp_ncores()) core = 0;
 
     uint32_t total = (uint32_t)UDP_HDR_LEN + payload_len;
     if (total > NET_BUF_SIZE) {
@@ -417,4 +416,11 @@ int udp_send6(const uint8_t dst[16], const uint8_t dst_mac[6],
     wr16be(buf + UDP_OFF_CHECKSUM, csum);
 
     return ipv6_send(dst, dst_mac, IPV6_NH_UDP, buf, (uint16_t)total);
+}
+
+void udp_cmem(cmem_t *m)
+{
+    CMEM(m, s_udpq, m->ncores, "udp コアへの受け渡し");
+    CMEM(m, s_buf, m->ncores, "udp 送信の組み立て(v4)");
+    CMEM(m, s_buf6, m->ncores, "udp 送信の組み立て(v6)");
 }

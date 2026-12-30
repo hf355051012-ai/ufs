@@ -177,16 +177,16 @@ typedef struct {
 static ev_cqc_t           s_cqc[SMP_MAX_CORES];
 static unsigned           s_done_core, s_exec_core;
 static job_t             *s_djob[SMP_MAX_CORES];
-static volatile uint32_t  s_fenced;          /* 締め出したコアのビット(段階 12)*/
+static volatile uint64_t  s_fenced;          /* 締め出したコアのビット(段階 12)*/
 static uint64_t           s_fence_drops, s_fence_rejects;
 static inline uint32_t ev_cq_n(void)
 {
     uint32_t n = 0;
-    for (unsigned c = 0; c < SMP_MAX_CORES; c++)
+    for (unsigned c = 0; c < smp_ncores(); c++)
         n += __atomic_load_n(&s_cqc[c].w, __ATOMIC_ACQUIRE) - __atomic_load_n(&s_cqc[c].r, __ATOMIC_ACQUIRE);
     return n;
 }
-static inline unsigned ev_done_target(unsigned sub) { return (sub < SMP_MAX_CORES && s_djob[sub]) ? sub : s_done_core; }
+static inline unsigned ev_done_target(unsigned sub) { return (sub < smp_ncores() && s_djob[sub]) ? sub : s_done_core; }
 static uint8_t    s_mirror[EV_MIRROR_BYTES] __attribute__((aligned(64)));   /* 自分の側(プロセスの中。落ちると消える)*/
 /* 相方の側の代わり(段階 6): /dev/shm のファイル。ic_mirror_write は溜めるだけで、ic_fence で初めてここへ写す
  * (ダミーリードより後のライトは落ちたときに消える = ダミーリードを忘れた箇所が分かる)。起動時は自分の側をここから作る */
@@ -742,7 +742,7 @@ static int ev_wl_replay(uint64_t k, blk_vol_t dst)
 static int ev_submit(const ev_req_t *r)
 {
     const unsigned me = smp_core_index();
-    if (me < 32u && (__atomic_load_n(&s_fenced, __ATOMIC_ACQUIRE) & (1u << me))) { s_fence_rejects++; return BLK_EIO; }
+    if (me < smp_ncores() && (__atomic_load_n(&s_fenced, __ATOMIC_ACQUIRE) & smp_bit(me))) { s_fence_rejects++; return BLK_EIO; }
     if (dc_fenced()) { s_dc_rejects++; return BLK_EIO; }   /* 段階 13: 見張りに締め出された */
     smp_spin_lock(&s_lock);
     if (s_q_count + ev_cq_n() >= s_q_cap) {   /* 完了を待ち行列に積んで cb を待つ分も数える(SMP)*/
@@ -1179,7 +1179,7 @@ static job_result_t ev_step(job_t *self)
             idx = found;
         }
         ev_req_t *h = &s_q[idx];
-        const int dropped = !h->started && h->sub_core < 32u && (__atomic_load_n(&s_fenced, __ATOMIC_ACQUIRE) & (1u << h->sub_core));
+        const int dropped = !h->started && h->sub_core < smp_ncores() && (__atomic_load_n(&s_fenced, __ATOMIC_ACQUIRE) & smp_bit(h->sub_core));
         if (!dropped && !h->started && h->delay_us && get_us_from(h->t0) < h->delay_us) { smp_spin_unlock(&s_lock); break; }
         smp_spin_unlock(&s_lock);
         if (h->op == OP_SNAP) untimed = 1;
@@ -1188,7 +1188,7 @@ static job_result_t ev_step(job_t *self)
         s_active = -1;
         const ev_req_t r = *h;
         /* 締め出したコアの要求: 始めていなければ捨て、始めていたものは終えて完了を捨てる(受け取るコアは止まっている)*/
-        const int fenced = r.sub_core < 32u && (__atomic_load_n(&s_fenced, __ATOMIC_ACQUIRE) & (1u << r.sub_core));
+        const int fenced = r.sub_core < smp_ncores() && (__atomic_load_n(&s_fenced, __ATOMIC_ACQUIRE) & smp_bit(r.sub_core));
         const unsigned tgt = ev_done_target(r.sub_core);
         const int cross = !fenced && tgt != s_exec_core;
         smp_spin_lock(&s_lock);
@@ -1250,7 +1250,7 @@ static job_result_t ev_done_step(job_t *self)
 /* コア core に完了のジョブを置く(FS のノードのコア。段階 12)*/
 int blk_emul_done_on(unsigned core)
 {
-    if (core >= SMP_MAX_CORES || s_job == NULL) return -1;
+    if (core >= smp_ncores() || s_job == NULL) return -1;
     if (s_djob[core]) return 0;
     job_t *j = job_spawn(ev_done_step, (void *)(uintptr_t)core, "blk-emul-done");
     if (j == NULL) return -1;
@@ -1262,8 +1262,8 @@ int blk_emul_done_on(unsigned core)
 /* コアの締め出し(段階 12)。そのコアの要求が待ち行列から無くなるまで BLK_EBUSY */
 static int op_core_fence(unsigned core)
 {
-    if (core >= 32u) return BLK_EINVAL;
-    __atomic_or_fetch(&s_fenced, 1u << core, __ATOMIC_ACQ_REL);
+    if (core >= smp_ncores()) return BLK_EINVAL;
+    __atomic_or_fetch(&s_fenced, smp_bit(core), __ATOMIC_ACQ_REL);
     if (core == s_exec_core) {
         uart_printf("[!] blkemul: 締め出すコア %u がブロック側の実行のコア(待ち行列が進まない)\n", core);
         return BLK_EIO;
@@ -1274,20 +1274,20 @@ static int op_core_fence(unsigned core)
     smp_spin_unlock(&s_lock);
     if (left) return BLK_EBUSY;
     /* 止まったコアが読まない完了を捨てる(待ち行列の数えに入っているので)*/
-    if (core < SMP_MAX_CORES && s_djob[core]) __atomic_store_n(&s_cqc[core].r, __atomic_load_n(&s_cqc[core].w, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    if (core < smp_ncores() && s_djob[core]) __atomic_store_n(&s_cqc[core].r, __atomic_load_n(&s_cqc[core].w, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
     return BLK_OK;
 }
 
-static void op_core_unfence(unsigned core) { if (core < 32u) __atomic_and_fetch(&s_fenced, ~(1u << core), __ATOMIC_ACQ_REL); }
+static void op_core_unfence(unsigned core) { if (core < smp_ncores()) __atomic_and_fetch(&s_fenced, ~smp_bit(core), __ATOMIC_ACQ_REL); }
 
 void blk_emul_set_done_core(unsigned core)
 {
-    if (core < SMP_MAX_CORES && blk_emul_done_on(core) == 0) __atomic_store_n(&s_done_core, core, __ATOMIC_RELEASE);
+    if (core < smp_ncores() && blk_emul_done_on(core) == 0) __atomic_store_n(&s_done_core, core, __ATOMIC_RELEASE);
 }
 
 int blk_emul_set_exec_core(unsigned core)
 {
-    if (s_job == NULL || core >= SMP_MAX_CORES) return -1;
+    if (s_job == NULL || core >= smp_ncores()) return -1;
     smp_spin_lock(&s_lock);
     const int busy = s_q_count != 0u || ev_cq_n() != 0u || s_active >= 0;
     smp_spin_unlock(&s_lock);

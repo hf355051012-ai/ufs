@@ -310,7 +310,7 @@ int core0_arm(unsigned core)
     if (s_c0.st != C0_OFF) { uart_printf("core0: もう見張っている(core%u)\n", s_c0.core); return -1; }
     if (fs_node_count() < 2u) { uart_printf("core0: FS のノードが 2 つ以上のときだけ(fs nodes)\n"); return -1; }
     if (core == 0u) core = fs_node_cfg_core(1);
-    if (core == 0u || core >= SMP_MAX_CORES) { uart_printf("core0: 立て直す役のコア %u が使えない\n", core); return -1; }
+    if (core == 0u || core >= smp_ncores()) { uart_printf("core0: 立て直す役のコア %u が使えない\n", core); return -1; }
     if (tcpq_live() != 0u) { uart_printf("core0: 接続が %u 本ある。客が繋ぐ前(設定を終えた直後)に取ること\n", tcpq_live()); return -1; }
     if (c0_snapshot() != 0) return -1;
     s_c0.core = core;

@@ -158,6 +158,7 @@ static smp_spinlock_t s_timer_lock;
 /* 再送の間隔のばらしに使う乱数(暗号の強さは要らない。xorshift)。 */
 static uint32_t s_ipv6_rng = 0x9E3779B9u;
 
+static uint8_t (*s_echo6_buf)[65536u], (*s_req6_buf)[NET_BUF_SIZE];   /* コアごと(ipv6_cmem)*/
 volatile uint32_t g_ipv6_mld_query_count[SMP_MAX_CORES];
 volatile uint32_t g_ipv6_mld_report_tx[SMP_MAX_CORES];
 
@@ -1164,7 +1165,7 @@ int icmpv6_send_error(uint8_t type, uint8_t code, uint32_t param,
     }
 
     unsigned core = smp_core_index();
-    if (core >= SMP_MAX_CORES) core = 0;
+    if (core >= smp_ncores()) core = 0;
     static uint8_t msg[SMP_MAX_CORES][1280u - IPV6_HDR_LEN];
     size_t qlen = len;
     if (qlen > sizeof(msg[0]) - 8u) qlen = sizeof(msg[0]) - 8u;
@@ -1483,7 +1484,7 @@ static int ndp_send_ns_to(const uint8_t target[IPV6_ADDR_LEN],
                            const uint8_t *unicast_mac)
 {
     unsigned core = smp_core_index();
-    if (core >= SMP_MAX_CORES) core = 0;
+    if (core >= smp_ncores()) core = 0;
     static uint8_t ns[SMP_MAX_CORES][8u + NDP_BODY_LEN + 8u];
 
     uint8_t *m = ns[core];
@@ -1567,7 +1568,7 @@ int ndp_send_ns_unicast(const uint8_t target[IPV6_ADDR_LEN], const uint8_t mac[E
 int ipv6_send_rs(void)
 {
     unsigned core = smp_core_index();
-    if (core >= SMP_MAX_CORES) core = 0;
+    if (core >= smp_ncores()) core = 0;
     static uint8_t rs[SMP_MAX_CORES][8u + 8u];
 
     uint8_t *m = rs[core];
@@ -1612,7 +1613,7 @@ int ipv6_send_rs(void)
 static int ndp_send_dad_ns(const uint8_t target[IPV6_ADDR_LEN])
 {
     unsigned core = smp_core_index();
-    if (core >= SMP_MAX_CORES) core = 0;
+    if (core >= smp_ncores()) core = 0;
     static uint8_t ns[SMP_MAX_CORES][8u + NDP_BODY_LEN];
 
     uint8_t *m = ns[core];
@@ -1945,7 +1946,7 @@ static int mld_send(const uint8_t dst[IPV6_ADDR_LEN], const uint8_t dst_mac[ETH_
     nb->len = (uint16_t)frame_len;
 
     unsigned core = smp_core_index();
-    if (core >= SMP_MAX_CORES) core = 0;
+    if (core >= smp_ncores()) core = 0;
     g_ipv6_mld_report_tx[core]++;
     return eth_send(nb);
 }
@@ -1980,7 +1981,7 @@ static void ipv6_mcast_mac(const uint8_t addr[IPV6_ADDR_LEN], uint8_t out[ETH_AL
 static int mld_send_v1(uint8_t type, const uint8_t group[IPV6_ADDR_LEN])
 {
     unsigned core = smp_core_index();
-    if (core >= SMP_MAX_CORES) core = 0;
+    if (core >= smp_ncores()) core = 0;
     static uint8_t msg[SMP_MAX_CORES][24];
 
     uint8_t *m = msg[core];
@@ -2027,7 +2028,7 @@ static int mld_send_v2_report(uint8_t rec_type,
     if (n > IPV6_MCAST_MAX) n = IPV6_MCAST_MAX;
 
     unsigned core = smp_core_index();
-    if (core >= SMP_MAX_CORES) core = 0;
+    if (core >= smp_ncores()) core = 0;
     static uint8_t msg[SMP_MAX_CORES][8u + IPV6_MCAST_MAX * 20u];
 
     uint8_t *m = msg[core];
@@ -2196,7 +2197,7 @@ static void mld_handle_query(const volatile uint8_t *in, size_t len)
     }
 
     unsigned core = smp_core_index();
-    if (core >= SMP_MAX_CORES) core = 0;
+    if (core >= smp_ncores()) core = 0;
     g_ipv6_mld_query_count[core]++;
 
     int v1 = (len == 24u);
@@ -2726,7 +2727,7 @@ static void ipv6_handle_ra(const volatile uint8_t *in, size_t len,
     }
 
     unsigned core = smp_core_index();
-    if (core >= SMP_MAX_CORES) core = 0;
+    if (core >= smp_ncores()) core = 0;
     g_ipv6_ra_count[core]++;
 
     /* 満了したものを先に掃除してから新しい RA を適用する。 */
@@ -2945,7 +2946,7 @@ static void icmpv6_error_to_upper(uint8_t type, uint8_t code, const volatile uin
         return;
     }
     unsigned core = smp_core_index();
-    if (core >= SMP_MAX_CORES) core = 0;
+    if (core >= smp_ncores()) core = 0;
     static uint8_t q[SMP_MAX_CORES][1280u];
     size_t qlen = len - 8u;
     if (qlen > sizeof(q[0])) qlen = sizeof(q[0]);
@@ -3082,7 +3083,7 @@ void ipv6_timer_tick(void)
 static int ndp_send_unsol_na(const uint8_t target[IPV6_ADDR_LEN])
 {
     unsigned core = smp_core_index();
-    if (core >= SMP_MAX_CORES) core = 0;
+    if (core >= smp_ncores()) core = 0;
     static uint8_t na_buf[SMP_MAX_CORES][8u + NDP_BODY_LEN + 8u];
     uint8_t *na = na_buf[core];
     for (unsigned i = 0; i < 8u + NDP_BODY_LEN + 8u; i++) na[i] = 0;
@@ -3248,11 +3249,11 @@ static void ipv6_handle_icmpv6(const uint8_t *msg, size_t len,
     }
 
     unsigned core = smp_core_index();
-    if (core >= SMP_MAX_CORES) core = 0;
+    if (core >= smp_ncores()) core = 0;
     /* 応答の作業領域。**組み立てた大きな Echo Request(最大 65535 バイト)にも答える**
      * ので 64KB(RFC 4443 4.2:Echo Request のデータはそのまま返す MUST)。
      * 送るときは ipv6_send_from() が MTU に合わせて断片にする。 */
-    static uint8_t out[SMP_MAX_CORES][65536u];
+    uint8_t (*const out)[65536u] = s_echo6_buf;
 
     if (type == ICMPV6_TYPE_ECHO_REQUEST) {
         if (len > sizeof(out[0])) {
@@ -3961,7 +3962,7 @@ void ipv6_handle_frame(const uint8_t *payload, size_t len, const uint8_t *src_ma
                 /* 断片から組み立てたものは、IPv6 ヘッダを付け直して引用する
                  * (Fragment ヘッダを外した形。Linux も組み立てた後のものを引用する)。 */
                 unsigned core = smp_core_index();
-                if (core >= SMP_MAX_CORES) core = 0;
+                if (core >= smp_ncores()) core = 0;
                 static uint8_t qbuf[SMP_MAX_CORES][1280u - IPV6_HDR_LEN - 8u];
                 uint8_t *q = qbuf[core];
                 for (unsigned i = 0; i < IPV6_HDR_LEN; i++) q[i] = in[i];
@@ -4196,8 +4197,8 @@ int ipv6_send(const uint8_t dst[IPV6_ADDR_LEN], const uint8_t dst_mac[6],
 int ipv6_send_echo_request(uint16_t ident, uint16_t seq, uint16_t payload_len)
 {
     unsigned core = smp_core_index();
-    if (core >= SMP_MAX_CORES) core = 0;
-    static uint8_t req[SMP_MAX_CORES][NET_BUF_SIZE];
+    if (core >= smp_ncores()) core = 0;
+    uint8_t (*const req)[NET_BUF_SIZE] = s_req6_buf;
 
     uint32_t total = 8u + payload_len;
     if (total > NET_BUF_SIZE) return -1;
@@ -4216,4 +4217,10 @@ int ipv6_send_echo_request(uint16_t ident, uint16_t seq, uint16_t payload_len)
     const uint8_t dst_mac[ETH_ALEN] = { 0x33, 0x33, 0x00, 0x00, 0x00, 0x01 };
 
     return ipv6_send_icmpv6(dst, dst_mac, m, (uint16_t)total);
+}
+
+void ipv6_cmem(cmem_t *m)
+{
+    CMEM(m, s_echo6_buf, m->ncores, "icmpv6 エコーの返事");
+    CMEM(m, s_req6_buf, m->ncores, "icmpv6 エコーの要求");
 }

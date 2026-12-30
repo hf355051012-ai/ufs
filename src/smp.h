@@ -3,30 +3,22 @@
 
 #include <stdint.h>
 
-void secondary_main(void);
+/* ---- コアの数(段階 29.2)----
+ * 使えるコアの集合は起動時に受け取る(smp_cores_init)。**コアの数を書いた定数は、上限の SMP_MAX_CORES だけ**
+ * (tools/core_const_check.sh が機械的に確かめる)。
+ *   - 小さい表は [SMP_MAX_CORES] で持ってよい。回る範囲と番号の検査には smp_ncores() を使う。
+ *   - 大きい表(1 コア 16 KiB 以上)は、起動時に受け取る領域からコアの数の分だけ取る(kcmem.h)。
+ *   - コアの集まりをビットで持つときは 64 ビットにする(smp_bit)。 */
+#define SMP_MAX_CORES 64u
+#define SMP_MIN_CORES 4u        /* 製品で約束する下限。少なくても起動はする(試験のため)*/
+extern unsigned g_smp_ncores;   /* 起動時に 1 度だけ決まる(1..SMP_MAX_CORES)。読むときは smp_ncores() */
+static inline unsigned smp_ncores(void) { return g_smp_ncores; }
+static inline uint64_t smp_bit(unsigned core) { return 1ull << core; }   /* core < SMP_MAX_CORES */
+/* 使えるコアの集合を決め、呼んだスレッドをコア 0 にする(プラットフォームが main の始めに 1 度だけ呼ぶ)。0 = 決まった、-1 = 指定が誤り */
+int smp_cores_init(void);
+unsigned smp_core_cpu(unsigned core);   /* そのコアが載るホストの CPU(表示用)*/
 
-extern volatile uint64_t g_core1_heartbeat;
-
-extern volatile int g_core1_alive;
-
-int smp_boot_core1(void);
-
-/* core2/core3用。g_core1_*と同じ規約(単一ライタ=そのコア、複数リーダ)。 */
-extern volatile uint64_t g_core2_heartbeat;
-extern volatile int      g_core2_alive;
-
-extern volatile uint64_t g_core3_heartbeat;
-extern volatile int      g_core3_alive;
-
-/* core2/core3 は現時点で呼び出し元が無い。複数コネクションの受信を複数コアへ
- * 振り分ける scale-out で使う部品として意図的に残してある(bench/tcpbench は
- * core0+core1 の2コアで動くため配線していない)。未使用に見えても削除しないこと
- * -- 詳細は hal_smp.c の smp_boot_core2() のコメント参照。 */
-int smp_boot_core2(void);
-int smp_boot_core3(void);
-
-/* 任意のコア(1..SMP_MAX_CORES-1)のワーカを起こす。smp_boot_core1/2/3 はこれの
- * 薄いラッパ。0=起動済み/成功、-1=失敗(範囲外を含む)。 */
+/* 任意のコア(1..smp_ncores()-1)のワーカを起こす。0=起動済み/成功、-1=失敗(範囲外を含む)。 */
 int smp_boot_core(unsigned core);
 /* core1..coreN をまとめて起こす(N=0/1 なら core1 だけ)。0=全部成功。 */
 int smp_boot_cores_upto(unsigned n);
@@ -45,16 +37,6 @@ int  smp_core_halted(unsigned core);
 /* 段階 12(止まったコアを戻す): 止めたコアを動かし直す。そのコアは止まる前の続きをせず、ループの頭から(コアを立ち上げ直したのと
  * 同じ)。戻り値 0 = 動き出した、-1 = 止まっていない / 戻れない(1 秒で動き出さない)*/
 int  smp_core_resume(unsigned core);
-
-#if defined(__x86_64__)
-/* **core0(シェル)+ RSS で受信を配る core1..core8 の 9 本。**
- * `netmt` / `rdmacores` が最大 8 コアまで散らせる。**1 コア増やすと .bss が
- * 約 135MB 増える**(大半は tcp.c の s_priv[コア][TCP_MAX_CONNS])。.bss は
- * 起動時に VFIO が丸ごとピン留めするので、その分だけ常駐する。 */
-#define SMP_MAX_CORES 9u
-#else
-#define SMP_MAX_CORES 2u
-#endif
 
 unsigned smp_core_index(void);
 

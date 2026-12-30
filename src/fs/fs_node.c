@@ -22,7 +22,11 @@
  * ===============================================================*/
 #include "fs_int.h"
 
-static fs_t s_fs_nx[FS_SHS][FS_NODES_MAX - 1u];
+/* ノード 1.. の状態。ノードが 9 個以上になると、全部の(FS, ノード)の分は持たず、働いている組だけが借りる(段階 29.3)。それまでは
+ * 置き場がいつも足りるので、番号で決め打ちに割り当てる */
+#define FS_NX_POOL 2048u
+typedef char fs_nx_fit[FS_SHS * (FS_NODES_MAX - 1u) <= FS_NX_POOL ? 1 : -1];
+static fs_t *s_fs_nx;
 
 /* FS ごとの共有の状態(段階 17.1a。fs_int.h の fs_sh_t)。大きい表は別に置く(FS の大きさに合わせて置き場から渡すのは 17.1e)。
  * stamp・round・tkt・join_left は 0 で始めない */
@@ -40,7 +44,7 @@ void fs_sh_init(void)   /* ufs_init から 1 度だけ */
         sh->tkt = 2;   /* 1 = mount */
         sh->join_left = -1;
         sh->fsn[0] = &g_fs[i];
-        for (uint32_t k = 1; k < FS_NODES_MAX; k++) sh->fsn[k] = &s_fs_nx[i][k - 1u];
+        for (uint32_t k = 1; k < g_fs_sz.nodes; k++) sh->fsn[k] = &s_fs_nx[(size_t)i * (g_fs_sz.nodes - 1u) + k - 1u];
     }
 }
 /* ---- 表の置き場(段階 17.1e)----
@@ -134,21 +138,59 @@ uint32_t g_fs_dead_ms = 500;
 static unsigned s_sub_core;
 static uint64_t s_recoveries, s_resubmits, s_rec_answered, s_rec_us_max;
 
-/* ---- 知らせの輪(送り手 1・受け手 1)。端点 0..7 = ノード、8 = 送り手 ---- */
+/* ---- 知らせの輪(送り手 1・受け手 1)。端点 0.. = ノード、最後 = 送り手 ---- */
 enum { M_TOKREQ = 1, M_FREE, M_ACK, M_OP, M_DONE, M_HOOK };
 #define MSG(sh, t, a, b, c, d) { (uint8_t)(t), (sh)->gen, (uint16_t)(sh)->id, (a), (b), (c), (d) }
-#define RING_N 1024u
-#define EP_SUB FS_NODES_MAX
+#define RING_N g_fs_sz.ring
+#define EP_SUB g_fs_sz.nodes
 typedef struct {
     volatile uint32_t w __attribute__((aligned(64)));
     volatile uint32_t r __attribute__((aligned(64)));
-    fs_msg_t m[RING_N];
+    fs_msg_t m[] __attribute__((aligned(64)));   /* RING_N 個 */
 } fs_ring_t;
-static fs_ring_t s_ring[FS_NODES_MAX + 1][FS_NODES_MAX + 1];
+static uint8_t *s_ring;   /* 端点の数の 2 乗の輪 */
+static inline size_t ring_bytes(uint32_t depth) { return sizeof(fs_ring_t) + (size_t)depth * sizeof(fs_msg_t); }
+static inline fs_ring_t *ring_at(uint32_t src, uint32_t dst)
+{
+    return (fs_ring_t *)(void *)(s_ring + ((size_t)src * (EP_SUB + 1u) + dst) * ring_bytes(RING_N));
+}
+
+/* ---- 起動時の切り分け(段階 29.2)---- */
+fs_sizes_t g_fs_sz;
+static uint32_t pow2_down(uint32_t v) { uint32_t p = 1; while (p * 2u <= v) p *= 2u; return p; }
+void fs_sizes(fs_sizes_t *z, unsigned cores, unsigned nodes, unsigned share)
+{
+    kmemset(z, 0, sizeof(*z));
+    z->cores = cores;
+    z->nodes = nodes;
+    z->slots = cmem_share(8u * FS_IO_SLOTS_MAX, share, FS_IO_SLOTS_MAX / 4u, FS_IO_SLOTS_MAX);
+    z->ios = cmem_share(8u * FS_IOS_MAX, share, FS_IOS_MAX / 4u, FS_IOS_MAX);
+    z->jbufs = cmem_share(8u * FS_JBUFS_MAX, share, FS_JBUFS_MAX / 4u, FS_JBUFS_MAX);
+    z->bfr = cmem_share(8u * FS_BFR_MAX, share, FS_BFR_MAX / 4u, FS_BFR_MAX);
+    z->ring = pow2_down(cmem_share(8u * 1024u, share, 128u, 1024u));
+    const uint32_t ig = cmem_share(8u << 15, share, 1u << 13, 1u << 15);
+    while ((2u << z->ig_bits) <= ig) z->ig_bits++;
+}
+void fs_cmem(cmem_t *m)
+{
+    const unsigned k = m->nnodes;
+    fs_sizes_t z;
+    fs_sizes(&z, m->ncores, k, m->nshare ? m->nshare : k);
+    if (m->base) g_fs_sz = z;
+    const size_t nx = (size_t)FS_SHS * (k - 1u);
+    CMEM(m, s_fs_nx, nx < FS_NX_POOL ? nx : FS_NX_POOL, "FS: ノードごとの状態");
+    CMEM(m, g_fs_core, k, "FS: ノードごとの組");
+    fs_io_t *io = NULL;
+    CMEM(m, io, (size_t)k * z.ios, "FS: I/O の管理表");
+    if (io != NULL) for (unsigned i = 0; i < k; i++) g_fs_core[i].ios = io + (size_t)i * z.ios;
+    CMEM(m, s_ring, (size_t)(k + 1u) * (k + 1u) * ring_bytes(z.ring), "FS: ノードの間の輪");
+    fs_alloc_cmem(m, &z);
+    fs_ops_cmem(m, &z);
+}
 
 static int ring_push(unsigned src, unsigned dst, const fs_msg_t *m)
 {
-    fs_ring_t *r = &s_ring[src][dst];
+    fs_ring_t *r = ring_at(src, dst);
     const uint32_t w = r->w;
     if (w - __atomic_load_n(&r->r, __ATOMIC_ACQUIRE) >= RING_N) return -1;
     r->m[w % RING_N] = *m;
@@ -158,7 +200,7 @@ static int ring_push(unsigned src, unsigned dst, const fs_msg_t *m)
 
 static int ring_pop(unsigned src, unsigned dst, fs_msg_t *m)
 {
-    fs_ring_t *r = &s_ring[src][dst];
+    fs_ring_t *r = ring_at(src, dst);
     const uint32_t rd = r->r;
     if (__atomic_load_n(&r->w, __ATOMIC_ACQUIRE) == rd) return 0;
     *m = r->m[rd % RING_N];
@@ -168,7 +210,7 @@ static int ring_pop(unsigned src, unsigned dst, fs_msg_t *m)
 
 static void ring_discard(unsigned src, unsigned dst)
 {
-    fs_ring_t *r = &s_ring[src][dst];
+    fs_ring_t *r = ring_at(src, dst);
     __atomic_store_n(&r->r, __atomic_load_n(&r->w, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
 }
 
@@ -191,7 +233,7 @@ int fs_node_others(const fs_sh_t *me)
     FS_SH_EACH(sh) {
         if (sh == me) continue;
         if (sh->fsn[0]->mounted || (sh->fsn[0]->in_use && sh->fsn[0]->nops) || sh->boot[0].busy) return 1;
-        for (uint32_t k = 1; k < FS_NODES_MAX; k++) if (__atomic_load_n(&sh->fsn[k]->jon, __ATOMIC_ACQUIRE) || sh->boot[k].busy) return 1;
+        for (uint32_t k = 1; k < g_fs_sz.nodes; k++) if (__atomic_load_n(&sh->fsn[k]->jon, __ATOMIC_ACQUIRE) || sh->boot[k].busy) return 1;
     }
     return 0;
 }
@@ -238,8 +280,8 @@ unsigned fs_node_sub_core(void) { return s_sub_core; }
 int fs_node_config(uint32_t n, const unsigned *cores)
 {
     if (fs_node_others(NULL)) return -VFS_EBUSY;
-    if (n == 0 || n > FS_NODES_MAX) return -VFS_EINVAL;
-    for (uint32_t k = 1; k < n; k++) if (cores[k] == 0 || cores[k] >= 64u) return -VFS_EINVAL;
+    if (n == 0 || n > g_fs_sz.nodes) return -VFS_EINVAL;
+    for (uint32_t k = 1; k < n; k++) if (cores[k] == 0 || cores[k] >= g_fs_sz.cores) return -VFS_EINVAL;
     s_cfg_n = n;
     for (uint32_t k = 0; k < n; k++) s_cfg_core[k] = k ? cores[k] : 0u;
     return 0;
@@ -875,7 +917,7 @@ static void fi_ack_in(fs_t *fs, uint32_t owner, uint64_t seq)
 /* 受けたもの: 当て済み(番号 <= 当てた最後)なら返事だけ。次の番号なら当てる候補 */
 static void fi_free_in(fs_t *fs, uint32_t src, uint64_t pblk, uint64_t seq, uint64_t d)
 {
-    if (src >= FS_NODES_MAX) return;
+    if (src >= g_fs_sz.nodes) return;
     if (seq <= fs->fi_applied[src]) {
         const fs_msg_t m = MSG(fs->sh, M_ACK, (uint32_t)fs->node, 0, fs->fi_applied[src], 0);
         if (ring_push((unsigned)fs->node, src, &m) == 0) fs->ns.msgs_out++;
@@ -1179,8 +1221,8 @@ void fs_node_rx(uint32_t node)
 {
     fs_msg_t m;
     unsigned budget = 512;
-    for (unsigned src = 0; src <= FS_NODES_MAX && budget; src++) {
-        if (src == node || (src < FS_NODES_MAX && src >= s_nn)) continue;
+    for (unsigned src = 0; src <= EP_SUB && budget; src++) {
+        if (src == node || (src < EP_SUB && src >= s_nn)) continue;
         while (budget && ring_pop(src, node, &m)) {
             budget--;
             if (m.fs >= FS_SHS) continue;
@@ -1544,7 +1586,7 @@ int fs_node_core0_drained(void)
         if (s_nd[k].st != ND_OK) return 0;
         const fs_core_t *cr = &g_fs_core[k];
         if (!fs_core_active(cr)) continue;
-        const fs_ring_t *r = &s_ring[EP_SUB][k];
+        const fs_ring_t *r = ring_at(EP_SUB, k);
         if (__atomic_load_n(&r->w, __ATOMIC_ACQUIRE) != __atomic_load_n(&r->r, __ATOMIC_ACQUIRE) || cr->nsubq != 0u) return 0;
     }
     for (uint32_t i = FS_SHS; i < FS_MAX_MOUNTS; i++)
@@ -1597,7 +1639,7 @@ int fs_node_move_step(uint32_t node)
 {
     fs_core_t *cr = &g_fs_core[node];
     const unsigned c = cr->move_core1 - 1u, from = cr->core;
-    const fs_ring_t *r = &s_ring[node][EP_SUB];   /* 送り手へ返す向き(逆向きは書きが続く限り空かない)*/
+    const fs_ring_t *r = ring_at(node, EP_SUB);   /* 送り手へ返す向き(逆向きは書きが続く限り空かない)*/
     const int quiet = cr->fly == 0u &&
                       (c != s_sub_core || (cr->nsubq == 0u && __atomic_load_n(&r->w, __ATOMIC_ACQUIRE) == __atomic_load_n(&r->r, __ATOMIC_ACQUIRE)));
     if (!quiet) {
@@ -1710,9 +1752,9 @@ static void rec_step(uint32_t me)
          * 頼んだノードが引き継ぎを見て同じ枠で頼み直すので、残すと同じ操作を 2 度受けて操作の列が輪になる(止める試験の
          * copy で、コア 0 の step が戻らなくなった)。解放の記録とその返事、トークンの求めは、届かなければ送り直される */
         ring_discard(EP_SUB, n);
-        for (uint32_t k = 0; k < FS_NODES_MAX; k++) if (k != n) ring_discard(k, n);
-        /* 前のジョブは止まったコアに残る。そのコアが戻っても走らないように、どのコアにも載せない(段階 12)*/
-        if (cr->job) job_pin_to_core(cr->job, JOB_CORE_NOWHERE);
+        for (uint32_t k = 0; k < g_fs_sz.nodes; k++) if (k != n) ring_discard(k, n);
+        /* 前のジョブは止まったコアに残る。そのコアが戻っても走らないように捨てる(段階 12。枠も返す)*/
+        job_discard_halted(cr->job);
         cr->job = NULL;
         cr->move_core1 = 0;
         for (uint32_t w = 0; w < FS_USEW; w++) { cr->act[w] = 0; cr->wake[w] = 0; cr->hot[w] = 0; cr->boot[w] = 0; cr->rset[w] = 0; }
@@ -1851,7 +1893,7 @@ int fs_node_ag_claimed(fs_t *fs)
 uint32_t g_fs_ag_settle = 1u;   /* 0 = 代わりに知らせない(前の形、`fs agsettle 0`。陰性対照)*/
 void fs_node_ag_drop_claims(fs_sh_t *sh, uint32_t dead)
 {
-    for (uint32_t k = 0; k < FS_NODES_MAX; k++) {
+    for (uint32_t k = 0; k < g_fs_sz.nodes; k++) {
         if (__atomic_load_n(&sh->ag_claim[k], __ATOMIC_ACQUIRE) != dead + 1u) continue;
         if (__atomic_load_n(&sh->ag_gift[k], __ATOMIC_ACQUIRE) != 0u) continue;   /* もう渡した: 受ける側が入れて下ろす */
         const uint32_t ag = __atomic_load_n(&sh->ag_claim_ag[k], __ATOMIC_ACQUIRE);
@@ -1945,7 +1987,7 @@ static void ag_step(fs_t *fs)
 int fs_node_reset_shared(fs_sh_t *sh, uint64_t nblocks)
 {
     if (!fs_node_others(sh)) {
-        kmemset(s_ring, 0, sizeof(s_ring));
+        kmemset(s_ring, 0, (size_t)(EP_SUB + 1u) * (EP_SUB + 1u) * ring_bytes(RING_N));
         for (uint32_t k = 0; k < FS_NODES_MAX; k++) s_stop[k] = 0;
         s_nn = s_cfg_n;
     }
@@ -2049,12 +2091,12 @@ int fs_node_quiet(fs_sh_t *sh)
         }
     }
     if (sh->q_on) {
-        for (uint32_t s = 0; s <= FS_NODES_MAX; s++) for (uint32_t k = 0; k < s_nn; k++)
-            if ((int32_t)(__atomic_load_n(&s_ring[s][k].r, __ATOMIC_ACQUIRE) - sh->q_w[s][k]) < 0) return 0;
+        for (uint32_t s = 0; s <= EP_SUB; s++) for (uint32_t k = 0; k < s_nn; k++)
+            if ((int32_t)(__atomic_load_n(&ring_at(s, k)->r, __ATOMIC_ACQUIRE) - sh->q_w[s][k]) < 0) return 0;
         sh->q_on = 0;
         if (++sh->q_n >= 2u) { sh->q_n = 0; return 1; }
     }
-    for (uint32_t s = 0; s <= FS_NODES_MAX; s++) for (uint32_t k = 0; k < s_nn; k++) sh->q_w[s][k] = __atomic_load_n(&s_ring[s][k].w, __ATOMIC_ACQUIRE);
+    for (uint32_t s = 0; s <= EP_SUB; s++) for (uint32_t k = 0; k < s_nn; k++) sh->q_w[s][k] = __atomic_load_n(&ring_at(s, k)->w, __ATOMIC_ACQUIRE);
     sh->q_on = 1;
     return 0;
 }
@@ -2186,11 +2228,11 @@ void fs_node_dump_wait(fs_sh_t *sh, void (*pr)(const char *fmt, ...))
                op->p.why % 100000u, op->p.nlocks, (unsigned long long)op->p.locks[0], op->p.handle, op->p.restarts);
         {
             uint32_t used = 0, run = 0, best = 0;
-            for (uint32_t i = 0; i < FS_IO_SLOTS; i++) {
+            for (uint32_t i = 0; i < f->cr->nslots; i++) {
                 if (f->cr->io_used[i]) { used++; run = 0; } else if (++run > best) best = run;
             }
             pr("    データの枠: 使用 %u / %u(続いた空きの最大 %u)、I/O の枠 %s、出している I/O %u、ブロック側に断られた %d\n", used,
-               FS_IO_SLOTS, best, f->cr->io_free_head < FS_IOS ? "あり" : "無し", f->io_inflight, f->blk_busy);
+               f->cr->nslots, best, f->cr->io_free_head < f->cr->nios ? "あり" : "無し", f->io_inflight, f->blk_busy);
             pr("    解放待ち %u(確定 %llu、周回 %llu、空きを待った %llu)", f->nbusy, (unsigned long long)f->committed_seq,
                (unsigned long long)fs_node_round(sh), (unsigned long long)f->st.enospc_waits);
             for (uint32_t i = 0; i < f->nbusy && i < 4u; i++)

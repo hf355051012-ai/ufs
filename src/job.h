@@ -3,15 +3,9 @@
 
 #include <stdint.h>
 
-/* nvmet が admin 1 + IO キュー NVMET_IO_QUEUES(4)= 5 枠使うので、RDMA 側や
- * 内蔵イニシエータと同時に立てても足りるだけの余裕を持たせてある。 */
-/* nvmet の admin 1 + IO 16、nvmet-rdma の standalone 1 + IO 4 + CM 1 で 23。 */
-/* nvmet は 1 実体で 17 本使う。2 ポート(2 実体)+ iSCSI / RDMA に足りるように。
- * NVMe-oF RDMA は 1 ポートで admin 2 本(本体と CM)+ IO キュー 4 枠 x 2 本(本体と受け皿の CM)まで
- * 同時に生きる(IO キューだけを切られた枠は受け皿に戻るため)。TCP 34 + RDMA 20 = 54 で、48 だと admin の
- * 張り直しの CM ジョブが作れなかった(止めたジョブは次の step まで枠を返さない)。
- * スケジューラは使っている枠の上限(s_job_high)までしか見ないので、上限を上げても費用は増えない。 */
-#define JOB_MAX 64u
+/* ジョブの枠の数はコアの数から決まる(job_cmem。段階 29.2)。枠は全体で 1 つの置き場にあり、番地は変わらない。
+ * どのコアが回すかは、コアごとの印の表(別のキャッシュ行)で持つ: コアは自分の表だけを見るので、ほかのコアのジョブの数は
+ * 巡回の長さに響かない。 */
 
 /* 眠っている(park した)ジョブを念のため step する周期。job_scheduler_tick()
  * の呼び出し回数で数える。**2 の冪であること**(マスクで判定する)。
@@ -51,7 +45,6 @@ struct job {
     volatile int cancel_requested;
     job_step_fn step;   /* 次に呼ぶステップ関数 */
     void       *ctx;    /* ジョブ固有のコンテキスト(呼び出し元がstatic領域等で確保すること -- mallocなし環境) */
-    void *affinity_key;
     /* 即時の起床条件。両方が非 NULL で値が食い違えば次の tick で必ず起こす。
      * ready-ring の head/tail を指させると「コマンドが届いた」で起きる
      * (取りこぼしても JOB_IDLE_TICK_DIVISOR で拾えるので lost wakeup は無い)。 */
@@ -65,8 +58,6 @@ struct job {
 
 job_t *job_spawn(job_step_fn step, void *ctx, const char *name);
 
-void job_set_affinity(job_t *job, void *affinity_key);
-
 void job_pin_to_core(job_t *job, unsigned core);
 /* 段階 12: 止まったコア from に pin されていて名前が names の 1 つのジョブを to へ移す(止まったときに step の途中だった
  * ジョブの claimed も下ろす)。戻り値 = 移した数 */
@@ -74,8 +65,11 @@ unsigned job_repin_halted(unsigned from, unsigned to, const char *const *names, 
 uint32_t job_tick_count(unsigned core);
 /* 段階 12: 止まったコアが戻った(そのコアの中で、ループの頭へ跳ぶ前に呼ぶ)。止まったときに tick の途中だった印を下ろす */
 void job_core_rejoin(unsigned core);
-/* どのコアでも走らせない(止まったコアに残った古いジョブを、そのコアが戻っても走らせないため)*/
-#define JOB_CORE_NOWHERE SMP_MAX_CORES
+/* どのコアの表にも載っていない(終わったジョブ・捨てたジョブ)*/
+#define JOB_CORE_NOWHERE (~0u)
+/* **止めた後の**コアに残ったジョブを捨てて、枠を返す(段階 29.2。前は載せないだけで、止めるたびに枠が 1 つ減った)。
+ * 止まったコアは step の途中で止まっていてよい: 戻るときはループの頭へ跳ぶので、途中だった step の続きも、この枠への書き込みもしない */
+void job_discard_halted(job_t *job);
 void job_tick_reenter_begin(void);
 void job_tick_reenter_end(void);
 /* このコアに pin されたジョブが 1 本でもあれば 1(手の空いたワーカを眠らせる判定に使う)。 */

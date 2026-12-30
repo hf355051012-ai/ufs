@@ -2,7 +2,7 @@
 #include "net_buf.h"
 #include "smp.h"
 
-static net_buf_t s_pool[SMP_MAX_CORES][NET_BUF_COUNT];
+static net_buf_t (*s_pool)[NET_BUF_COUNT];   /* コアごと(net_buf_cmem)*/
 /* **volatile にしてはいけない。** この配列は net_buf_alloc() の線形探索で
  * **受信フレームごとに**舐めるので、volatile にすると最適化が効かなくなって
  * **read が 4 割落ちる**(実測: 512B read 239k -> 196k、4K read 162k -> 103k)。
@@ -50,10 +50,12 @@ void net_buf_free(net_buf_t *buf)
     /* **確保したコアのプールへ返す**(呼び出しコアではない)。マルチコア分散
      * では、受信コアが取ったフレームを別コアが処理して解放する。 */
     unsigned core = buf->owner_core;
-    if (core >= SMP_MAX_CORES) return;
+    if (core >= smp_ncores()) return;
     uintptr_t offset = (uintptr_t)buf - (uintptr_t)s_pool[core];
     uintptr_t idx = offset / sizeof(net_buf_t);
     /* store 側だけ volatile。**読み側(alloc の線形探索)を volatile にすると
      * 受信ホットパスが目に見えて遅くなる**(上のコメント参照)。 */
     if (idx < NET_BUF_COUNT) *(volatile uint8_t *)&s_used[core][idx] = 0;
 }
+
+void net_buf_cmem(cmem_t *m) { CMEM(m, s_pool, m->ncores, "受信フレームの写し"); }

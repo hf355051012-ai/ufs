@@ -185,4 +185,7 @@ void  ts_log_mode_set(uint32_t mode);
 
 #define TS_MODE_HOTPATH 0x4u
 #define TS_HOT(tag, arg) do { if (ts_log_mode() & TS_MODE_HOTPATH) ts_log((tag), (arg)); } while (0)
+#include "kcmem.h"
+void ts_cmem(cmem_t *m);   /* 段階 29.2: コアごとの大きい表を、起動時に受け取る領域から取る */
+
 #endif /* TIMESTAMP_H */

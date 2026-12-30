@@ -20,7 +20,7 @@
 
 
 uint32_t g_fs_hot_max = FS_HOT;     /* 試験: 割り当て中の組の枚数(`fs hot N`)*/
-uint32_t g_fs_bfr_max = FS_BFR;     /* 試験: 解放待ちの枠の枚数(`fs bfr N`。mount の前に)*/
+uint32_t g_fs_bfr_max = FS_BFR_MAX;     /* 試験: 解放待ちの枠の枚数(`fs bfr N`。mount の前に)*/
 uint32_t g_fs_test_bmdrop;          /* 試験: 組から外したビットマップをすぐ捨てる(解放が記録に回る)*/
 uint32_t g_fs_test_nosum;           /* 陰性対照: 変えた要約を txn に入れない(ディスクの要約が古いまま残る) */
 #define FS_DATA_WIN 256u            /* データの割り当ての窓(1 MiB)*/
@@ -78,20 +78,27 @@ uint32_t fs_bm_lrun(const uint8_t *m, uint32_t nbits)
 /* ---- 解放待ちの枠 ---- */
 /* 枠はノードごとで、そのノードの全部の FS が分け合う(段階 17.1b)。鍵は(FS の番号、ビットマップの通し番号)*/
 typedef struct { uint32_t key, n; uint16_t hn, fsi; uint8_t hot, rsv[3]; } bfm_t;   /* key = ビットマップの通し番号 + 1(0 = 空き)、fsi = FS の番号 */
-static uint64_t s_bfb[FS_NODES_MAX][FS_BFR][FS_BFR_WORDS] __attribute__((aligned(64)));
-static bfm_t    s_bfm[FS_NODES_MAX][FS_BFR];
-static uint16_t s_bfh[FS_NODES_MAX][1024];
+static uint64_t (*s_bfb)[FS_BFR_WORDS];      /* [ノード * FS_BFR + 枠] */
+static bfm_t     *s_bfm;
+static uint16_t (*s_bfh)[1024];              /* [ノード] */
+#define FS_BFR g_fs_sz.bfr
+void fs_alloc_cmem(cmem_t *m, const fs_sizes_t *z)
+{
+    CMEM(m, s_bfb, (size_t)m->nnodes * z->bfr, "FS: 解放待ちのビット");
+    CMEM(m, s_bfm, (size_t)m->nnodes * z->bfr, "FS: 解放待ちの枠の見出し");
+    CMEM(m, s_bfh, m->nnodes, "FS: 解放待ちの枠のハッシュ");
+}
 /* ノードごとの空きの鎖の先頭(番号 + 1)と数。隣のノードとキャッシュラインを分ける(同じラインだと、同時の mount で 1 step 130 us)*/
 static struct { uint32_t head, n; } __attribute__((aligned(64))) s_bfc[FS_NODES_MAX];
-#define BFM(fs, i)  (&s_bfm[(fs)->node][i])
-#define BFB(fs, i)  ((uint8_t *)(void *)s_bfb[(fs)->node][i])
+#define BFM(fs, i)  (&s_bfm[(size_t)(fs)->node * FS_BFR + (i)])
+#define BFB(fs, i)  ((uint8_t *)(void *)s_bfb[(size_t)(fs)->node * FS_BFR + (i)])
 static uint8_t s_bf_init[FS_NODES_MAX];   /* 空きの鎖を作ってある */
 static inline uint32_t bf_h(uint32_t fsi, uint32_t g) { return ((g + fsi * 0x01000193u) * 0x9E3779B1u) >> 22; }
 
 static int bf_find(fs_t *fs, uint32_t g)
 {
-    for (uint32_t i = s_bfh[fs->node][bf_h(fs->sh->id, g)]; i; i = s_bfm[fs->node][i - 1u].hn)
-        if (s_bfm[fs->node][i - 1u].key == g + 1u && s_bfm[fs->node][i - 1u].fsi == fs->sh->id) return (int)(i - 1u);
+    for (uint32_t i = s_bfh[fs->node][bf_h(fs->sh->id, g)]; i; i = BFM(fs, i - 1u)->hn)
+        if (BFM(fs, i - 1u)->key == g + 1u && BFM(fs, i - 1u)->fsi == fs->sh->id) return (int)(i - 1u);
     return -1;
 }
 static void bf_link(fs_t *fs, uint32_t i)
@@ -136,7 +143,7 @@ static void bf_put(fs_t *fs, uint32_t i)
 }
 static void bf_mark(fs_t *fs, uint32_t i, uint32_t off, uint32_t len, int v)
 {
-    uint64_t *b = s_bfb[fs->node][i];
+    uint64_t *b = s_bfb[(size_t)fs->node * FS_BFR + (i)];
     uint32_t d = 0;
     while (len) {
         const uint32_t sh = off & 63u;
@@ -935,7 +942,7 @@ int fs_alloc_detach(fs_t *fs)
     for (unsigned k = 0, n = 0; fs->bf_rel < FS_BFR && k < 256u && n < 16u; k++, fs->bf_rel++) {
         bfm_t *m = BFM(fs, fs->bf_rel);
         if (m->key == 0 || m->fsi != fs->sh->id) continue;
-        kmemset(s_bfb[nd][fs->bf_rel], 0, sizeof(s_bfb[0][0]));
+        kmemset(s_bfb[(size_t)fs->node * FS_BFR + (fs->bf_rel)], 0, sizeof(s_bfb[0]));
         n++;
         m->n = 0;
         m->hot = 0;
@@ -985,7 +992,7 @@ int fs_agt_load(fs_t *fs, vfs_op_t *op)
             bfm_t *m = BFM(fs, fs->bf_pos);
             if (!fs->bf_all) {
                 if (m->key == 0 || m->fsi != fs->sh->id) continue;
-                kmemset(s_bfb[fs->node][fs->bf_pos], 0, sizeof(s_bfb[0][0]));
+                kmemset(s_bfb[(size_t)fs->node * FS_BFR + (fs->bf_pos)], 0, sizeof(s_bfb[0]));
                 n++;
                 m->n = 0;
                 m->hot = 0;
@@ -994,7 +1001,7 @@ int fs_agt_load(fs_t *fs, vfs_op_t *op)
             }
             if (m->key) {
                 if (keep && (fs->cr->rset[m->fsi / 64u] >> (m->fsi & 63u) & 1u)) { m->hot = 0; m->n = 0; bf_link(fs, fs->bf_pos); n++; continue; }
-                kmemset(s_bfb[fs->node][fs->bf_pos], 0, sizeof(s_bfb[0][0]));
+                kmemset(s_bfb[(size_t)fs->node * FS_BFR + (fs->bf_pos)], 0, sizeof(s_bfb[0]));
                 n++;
             }
             m->key = 0;
@@ -1050,7 +1057,7 @@ int fs_alloc_recover(fs_t *fs, vfs_op_t *op)
         if (f->key == 0 || f->fsi != fs->sh->id) { fs->rec_pos++; continue; }
         if (++n > 2u) return FS_POLL;   /* 断片の多い枠は 1 枚 10 us を超える(段階 17.1d)*/
         const uint32_t g = f->key - 1u, ag = g / fs->sbc.ag_nbm, j = g % fs->sbc.ag_nbm;
-        uint64_t *b = s_bfb[fs->node][fs->rec_pos];
+        uint64_t *b = s_bfb[(size_t)fs->node * FS_BFR + (fs->rec_pos)];
         const int own = ag < fs->sbc.ag_count && fs_node_ag_own(fs->sh, ag) == (uint32_t)fs->node;
         const uint8_t *m = NULL;
         if (own) {

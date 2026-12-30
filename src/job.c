@@ -2,10 +2,38 @@
 #include "uart.h"
 #include "timer.h"
 #include "smp.h"
+#include "kcmem.h"
 #include <stddef.h>
 
-static job_t s_jobs[JOB_MAX];
+/* 枠の置き場と、コアごとの印の表(ビット i = 枠 i のジョブをこのコアが回す)。印を変えるのは s_job_lock の中だけ、読むのは持ち主の
+ * コアがロックなしで。ジョブはいつも 1 つのコアに付いている(JOB_CORE_NOWHERE に移したものは、どの表にも無い)。 */
+#define JOB_PER_CORE 8u      /* 1 コアに付くジョブ(tcpq・fs-node・完了・手伝いなど)*/
+#define JOB_FIXED    64u     /* 1 つだけのジョブ(殻・見張り・2 台の間の通信など)*/
+#define JOB_W        ((JOB_FIXED + JOB_PER_CORE * SMP_MAX_CORES + 63u) / 64u)
+typedef struct { uint64_t w[JOB_W]; } __attribute__((aligned(64))) job_mine_t;
+static job_t      *s_jobs;
+static job_mine_t *s_mine;
+static uint32_t    s_job_n, s_job_w;    /* 枠の数、使う語の数 */
 static smp_spinlock_t s_job_lock;
+
+void job_cmem(cmem_t *m)
+{
+    const uint32_t n = JOB_FIXED + JOB_PER_CORE * m->ncores;
+    if (m->base) { s_job_n = n; s_job_w = (n + 63u) / 64u; }
+    CMEM(m, s_jobs, n, "ジョブの枠");
+    CMEM(m, s_mine, m->ncores, "コアごとのジョブの印");
+}
+
+/* s_job_lock を持って呼ぶ: 枠 i を core の表へ(JOB_CORE_NOWHERE = どの表からも外す)*/
+static void job_place(uint32_t i, unsigned core)
+{
+    const uint64_t b = 1ull << (i & 63u);
+    const int old = s_jobs[i].pinned_core;
+    if (old >= 0) __atomic_and_fetch(&s_mine[old].w[i / 64u], ~b, __ATOMIC_ACQ_REL);
+    if (core >= smp_ncores()) { __atomic_store_n(&s_jobs[i].pinned_core, -1, __ATOMIC_RELEASE); return; }
+    __atomic_store_n(&s_jobs[i].pinned_core, (int)core, __ATOMIC_RELEASE);
+    __atomic_or_fetch(&s_mine[core].w[i / 64u], b, __ATOMIC_ACQ_REL);
+}
 
 /* park(眠っているジョブをロック無しで飛ばす)を効かせるか。**0 にすると
  * park を入れる前とまったく同じ挙動**になる恒久的な陰性対照(`jobpark off`)。
@@ -48,59 +76,30 @@ static inline job_result_t job_step_timed(job_t *j, unsigned core)
     return r;
 }
 
-/* **実際に使っている枠の上限(+1)。** `job_scheduler_tick()` は毎 tick
- * ここまでしか走査しない。**JOB_MAX まで舐めると、上限を上げただけで
- * ポーリング 1 周が延びる** -- job_t は 1 枠 1 キャッシュラインなので、
- * JOB_MAX を 16 -> 32 にしたとき RDMA の 512B write(ポーリング周期に
- * いちばん敏感な条件)が 339k -> 267k に落ちた。**上限と costs を
- * 切り離すこと。** 書き換えは s_job_lock の中だけ。 */
-static volatile unsigned s_job_high;
-
 job_t *job_spawn(job_step_fn step, void *ctx, const char *name)
 {
     smp_spin_lock(&s_job_lock);
-    for (unsigned i = 0; i < JOB_MAX; i++) {
-        if (!s_jobs[i].in_use) {
-            /* ufs: in_use は欄を全部書いてから最後に release で立てる(job_scheduler_tick() の pin されたジョブの道は
-             * ロックを取らずに in_use を見て step を呼ぶので、書きかけの step / ctx / pinned_core を見せない)*/
-            s_jobs[i].step   = step;
-            s_jobs[i].state  = 0;
-            s_jobs[i].ctx    = ctx;
-            s_jobs[i].name   = name;
-            s_jobs[i].cancel_requested = 0;
-            s_jobs[i].claimed = 0;
-            s_jobs[i].affinity_key = NULL;
-            s_jobs[i].pinned_core = (int)smp_core_index();
-            s_jobs[i].idle   = 0;
-            s_jobs[i].wake_a = NULL;
-            s_jobs[i].wake_b = NULL;
-            __atomic_store_n(&s_jobs[i].in_use, 1, __ATOMIC_RELEASE);
-            if (i + 1u > s_job_high) s_job_high = i + 1u;
-            smp_spin_unlock(&s_job_lock);
-            return &s_jobs[i];
-        }
+    for (uint32_t i = 0; i < s_job_n; i++) {
+        job_t *j = &s_jobs[i];
+        if (j->in_use) continue;
+        /* 欄を全部書いてから in_use を立て、最後にコアの表へ載せる(巡回はロックを取らずに読む)*/
+        j->step   = step;
+        j->state  = 0;
+        j->ctx    = ctx;
+        j->name   = name;
+        j->cancel_requested = 0;
+        j->claimed = 0;
+        j->pinned_core = -1;
+        j->idle   = 0;
+        j->wake_a = NULL;
+        j->wake_b = NULL;
+        __atomic_store_n(&j->in_use, 1, __ATOMIC_RELEASE);
+        job_place(i, smp_core_index());
+        smp_spin_unlock(&s_job_lock);
+        return j;
     }
     smp_spin_unlock(&s_job_lock);
     return NULL;
-}
-
-/*=================================================================
- * ジョブに affinity key を設定する。同じ key を持つジョブは同時に 1 本しか
- * 実行されない(別コアが既に実行中ならスキップされる)。同一コネクション
- * を触る admin/IO ジョブの同時実行を防ぐために使う。
- *
- * 引数:
- *   job          - 対象ジョブ
- *   affinity_key - 排他の単位を表す任意のポインタ。NULL で排他無し
- * コール元:
- *   nvme_connect_job_start(), nvmet_job_start()
- * ===============================================================*/
-void job_set_affinity(job_t *job, void *affinity_key)
-{
-    if (!job) return;
-    smp_spin_lock(&s_job_lock);
-    job->affinity_key = affinity_key;
-    smp_spin_unlock(&s_job_lock);
 }
 
 /*=================================================================
@@ -117,7 +116,7 @@ void job_pin_to_core(job_t *job, unsigned core)
 {
     if (!job) return;
     smp_spin_lock(&s_job_lock);
-    job->pinned_core = (int)core;
+    if (job->in_use) job_place((uint32_t)(job - s_jobs), core);
     smp_spin_unlock(&s_job_lock);
 }
 
@@ -173,12 +172,6 @@ static job_core_t s_core[SMP_MAX_CORES];
 #define s_ticking(c)    (s_core[(c)].ticking)
 #define s_tick_count(c) (s_core[(c)].tick_count)
 
-/* affinity_key を持ったまま claim されているジョブの数(s_job_lock 下でのみ
- * 触る)。0 のあいだは job_affinity_busy_locked() の全走査を丸ごと飛ばせる。
- * 走査は 16 スロット = 16 キャッシュラインを舐めるので、実行中のジョブ 1 本
- * につき毎 tick それだけの参照が乗っていた。 */
-static unsigned s_affinity_claimed;
-
 /*=================================================================
  * 眠っているジョブを今回の tick で走らせるかを、ロックを取らずに判定する。
  *
@@ -200,30 +193,6 @@ static int job_idle_should_run(const job_t *j, uint32_t tick)
 }
 
 /*=================================================================
- * 同じ affinity_key を持つ他のジョブが今どこかのコアで実行中(claimed)かを
- * 調べる。s_job_lock を保持したまま呼ぶこと。
- *
- * 引数:
- *   skip_index - 判定から除外するジョブ(自分自身)のインデックス
- *   key        - 調べる affinity key(NULL なら常に 0)
- * 戻り値:
- *   1=他のジョブが実行中、0=空いている
- * コール元:
- *   job_scheduler_tick()
- * ===============================================================*/
-static int job_affinity_busy_locked(unsigned skip_index, void *key)
-{
-    if (!key || s_affinity_claimed == 0) return 0;
-    for (unsigned j = 0; j < JOB_MAX; j++) {
-        if (j == skip_index) continue;
-        if (s_jobs[j].in_use && s_jobs[j].claimed && s_jobs[j].affinity_key == key) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-/*=================================================================
  * ジョブの step() の中から job_scheduler_tick() を入れ子で呼べるようにする / 戻す。
  * 通常は入れ子の呼び出しは何もしない。長く走るジョブ(2 ポートのイニシエータの PF1 側の操作を
  * コア 1 で行うシェルのジョブ)の中で、同じコアの別のジョブ(RDMA の接続管理など)を回すために使う。
@@ -233,7 +202,7 @@ unsigned job_repin_halted(unsigned from, unsigned to, const char *const *names, 
 {
     unsigned moved = 0;
     smp_spin_lock(&s_job_lock);
-    for (unsigned i = 0; i < s_job_high; i++) {
+    for (uint32_t i = 0; i < s_job_n; i++) {
         job_t *j = &s_jobs[i];
         if (!j->in_use || j->pinned_core != (int)from || j->name == NULL) continue;
         int hit = 0;
@@ -243,127 +212,96 @@ unsigned job_repin_halted(unsigned from, unsigned to, const char *const *names, 
             hit = *a == 0 && *b == 0;
         }
         if (!hit) continue;
-        j->pinned_core = (int)to;
         j->idle = 0;
         __atomic_store_n(&j->claimed, 0, __ATOMIC_RELEASE);
+        job_place(i, to);
         moved++;
     }
     smp_spin_unlock(&s_job_lock);
     return moved;
 }
 
+void job_discard_halted(job_t *job)
+{
+    if (!job) return;
+    smp_spin_lock(&s_job_lock);
+    if (job->in_use) {
+        job_place((uint32_t)(job - s_jobs), JOB_CORE_NOWHERE);
+        job->claimed = 0;   /* 止まったときに step の途中だった印。in_use を落とす前に下ろす */
+        job->idle    = 0;
+        __atomic_store_n(&job->in_use, 0, __ATOMIC_RELEASE);
+    }
+    smp_spin_unlock(&s_job_lock);
+}
+
 /* 止まったコアが戻る(そのコアのスレッドで、ループの頭へ跳ぶ前)。止まったときに step の途中だったジョブは claimed が立ったまま
  * なので下ろす(このコアに pin されたジョブを取るのはこのコアだけ)。その step の続きはしない(ジョブの状態は step の頭からやり直せる
- * 形であることを前提にする: 網のコアの tcpq-N と完了のジョブは、止まった時点で状態を引き継がれ、空になっている)*/
+ * 形であることを前提にする: 網のコアの tcpq と完了のジョブは、止まった時点で状態を引き継がれ、空になっている)*/
 void job_core_rejoin(unsigned core)
 {
-    if (core >= SMP_MAX_CORES) return;
+    if (core >= smp_ncores()) return;
     s_ticking(core) = 0;
-    for (unsigned i = 0; i < s_job_high; i++) {
-        job_t *j = &s_jobs[i];
-        if (__atomic_load_n(&j->in_use, __ATOMIC_ACQUIRE) && j->pinned_core == (int)core) {
+    for (uint32_t w = 0; w < s_job_w; w++)
+        for (uint64_t b = __atomic_load_n(&s_mine[core].w[w], __ATOMIC_ACQUIRE); b; b &= b - 1u) {
+            job_t *j = &s_jobs[w * 64u + (uint32_t)__builtin_ctzll(b)];
             j->idle = 0;
             __atomic_store_n(&j->claimed, 0, __ATOMIC_RELEASE);
         }
-    }
 }
 
-uint32_t job_tick_count(unsigned core) { return core < SMP_MAX_CORES ? __atomic_load_n(&s_tick_count(core), __ATOMIC_RELAXED) : 0u; }
+uint32_t job_tick_count(unsigned core) { return core < smp_ncores() ? __atomic_load_n(&s_tick_count(core), __ATOMIC_RELAXED) : 0u; }
 
 void job_tick_reenter_begin(void) { s_ticking(smp_core_index()) = 0; }
 void job_tick_reenter_end(void)   { s_ticking(smp_core_index()) = 1; }
 
 int job_core_has_jobs(unsigned core)
 {
-    unsigned high = s_job_high;
-    for (unsigned i = 0; i < high; i++) {
-        if (s_jobs[i].in_use &&
-            (s_jobs[i].pinned_core < 0 || (unsigned)s_jobs[i].pinned_core == core)) return 1;
-    }
+    for (uint32_t w = 0; w < s_job_w; w++) if (__atomic_load_n(&s_mine[core].w[w], __ATOMIC_ACQUIRE)) return 1;
     return 0;
 }
 
+/* 自分のコアの表にあるジョブを、枠の番号の順に 1 回ずつ進める。**ロックは取らない**(JOB_DONE で枠を返すときだけ取る。前は毎 step
+ * 取っていて、ファイル側のコアの時間の 3〜4 割がロックの待ちになった。2026-12-06)。付け替え(job_pin_to_core)の直後に 2 つの
+ * コアが同時に step を呼ばないことは、claimed の CAS で守る。 */
 void job_scheduler_tick(void)
 {
-    unsigned core = smp_core_index();
-    if (s_ticking(core)) {
-        return;
-    }
+    const unsigned core = smp_core_index();
+    if (s_ticking(core)) return;
     s_ticking(core) = 1;
-    uint32_t tick = ++s_tick_count(core);
+    const uint32_t tick = ++s_tick_count(core);
 
-    unsigned high = s_job_high;
-    for (unsigned i = 0; i < high; i++) {
-        if (!s_jobs[i].in_use ||
-            (s_jobs[i].pinned_core >= 0 && (unsigned)s_jobs[i].pinned_core != core)) {
-            continue;
-        }
-        /* **眠っているジョブは s_job_lock を取らずに飛ばす。** ここでロックを
-         * 取ると、そのキャッシュラインが tick を回している全コアの間を往復し、
-         * 受信ポーリングの 1 周がジョブ本数に比例して延びる(接続していない
-         * IO キューを上限ぶん spawn する nvmet でこれが効く)。 */
-        if (s_jobs[i].idle && g_job_park_enable &&
-            !job_idle_should_run(&s_jobs[i], tick)) {
-            s_job_stat[core].park_skips++;
-            continue;
-        }
-
-        /* ufs: **このコアに pin され affinity_key の無いジョブは s_job_lock を取らない**。他のコアは pinned_core を見て
-         * 飛ばすので取り合う相手がいない。claimed は CAS で取る(ジョブごとのキャッシュラインで、ふつうはこのコアしか
-         * 触らない)ので、job_pin_to_core() で動かされた直後でも 2 つのコアが同時に step を呼ぶことはない。
-         * 前は全部のジョブで毎 step ロックを 2 回取り、網のコア(netmt N)も同じロックを回すので、ファイル側のコアの
-         * 時間の 3〜4 割がロックの xchg の待ちになっていた(perf、2026-12-06)。JOB_DONE だけロックを取る。 */
-        if (s_jobs[i].pinned_core == (int)core && s_jobs[i].affinity_key == NULL) {
-            job_t *j = &s_jobs[i];
-            int z = 0;
-            if (!__atomic_compare_exchange_n(&j->claimed, &z, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) continue;
-            if (!__atomic_load_n(&j->in_use, __ATOMIC_ACQUIRE) || j->pinned_core != (int)core || j->affinity_key != NULL) {
-                __atomic_store_n(&j->claimed, 0, __ATOMIC_RELEASE);
+    for (uint32_t w = 0; w < s_job_w; w++) {
+        uint64_t todo = __atomic_load_n(&s_mine[core].w[w], __ATOMIC_ACQUIRE);
+        while (todo) {
+            const uint32_t bit = (uint32_t)__builtin_ctzll(todo);
+            job_t *const j = &s_jobs[w * 64u + bit];
+            /* step の中でジョブが増えたり移ったりする: 表を読み直し、見終えた枠より後ろだけを続ける(前と同じ見え方)*/
+            const uint64_t rest = bit == 63u ? 0u : ~0ull << (bit + 1u);
+            if (j->idle && g_job_park_enable && !job_idle_should_run(j, tick)) {
+                s_job_stat[core].park_skips++;
+                todo &= rest;
                 continue;
             }
-            s_job_stat[core].steps++;
-            const job_result_t rf = job_step_timed(j, core);
-            if (rf == JOB_DONE) {
-                smp_spin_lock(&s_job_lock);
-                j->claimed = 0;   /* in_use を落とす前に(落とした後に書くと、使い回した枠の claim を消しうる)*/
-                j->in_use = 0;
-                j->idle   = 0;
-                while (s_job_high > 0u && !s_jobs[s_job_high - 1u].in_use) s_job_high--;
-                smp_spin_unlock(&s_job_lock);
-            } else {
-                __atomic_store_n(&j->claimed, 0, __ATOMIC_RELEASE);
+            int z = 0;
+            if (__atomic_compare_exchange_n(&j->claimed, &z, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                if (!__atomic_load_n(&j->in_use, __ATOMIC_ACQUIRE) || __atomic_load_n(&j->pinned_core, __ATOMIC_ACQUIRE) != (int)core) {
+                    __atomic_store_n(&j->claimed, 0, __ATOMIC_RELEASE);
+                } else {
+                    s_job_stat[core].steps++;
+                    if (job_step_timed(j, core) == JOB_DONE) {
+                        smp_spin_lock(&s_job_lock);
+                        job_place((uint32_t)(j - s_jobs), JOB_CORE_NOWHERE);
+                        j->claimed = 0;   /* in_use を落とす前に(落とした後に書くと、使い回した枠の claim を消しうる)*/
+                        j->idle   = 0;
+                        __atomic_store_n(&j->in_use, 0, __ATOMIC_RELEASE);
+                        smp_spin_unlock(&s_job_lock);
+                    } else {
+                        __atomic_store_n(&j->claimed, 0, __ATOMIC_RELEASE);
+                    }
+                }
             }
-            continue;
+            todo = __atomic_load_n(&s_mine[core].w[w], __ATOMIC_ACQUIRE) & rest;
         }
-
-        smp_spin_lock(&s_job_lock);
-        int z0 = 0;
-        if (!s_jobs[i].in_use ||
-            (s_jobs[i].pinned_core >= 0 && (unsigned)s_jobs[i].pinned_core != core) ||
-            job_affinity_busy_locked(i, s_jobs[i].affinity_key) ||
-            !__atomic_compare_exchange_n(&s_jobs[i].claimed, &z0, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-            smp_spin_unlock(&s_job_lock);
-            continue;
-        }
-        /* step() の中で job_set_affinity() を呼ばれても数が狂わないよう、
-         * 増やしたかどうかをローカルに覚えておく。 */
-        int aff_counted = (s_jobs[i].affinity_key != NULL);
-        if (aff_counted) s_affinity_claimed++;
-        smp_spin_unlock(&s_job_lock);
-
-        s_job_stat[core].steps++;
-        job_result_t r = job_step_timed(&s_jobs[i], core);
-
-        smp_spin_lock(&s_job_lock);
-        if (r == JOB_DONE) {
-            s_jobs[i].in_use = 0;
-            s_jobs[i].idle   = 0;
-            /* 末尾が空いたら上限を詰め直す(空いた枠が中間なら据え置き)。 */
-            while (s_job_high > 0u && !s_jobs[s_job_high - 1u].in_use) s_job_high--;
-        }
-        if (aff_counted) s_affinity_claimed--;
-        s_jobs[i].claimed = 0;
-        smp_spin_unlock(&s_job_lock);
     }
 
     s_ticking(core) = 0;
@@ -381,7 +319,7 @@ unsigned job_active_count(void)
 {
     smp_spin_lock(&s_job_lock);
     unsigned n = 0;
-    for (unsigned i = 0; i < JOB_MAX; i++) {
+    for (uint32_t i = 0; i < s_job_n; i++) {
         if (s_jobs[i].in_use) n++;
     }
     smp_spin_unlock(&s_job_lock);
@@ -407,7 +345,7 @@ unsigned job_cancel_by_ctx(const void *ctx)
 {
     smp_spin_lock(&s_job_lock);
     unsigned n = 0;
-    for (unsigned i = 0; i < JOB_MAX; i++) {
+    for (uint32_t i = 0; i < s_job_n; i++) {
         if (s_jobs[i].in_use && s_jobs[i].ctx == ctx) {
             s_jobs[i].cancel_requested = 1;
             n++;
@@ -431,7 +369,7 @@ unsigned job_count_by_ctx(const void *ctx)
 {
     smp_spin_lock(&s_job_lock);
     unsigned n = 0;
-    for (unsigned i = 0; i < JOB_MAX; i++) {
+    for (uint32_t i = 0; i < s_job_n; i++) {
         if (s_jobs[i].in_use && s_jobs[i].ctx == ctx) n++;
     }
     smp_spin_unlock(&s_job_lock);
@@ -449,7 +387,7 @@ unsigned job_count_by_ctx(const void *ctx)
 void job_park_stats_dump(void)
 {
     uint64_t skips = 0, steps = 0;
-    for (unsigned c = 0; c < SMP_MAX_CORES; c++) {
+    for (unsigned c = 0; c < smp_ncores(); c++) {
         skips += s_job_stat[c].park_skips;
         steps += s_job_stat[c].steps;
     }
@@ -460,7 +398,7 @@ void job_park_stats_dump(void)
                 (unsigned long long)steps, (unsigned long long)skips,
                 (unsigned long long)(total ? skips * 100u / total : 0u),
                 (unsigned long long)(total ? (skips * 1000u / total) % 10u : 0u));
-    for (unsigned c = 0; c < SMP_MAX_CORES; c++) {
+    for (unsigned c = 0; c < smp_ncores(); c++) {
         if (s_job_stat[c].steps || s_job_stat[c].park_skips) {
             uart_printf("  core%u: step %llu / 回避 %llu\n", c,
                         (unsigned long long)s_job_stat[c].steps,
@@ -478,7 +416,7 @@ void job_park_stats_dump(void)
 void job_cpustat_start(void)
 {
     g_job_cpustat = 0;
-    for (unsigned c = 0; c < SMP_MAX_CORES; c++) { s_job_stat[c].busy_ns = 0; s_job_stat[c].busy_steps = 0; }
+    for (unsigned c = 0; c < smp_ncores(); c++) { s_job_stat[c].busy_ns = 0; s_job_stat[c].busy_steps = 0; }
     s_cpustat_t0 = timer_now();
     g_job_cpustat = 1;
 }
@@ -491,7 +429,7 @@ void job_cpustat_dump(void)
     uart_printf("cpustat: %s、%llu ms の間(%u ns 以上かかった step を仕事とした)\n", g_job_cpustat ? "計っている" : "止めた",
                 (unsigned long long)(el / 1000000u), JOB_BUSY_NS);
     if (el == 0) return;
-    for (unsigned c = 0; c < SMP_MAX_CORES; c++) {
+    for (unsigned c = 0; c < smp_ncores(); c++) {
         if (!s_job_stat[c].busy_steps) continue;
         const uint64_t pm = s_job_stat[c].busy_ns * 1000u / el;
         uart_printf("  core%u: 稼働 %llu.%llu %%(仕事をした step %llu 回、平均 %llu ns)\n", c, (unsigned long long)(pm / 10u),
@@ -502,7 +440,7 @@ void job_cpustat_dump(void)
 
 void job_park_stats_clear(void)
 {
-    for (unsigned c = 0; c < SMP_MAX_CORES; c++) {
+    for (unsigned c = 0; c < smp_ncores(); c++) {
         s_job_stat[c].park_skips = 0;
         s_job_stat[c].steps      = 0;
     }
@@ -518,11 +456,11 @@ void job_list_dump(void)
 {
     smp_spin_lock(&s_job_lock);
     unsigned n = 0;
-    for (unsigned i = 0; i < JOB_MAX; i++) {
+    for (uint32_t i = 0; i < s_job_n; i++) {
         if (s_jobs[i].in_use) n++;
     }
-    uart_printf("jobs: %u/%u active\n", n, (unsigned)JOB_MAX);
-    for (unsigned i = 0; i < JOB_MAX; i++) {
+    uart_printf("jobs: %u/%u active\n", n, s_job_n);
+    for (uint32_t i = 0; i < s_job_n; i++) {
         if (s_jobs[i].in_use) {
             uart_printf("  [%u] %s (state=%d%s%s, core=%d)\n", i, s_jobs[i].name, s_jobs[i].state,
                         s_jobs[i].claimed ? ", running" : "",

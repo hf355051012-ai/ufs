@@ -351,4 +351,7 @@ int icmpv6_send_error(uint8_t type, uint8_t code, uint32_t param,
                       const uint8_t *invoking, size_t len,
                       const uint8_t dst[IPV6_ADDR_LEN], const uint8_t *dst_mac);
 
+#include "kcmem.h"
+void ipv6_cmem(cmem_t *m);   /* 段階 29.2: コアごとの大きい表を、起動時に受け取る領域から取る */
+
 #endif /* IPV6_H */

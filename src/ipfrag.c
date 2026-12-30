@@ -79,7 +79,7 @@ static uint32_t       s_mem_used;
 static uint32_t       s_mem_peak;
 
 /* 完成したデータグラムを並べ直す先。コアごとに 1 つ(そのコアの次の完成まで有効)。 */
-static uint8_t s_out[SMP_MAX_CORES][IPFRAG_MAX_LEN + 1u] __attribute__((aligned(64)));
+static uint8_t (*s_out)[IPFRAG_MAX_LEN + 1u];   /* コアごと(ipfrag_cmem)*/
 
 static uint32_t s_completed;
 static uint32_t s_dropped;
@@ -467,3 +467,5 @@ void ipfrag_reset(void)
     s_mem_peak = s_mem_used;
     smp_spin_unlock(&s_lock);
 }
+
+void ipfrag_cmem(cmem_t *m) { CMEM(m, s_out, m->ncores, "ip 断片の組み立ての受け皿"); }

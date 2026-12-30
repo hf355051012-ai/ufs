@@ -178,7 +178,7 @@ int  dif_selftest_lmap(void);
 static inline dif_stat_t *dif_stat_here(void)
 {
     unsigned c = smp_core_index();
-    return &g_dif_stat[c < SMP_MAX_CORES ? c : 0u];
+    return &g_dif_stat[c < smp_ncores() ? c : 0u];
 }
 
 /*=================================================================

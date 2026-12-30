@@ -2,6 +2,7 @@
 #define MLX5_H
 
 #include <stdint.h>
+#include "smp.h"
 
 #define LOG_SET 0
 #define LOG_GET 1
@@ -95,7 +96,11 @@ uint64_t mlx5_dma_addr(const volatile void *cpu_ptr);
  * rxq[0] の直接 TIR を指したまま**で、`netmt N` で RSS TIR へ張り替える。
  * core1..core8 が rxq[0..7] を 1 対 1 で見る(core0 はシェルなので持たない)。
  * 1 本あたり CQ 64KB + 受信データ 256 x ジャンボ枠を DMA プールから取る。 */
-#define MLX5_NUM_RXQ 8u
+/* 表の大きさはコアの数の上限。**実際に作る数は起動時のコアの数で決まる**(段階 29.2): 受信はコア 0 を除く数(1 個なら 1 本)、
+ * 送信はコアの数。作るのは mlx5_hca_bringup()、回るときは mlx5_rxqs() / mlx5_txqs() を使う */
+#define MLX5_NUM_RXQ SMP_MAX_CORES
+static inline unsigned mlx5_rxqs(void) { const unsigned n = smp_ncores(); return n > 1u ? n - 1u : 1u; }
+static inline unsigned mlx5_txqs(void) { return smp_ncores(); }
 
 /* **RSS の振り分け表(RQT)の長さ。** 本数 n の RQT はこの長さの表を
  * rxq[0..n-1] の繰り返しで埋める。表が本数と同じ 8 だと、3 / 5 / 6 / 7 本の
@@ -125,9 +130,8 @@ typedef struct {
  * **送信の排他が一切要らなくなる**(以前は PF ごとの spinlock で直列化して
  * いたが、`tx_wait_free_slot()` がロックの外で SQ の CQE を刈っていたため、
  * 完了を二重計上して SQ を過剰投稿する競合が残っていた)。
- * **SMP_MAX_CORES と一致させること**(mlx5_net.c に _Static_assert がある)。
  * TIS は全 SQ で共有する(Linux の mlx5e も TC ごとに 1 つを共有する)。 */
-#define MLX5_NUM_TXQ 9u
+#define MLX5_NUM_TXQ SMP_MAX_CORES
 typedef struct {
     uint32_t  cqn;          // このSQ専用のCQ(旧 dev->sq_cqn)
     uint32_t  sqn;          // 旧 dev->sqn

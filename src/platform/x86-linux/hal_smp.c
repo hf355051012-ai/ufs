@@ -21,15 +21,8 @@ unsigned smp_core_index(void)
     return t_core_index;
 }
 
-/* smp.h 契約の可視状態(単一ライタ=当該コア、複数リーダ=smpstat 等)。 */
-/* ufs: ハートビートは各コアが巡回の毎周書くので、1 つずつ別のキャッシュ行に置く(詰めて並べると網のコアの
- * 間で行が往復し、巡回が延びる。段階 10)。 */
-volatile uint64_t g_core1_heartbeat __attribute__((aligned(64))) = 0;
-volatile int      g_core1_alive     = 0;
-volatile uint64_t g_core2_heartbeat __attribute__((aligned(64))) = 0;
-volatile int      g_core2_alive     = 0;
-volatile uint64_t g_core3_heartbeat __attribute__((aligned(64))) = 0;
-volatile int      g_core3_alive     = 0;
+unsigned g_smp_ncores = 1u;            /* smp_cores_init() が決める */
+static uint16_t s_cpu[SMP_MAX_CORES];  /* コア -> ホストの CPU */
 
 /* 終了のときにワーカを止める旗(smp_halt_workers())と、止まったことの返事。 */
 volatile int g_smp_halt_req __attribute__((aligned(64))) = 0;
@@ -50,8 +43,8 @@ volatile uint32_t g_sim_delay_us[SMP_MAX_CORES] = { 0 };
 void sim_delay_tick(void)
 {
     unsigned core = smp_core_index();
-    if (core >= SMP_MAX_CORES) {
-        return; /* core2(コピー専任、SMP_MAX_CORES 外)は注入対象にしない */
+    if (core >= smp_ncores()) {
+        return;
     }
     uint32_t us = g_sim_delay_us[core];
     if (us == 0u) {
@@ -81,37 +74,72 @@ typedef struct {
  * コール元:
  *   worker_main()
  * ===============================================================*/
-/* 区切り F: 論理のコア番号 → ホストの CPU の表(環境変数 UFS_CPUMAP="0,7,2,3,4,5" のように、コア 0 から順に並べる)。
- * ホストのカーネルの定期の仕事(psi_avgs_work・pci_pme_list_scan)が CPU1 に住み着いて網の core1 の step を
- * 伸ばす(PLAN.md 7.1 の区切り C)ので、網のコアをその CPU から外せるようにする。無ければ同じ番号。 */
-static unsigned cpumap_of(unsigned core)
+/* 使えるコアの集合を決める(段階 29.2)。
+ *   UFS_CPUMAP="7,6,2-5"  コア 0 から順に載せるホストの CPU。並びの長さがコアの数になる
+ *   (無し)                 プロセスに許されている CPU(sched_getaffinity)の全部。番号の若い順
+ *   UFS_CORES=N            そのうち先頭の N 個だけを使う。CPU より大きい数なら、CPU に重ねて載せる(試験用)
+ * ホストのカーネルの定期の仕事が載る CPU から外すために、並びを選べるようにしてある(区切り F)。
+ * 同じ CPU を 2 度書くと、2 つのコアが時間を分け合う(誤りとして断る)。 */
+static int cpus_parse(const char *m, unsigned *n)
 {
-    const char *m = getenv("UFS_CPUMAP");
-    if (m == NULL || *m == '\0') return core;
-    unsigned idx = 0, v = 0;
-    int have = 0;
-    for (const char *p = m;; p++) {
-        if (*p >= '0' && *p <= '9') { v = v * 10u + (unsigned)(*p - '0'); have = 1; continue; }
-        if (idx == core) return have ? v : core;
-        if (*p == '\0') break;
-        idx++; v = 0; have = 0;
+    *n = 0;
+    for (const char *p = m; *p; ) {
+        char *e;
+        const unsigned long a = strtoul(p, &e, 10);
+        if (e == p) return -1;
+        unsigned long b = a;
+        if (*e == '-') { p = e + 1; b = strtoul(p, &e, 10); if (e == p || b < a) return -1; }
+        if (b >= CPU_SETSIZE) return -1;
+        for (unsigned long c = a; c <= b; c++) {
+            for (unsigned i = 0; i < *n; i++) if (s_cpu[i] == c) return -1;
+            if (*n >= SMP_MAX_CORES) return -1;
+            s_cpu[(*n)++] = (uint16_t)c;
+        }
+        if (*e == ',') e++;
+        else if (*e != '\0') return -1;
+        p = e;
     }
-    return core;
+    return *n ? 0 : -1;
 }
 
-static void set_affinity(unsigned cpu)
+int smp_cores_init(void)
 {
-    cpu = cpumap_of(cpu);
-    /* **コア番号が論理 CPU の数を超えたら折り返す。** OptiPlex(4 CPU)で
-     * core4..core8 を起こしたとき、存在しない CPU へ pin しようとして失敗し
-     * どこへでも流れるより、決まった CPU に載るほうが測定が再現する
-     * (ただし core0..core3 と同じ CPU を分け合うので速くはならない)。 */
-    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-    if (ncpu > 0 && cpu >= (unsigned)ncpu) cpu %= (unsigned)ncpu;
+    unsigned n = 0;
+    const char *m = getenv("UFS_CPUMAP"), *lim = getenv("UFS_CORES");
+    cpu_set_t ok;
+    CPU_ZERO(&ok);
+    if (sched_getaffinity(0, sizeof(ok), &ok) != 0) return -1;
+    if (m != NULL && *m != '\0') {
+        if (cpus_parse(m, &n) != 0) { uart_printf("[コア] UFS_CPUMAP=%s を読めない(番号の重なり・%u 個より多いものも断る)\n", m, SMP_MAX_CORES); return -1; }
+        const long np = sysconf(_SC_NPROCESSORS_CONF);
+        for (unsigned i = 0; i < n; i++)
+            if (np > 0 && s_cpu[i] >= (unsigned long)np) { uart_printf("[コア] UFS_CPUMAP の CPU %u は無い\n", s_cpu[i]); return -1; }
+    } else {
+        for (unsigned c = 0; c < CPU_SETSIZE && n < SMP_MAX_CORES; c++) if (CPU_ISSET(c, &ok)) s_cpu[n++] = (uint16_t)c;
+    }
+    if (lim != NULL && *lim != '\0') {
+        const unsigned long v = strtoul(lim, NULL, 10);
+        if (v == 0 || v > SMP_MAX_CORES) { uart_printf("[コア] UFS_CORES=%s は 1..%u で指定する\n", lim, SMP_MAX_CORES); return -1; }
+        if (v > n) uart_printf("[コア] CPU %u 個にコア %lu 個を重ねる(試験用。速さは測れない)\n", n, v);
+        for (unsigned i = n; n && i < v; i++) s_cpu[i] = s_cpu[i % n];
+        if (n) n = (unsigned)v;
+    }
+    if (n == 0) return -1;
+    g_smp_ncores = n;
+    uart_printf("[コア] %u 個を使う(CPU", n);
+    for (unsigned i = 0; i < n; i++) uart_printf(" %u", s_cpu[i]);
+    uart_printf(")%s\n", n < SMP_MIN_CORES ? "。約束する下限の 4 個より少ない" : "");
+    return 0;
+}
+
+unsigned smp_core_cpu(unsigned core) { return core < smp_ncores() ? s_cpu[core] : 0u; }
+
+static void set_affinity(unsigned core)
+{
     cpu_set_t set;
     CPU_ZERO(&set);
-    CPU_SET(cpu, &set);
-    (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+    CPU_SET(s_cpu[core], &set);
+    if (pthread_setaffinity_np(pthread_self(), sizeof(set), &set) != 0) uart_printf("[コア] core%u を CPU %u に固定できない\n", core, s_cpu[core]);
 }
 
 /*=================================================================
@@ -166,32 +194,18 @@ static void *worker_main(void *argp)
     return 0; /* 到達しない */
 }
 
-/* コアごとに 1 度だけ起動する(二重起動しても実害は無いが再起動しない)。
- * core1..core3 のハートビートと生存フラグは従来の大域変数(smpstat などが読む)、
- * core4 以降はこの配列に持つ。 */
+/* コアごとに 1 度だけ起動する(二重起動しても実害は無いが再起動しない)。ハートビートは各コアが巡回の毎周書くので、
+ * 1 つずつ別のキャッシュ行に置く(詰めて並べると、行がコアの間を往復して巡回が延びる。段階 10)。 */
 static worker_arg_t      s_core_arg[SMP_MAX_CORES];
 static pthread_t         s_core_thr[SMP_MAX_CORES];
 static int               s_main_thr_ok;   /* s_core_thr[0] = メインのスレッド(smp_pin_main)*/
 typedef struct { volatile uint64_t hb; volatile int alive; } __attribute__((aligned(64))) core_slot_t;
 static core_slot_t       s_core_slot[SMP_MAX_CORES];
 
-/*=================================================================
- * コア番号からハートビートと生存フラグの置き場を引く。
- *
- * 引数:
- *   core      - 1..SMP_MAX_CORES-1
- *   hb/alive  - 置き場の格納先
- * コール元:
- *   smp_boot_core()
- * ===============================================================*/
 static void core_slots(unsigned core, volatile uint64_t **hb, volatile int **alive)
 {
-    switch (core) {
-    case 1u: *hb = &g_core1_heartbeat; *alive = &g_core1_alive; break;
-    case 2u: *hb = &g_core2_heartbeat; *alive = &g_core2_alive; break;
-    case 3u: *hb = &g_core3_heartbeat; *alive = &g_core3_alive; break;
-    default: *hb = &s_core_slot[core].hb; *alive = &s_core_slot[core].alive; break;
-    }
+    *hb = &s_core_slot[core].hb;
+    *alive = &s_core_slot[core].alive;
 }
 
 /*=================================================================
@@ -199,11 +213,11 @@ static void core_slots(unsigned core, volatile uint64_t **hb, volatile int **ali
  * 起動後、生存フラグが立つまで最大 2 秒待つ(RPi5 の smp_boot_core1 と同じ規約)。
  *
  * 引数:
- *   core - 1..SMP_MAX_CORES-1(0 はシェル自身なので起こさない)
+ *   core - 1..smp_ncores()-1(0 はシェル自身なので起こさない)
  * 戻り値:
  *   0=起動済み/成功、-1=範囲外 / pthread 作成失敗 / 起動待ちのタイムアウト
  * コール元:
- *   smp_boot_core1/2/3(), smp_boot_cores_upto()
+ *   smp_boot_cores_upto()、main.c、fs_test.c
  * ===============================================================*/
 /* 区切り J: メインのスレッド(コア 0 = ファイル側のコア)も UFS_CPUMAP の 0 番目の CPU に固定する。
  * 前は固定しておらず、ホストが網のコアや blkcore の HT の相方(例 CPU 13 = CPU 5 の相方)へ載せると、
@@ -219,7 +233,7 @@ void smp_pin_main(void)
 
 int smp_boot_core(unsigned core)
 {
-    if (core == 0u || core >= SMP_MAX_CORES) {
+    if (core == 0u || core >= smp_ncores()) {
         return -1;
     }
     volatile uint64_t *hb;
@@ -261,7 +275,7 @@ unsigned smp_halt_workers(unsigned limit_ms)
     uint64_t start = timer_now();
     for (;;) {
         unsigned left = 0;
-        for (unsigned c = 1u; c < SMP_MAX_CORES; c++) {
+        for (unsigned c = 1u; c < smp_ncores(); c++) {
             volatile uint64_t *hb;
             volatile int *alive;
             core_slots(c, &hb, &alive);
@@ -282,7 +296,7 @@ unsigned smp_halt_workers(unsigned limit_ms)
  * ===============================================================*/
 void smp_resume_workers(void)
 {
-    for (unsigned c = 0; c < SMP_MAX_CORES; c++) s_halt_ack[c] = 0;
+    for (unsigned c = 0; c < smp_ncores(); c++) s_halt_ack[c] = 0;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     g_smp_halt_req = 0;
 }
@@ -302,54 +316,11 @@ void smp_resume_workers(void)
 int smp_boot_cores_upto(unsigned n)
 {
     if (n < 1u) n = 1u;
-    if (n >= SMP_MAX_CORES) return -1;
+    if (n >= smp_ncores()) return -1;
     for (unsigned c = 1u; c <= n; c++) {
         if (smp_boot_core(c) != 0) return -1;
     }
     return 0;
-}
-
-/*=================================================================
- * core1 ワーカスレッドを起動する(smp_boot_core(1) の別名)。
- *
- * 戻り値:
- *   0=起動済み/成功、-1=pthread 作成失敗
- * コール元:
- *   smp_selftest(), shell_dispatch(), shell_ensure_tcp_session(),
- *   nvmer_pin_target_to_core1()
- * ===============================================================*/
-int smp_boot_core1(void)
-{
-    return smp_boot_core(1u);
-}
-
-/*=================================================================
- * core2 ワーカスレッドを起動する(smp_boot_core(2) の別名)。
- * **未使用に見えても削除しないこと** -- 一度、未到達関数の一括削除で消して
- * しまい復活させた経緯がある(いまは 2 ポート / iSER / RDMA が呼ぶ)。
- *
- * 戻り値:
- *   0=起動済み/成功、-1=pthread 作成失敗
- * コール元:
- *   nvmet_rdma_run_standalone(), iscsit_iser の起動、2 ポートの起動
- * ===============================================================*/
-int smp_boot_core2(void)
-{
-    return smp_boot_core(2u);
-}
-
-/*=================================================================
- * core3 ワーカスレッドを起動する(smp_boot_core(3) の別名)。
- * 削除しない理由は smp_boot_core2() のコメント参照。
- *
- * 戻り値:
- *   0=起動済み/成功、-1=pthread 作成失敗
- * コール元:
- *   (いまは直接の呼び出し元は無い。smp_boot_cores_upto() 経由で起きる)
- * ===============================================================*/
-int smp_boot_core3(void)
-{
-    return smp_boot_core(3u);
 }
 
 /*=================================================================
@@ -365,7 +336,7 @@ int smp_boot_core3(void)
 void smp_halt_point(void)
 {
     const unsigned c = smp_core_index();
-    if (c == 0u || c >= SMP_MAX_CORES) return;
+    if (c == 0u || c >= smp_ncores()) return;
     while (g_smp_halt_req) {
         s_halt_ack[c] = 1;
         usleep(1000);
@@ -377,7 +348,7 @@ void smp_halt_point(void)
  * 止めている間(smp_halt_workers())は増えない。
  *
  * 引数:
- *   core - 1..SMP_MAX_CORES-1
+ *   core - 1..smp_ncores()-1
  *   hb   - ハートビートの格納先
  * 戻り値:
  *   1=そのコアのワーカが起きている、0=起きていない
@@ -386,7 +357,7 @@ void smp_halt_point(void)
  * ===============================================================*/
 int smp_core_progress(unsigned core, uint64_t *hb)
 {
-    if (core == 0u || core >= SMP_MAX_CORES) return 0;
+    if (core == 0u || core >= smp_ncores()) return 0;
     volatile uint64_t *h;
     volatile int *alive;
     core_slots(core, &h, &alive);
@@ -398,13 +369,13 @@ int smp_core_progress(unsigned core, uint64_t *hb)
  * コアを止める(段階 12 の試験と引き継ぎ)。そのコアのスレッドへシグナルを送り、ハンドラの中で回り続けさせる
  * (RTOS ではプロセッサ間割り込みで止める)。止めたコアのジョブは二度と進まない。
  * 引数:
- *   core - 0..SMP_MAX_CORES-1(0 = 殻とプロトコルのコア。段階 12 で止められるようにした: ほかのコアが立て直す。core0.c)
+ *   core - 0..smp_ncores()-1(0 = 殻とプロトコルのコア。段階 12 で止められるようにした: ほかのコアが立て直す。core0.c)
  * コール元:
  *   osal_core_halt()(fs_node.c の引き継ぎ・試験の止め)
  * ===============================================================*/
 #include <signal.h>
 #include <setjmp.h>
-static volatile uint32_t s_halted;
+static volatile uint64_t s_halted;
 /* 段階 12: 戻す。止めたスレッドはハンドラの中で s_resume を待ち、立ったらループの頭(s_rejoin。sigsetjmp で覚えた)へ跳ぶ。
  * siglongjmp は止める前の信号の覆いも戻す(ハンドラの中のまま回り続けると、2 度目の SIGUSR2 が届かない)*/
 sigjmp_buf               g_smp_rejoin[SMP_MAX_CORES];
@@ -414,12 +385,12 @@ static void halt_handler(int sig)
 {
     (void)sig;
     const unsigned c = smp_core_index();
-    if (c < 32u) __atomic_or_fetch(&s_halted, 1u << c, __ATOMIC_ACQ_REL);
+    __atomic_or_fetch(&s_halted, smp_bit(c), __ATOMIC_ACQ_REL);
     for (;;) {
-        if (c < SMP_MAX_CORES && __atomic_load_n(&s_resume[c], __ATOMIC_ACQUIRE) && g_smp_rejoin_ok[c]) {
+        if (c < smp_ncores() && __atomic_load_n(&s_resume[c], __ATOMIC_ACQUIRE) && g_smp_rejoin_ok[c]) {
             __atomic_store_n(&s_resume[c], 0, __ATOMIC_RELEASE);
             job_core_rejoin(c);
-            __atomic_and_fetch(&s_halted, ~(1u << c), __ATOMIC_ACQ_REL);
+            __atomic_and_fetch(&s_halted, ~smp_bit(c), __ATOMIC_ACQ_REL);
             siglongjmp(g_smp_rejoin[c], 1);
         }
         usleep(1000);
@@ -428,17 +399,17 @@ static void halt_handler(int sig)
 
 int smp_core_resume(unsigned core)
 {
-    if (core >= SMP_MAX_CORES || !(__atomic_load_n(&s_halted, __ATOMIC_ACQUIRE) & (1u << core)) || !g_smp_rejoin_ok[core]) return -1;
+    if (core >= smp_ncores() || !(__atomic_load_n(&s_halted, __ATOMIC_ACQUIRE) & smp_bit(core)) || !g_smp_rejoin_ok[core]) return -1;
     __atomic_store_n(&s_resume[core], 1, __ATOMIC_RELEASE);
     for (unsigned i = 0; i < 1000u; i++) {
-        if (!(__atomic_load_n(&s_halted, __ATOMIC_ACQUIRE) & (1u << core))) return 0;
+        if (!(__atomic_load_n(&s_halted, __ATOMIC_ACQUIRE) & smp_bit(core))) return 0;
         usleep(1000);
     }
     return -1;
 }
 void smp_core_halt(unsigned core)
 {
-    if (core >= SMP_MAX_CORES || (core == 0u && !s_main_thr_ok)) return;
+    if (core >= smp_ncores() || (core == 0u && !s_main_thr_ok)) return;
     static int s_inst;
     if (!s_inst) {
         struct sigaction sa;
@@ -447,7 +418,7 @@ void smp_core_halt(unsigned core)
         sigaction(SIGUSR2, &sa, 0);
         s_inst = 1;
     }
-    if (core < 32u && (__atomic_load_n(&s_halted, __ATOMIC_ACQUIRE) & (1u << core))) return;
+    if (core < smp_ncores() && (__atomic_load_n(&s_halted, __ATOMIC_ACQUIRE) & smp_bit(core))) return;
     /* 起動していないコアは止めない(スレッドが無く、pthread_kill がプロセスごと落とした: netmt 1 のまま `netstop 1`、2026-12-13)*/
     if (core != 0u) {
         volatile uint64_t *h;
@@ -457,7 +428,7 @@ void smp_core_halt(unsigned core)
     }
     pthread_kill(s_core_thr[core], SIGUSR2);
 }
-int smp_core_halted(unsigned core) { return core < 32u && (__atomic_load_n(&s_halted, __ATOMIC_ACQUIRE) & (1u << core)) != 0; }
+int smp_core_halted(unsigned core) { return core < smp_ncores() && (__atomic_load_n(&s_halted, __ATOMIC_ACQUIRE) & smp_bit(core)) != 0; }
 
 /*=================================================================
  * smp_spin_lock() の遅い道: ロックが空くまで待つ(段階 12)。持ち主のコアが止められている、または
@@ -486,7 +457,7 @@ void smp_lock_wait(smp_spinlock_t *lock, uint32_t me)
         const uint32_t own = __atomic_load_n(lock, __ATOMIC_RELAXED);
         if (own == 0u) continue;
         if (start == 0u) start = timer_now();
-        const int halted = own <= SMP_MAX_CORES && smp_core_halted(own - 1u);
+        const int halted = own <= smp_ncores() && smp_core_halted(own - 1u);
         if (halted || timeout_ms(start, g_smp_lock_dead_ms)) {
             /* 書き出しのロック自体を止まったコアが持っていると、uart_printf の中で同じスレッドが再びここへ来る。そのときは直に書いて
              * 止まる。ほかのコアが同時に見つけたときは、最初のコアが止め終えるのを待つ(DMA を止める前に abort しない)。 */

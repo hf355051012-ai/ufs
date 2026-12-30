@@ -15,6 +15,7 @@
  *  - 1 回の step は FS_STEP_US(時間)で区切る。
  * ===============================================================*/
 #include "osal.h"
+#include "kcmem.h"
 #include "blk_api.h"
 #include "klib.h"
 #include "vfs.h"
@@ -38,7 +39,7 @@
 #define FS_LOCKS           256u
 #define FS_BT_MAXH         8u
 #define FS_EXT_MAXLEN      2048u     /* 1 extent の上限(8 MiB)*/
-#define FS_IO_SLOTS        4096u     /* 4,160 バイトの受け渡しの枠(区切り J: 4 MiB では大きい WRITE が 16 個しか同時に進まない)*/
+#define FS_IO_SLOTS_MAX    4096u     /* 4,160 バイトの受け渡しの枠(区切り J: 4 MiB では大きい WRITE が 16 個しか同時に進まない)*/
 #define FS_STEP_US         25u
 #define FS_CHUNK_BLOCKS    16u       /* READ / WRITE の 1 回で扱うブロック数(PI の付け外し込みで 50 us に収める)*/
 #define FS_ORPHANS         256u
@@ -136,7 +137,7 @@ typedef struct fs_io {
     int        in_use;
     uint32_t   next_free;
 } fs_io_t;
-#define FS_IOS 1024u
+#define FS_IOS_MAX 1024u
 
 /* ---- 統計(fsstat)---- */
 typedef struct {
@@ -255,7 +256,7 @@ extern uint64_t g_fs_io_done_gen;
 
 /* ---- 割り当て(版 4、fs_alloc.c)---- */
 #define FS_HOT        64u      /* 割り当て中の組: 固定して持つビットマップの枚数(ノードごと)*/
-#define FS_BFR        2048u    /* 解放待ちのビットの枠(ノードごと。1 枠 = ビットマップ 1 枚の分 4,064 バイト)*/
+#define FS_BFR_MAX    2048u    /* 解放待ちのビットの枠(ノードごと。1 枠 = ビットマップ 1 枚の分 4,064 バイト)*/
 #define FS_BFR_WORDS  (FS_BMAP_BITS / 64u)
 /* AG の表(全部のノードで共有。書くのは所有者だけ)。全部の FS で 262,144 個分の置き場から 256 個ずつ渡す(段階 17.1e)。
  * 渡していない所は区画 0(いつも 0)を指す */
@@ -271,7 +272,7 @@ extern uint32_t g_fs_hot_max, g_fs_bfr_max, g_fs_test_bmdrop, g_fs_test_nosum;
  * コアへ移れば(引き継ぎ・コアが戻ったとき)組ごと移る。**触るのはノードの載っているコアだけ**なので、錠は無い。
  * スナップショットの FS は本体のノード 0 の組を使う。
  * FS ごとの使った数と列は fs_use_t に置く(fs_t は mount のたびに消すので、その外)。 */
-#define FS_JBUFS   (FS_SHS + 1u < 8u ? FS_SHS + 1u : 8u)   /* ジャーナルの組み立ての場所の数。取れない FS は確定を待つ */
+#define FS_JBUFS_MAX (FS_SHS + 1u < 8u ? FS_SHS + 1u : 8u)   /* ジャーナルの組み立ての場所の数。取れない FS は確定を待つ */
 #define FS_USES    FS_MAX_MOUNTS     /* 組の中の番号 = FS の番号 */
 #define FS_USEW    ((FS_USES + 63u) / 64u)
 #define FS_SUBQ    512u
@@ -427,7 +428,7 @@ typedef struct fs_core {
     fs_res_t        rcb;
     /* 受け渡し */
     fs_res_t        rslot, rio;
-    uint8_t        *io_mem;          /* FS_IO_SLOTS * 4,160 */
+    uint8_t        *io_mem;          /* nslots * 4,160 */
     uint8_t        *io_used;         /* 枠ごと */
     uint32_t        io_free_head;
     uint32_t        io_rotor;        /* 次に枠を探し始める位置(区切り J: 先頭から毎回探さない)*/
@@ -436,21 +437,36 @@ typedef struct fs_core {
     uint64_t        sw_t, sw_last;
     uint64_t        rel_gen;         /* 資源を返すたびに増える */
     /* ジャーナルの組み立て */
-    uint8_t        *jmem;            /* FS_JBUFS * (FS_TXN_MAX_BLOCKS + 2) * 4,160 */
-    fs_use_t       *jb_own[FS_JBUFS];
+    uint8_t        *jmem;            /* njb * (FS_TXN_MAX_BLOCKS + 2) * 4,160 */
+    fs_use_t       *jb_own[FS_JBUFS_MAX];
     fs_use_t       *jb_last;         /* 最後に返した FS(待っている FS があれば譲る)*/
     /* 送り手への知らせの輪が一杯のときの待ち */
     uint32_t        subq_h, nsubq;
     fs_msg_t        subq[FS_SUBQ];
     fs_use_t        use[FS_USES];    /* 0.. = 本体の FS、FS_SHS.. = スナップショット */
-    fs_io_t         ios[FS_IOS];
+    fs_io_t        *ios;             /* nios 個 */
+    uint32_t        nslots, nios, njb;   /* 1 ノードの取り分(g_fs_sz)*/
     /* 1 回の呼び出しの中だけで使う作業場所 */
     uint8_t         sc_leaf[FS_BLOCK];   /* ディレクトリの葉を分けるとき */
     uint8_t         sc_cm[FS_BLOCK], sc_d[FS_BLOCK], sc_j[FS_BLOCK], sc_m[FS_BLOCK], sc_tmp[FS_BLOCK];
     uint8_t         sc_xa[FS_BLOCK], sc_blk[FS_BLOCK], sc_wtmp[FS_BLOCK], sc_iotmp[FS_BLOCK];
     vfs_ace_t       sc_par[VFS_ACL_MAX], sc_inh[VFS_ACL_MAX];   /* 作るときの ACL の継承(fs_ops.c の op_make)*/
 } __attribute__((aligned(64))) fs_core_t;
-extern fs_core_t g_fs_core[FS_NODES_MAX];
+extern fs_core_t *g_fs_core;   /* g_fs_sz.nodes 個 */
+/* ---- 起動時に決まる数(段階 29.2、fs_node.c の fs_cmem)----
+ * 1 ノードの取り分は、8 ノードまでは今までの値、それより多ければ 8 ノード分の総量をノードの数で割る(下限は今までの 1/4)*/
+typedef struct {
+    uint32_t cores;      /* 装置のコアの数 */
+    uint32_t nodes;      /* ノードの数の上限 = min(cores, FS_NODES_MAX) */
+    uint32_t slots, ios, jbufs, bfr;   /* 受け渡しの枠・I/O の管理表・組み立ての場所・解放待ちの枠 */
+    uint32_t ig_bits;    /* inode の世代の覚えの表の大きさ(2 の冪)*/
+    uint32_t ring;       /* 知らせの輪の深さ(2 の冪)*/
+} fs_sizes_t;
+extern fs_sizes_t g_fs_sz;
+void fs_sizes(fs_sizes_t *z, unsigned cores, unsigned nodes, unsigned share);
+size_t fs_core_io_bytes(const fs_sizes_t *z);   /* 1 ノードの受け渡しの枠と組み立ての場所(キャッシュの置き場と一緒に取る)*/
+void fs_alloc_cmem(cmem_t *m, const fs_sizes_t *z);
+void fs_ops_cmem(cmem_t *m, const fs_sizes_t *z);
 extern volatile int g_fs_test_share_nowake;   /* 1 = 分け合う資源の待ちを起こさない(陰性対照)*/
 extern int       g_fs_test_replay_short;
 extern uint32_t  g_fs_use_max_pct, g_fs_jbufs;   /* FS が 2 つ以上のときの 1 つの上限(%)、組み立ての場所の数(試験で減らす)*/

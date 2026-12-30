@@ -54,6 +54,13 @@
 #include "share_test.h"
 #include "krb5.h"
 #include "tcpq.h"
+#include "kcmem.h"
+#include "timestamp.h"
+#include "icmp.h"
+#include "ipfrag.h"
+#include "net_buf.h"
+#include "fs_format.h"   /* FS_NODES_MAX */
+#include <sys/mman.h>
 
 #include <stdint.h>
 #include <string.h>
@@ -105,7 +112,7 @@ static void nicstat_cmd(const char *arg)
                     (unsigned long long)(now.rx_discards_phy - b->rx_discards_phy), (unsigned long long)(now.tx_discards_phy - b->tx_discards_phy),
                     (unsigned long long)(now.rx_buf_almost_full - b->rx_buf_almost_full), (unsigned long long)(now.rx_buf_full - b->rx_buf_full));
         uint32_t sum = 0;
-        for (unsigned q = 0; q < MLX5_NUM_RXQ; q++) {
+        for (unsigned q = 0; q < mlx5_rxqs(); q++) {
             if (!now.oob_valid[q]) continue;
             const uint32_t d = now.out_of_buffer[q] - b->out_of_buffer[q];
             sum += d;
@@ -997,10 +1004,11 @@ static int bringup_pf(int slot, mlx5_dev_t *dev, uint8_t pf_index, const char *l
  * ファイル側(SMB / NFS の運び手・FS・ブロック側の模擬)とシェルはコア 0 のまま。TCP の接続は tcpq の
  * リングで、UDP は udp.c の待ち行列でコア 0 へ渡す。**接続が 1 本も無いときだけ変えられる**
  * (確立した接続の持ち主のコアは変わらないので、混ざると受信が届かないコアに接続が残る)。 */
+static void cmem_walk(cmem_t *m, size_t *net);
 static int set_netmt(unsigned n)
 {
     if (!s_nic) { uart_printf("netmt: NIC を立てていない\n"); return -1; }
-    if (n < 1u || n > SMP_MAX_CORES - 1u) { uart_printf("usage: netmt [1..%u]\n", SMP_MAX_CORES - 1u); return -1; }
+    if (n < 1u || n > smp_ncores() - 1u) { uart_printf("usage: netmt [1..%u]\n", smp_ncores() - 1u); return -1; }
     if (n == g_net_mt_cores) return 0;
     if (tcpq_live() != 0u) { uart_printf("[!] netmt: 接続が %u 本ある(切ってから変える)\n", tcpq_live()); return -1; }
     /* 受信キューを持たせるコアを先に起こす(起きていないコアの RQ は誰も見ない)*/
@@ -1010,7 +1018,7 @@ static int set_netmt(unsigned n)
     g_net_rss_adopt = mlx5_cmd_async_adopt;
     net_rss_place_reset(n);
     g_net_mt_cores = n;
-    for (unsigned c = 0; c < SMP_MAX_CORES; c++) g_net_mt_consumed[c].v = 0;
+    for (unsigned c = 0; c < smp_ncores(); c++) g_net_mt_consumed[c].v = 0;
     return 0;
 }
 
@@ -1019,11 +1027,32 @@ static int set_netmt(unsigned n)
  * netmt の網のコア(1..netmt)と重ねないこと。要求が残っていないときだけ変えられる。 */
 static int set_blkcore(unsigned n)
 {
-    if (n >= SMP_MAX_CORES) { uart_printf("usage: blkcore [0..%u]\n", SMP_MAX_CORES - 1u); return -1; }
+    if (n >= smp_ncores()) { uart_printf("usage: blkcore [0..%u]\n", smp_ncores() - 1u); return -1; }
     if (n != 0u && smp_boot_core(n) != 0) { uart_printf("[!] blkcore: core%u を起こせない\n", n); return -1; }
     const int r = blk_emul_set_exec_core(n);
-    if (r == 0) for (unsigned c = 0; c < SMP_MAX_CORES; c++) net_core_duty(c, NET_DUTY_BLK, c == n);
+    if (r == 0) for (unsigned c = 0; c < smp_ncores(); c++) net_core_duty(c, NET_DUTY_BLK, c == n);
     return r;
+}
+
+/* layout auto(段階 29.2): コアの数から役割を決める。網の受信は 1..N-2、ブロック側の模擬の実行は N-1、FS のノードは 0・N-1・3..N-2
+ * (網の若いコアにはノードを載せず、足りない分だけ網の後ろのコアと重ねる)。今まで 6 コアで手で指定していた形と同じになる。
+ * 全部のコアを同じ役にするのは 29.5 で、それまでの既定の配り方。FS を mount する前に使う */
+static int layout_auto(void)
+{
+    const unsigned n = smp_ncores(), net = n > 2u ? n - 2u : 1u;
+    char b[256];
+    unsigned nodes = 0, k = 0, list[FS_NODES_MAX];
+    list[nodes++] = 0;
+    if (n > 1u) list[nodes++] = n - 1u;
+    for (unsigned c = 3; c + 1u < n && nodes < FS_NODES_MAX; c++) list[nodes++] = c;
+    if (s_nic && set_netmt(net) != 0) return -1;
+    if (set_blkcore(n - 1u) != 0) return -1;
+    k = (unsigned)snprintf(b, sizeof(b), "nodes %u", nodes);
+    for (unsigned i = 1; i < nodes; i++) k += (unsigned)snprintf(b + k, sizeof(b) - k, " %u", list[i]);
+    uart_printf("layout: コア %u 個 -> 網 1..%u%s、ブロック側の模擬 %u、FS のノード %u 個(コア 0%s)\n", n, net, s_nic ? "" : "(NIC なし)", n - 1u, nodes,
+                nodes > 1u ? strchr(b + 6, ' ') : "");
+    fs_cmd(b);
+    return 0;
 }
 
 static int nic_start_rest(void);
@@ -1374,16 +1403,16 @@ static void dispatch(char *line)
         uart_printf("iodepth: %u(1 つの READ / WRITE の中で同時に出す 64 KiB の区間の I/O)\n", g_fs_io_depth);
     }
     else if (!strcmp(line, "kpar")) {
-        /* 段階 10 の区切り J: PI を付ける写しの手伝いのコア。`kpar <数>` でコア 6 から立てる(立て直しはしない)、
+        /* 段階 10 の区切り J: PI を付ける写しの手伝いのコア。`kpar <数>` で番号の大きいほうのコアから立てる(立て直しはしない)、
          * `kpar min <ブロック>` で配る区間の最小(0 = 配らない) */
         extern uint32_t g_fs_par_min;
         if (!strncmp(arg, "min", 3)) {
             g_fs_par_min = (uint32_t)strtoul(arg + 3, NULL, 0);
         } else if (*arg) {
-            unsigned n = (unsigned)atoi(arg), cores[4];
-            if (n > 3u) n = 3u;   /* コア 6〜8(SMP_MAX_CORES = 9)*/
+            unsigned n = (unsigned)atoi(arg), cores[SMP_MAX_CORES];
+            if (n > smp_ncores() - 1u) n = smp_ncores() - 1u;
             for (unsigned i = 0; i < n; i++) {
-                cores[i] = 6u + i;
+                cores[i] = smp_ncores() - n + i;   /* 番号の大きいほうの n 個 */
                 if (smp_boot_core(cores[i]) != 0) { uart_printf("[!] kpar: core%u を起こせない\n", cores[i]); n = i; break; }
             }
             if (kpar_start(cores, n) != 0) uart_printf("[!] kpar: 立てられない(立て直しはしない)\n");
@@ -1391,9 +1420,32 @@ static void dispatch(char *line)
         uart_printf("kpar: 配る区間の最小 %u ブロック(0 = 配らない)\n", g_fs_par_min);
         kpar_show();
     }
+    else if (!strcmp(line, "layout")) {
+        if (strcmp(arg, "auto")) uart_printf("usage: layout auto(コアの数から役割を決める)\n");
+        else if (layout_auto() != 0) uart_printf("[!] layout: 決められない\n");
+    }
     else if (!strcmp(line, "blkcore")) {
         if (*arg) (void)set_blkcore((unsigned)atoi(arg));
         uart_printf("blkcore: %u(ブロック側の模擬の実行のコア。完了の cb はコア 0)\n", blk_emul_exec_core());
+    }
+    else if (!strcmp(line, "memplan")) {   /* 段階 29.2: コアの数を変えたときの固定のメモリ(取らずに計算だけ)*/
+        extern size_t fs_memplan(unsigned cores, unsigned nodes, size_t cut);
+        char *e = NULL;
+        const unsigned nc = *arg ? (unsigned)strtoul(arg, &e, 0) : smp_ncores();
+        const unsigned nn = e != NULL && *e ? (unsigned)strtoul(e, NULL, 0) : nc;
+        if (nc < 1u || nc > SMP_MAX_CORES || nn < 1u || nn > nc) uart_printf("usage: memplan [コアの数 1..%u] [ノードの数](既定はコアの数)\n", SMP_MAX_CORES);
+        else {
+            cmem_t m;
+            size_t net = 0;
+            memset(&m, 0, sizeof(m));
+            m.ncores = nc;
+            m.nnodes = nn;
+            m.show = 1;
+            uart_printf("memplan: コア %u、FS のノード %u\n", nc, nn);
+            cmem_walk(&m, &net);
+            uart_printf("  ネットワークとジョブの側の切り分け %llu MiB\n", (unsigned long long)(net >> 20));
+            (void)fs_memplan(nc, nn, m.used - net);
+        }
     }
     else if (!strcmp(line, "jobs")) job_list_dump();
     else if (!strcmp(line, "cpustat")) {   /* 段階 12: コアの稼働率。start で計り始め、引数なしで表示、stop で止める */
@@ -1418,7 +1470,7 @@ static void dispatch(char *line)
     else if (!strcmp(line, "coreback")) {   /* 段階 12: 止めたコアを戻す。coreback <コア> */
         extern int core0_back(void);
         const unsigned c = (unsigned)strtoul(arg, NULL, 0);
-        if (!*arg || c >= SMP_MAX_CORES || !smp_core_halted(c)) uart_printf("coreback: core%u は止まっていない\n", c);
+        if (!*arg || c >= smp_ncores() || !smp_core_halted(c)) uart_printf("coreback: core%u は止まっていない\n", c);
         else if (smp_core_resume(c) != 0) uart_printf("coreback: core%u が動き出さない\n", c);
         else {
             const blk_ops_t *bo = blk_emul_ops();
@@ -1479,11 +1531,11 @@ static void dispatch(char *line)
             udp_deliver_stats(&uq, &ud);
             uart_printf("udp: 別のコアに届いてバインドしたコアへ渡した %u、待ち行列が一杯 / 大きすぎて捨てた %u\n", uq, ud);
             unsigned rt = 0;
-            for (unsigned c = 0; c < SMP_MAX_CORES; c++) rt += g_tcp_retransmit_count[c];
+            for (unsigned c = 0; c < smp_ncores(); c++) rt += g_tcp_retransmit_count[c];
             uart_printf("tcp: 受信の共有の塊の空き %u 個(借りられなかった %u 回)、再送 %u 回、送信で捨てる %u 個に 1 個\n",
                         tcp_rxpool_free_count(), g_tcp_rxpool_empty, rt, g_tcp_tx_drop_every);
             unsigned bc = 0, be = 0, to = 0, tr = 0;
-            for (unsigned c = 0; c < SMP_MAX_CORES; c++) {
+            for (unsigned c = 0; c < smp_ncores(); c++) {
                 bc += g_tcp_ack_by_count[c]; be += g_tcp_ack_by_expiry[c]; to += g_tcp_ack_thin_off[c]; tr += g_tcp_ack_thin_retry[c];
             }
             uart_printf("tcp: 間引いた ACK: 溜まって返した %u / 期限切れで返した %u、間引きをやめた %u 回 / 試し直した %u 回\n", bc, be, to, tr);
@@ -1601,6 +1653,11 @@ static void dispatch(char *line)
         (void)fs_busy_test(!strcmp(arg, "nowake"));
     } else if (!strcmp(line, "fsshare")) {
         (void)fs_share_test(!strcmp(arg, "nowake"));   /* 段階 17.1b: 資源を FS の間で分け合う */
+    } else if (!strcmp(line, "fsload")) {   /* 段階 29.2: 客を使わずに、中から FS へ操作を入れる */
+        extern int fs_load_test(uint32_t depth, uint32_t ms, uint32_t nf);
+        unsigned d = 64, ms = 2000, nf = 4096;
+        (void)sscanf(arg, "%u %u %u", &d, &ms, &nf);
+        (void)fs_load_test(d, ms, nf);
     } else if (!strcmp(line, "fsmax")) {
         unsigned nf = 256, ms = 4000;
         int st = 0;
@@ -1825,15 +1882,55 @@ void shell_start_on(unsigned core)
 
 void smp_pin_main(void);   /* hal_smp.c */
 
+/* ---- コアの数で大きさが決まるメモリ(段階 29.2、kcmem.h)----
+ * 同じ関数を 2 回通す: 大きさを足す → 1 つの領域を取る → 切り分ける。net = FS のほかの分 */
+static size_t s_cmem_bytes;
+static void cmem_walk(cmem_t *m, size_t *net)
+{
+    job_cmem(m);
+    kpar_cmem(m);
+    krb5_ap_cmem(m);
+    ts_cmem(m);
+    net_buf_cmem(m);
+    icmp_cmem(m);
+    ipfrag_cmem(m);
+    ipv6_cmem(m);
+    udp_cmem(m);
+    tcp_cmem(m);
+    if (net) *net = m->used;
+    fs_cmem(m);
+}
+static int cmem_init(void)
+{
+    const char *as = getenv("UFS_SHARE_AS");   /* 試験: ノードが N 個の装置の取り分で動かす */
+    cmem_t m;
+    memset(&m, 0, sizeof(m));
+    m.ncores = smp_ncores();
+    m.nnodes = m.ncores < FS_NODES_MAX ? m.ncores : FS_NODES_MAX;
+    m.nshare = as != NULL && atoi(as) > 0 ? (unsigned)atoi(as) : 0u;
+    cmem_walk(&m, NULL);
+    m.size = m.used;
+    m.used = 0;
+    void *p = mmap(NULL, m.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return -1;
+    m.base = (uint8_t *)p;
+    cmem_walk(&m, NULL);
+    s_cmem_bytes = m.size;
+    return m.used == m.size ? 0 : -1;
+}
+
 int main(int argc, char **argv)
 {
     signals_setup();
+    if (smp_cores_init() != 0) return 1;
     smp_pin_main();
+    if (cmem_init() != 0) { uart_printf("[main] コアごとのメモリを取れない\n"); return 1; }
     uart_puts("\nufs -- ファイルストレージの試作(NFS / SMB -> 自製 FS -> ブロック側の模擬)\n\n");
     /* ファイル側に渡す領域を起動時に取る(RTOS で起動時に受け取る領域の代わり)*/
     const size_t arena = osal_region_avail();
     if (arena == 0) { uart_printf("[main] ファイル側の領域を取れない\n"); return 1; }
-    uart_printf("[main] ファイル側の領域: %llu MiB\n", (unsigned long long)(arena >> 20));
+    uart_printf("[main] ファイル側の領域: %llu MiB、コアの数(%u)で切り分けた領域: %llu MiB\n", (unsigned long long)(arena >> 20), smp_ncores(),
+                (unsigned long long)(s_cmem_bytes >> 20));
     const int rc = selftest_all();
     uart_printf("self-tests %s\n", rc == 0 ? "PASSED" : "had FAILURES");
     if (blk_emul_init(BLKEMUL_VOL0_MIB, 0u) != 0) return 1;

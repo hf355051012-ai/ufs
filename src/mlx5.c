@@ -187,7 +187,7 @@ int mlx5_hca_bringup(mlx5_dev_t *dev, const char *label, int monitor_only) {
             }
             s_gsicq_buf[pf] = (uintptr_t)dma_alloc(MLX5_CQ_BUF_SIZE, 4096u, DMA_COHERENT).cpu;
             s_gsicq_dbr[pf] = (uintptr_t)dma_alloc(MLX5_CQ_DBR_SIZE, 64u,   DMA_COHERENT).cpu;
-            for (unsigned q = 0; q < MLX5_NUM_RXQ; q++) {
+            for (unsigned q = 0; q < mlx5_rxqs(); q++) {
                 s_rqcq_buf[pf][q] = (uintptr_t)dma_alloc(MLX5_CQ_BUF_SIZE, 4096u, DMA_COHERENT).cpu;
                 s_rqcq_dbr[pf][q] = (uintptr_t)dma_alloc(MLX5_CQ_DBR_SIZE, 64u,   DMA_COHERENT).cpu;
                 s_rqdata[pf][q]   = (uintptr_t)dma_alloc(MLX5_RQ_DATA_SIZE, 4096u, DMA_COHERENT).cpu;
@@ -195,7 +195,7 @@ int mlx5_hca_bringup(mlx5_dev_t *dev, const char *label, int monitor_only) {
                 s_rqdbr[pf][q]    = (uintptr_t)dma_alloc(MLX5_RQ_DBR_SIZE, 64u,   DMA_DEVICE).cpu;
             }
             /* **送信キューはコアごとに 1 本ずつ**(排他を無くすため)。 */
-            for (unsigned q = 0; q < MLX5_NUM_TXQ; q++) {
+            for (unsigned q = 0; q < mlx5_txqs(); q++) {
                 s_sqcq_buf[pf][q]   = (uintptr_t)dma_alloc(MLX5_SQ_CQ_BUF_SIZE, 4096u, DMA_COHERENT).cpu;
                 s_sqcq_dbr[pf][q]   = (uintptr_t)dma_alloc(MLX5_SQ_CQ_DBR_SIZE, 64u,   DMA_COHERENT).cpu;
                 s_sqwqe[pf][q]      = (uintptr_t)dma_alloc(MLX5_SQ_WQE_SIZE, 4096u, DMA_DEVICE).cpu;
@@ -219,14 +219,14 @@ int mlx5_hca_bringup(mlx5_dev_t *dev, const char *label, int monitor_only) {
         }
         dev->gsi_cq_buf_cpu = s_gsicq_buf[pf];
         dev->gsi_cq_dbr_cpu = s_gsicq_dbr[pf];
-        for (unsigned q = 0; q < MLX5_NUM_RXQ; q++) {
+        for (unsigned q = 0; q < mlx5_rxqs(); q++) {
             dev->rxq[q].cq_buf_cpu = s_rqcq_buf[pf][q];
             dev->rxq[q].cq_dbr_cpu = s_rqcq_dbr[pf][q];
             dev->rxq[q].data_cpu   = s_rqdata[pf][q];
             dev->rxq[q].wqe_cpu    = s_rqwqe[pf][q];
             dev->rxq[q].dbr_cpu    = s_rqdbr[pf][q];
         }
-        for (unsigned q = 0; q < MLX5_NUM_TXQ; q++) {
+        for (unsigned q = 0; q < mlx5_txqs(); q++) {
             dev->txq[q].cq_buf_cpu = s_sqcq_buf[pf][q];
             dev->txq[q].cq_dbr_cpu = s_sqcq_dbr[pf][q];
             dev->txq[q].wqe_cpu    = s_sqwqe[pf][q];
@@ -458,7 +458,7 @@ int mlx5_hca_bringup(mlx5_dev_t *dev, const char *label, int monitor_only) {
     }
     uart_printf("mlx5: CREATE_TIS ok: tisn=%u\n", tisn);
 
-    for (unsigned q = 0; q < MLX5_NUM_RXQ; q++) {
+    for (unsigned q = 0; q < mlx5_rxqs(); q++) {
         /* **受信キューごとに Q カウンタを 1 つ割り当て、RQ に結びつける**(`nicstat` の
          * out_of_buffer = WQE が尽きて NIC が捨てた数)。失敗しても致命的にしない。 */
         dev->rxq[q].qcnt_valid = (uint8_t)(mlx5_alloc_q_counter(dev, &dev->rxq[q].qcnt) == 0);
@@ -495,7 +495,7 @@ int mlx5_hca_bringup(mlx5_dev_t *dev, const char *label, int monitor_only) {
      * catch-all の転送先は既定では rxq[0] の直接 TIR のまま(従来の挙動)。
      * `netmt N` で mlx5_set_rss_enable() が張り替える。
      * **失敗しても致命的にしない** -- RSS が使えないだけで単一コアでは動く。 */
-    for (unsigned n = 2u; n <= MLX5_NUM_RXQ; n++) {
+    for (unsigned n = 2u; n <= mlx5_rxqs(); n++) {
         uint32_t rqns[MLX5_RSS_TABLE_SIZE];
         /* **rxq[0..n-1] を繰り返して表を埋める。** 表の大きさは固定の
          * MLX5_RSS_TABLE_SIZE(2 の冪)にしておき、中身の繰り返しで「散らす本数」を
@@ -550,7 +550,7 @@ int mlx5_hca_bringup(mlx5_dev_t *dev, const char *label, int monitor_only) {
 
     /* **SQ はコアごとに 1 本作る**(添字 = コア番号)。TIS は共有でよい。
      * 全部ここで作っておけば、`netmt N` の切り替えで作り直さずに済む。 */
-    for (unsigned q = 0; q < MLX5_NUM_TXQ; q++) {
+    for (unsigned q = 0; q < mlx5_txqs(); q++) {
         uint32_t sq_cqn = 0;
         if (mlx5_create_cq(dev, uarn, eqn, (uint64_t)dev->txq[q].cq_buf_cpu,
                            (uint64_t)dev->txq[q].cq_dbr_cpu, &sq_cqn) != 0) {
@@ -1907,10 +1907,10 @@ static void mlx5_eq_answer_pages(mlx5_dev_t *dev, mlx5_eq_stat_t *st)
 static void mlx5_eq_print_owner(const mlx5_dev_t *dev, unsigned kind, uint32_t num)
 {
     if (kind == 2u) {
-        for (unsigned q = 0; q < MLX5_NUM_TXQ; q++)
+        for (unsigned q = 0; q < mlx5_txqs(); q++)
             if (dev->txq[q].sqn == num) { uart_printf("      持ち主: Ethernet の SQ%u(core%u の送信)\n", q, q); return; }
     } else if (kind == 1u) {
-        for (unsigned q = 0; q < MLX5_NUM_RXQ; q++)
+        for (unsigned q = 0; q < mlx5_rxqs(); q++)
             if (dev->rxq[q].rqn == num) { uart_printf("      持ち主: Ethernet の RQ%u\n", q); return; }
     } else if (kind == 0u) {
         for (unsigned k = 0; k < MLX5_NUM_RCQP; k++)
@@ -1919,9 +1919,9 @@ static void mlx5_eq_print_owner(const mlx5_dev_t *dev, unsigned kind, uint32_t n
                 return;
             }
     } else {
-        for (unsigned q = 0; q < MLX5_NUM_TXQ; q++)
+        for (unsigned q = 0; q < mlx5_txqs(); q++)
             if (dev->txq[q].cqn == num) { uart_printf("      持ち主: Ethernet の SQ%u の CQ\n", q); return; }
-        for (unsigned q = 0; q < MLX5_NUM_RXQ; q++)
+        for (unsigned q = 0; q < mlx5_rxqs(); q++)
             if (dev->rxq[q].cqn == num) { uart_printf("      持ち主: Ethernet の RQ%u の CQ\n", q); return; }
     }
     uart_printf("      持ち主: 不明(GSI か、控えていない QP / CQ)\n");
@@ -2665,7 +2665,7 @@ int mlx5_set_rss_enable(mlx5_dev_t *dev, unsigned ncores) {
     if (ncores <= 1u) {
         tirn = dev->rxq[0].tirn;          /* 従来どおり 1 本へ集める */
     } else {
-        if (ncores > MLX5_NUM_RXQ) ncores = MLX5_NUM_RXQ;
+        if (ncores > mlx5_rxqs()) ncores = mlx5_rxqs();
         /* **番号 0 は有効な TIR 番号**なので、0 を未作成の印にはできない。 */
         if (!dev->rss_ready[ncores]) return -1;
         tirn = dev->rss_tirn[ncores];
@@ -2691,7 +2691,7 @@ int mlx5_set_rss_enable(mlx5_dev_t *dev, unsigned ncores) {
 #define MLX5_CMD_OP_MODIFY_RQT 0x917u
 int mlx5_set_rss_table_begin(mlx5_dev_t *dev, unsigned ncores, const uint8_t *core_of)
 {
-    if (!dev || ncores < 2u || ncores > MLX5_NUM_RXQ || !dev->rss_ready[ncores]) return -1;
+    if (!dev || ncores < 2u || ncores > mlx5_rxqs() || !dev->rss_ready[ncores]) return -1;
     uint8_t in[272 + 4u * MLX5_RSS_TABLE_SIZE];
     for (unsigned i = 0; i < sizeof(in); i++) in[i] = 0;
     in[0]  = (uint8_t)(MLX5_CMD_OP_MODIFY_RQT >> 8);
@@ -5070,7 +5070,7 @@ int mlx5_port_stats_read(mlx5_dev_t *dev, mlx5_port_stats_t *s) {
     if (mlx5_ppcnt_query_prio(dev, MLX5_PPCNT_GRP_ETH_EXT, 0u, cs) == 0) {
         s->rx_buf_almost_full = mlx5_cs64(cs, 40); s->rx_buf_full = mlx5_cs64(cs, 48);
     } else ok = 0;
-    for (unsigned q = 0; q < MLX5_NUM_RXQ; q++) {
+    for (unsigned q = 0; q < mlx5_rxqs(); q++) {
         if (dev->rxq[q].qcnt_valid && mlx5_query_q_out_of_buffer(dev, dev->rxq[q].qcnt, &s->out_of_buffer[q]) == 0)
             s->oob_valid[q] = 1u;
     }
@@ -5497,10 +5497,10 @@ int mlx5_rq_to_rdy(mlx5_dev_t *dev, unsigned q) {
  * ===============================================================*/
 int mlx5_wq_force_err(mlx5_dev_t *dev, int is_sq, unsigned q) {
     if (is_sq) {
-        if (q >= MLX5_NUM_TXQ) return -1;
+        if (q >= mlx5_txqs()) return -1;
         return mlx5_modify_sq_state(dev, dev->txq[q].sqn, MLX5_SQC_STATE_RDY, MLX5_SQC_STATE_ERR);
     }
-    if (q >= MLX5_NUM_RXQ) return -1;
+    if (q >= mlx5_rxqs()) return -1;
     return mlx5_modify_rq_state(dev, dev->rxq[q].rqn, MLX5_RQC_STATE_RDY, MLX5_RQC_STATE_ERR);
 }
 

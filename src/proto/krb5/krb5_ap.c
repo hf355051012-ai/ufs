@@ -11,7 +11,8 @@
 #include "krb5.h"
 #include "klib.h"
 #include "osal.h"
-#include "smp.h"   /* smp_core_index と SMP_MAX_CORES だけ(錠はここで持つ)*/
+#include "smp.h"   /* smp_core_index だけ(錠はここで持つ)*/
+#include "kcmem.h"
 
 /* 錠: 持つ間は短い(表を写す・8 つを比べる)ので、空くまで回る */
 static inline void kr_lock(uint32_t *l) { while (__atomic_exchange_n(l, 1u, __ATOMIC_ACQUIRE) != 0u) while (__atomic_load_n(l, __ATOMIC_RELAXED) != 0u) { } }
@@ -67,7 +68,8 @@ typedef struct {
 
 #define KRB5_APCTX 16u
 static krb5_apctx_t s_ctx[KRB5_APCTX];
-static krb5_apctx_t s_sync[SMP_MAX_CORES + 1u];    /* 同期の検証(krb5_ap_req_verify)はコアごと */
+static krb5_apctx_t *s_sync;    /* 同期の検証(krb5_ap_req_verify)はコアごと(krb5_ap_cmem)。呼び出しごとに初めから作る */
+void krb5_ap_cmem(cmem_t *m) { CMEM(m, s_sync, m->ncores, "Kerberos の検証の作業域"); }
 
 /* ---- keytab(MIT の形 0x0502。数は全部 BE)---- */
 static int kt_str(const uint8_t *p, uint32_t n, uint32_t *o, char *dst, uint32_t *dlen, uint32_t cap)
@@ -636,9 +638,7 @@ void krb5_ap_end(int h)
 
 int krb5_ap_req_verify(const uint8_t *req, uint32_t len, int64_t now, krb5_ap_t *out)
 {
-    unsigned core = smp_core_index();
-    if (core > SMP_MAX_CORES) core = SMP_MAX_CORES;
-    krb5_apctx_t *c = &s_sync[core];
+    krb5_apctx_t *c = &s_sync[smp_core_index()];
     ctx_init(c, req, len, now);
     while (c->phase < 3 && ctx_step(c)) { }
     if (c->phase == 3) ctx_finish(c, 0);   /* AP-REP は呼び手が作る(krb5_ap_rep_build)*/
