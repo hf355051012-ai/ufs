@@ -2,29 +2,34 @@
  * 共有の予約を所有者で判定する(段階 13.3)。説明は vfs_share.h。
  *
  * この表は所有者が持つ「相方の客の予約」だけ。(ファイル, 持ち主) に 1 つで、ファイルのハッシュの鎖に掛ける。
- * 空きは鎖(s_free)。
+ * 段階 29.4: 鎖の頭は区画ごと(vfs_part.h)、空きは kpool。どの操作もファイルで決まるので、そのファイルの区画だけを触る。全部を見るのは
+ * VFS_SHARE_CLEAR(相方のプロトコルの再起動)だけ。
  */
 #include "vfs.h"
 #include "vfs_fwd.h"
 #include "vfs_share.h"
+#include "vfs_part.h"
+#include "kpool.h"
 #include "klib.h"
 #include "osal.h"
 
-#define NIL 0xFFFFFFFFu
+#define NONE VFS_SHARES   /* 番号: 無い */
 
 typedef struct {
     vfs_lkey_t key;
     uint64_t   owner;
     uint32_t   access, deny;
-    uint32_t   next;          /* 鎖(使っていれば同じハッシュ、空きなら空きの鎖)*/
-    uint32_t   used;
+    uint32_t   next;          /* 同じハッシュの鎖(番号 + 1。0 = 終わり)*/
+    uint32_t   grp;           /* 組の番号 + 1(0 = 使っていない)*/
     uint64_t   t_recall;      /* NFS4DD: 最後に呼び戻しを頼んだ時(0 = まだ)*/
 } sh_t;
 
 static sh_t     s_sh[VFS_SHARES];
-static uint32_t s_head[VFS_SHARE_HASH];
-static uint32_t s_free = NIL, s_n;
+static uint16_t s_head[VPART_MAX][VFS_SHARE_HASH];
+static uint64_t s_used[VFS_SHARES / 64u];
+static struct { uint32_t n __attribute__((aligned(64))); } s_pn[VPART_MAX];   /* 区画ごとの数(その区画のコアだけが書く。0 なら鎖を見ない)*/
 static int      s_inited;
+_Static_assert(VFS_SHARES % 64u == 0u && VFS_SHARES < 0xFFFFu, "番号 + 1 が 16 ビットに入ること");
 static struct { uint64_t tag; int (*fn)(const vfs_lkey_t *, uint32_t, uint32_t); } s_check[4];
 static int  (*s_dlg_allow)(const vfs_lkey_t *k, uint32_t dtype);
 static void (*s_dlg_recall)(const vfs_lkey_t *k, uint32_t access);
@@ -40,32 +45,70 @@ static uint32_t hash(const vfs_lkey_t *k)
     return (uint32_t)(h >> 40) & (VFS_SHARE_HASH - 1u);
 }
 
+static uint16_t *head_of(const vfs_lkey_t *k) { return &s_head[vpart_file(k)][hash(k)]; }
+/* そのファイルの鎖の頭(番号 + 1)。区画に 1 つも無ければ 0 */
+static uint32_t first(const vfs_lkey_t *k)
+{
+    const uint32_t p = vpart_file(k);
+    return s_pn[p].n ? s_head[p][hash(k)] : 0u;
+}
+
+/* 組 g を渡す(vfs_part.h)*/
+static void share_move(uint32_t kind, uint32_t g, uint32_t from, uint32_t to)
+{
+    if (kind != VPART_FILE || s_pn[from].n == 0) return;
+    for (uint32_t w = 0; w < VFS_SHARES / 64u; w++)
+        for (uint64_t m = s_used[w]; m; m &= m - 1u) {
+            const uint32_t i = w * 64u + (uint32_t)__builtin_ctzll(m);
+            sh_t *s = &s_sh[i];
+            if (s->grp != g + 1u) continue;
+            uint16_t *l = &s_head[from][hash(&s->key)];
+            if (*l == i + 1u) *l = (uint16_t)s->next;
+            else {
+                uint32_t j = *l;
+                while (s_sh[j - 1u].next != i + 1u) j = s_sh[j - 1u].next;
+                s_sh[j - 1u].next = s->next;
+            }
+            l = &s_head[to][hash(&s->key)];
+            s->next = *l;
+            *l = (uint16_t)(i + 1u);
+            s_pn[from].n--;
+            s_pn[to].n++;
+        }
+}
+
 static void init(void)
 {
     if (s_inited) return;
-    for (uint32_t i = 0; i < VFS_SHARE_HASH; i++) s_head[i] = NIL;
-    s_free = NIL;
-    for (uint32_t i = VFS_SHARES; i-- > 0;) { s_sh[i].used = 0; s_sh[i].next = s_free; s_free = i; }
-    s_n = 0;
-    s_inited = 1;
+    (void)vpart_on_move(share_move);
+    s_inited = 1;   /* 表は 0 で埋まっている */
 }
 
 void vfs_share_clear(void)
 {
-    s_inited = 0;
     init();
+    for (uint32_t p = 0; p < vpart_n(); p++) kmemset(s_head[p], 0, sizeof(s_head[p]));
+    kmemset(s_pn, 0, sizeof(s_pn));
+    kmemset(s_used, 0, sizeof(s_used));
+    for (uint32_t i = 0; i < VFS_SHARES; i++) s_sh[i].grp = 0;
 }
 
-uint32_t vfs_share_count(void) { return s_n; }
+uint32_t vfs_share_count(void)
+{
+    uint32_t n = 0;
+    for (uint32_t p = 0; p < VPART_MAX; p++) n += s_pn[p].n;
+    return n;
+}
 
 void vfs_share_show(void)
 {
     uint32_t n = 0;
-    if (!s_inited) return;
-    for (uint32_t h = 0; h < VFS_SHARE_HASH && n < 16u; h++)
-        for (uint32_t i = s_head[h]; i != NIL && n < 16u; i = s_sh[i].next, n++)
-            osal_log(OSAL_LOG_INFO, "vfs-share: [%u] ino %llu 持ち主 %016llx access %x deny %x\n", i, (unsigned long long)s_sh[i].key.ino,
-                     (unsigned long long)s_sh[i].owner, s_sh[i].access, s_sh[i].deny);
+    for (uint32_t i = 0; i < VFS_SHARES && n < 16u; i++) {
+        if (s_sh[i].grp == 0) continue;
+        n++;
+        osal_log(OSAL_LOG_INFO, "vfs-share: [%u] ino %llu 持ち主 %016llx access %x deny %x\n", i, (unsigned long long)s_sh[i].key.ino,
+                 (unsigned long long)s_sh[i].owner, s_sh[i].access, s_sh[i].deny);
+    }
 }
 
 void vfs_share_set_check(uint64_t tag, int (*fn)(const vfs_lkey_t *k, uint32_t access, uint32_t deny))
@@ -95,17 +138,16 @@ void vfs_share_set_dir(void (*recall)(const vfs_lkey_t *k)) { s_dir_recall = rec
 #define DD_RESEND_US 100000u   /* 呼び戻しを頼み直す間隔(頼みと所有者の答えが行き違ったときのため)*/
 int vfs_share_peer_dir_gate(uint64_t fsid, uint64_t ino)
 {
-    if (!s_inited || s_n == 0) return 0;
     const vfs_lkey_t k = { fsid, ino };
     int n = 0;
-    for (uint32_t i = s_head[hash(&k)]; i != NIL; i = s_sh[i].next) {
-        sh_t *s = &s_sh[i];
+    for (uint32_t c = first(&k); c; c = s_sh[c - 1u].next) {
+        sh_t *s = &s_sh[c - 1u];
         if (s->key.fsid != fsid || s->key.ino != ino || VFS_SOWN_TAG(s->owner) != VFS_SOWN_NFS4DD) continue;
         n++;
         if (s->t_recall == 0 || get_us_from(s->t_recall) >= DD_RESEND_US) {
             s->t_recall = timer_now();
             if (s->t_recall == 0) s->t_recall = 1;
-            s_dd_recalls++;
+            __atomic_fetch_add(&s_dd_recalls, 1u, __ATOMIC_RELAXED);
             vfs_fwd_recall_send(fsid, ino, VFS_SHARE_RECALL_DIR);
             break;   /* 1 回の頼みで相方はそのディレクトリの全部を呼び戻す */
         }
@@ -125,9 +167,8 @@ void vfs_share_peer_wrote(const vfs_lkey_t *k) { if (s_smb_wrote) s_smb_wrote(k)
 uint32_t vfs_share_peer_list(const vfs_lkey_t *k, uint64_t tag, uint64_t *owner, uint32_t *access, uint32_t max)
 {
     uint32_t n = 0;
-    if (!s_inited || s_n == 0) return 0;
-    for (uint32_t i = s_head[hash(k)]; i != NIL && n < max; i = s_sh[i].next) {
-        const sh_t *s = &s_sh[i];
+    for (uint32_t c = first(k); c && n < max; c = s_sh[c - 1u].next) {
+        const sh_t *s = &s_sh[c - 1u];
         if (s->key.fsid != k->fsid || s->key.ino != k->ino || VFS_SOWN_TAG(s->owner) != tag) continue;
         if (owner) owner[n] = s->owner;
         if (access) access[n] = s->access;
@@ -138,9 +179,8 @@ uint32_t vfs_share_peer_list(const vfs_lkey_t *k, uint64_t tag, uint64_t *owner,
 
 int vfs_share_peer_deleg_conflict(const vfs_lkey_t *k, uint32_t access)
 {
-    if (!s_inited || s_n == 0) return 0;
-    for (uint32_t i = s_head[hash(k)]; i != NIL; i = s_sh[i].next) {
-        const sh_t *s = &s_sh[i];
+    for (uint32_t c = first(k); c; c = s_sh[c - 1u].next) {
+        const sh_t *s = &s_sh[c - 1u];
         if (s->key.fsid != k->fsid || s->key.ino != k->ino || VFS_SOWN_TAG(s->owner) != VFS_SOWN_NFS4D) continue;
         /* 読みの delegation には書きの open、書きの delegation には何でも */
         if (s->access == 2u || (access & 2u)) { vfs_fwd_recall_send(k->fsid, k->ino, access); return 1; }
@@ -150,9 +190,8 @@ int vfs_share_peer_deleg_conflict(const vfs_lkey_t *k, uint32_t access)
 
 int vfs_share_peer_blocks_deleg(const vfs_lkey_t *k, uint32_t dtype)
 {
-    if (!s_inited || s_n == 0) return 0;
-    for (uint32_t i = s_head[hash(k)]; i != NIL; i = s_sh[i].next) {
-        const sh_t *s = &s_sh[i];
+    for (uint32_t c = first(k); c; c = s_sh[c - 1u].next) {
+        const sh_t *s = &s_sh[c - 1u];
         if (s->key.fsid != k->fsid || s->key.ino != k->ino) continue;
         const uint64_t tag = VFS_SOWN_TAG(s->owner);
         if (tag == VFS_SOWN_NFS4 && (dtype == 2u || (s->access & 2u))) return 1;    /* 相方の客の open */
@@ -161,30 +200,54 @@ int vfs_share_peer_blocks_deleg(const vfs_lkey_t *k, uint32_t dtype)
     return 0;
 }
 
-static uint32_t find(const vfs_lkey_t *k, uint64_t owner, uint32_t **link)
+/* 番号(無ければ NONE)*/
+static uint32_t find(const vfs_lkey_t *k, uint64_t owner)
 {
-    uint32_t *l = &s_head[hash(k)];
-    for (uint32_t i = *l; i != NIL; l = &s_sh[i].next, i = *l) {
-        const sh_t *s = &s_sh[i];
-        if (s->owner == owner && s->key.fsid == k->fsid && s->key.ino == k->ino) { if (link) *link = l; return i; }
+    for (uint32_t c = first(k); c; c = s_sh[c - 1u].next) {
+        const sh_t *s = &s_sh[c - 1u];
+        if (s->owner == owner && s->key.fsid == k->fsid && s->key.ino == k->ino) return c - 1u;
     }
-    return NIL;
+    return NONE;
 }
 
-static void drop(uint32_t *link, uint32_t i)
+/* 新しい項目を取って鎖の頭に入れる(access / deny は呼ぶ側)。NONE = 一杯 */
+static uint32_t add(const vfs_lkey_t *k, uint64_t owner)
 {
-    *link = s_sh[i].next;
-    s_sh[i].used = 0;
-    s_sh[i].next = s_free;
-    s_free = i;
-    s_n--;
+    const uint32_t p = vpart_file(k);
+    const uint32_t i = kpool_take(s_used, VFS_SHARES, vpart_from(p, VFS_SHARES / 64u));
+    if (i == NONE) return NONE;
+    sh_t *s = &s_sh[i];
+    s->key = *k;
+    s->owner = owner;
+    s->t_recall = 0;
+    uint16_t *h = head_of(k);
+    s->next = *h;
+    *h = (uint16_t)(i + 1u);
+    s_pn[p].n++;
+    s->grp = vpart_kgrp(k) + 1u;
+    return i;
+}
+
+static void drop(uint32_t i)
+{
+    sh_t *s = &s_sh[i];
+    const uint32_t p = vpart_own(VPART_FILE, s->grp - 1u);
+    uint16_t *h = &s_head[p][hash(&s->key)];
+    if (*h == i + 1u) *h = (uint16_t)s->next;
+    else {
+        uint32_t j = *h;
+        while (s_sh[j - 1u].next != i + 1u) j = s_sh[j - 1u].next;
+        s_sh[j - 1u].next = s->next;
+    }
+    s_pn[p].n--;
+    s->grp = 0;
+    kpool_put(s_used, i);
 }
 
 static int peer_conflict(const vfs_lkey_t *k, uint64_t tag, uint32_t access, uint32_t deny, uint64_t except)
 {
-    if (!s_inited || s_n == 0) return 0;
-    for (uint32_t i = s_head[hash(k)]; i != NIL; i = s_sh[i].next) {
-        const sh_t *s = &s_sh[i];
+    for (uint32_t c = first(k); c; c = s_sh[c - 1u].next) {
+        const sh_t *s = &s_sh[c - 1u];
         if (s->key.fsid != k->fsid || s->key.ino != k->ino || s->owner == except || VFS_SOWN_TAG(s->owner) != tag) continue;
         if ((s->deny & access) || (s->access & deny)) return 1;
     }
@@ -193,7 +256,7 @@ static int peer_conflict(const vfs_lkey_t *k, uint64_t tag, uint32_t access, uin
 
 int vfs_share_peer_conflict(const vfs_lkey_t *k, uint64_t tag, uint32_t access, uint32_t deny)
 {
-    return peer_conflict(k, tag, access, deny, NIL);
+    return peer_conflict(k, tag, access, deny, ~0ull);
 }
 
 int vfs_share_submit(vfs_op_t *op)
@@ -217,13 +280,12 @@ void vfs_share_exec(vfs_op_t *op)
     const vfs_lkey_t k = { op->fh.fsid, op->fh.ino };
     const uint64_t owner = op->lk_owner, tag = VFS_SOWN_TAG(owner);
     if (op->lk_type == VFS_SHARE_CLEAR) {   /* 相方の客の tag の予約を全部外す */
-        for (uint32_t h = 0; h < VFS_SHARE_HASH; h++)
-            for (uint32_t *l = &s_head[h]; *l != NIL;) {
-                const uint32_t i = *l;
+        for (uint32_t w = 0; w < VFS_SHARES / 64u; w++)
+            for (uint64_t m = s_used[w]; m; m &= m - 1u) {
+                const uint32_t i = w * 64u + (uint32_t)__builtin_ctzll(m);
                 const uint64_t t = VFS_SOWN_TAG(s_sh[i].owner);   /* NFSv4 の再起動は delegation の分も */
                 if ((t == tag || (tag == VFS_SOWN_NFS4 && (t == VFS_SOWN_NFS4D || t == VFS_SOWN_NFS4DD)) || (tag == VFS_SOWN_SMB && t == VFS_SOWN_SMBL)) &&
-                    (s_sh[i].owner & VFS_LOWN_PEER)) drop(l, i);
-                else l = &s_sh[i].next;
+                    (s_sh[i].owner & VFS_LOWN_PEER)) drop(i);
             }
         op->status = VFS_OK;
         return;
@@ -231,37 +293,24 @@ void vfs_share_exec(vfs_op_t *op)
     const uint32_t access = op->lk_type & 0xFFu, deny = (op->lk_type >> 8) & 0xFFu;
     const uint32_t want_dlg = (op->lk_type >> VFS_SHARE_DLG_SH) & 0xFu;
     op->count = 0;
-    uint32_t *link = NULL;
-    const uint32_t me = find(&k, owner, &link);
+    const uint32_t me = find(&k, owner);
     if ((tag == VFS_SOWN_NFS4D || tag == VFS_SOWN_SMBL || tag == VFS_SOWN_NFS4DD) && access != 0) {   /* 相方の客の delegation / リースを置く(照らすのは渡す前に済んでいる)*/
         /* ディレクトリの delegation: 所有者の側で門を通って変えている途中なら渡させない(変更が後から入る)*/
-        if (tag == VFS_SOWN_NFS4DD && me == NIL && vfs_dir_busy(k.fsid, k.ino)) { op->status = VFS_EBUSY; return; }
-        uint32_t i = me;
-        if (i == NIL) {
-            if (s_free == NIL) { op->status = VFS_ENOLCK; return; }
-            i = s_free;
-            s_free = s_sh[i].next;
-            s_sh[i].key = k;
-            s_sh[i].owner = owner;
-            s_sh[i].used = 1;
-            uint32_t *h = &s_head[hash(&k)];
-            s_sh[i].next = *h;
-            *h = i;
-            s_n++;
-        }
-        if (me == NIL) s_sh[i].t_recall = 0;
+        if (tag == VFS_SOWN_NFS4DD && me == NONE && vfs_dir_busy(k.fsid, k.ino)) { op->status = VFS_EBUSY; return; }
+        const uint32_t i = me != NONE ? me : add(&k, owner);
+        if (i == NONE) { op->status = VFS_ENOLCK; return; }
         s_sh[i].access = access;
         s_sh[i].deny = 0;
         op->status = VFS_OK;
         return;
     }
     if (access == 0) {   /* 外す */
-        if (me != NIL) drop(link, me);
+        if (me != NONE) drop(me);
         op->status = VFS_OK;
         return;
     }
     /* 弱める(今の合格の部分集合)は照らさない(OPEN_DOWNGRADE。衝突は起きえない)*/
-    const int weaker = me != NIL && !(access & ~s_sh[me].access) && !(deny & ~s_sh[me].deny);
+    const int weaker = me != NONE && !(access & ~s_sh[me].access) && !(deny & ~s_sh[me].deny);
     if (!weaker) {
         for (uint32_t i = 0; i < 4u; i++) {
             if (s_check[i].fn == NULL || s_check[i].tag != tag) continue;
@@ -270,20 +319,8 @@ void vfs_share_exec(vfs_op_t *op)
         }
         if (peer_conflict(&k, tag, access, deny, owner)) { op->status = VFS_EAGAIN; return; }
     }
-    uint32_t i = me;
-    if (i == NIL) {
-        if (s_free == NIL) { op->status = VFS_ENOLCK; return; }
-        i = s_free;
-        s_free = s_sh[i].next;
-        sh_t *s = &s_sh[i];
-        s->key = k;
-        s->owner = owner;
-        s->used = 1;
-        uint32_t *h = &s_head[hash(&k)];
-        s->next = *h;
-        *h = i;
-        s_n++;
-    }
+    const uint32_t i = me != NONE ? me : add(&k, owner);
+    if (i == NONE) { op->status = VFS_ENOLCK; return; }
     s_sh[i].access = access;
     s_sh[i].deny = deny;
     op->status = VFS_OK;
@@ -297,9 +334,8 @@ void vfs_share_exec(vfs_op_t *op)
             kmemset(&d, 0, sizeof(d));
             d.fh = op->fh;
             d.lk_owner = VFS_SOWN_SMBL | VFS_LOWN_PEER | (op->off & ((1ull << 56) - 1u));
-            uint32_t *l2 = NULL;
-            const uint32_t j = find(&k, d.lk_owner, &l2);
-            d.lk_type = cap | (j != NIL ? s_sh[j].access : 0u);   /* 同じリースの前の開きの分は残す(相方が送り直す)*/
+            const uint32_t j = find(&k, d.lk_owner);
+            d.lk_type = cap | (j != NONE ? s_sh[j].access : 0u);   /* 同じリースの前の開きの分は残す(相方が送り直す)*/
             vfs_share_exec(&d);
             if (d.status == VFS_OK) op->count = cap;
         }

@@ -19,7 +19,7 @@ enum { OP_CB_GETATTR = 3, OP_CB_RECALL = 4, OP_CB_SEQUENCE = 11 };
 #define CB_GETATTR_US 5000000ull
 
 typedef struct {
-    int       in_use;
+    int       in_use;              /* 0 = 空き、1 = 組み立て中、2 = 答えを待っている(段階 29.4: 原子的に取る)*/
     uint32_t  xid;
     uint64_t  conn;
     uint32_t  kind;                /* OP_CB_RECALL / OP_CB_GETATTR */
@@ -30,7 +30,7 @@ typedef struct {
 
 static cb_t     s_cb[CB_PENDING];
 static uint32_t s_xid;
-static uint8_t  s_msg[1024];
+#define CB_MSG 1024u
 static struct { uint32_t recalls, getattrs, replies, errors, timeouts, nopath; } s_st;
 
 static void cb_reply(uint64_t conn, const uint8_t *msg, uint32_t len);
@@ -93,7 +93,11 @@ static void put_head(xdr_enc_t *e, n4_session_t *s, uint32_t xid, uint32_t nops)
 
 static cb_t *cb_new(void)
 {
-    for (uint32_t i = 0; i < CB_PENDING; i++) if (!s_cb[i].in_use) { kmemset(&s_cb[i], 0, sizeof(s_cb[i])); s_cb[i].in_use = 1; return &s_cb[i]; }
+    for (uint32_t i = 0; i < CB_PENDING; i++) {
+        int z = 0;
+        if (__atomic_load_n(&s_cb[i].in_use, __ATOMIC_RELAXED) == 0 && __atomic_compare_exchange_n(&s_cb[i].in_use, &z, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            return &s_cb[i];
+    }
     return NULL;
 }
 
@@ -104,9 +108,10 @@ static int cb_send(n4_state_t *d, uint32_t kind, void (*done)(void *, int, uint6
     n4_session_t *s = &g_n4_session[si];
     cb_t *cb = cb_new();
     if (cb == NULL) return -1;
+    uint8_t msg[CB_MSG];
     xdr_enc_t e;
-    xdr_enc_init(&e, s_msg, sizeof(s_msg));
-    cb->xid = ++s_xid;
+    xdr_enc_init(&e, msg, sizeof(msg));
+    cb->xid = __atomic_add_fetch(&s_xid, 1u, __ATOMIC_RELAXED);
     put_head(&e, s, cb->xid, 2u);
     const nfs_export_t *x = nfs_export_get_gen(d->exp_id, d->exp_gen);
     uint8_t fh[NFS_FH_SIZE];
@@ -127,12 +132,13 @@ static int cb_send(n4_state_t *d, uint32_t kind, void (*done)(void *, int, uint6
         bm_set(bm, FATTR4_SIZE);
         n4a_put_bitmap(&e, bm);
     }
-    if (e.err || rpc_svc_conn_call(s->back_conn, s_msg, e.len) != 0) { cb->in_use = 0; return -1; }
     cb->conn = s->back_conn;
     cb->kind = kind;
     cb->sent = timer_now();
     cb->done = done;
     cb->ctx = ctx;
+    __atomic_store_n(&cb->in_use, 2, __ATOMIC_RELEASE);   /* 送る前に埋めておく(答えは別のコアに来うる)*/
+    if (e.err || rpc_svc_conn_call(s->back_conn, msg, e.len) != 0) { __atomic_store_n(&cb->in_use, 0, __ATOMIC_RELEASE); return -1; }
     return 0;
 }
 
@@ -152,7 +158,7 @@ static void finish(cb_t *cb, int ok, uint64_t change, uint64_t size)
 {
     void (*fn)(void *, int, uint64_t, uint64_t) = cb->done;
     void *ctx = cb->ctx;
-    cb->in_use = 0;
+    __atomic_store_n(&cb->in_use, 0, __ATOMIC_RELEASE);
     if (fn) fn(ctx, ok, change, size);
 }
 
@@ -163,7 +169,7 @@ static void cb_reply(uint64_t conn, const uint8_t *msg, uint32_t len)
     const uint32_t xid = xdr_get_u32(&d);
     (void)xdr_get_u32(&d);
     cb_t *cb = NULL;
-    for (uint32_t i = 0; i < CB_PENDING; i++) if (s_cb[i].in_use && s_cb[i].xid == xid && s_cb[i].conn == conn) cb = &s_cb[i];
+    for (uint32_t i = 0; i < CB_PENDING; i++) if (__atomic_load_n(&s_cb[i].in_use, __ATOMIC_ACQUIRE) == 2 && s_cb[i].xid == xid && s_cb[i].conn == conn) cb = &s_cb[i];
     if (cb == NULL) return;
     s_st.replies++;
     const uint32_t rs = xdr_get_u32(&d);
@@ -200,7 +206,7 @@ void n4cb_tick(void)
 {
     for (uint32_t i = 0; i < CB_PENDING; i++) {
         cb_t *cb = &s_cb[i];
-        if (!cb->in_use) continue;
+        if (__atomic_load_n(&cb->in_use, __ATOMIC_ACQUIRE) != 2) continue;
         if (get_us_from(cb->sent) < (cb->kind == OP_CB_GETATTR ? CB_GETATTR_US : 60000000ull) && rpc_svc_conn_alive(cb->conn)) continue;
         s_st.timeouts++;
         finish(cb, 0, 0, 0);
@@ -210,7 +216,7 @@ void n4cb_tick(void)
 void n4cb_show(void)
 {
     uint32_t busy = 0;
-    for (uint32_t i = 0; i < CB_PENDING; i++) busy += s_cb[i].in_use;
+    for (uint32_t i = 0; i < CB_PENDING; i++) busy += s_cb[i].in_use != 0;
     osal_log(OSAL_LOG_INFO, "nfs4: CB: RECALL %u、GETATTR %u、答え %u(誤り %u)、時間切れ %u、back channel が無い %u、待ち %u\n",
              s_st.recalls, s_st.getattrs, s_st.replies, s_st.errors, s_st.timeouts, s_st.nopath, busy);
 }

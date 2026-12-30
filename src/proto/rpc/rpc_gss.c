@@ -58,11 +58,14 @@ static struct {
     uint32_t last_krb_err;
 } s_st;
 
-static void lock(void)
-{
-    while (__atomic_exchange_n(&s_lock, 1u, __ATOMIC_ACQUIRE)) { }
-}
-static void unlock(void) { __atomic_store_n(&s_lock, 0u, __ATOMIC_RELEASE); }
+/* 錠は 2 種類(段階 29.4)。文脈 1 つごとの錠(通番の窓・参照の数・世代)と、空きを選ぶときの錠(INIT だけ)。要求ごとに取るのは
+ * 自分の文脈の錠だけなので、文脈の違う客どうしは待ち合わない。順は 空きの錠 → 文脈の錠 */
+static struct { volatile uint32_t v __attribute__((aligned(64))); } s_cxlk[RPC_GSS_CTXS];
+static void lk_take(volatile uint32_t *l) { while (__atomic_exchange_n(l, 1u, __ATOMIC_ACQUIRE)) { } }
+static void lk_give(volatile uint32_t *l) { __atomic_store_n(l, 0u, __ATOMIC_RELEASE); }
+static void cx_lock(uint32_t i) { lk_take(&s_cxlk[i].v); }
+static void cx_unlock(uint32_t i) { lk_give(&s_cxlk[i].v); }
+static uint64_t tick(void) { return __atomic_add_fetch(&s_tick, 1u, __ATOMIC_RELAXED); }
 
 static int64_t now_sec(void) { return (int64_t)(osal_wallclock_ns() / 1000000000ull); }
 
@@ -165,27 +168,35 @@ static void cx_free(gss_cx_t *x)
     kmemset(x, 0, sizeof(*x));
 }
 
-/* 空きを借りる(無ければ使っていない一番古いものを追い出す)。lock の中で */
+/* 空きを借りる(無ければ使っていない一番古いものを追い出す)。空きの錠の中で呼び、その文脈の錠を取って返す */
 static gss_cx_t *cx_alloc(void)
 {
-    gss_cx_t *old = NULL;
-    for (unsigned i = 0; i < RPC_GSS_CTXS; i++) {
-        gss_cx_t *x = &s_cx[i];
+    for (uint32_t tries = 0; tries < 4u; tries++) {
+        uint32_t old = RPC_GSS_CTXS, pick = RPC_GSS_CTXS;
+        for (uint32_t i = 0; i < RPC_GSS_CTXS; i++) {
+            const gss_cx_t *x = &s_cx[i];
+            if (x->gen == 0) { pick = i; break; }
+            if (x->refs == 0 && (old == RPC_GSS_CTXS || x->used < s_cx[old].used)) old = i;
+        }
+        if (pick == RPC_GSS_CTXS) pick = old;
+        if (pick == RPC_GSS_CTXS) return NULL;
+        cx_lock(pick);
+        gss_cx_t *x = &s_cx[pick];
         if (x->gen == 0) return x;
-        if (x->refs == 0 && (old == NULL || x->used < old->used)) old = x;
+        if (x->refs == 0) { cx_free(x); s_st.evicted++; return x; }
+        cx_unlock(pick);   /* 選んだ後に使われ始めた: 選び直す */
     }
-    if (old) { cx_free(old); s_st.evicted++; }
-    return old;
+    return NULL;
 }
 
 static void cx_unref(uint32_t idx)
 {
     if (idx >= RPC_GSS_CTXS) return;
-    lock();
+    cx_lock(idx);
     gss_cx_t *x = &s_cx[idx];
     if (x->refs) x->refs--;
     if (x->refs == 0 && x->dead && x->gen) cx_free(x);
-    unlock();
+    cx_unlock(idx);
 }
 
 uint32_t rpc_gss_set_window(uint32_t n)
@@ -197,19 +208,20 @@ uint32_t rpc_gss_set_window(uint32_t n)
 uint32_t rpc_gss_drop_all(void)
 {
     uint32_t n = 0;
-    lock();
     for (unsigned i = 0; i < RPC_GSS_CTXS; i++) {
+        cx_lock(i);
         gss_cx_t *x = &s_cx[i];
-        if (x->gen == 0 || x->dead) continue;
-        n++;
-        if (x->refs) x->dead = 1;
-        else cx_free(x);
+        if (x->gen != 0 && !x->dead) {
+            n++;
+            if (x->refs) x->dead = 1;
+            else cx_free(x);
+        }
+        cx_unlock(i);
     }
-    unlock();
     return n;
 }
 
-/* 通番の窓(RFC 2203 5.3.3.1)。1 = 受ける、0 = 捨てる(窓より古い / 見た)。lock の中で */
+/* 通番の窓(RFC 2203 5.3.3.1)。1 = 受ける、0 = 捨てる(窓より古い / 見た)。文脈の錠の中で */
 static inline void win_set(gss_cx_t *x, uint32_t s) { const uint32_t b = s & (RPC_GSS_WINDOW - 1u); x->win[b >> 6] |= 1ull << (b & 63u); }
 static inline int win_get(const gss_cx_t *x, uint32_t s) { const uint32_t b = s & (RPC_GSS_WINDOW - 1u); return (int)((x->win[b >> 6] >> (b & 63u)) & 1u); }
 
@@ -282,12 +294,13 @@ int rpc_gss_cred(rpc_ctx_t *ctx, const uint8_t *msg, uint32_t hdr_end, const uin
     if (hl != 8u) { s_st.ctx_missing++; *why = RPCSEC_GSS_CREDPROBLEM; return -1; }
     const uint32_t idx = kld_be32(hp), gen = kld_be32(hp + 4);
     if (vfl != RPC_AUTH_GSS) { *why = RPC_AUTH_BADVERF; return -1; }
-    lock();
-    gss_cx_t *x = idx < RPC_GSS_CTXS ? &s_cx[idx] : NULL;
-    if (x == NULL || x->gen == 0 || x->gen != gen || x->dead) { unlock(); s_st.ctx_missing++; *why = RPCSEC_GSS_CREDPROBLEM; return -1; }
-    if (now_sec() >= x->endtime) { unlock(); s_st.ctx_expired++; *why = RPCSEC_GSS_CTXPROBLEM; return -1; }
+    if (idx >= RPC_GSS_CTXS) { s_st.ctx_missing++; *why = RPCSEC_GSS_CREDPROBLEM; return -1; }
+    gss_cx_t *x = &s_cx[idx];
+    cx_lock(idx);
+    if (x->gen == 0 || x->gen != gen || x->dead) { cx_unlock(idx); s_st.ctx_missing++; *why = RPCSEC_GSS_CREDPROBLEM; return -1; }
+    if (now_sec() >= x->endtime) { cx_unlock(idx); s_st.ctx_expired++; *why = RPCSEC_GSS_CTXPROBLEM; return -1; }
     x->refs++;
-    unlock();
+    cx_unlock(idx);
     /* ヘッダの MIC(xid から資格の終わりまで)。鍵は文脈を作った後は変わらないので錠の外で */
     if (krb5_gss_verify_mic(&x->k, 0, msg, hdr_end, vb, vl) != 0) {
         cx_unref(idx);
@@ -296,10 +309,10 @@ int rpc_gss_cred(rpc_ctx_t *ctx, const uint8_t *msg, uint32_t hdr_end, const uin
         return -1;
     }
     if (seq >= RPC_GSS_MAXSEQ) { cx_unref(idx); s_st.maxseq++; *why = RPCSEC_GSS_CTXPROBLEM; return -1; }
-    lock();
+    cx_lock(idx);
     const int ok = window_ok(x, seq);
-    x->used = ++s_tick;
-    unlock();
+    x->used = tick();
+    cx_unlock(idx);
     if (!ok) { cx_unref(idx); s_st.seq_drop++; return -2; }
     g->cx = idx;
     rpc_cred_t *c = &ctx->cred;
@@ -369,7 +382,7 @@ static void init_reply(rpc_call_t *c)
     gss_cx_t *x = NULL;
     uint32_t idx = 0, gen = 0;
     if (rc == 0) {
-        lock();
+        lk_take(&s_lock);
         x = cx_alloc();
         if (x) {
             idx = (uint32_t)(x - s_cx);
@@ -384,10 +397,11 @@ static void init_reply(rpc_call_t *c)
             gen = s_gen++;
             if (s_gen == 0) s_gen = 1;
             x->gen = gen;
-            x->used = ++s_tick;
+            x->used = tick();
             x->refs = 1;   /* 答えを作り終えるまで */
+            cx_unlock(idx);
         }
-        unlock();
+        lk_give(&s_lock);
     }
     int ok = rc == 0 && x != NULL;
     if (ok) {
@@ -413,7 +427,7 @@ static void init_reply(rpc_call_t *c)
         xdr_put_u32(&e, GSS_S_COMPLETE);
         xdr_put_u32(&e, 0);
         xdr_put_u32(&e, s_window);
-        static uint8_t tok[1024];   /* 運び手のジョブだけが使う */
+        uint8_t tok[1024];
         const uint32_t tl = repl ? krb5_gss_aprep(rep, repl, tok, sizeof(tok)) : 0u;
         xdr_put_opaque(&e, tok, tl);
         s_st.init_ok++;
@@ -425,7 +439,7 @@ static void init_reply(rpc_call_t *c)
         xdr_put_opaque(&e, NULL, 0);
         s_st.init_fail++;
         s_st.last_krb_err = rc < 0 ? (uint32_t)-rc : 0u;
-        if (x) { lock(); x->refs = 0; cx_free(x); unlock(); x = NULL; }
+        if (x) { cx_lock(idx); x->refs = 0; cx_free(x); cx_unlock(idx); x = NULL; }
     }
     krb5_ap_end(g->ap - 1);
     g->ap = 0;
@@ -546,9 +560,7 @@ uint32_t rpc_gss_start(rpc_ctx_t *ctx, const void *prog, xdr_dec_t *args, uint8_
     if (g->gproc == RPC_GSS_DESTROY) {
         xdr_enc_init(&e, out, cap);
         rpc_put_accepted(&e, ctx->xid, RPC_SUCCESS, g);
-        lock();
-        if (g->cx < RPC_GSS_CTXS) s_cx[g->cx].dead = 1;
-        unlock();
+        if (g->cx < RPC_GSS_CTXS) { cx_lock(g->cx); s_cx[g->cx].dead = 1; cx_unlock(g->cx); }
         s_st.destroy++;
         g_rpc_stat.success++;
         return e.err ? 0 : e.len;

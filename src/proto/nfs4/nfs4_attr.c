@@ -25,13 +25,11 @@ static const uint8_t s_attrs[] = {
 static const uint8_t s_writable[] = { FATTR4_SIZE, FATTR4_MODE, FATTR4_OWNER, FATTR4_OWNER_GROUP,
                                       FATTR4_TIME_ACCESS_SET, FATTR4_TIME_MODIFY_SET, FATTR4_ACL };
 
-uint32_t g_n4_minor = 1;
-
-void n4a_supported(uint32_t bm[FATTR4_WORDS])
+void n4a_supported(uint32_t bm[FATTR4_WORDS], uint32_t minor)
 {
     kmemset(bm, 0, FATTR4_WORDS * 4u);
     for (uint32_t i = 0; i < sizeof(s_attrs); i++) bm_set(bm, s_attrs[i]);
-    if (g_n4_minor >= 2u) { bm_set(bm, FATTR4_XATTR_SUPPORT); bm_set(bm, FATTR4_OPEN_ARGUMENTS); }
+    if (minor >= 2u) { bm_set(bm, FATTR4_XATTR_SUPPORT); bm_set(bm, FATTR4_OPEN_ARGUMENTS); }
 }
 
 static void writable(uint32_t bm[FATTR4_WORDS])
@@ -149,7 +147,7 @@ static void put_acl(xdr_enc_t *e, const n4_attrsrc_t *s)
 void n4a_encode(xdr_enc_t *e, const uint32_t req_in[FATTR4_WORDS], const n4_attrsrc_t *s)
 {
     uint32_t sup[FATTR4_WORDS], req[FATTR4_WORDS];
-    n4a_supported(sup);
+    n4a_supported(sup, s->minor);
     for (uint32_t i = 0; i < FATTR4_WORDS; i++) req[i] = req_in[i] & sup[i];
     if (s->st == NULL) {   /* 空きの属性を引けなかった: 返さない */
         static const uint8_t fsa[] = { FATTR4_FILES_AVAIL, FATTR4_FILES_FREE, FATTR4_FILES_TOTAL, FATTR4_SPACE_AVAIL,
@@ -296,7 +294,7 @@ static uint32_t get_acl(xdr_dec_t *a, n4_aclin_t *acl)
     return 0;
 }
 
-uint32_t n4a_decode_sattr(xdr_dec_t *d, vfs_sattr_t *sa, uint32_t set[FATTR4_WORDS], n4_aclin_t *acl)
+uint32_t n4a_decode_sattr(xdr_dec_t *d, uint32_t minor, vfs_sattr_t *sa, uint32_t set[FATTR4_WORDS], n4_aclin_t *acl)
 {
     kmemset(sa, 0, sizeof(*sa));
     if (acl) { acl->n = 0; acl->present = 0; }
@@ -307,7 +305,7 @@ uint32_t n4a_decode_sattr(xdr_dec_t *d, vfs_sattr_t *sa, uint32_t set[FATTR4_WOR
     if (d->err) return NFS4ERR_BADXDR;
     for (uint32_t i = 0; i < FATTR4_WORDS; i++) set[i] = bm[i];
     uint32_t sup[FATTR4_WORDS], wr[FATTR4_WORDS];
-    n4a_supported(sup);
+    n4a_supported(sup, minor);
     writable(wr);
     for (uint32_t i = 0; i < FATTR4_WORDS; i++) if (bm[i] & ~sup[i]) return NFS4ERR_ATTRNOTSUPP;
     if (acl == NULL && bm_has(bm, FATTR4_ACL)) return NFS4ERR_ATTRNOTSUPP;   /* 作るときの acl は受けない */

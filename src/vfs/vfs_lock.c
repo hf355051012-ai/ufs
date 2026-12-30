@@ -11,36 +11,46 @@
  *   - vfs_lock_owner_any(NFSv4 の lock-owner を捨てるとき)は持ち主の鎖、vfs_lock_group_any(NLM の客の片付け)は組の鎖を見る。
  *   - vfs_lock_release_if(客を捨てる・再起動の模擬)は、使っている印のビット表と持ち主の影(8 バイト / 個)だけを順に見て、
  *     当たったものだけ本体に触る(16,384 個でビット表 2 KiB + 使っている数 x 8 バイト)。
+ *
+ * 段階 29.4: 鎖の頭を区画ごとに分けた(vfs_part.h)。ファイルで決まる操作(置く・外す・調べる)は、そのファイルの区画の鎖だけを触るので、
+ * 区画の違うファイルの操作は、別のコアで同時に進めてよい。区画をまたぐのは、持ち主で探す vfs_lock_owner_any / group_any と、
+ * 全部を見る vfs_lock_release_if / foreach / clear だけで、これは全部の区画が仕事をしていないときに呼ぶ。
  * ===============================================================*/
 #include "vfs.h"
 #include "vfs_fwd.h"
 #include "vfs_lock.h"
+#include "vfs_part.h"
+#include "kpool.h"
 
 void (*vfs_stall_hook)(void);   /* vfs.h */
 #include "klib.h"
 
-#define NIL 0xFFFFFFFFu
+#define NONE VFS_LOCKS   /* 番号: 無い */
 #define VFS_LOCK_OHASH 4096u   /* 持ち主・持ち主の組の桶 */
 
 typedef struct {
     uint8_t    in_use;
     uint8_t    type;
-    uint16_t   rsv;
-    uint32_t   next, prev;    /* ファイルの鎖(NIL = 終わり)*/
-    uint32_t   onext, oprev;  /* 持ち主の鎖 */
-    uint32_t   gnext, gprev;  /* 持ち主の組の鎖 */
+    uint16_t   next, prev;    /* ファイルの鎖(番号 + 1。0 = 終わり)*/
+    uint16_t   onext, oprev;  /* 持ち主の鎖 */
+    uint16_t   gnext, gprev;  /* 持ち主の組の鎖 */
     vfs_lkey_t key;
     uint64_t   owner;
     uint64_t   start, end;
 } lk_t;
 
 static lk_t     s_lk[VFS_LOCKS];
-static uint32_t s_head[VFS_LOCK_HASH];
-static uint32_t s_ohead[VFS_LOCK_OHASH], s_ghead[VFS_LOCK_OHASH];
-static uint64_t s_used[VFS_LOCKS / 64u];   /* 使っている印(release_if がこれだけを辿る)*/
+/* 鎖の頭は区画ごと(vfs_part.h。段階 29.4)。番号 + 1 を 16 ビットで持つ(0 = 終わり。0 で埋めた表が空の鎖になる)*/
+static uint16_t s_head[VPART_MAX][VFS_LOCK_HASH];
+static uint16_t s_ohead[VPART_MAX][VFS_LOCK_OHASH], s_ghead[VPART_MAX][VFS_LOCK_OHASH];
+static uint64_t s_used[VFS_LOCKS / 64u];   /* 使っている印(kpool。release_if がこれだけを辿る)*/
 static uint64_t s_lown[VFS_LOCKS];         /* 持ち主の影(release_if が本体に触らずに pred を呼ぶ)*/
-static uint32_t s_free_head = NIL, s_nfree;
+static uint16_t s_lgrp[VFS_LOCKS];         /* 組の番号 + 1 の影(0 = 使っていない)。ほかの区画の項目を、中身を読まずに飛ばす */
+/* 持ち主・持ち主の組の桶ごとのロックの数(全部の区画の合計)。0 なら、区画を回らずに「無い」と答える */
+static uint32_t s_ocnt[VFS_LOCK_OHASH], s_gcnt[VFS_LOCK_OHASH];
+static kcnt_t   s_cnt;
 static int      s_inited;
+_Static_assert(VFS_LOCKS % 64u == 0u && VFS_LOCKS < 0xFFFFu && VPART_GROUPS < 0xFFFFu, "番号 + 1 が 16 ビットに入ること");
 static void   (*s_notify)(const vfs_lkey_t *k);
 static void   (*s_release_hook)(const vfs_lkey_t *k, uint64_t owner, uint64_t start, uint64_t end);
 /* 外れた・弱まった: 自分の口へ。自分が所有者のファイルなら相方へも(相方の客の待つロックの見直し。段階 13.3)*/
@@ -50,16 +60,12 @@ static void notify(const vfs_lkey_t *k)
     vfs_fwd_lock_changed(k->fsid, k->ino);
 }
 
+static void lock_move(uint32_t kind, uint32_t g, uint32_t from, uint32_t to);
 static void init(void)
 {
     if (s_inited) return;
-    for (uint32_t i = 0; i < VFS_LOCK_HASH; i++) s_head[i] = NIL;
-    for (uint32_t i = 0; i < VFS_LOCK_OHASH; i++) { s_ohead[i] = NIL; s_ghead[i] = NIL; }
-    kmemset(s_used, 0, sizeof(s_used));
-    s_free_head = NIL;
-    for (uint32_t i = VFS_LOCKS; i-- > 0;) { s_lk[i].in_use = 0; s_lk[i].next = s_free_head; s_free_head = i; }
-    s_nfree = VFS_LOCKS;
-    s_inited = 1;
+    (void)vpart_on_move(lock_move);
+    s_inited = 1;   /* 表は 0 で埋まっている(起動の時、コア 0 の停止の後、vfs_lock_clear の後)*/
 }
 
 static uint32_t hash(const vfs_lkey_t *k)
@@ -81,59 +87,86 @@ static int touch(uint64_t s1, uint64_t e1, uint64_t s2, uint64_t e2)
     return 0;
 }
 
-static uint32_t take(void)
+/* 項目の鎖の頭(区画 p)*/
+typedef struct { uint16_t *f, *o, *g; } heads_t;
+static heads_t heads_of(uint32_t p, const lk_t *l)
 {
-    const uint32_t i = s_free_head;
-    if (i == NIL) return NIL;
-    s_free_head = s_lk[i].next;
-    s_nfree--;
-    s_lk[i].in_use = 1;
-    s_used[i >> 6] |= 1ull << (i & 63u);
-    return i;
+    const heads_t h = { &s_head[p][hash(&l->key)], &s_ohead[p][ohash(l->owner)], &s_ghead[p][ghash(l->owner)] };
+    return h;
 }
 
 /* 3 本の鎖の頭に入れる */
-static void link_all(uint32_t i)
+static void link_all(uint32_t p, uint32_t i)
 {
     lk_t *l = &s_lk[i];
-    uint32_t *hd = &s_head[hash(&l->key)];
-    l->prev = NIL; l->next = *hd; if (*hd != NIL) s_lk[*hd].prev = i; *hd = i;
-    hd = &s_ohead[ohash(l->owner)];
-    l->oprev = NIL; l->onext = *hd; if (*hd != NIL) s_lk[*hd].oprev = i; *hd = i;
-    hd = &s_ghead[ghash(l->owner)];
-    l->gprev = NIL; l->gnext = *hd; if (*hd != NIL) s_lk[*hd].gprev = i; *hd = i;
+    const heads_t h = heads_of(p, l);
+    const uint16_t me = (uint16_t)(i + 1u);
+    l->prev = 0; l->next = *h.f; if (*h.f) s_lk[*h.f - 1u].prev = me; *h.f = me;
+    l->oprev = 0; l->onext = *h.o; if (*h.o) s_lk[*h.o - 1u].oprev = me; *h.o = me;
+    l->gprev = 0; l->gnext = *h.g; if (*h.g) s_lk[*h.g - 1u].gprev = me; *h.g = me;
 }
 
-static void insert(const vfs_lkey_t *k, uint64_t owner, uint32_t type, uint64_t start, uint64_t end)
+/* 3 本の鎖から外す */
+static void unlink_all(uint32_t p, uint32_t i)
 {
-    const uint32_t i = take();   /* 呼ぶ前に空きを数えてある */
     lk_t *l = &s_lk[i];
+    const heads_t h = heads_of(p, l);
+    if (l->prev) s_lk[l->prev - 1u].next = l->next; else *h.f = l->next;
+    if (l->next) s_lk[l->next - 1u].prev = l->prev;
+    if (l->oprev) s_lk[l->oprev - 1u].onext = l->onext; else *h.o = l->onext;
+    if (l->onext) s_lk[l->onext - 1u].oprev = l->oprev;
+    if (l->gprev) s_lk[l->gprev - 1u].gnext = l->gnext; else *h.g = l->gnext;
+    if (l->gnext) s_lk[l->gnext - 1u].gprev = l->gprev;
+}
+
+/* 組 g を区画 from から to へ渡す(vfs_part.h)。鎖の中の順は変わるが、1 つのファイルのロックの集まりは同じ */
+static void lock_move(uint32_t kind, uint32_t g, uint32_t from, uint32_t to)
+{
+    if (kind != VPART_FILE || !s_inited) return;
+    for (uint32_t w = 0; w < VFS_LOCKS / 64u; w++)
+        for (uint64_t m = s_used[w]; m; m &= m - 1u) {
+            const uint32_t i = w * 64u + (uint32_t)__builtin_ctzll(m);
+            if (s_lgrp[i] == g + 1u) { unlink_all(from, i); link_all(to, i); }
+        }
+}
+
+/* 枠を先に取っておく(操作の途中で足りなくならないように)*/
+static uint32_t take(uint32_t p) { return kpool_take(s_used, VFS_LOCKS, vpart_from(p, VFS_LOCKS / 64u)); }
+static void     untake(uint32_t i) { if (i != NONE) kpool_put(s_used, i); }
+
+static void insert(uint32_t p, uint32_t i, const vfs_lkey_t *k, uint64_t owner, uint32_t type, uint64_t start, uint64_t end)
+{
+    lk_t *l = &s_lk[i];
+    l->in_use = 1;
     l->key = *k; l->owner = owner; l->type = (uint8_t)type; l->start = start; l->end = end;
     s_lown[i] = owner;
-    link_all(i);
+    link_all(p, i);
+    __atomic_fetch_add(&s_ocnt[ohash(owner)], 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&s_gcnt[ghash(owner)], 1u, __ATOMIC_RELAXED);
+    kcnt_add(s_cnt, p, 1);
+    __atomic_store_n(&s_lgrp[i], (uint16_t)(vpart_kgrp(k) + 1u), __ATOMIC_RELEASE);   /* 中身を書いた後に */
 }
 
-/* 3 本の鎖から外して空きへ返す */
-static void unlink_i(uint32_t i)
+/* 鎖から外して空きへ返す */
+static void unlink_i(uint32_t p, uint32_t i)
 {
     lk_t *l = &s_lk[i];
-    if (l->prev != NIL) s_lk[l->prev].next = l->next; else s_head[hash(&l->key)] = l->next;
-    if (l->next != NIL) s_lk[l->next].prev = l->prev;
-    if (l->oprev != NIL) s_lk[l->oprev].onext = l->onext; else s_ohead[ohash(l->owner)] = l->onext;
-    if (l->onext != NIL) s_lk[l->onext].oprev = l->oprev;
-    if (l->gprev != NIL) s_lk[l->gprev].gnext = l->gnext; else s_ghead[ghash(l->owner)] = l->gnext;
-    if (l->gnext != NIL) s_lk[l->gnext].gprev = l->gprev;
+    unlink_all(p, i);
+    __atomic_fetch_sub(&s_ocnt[ohash(l->owner)], 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_sub(&s_gcnt[ghash(l->owner)], 1u, __ATOMIC_RELAXED);
+    kcnt_add(s_cnt, p, -1);
     l->in_use = 0;
-    s_used[i >> 6] &= ~(1ull << (i & 63u));
-    l->next = s_free_head;
-    s_free_head = i;
-    s_nfree++;
+    __atomic_store_n(&s_lgrp[i], 0, __ATOMIC_RELAXED);
+    kpool_put(s_used, i);
 }
+
+/* ファイル k の鎖を順に。c = 番号 + 1 */
+#define FILE_EACH(c, p, k) for (uint32_t c = s_head[p][hash(k)]; c; c = s_lk[c - 1u].next)
 
 static int conflict(const vfs_lkey_t *k, uint64_t owner, uint32_t type, uint64_t start, uint64_t end, vfs_lconf_t *conf)
 {
-    for (uint32_t i = s_head[hash(k)]; i != NIL; i = s_lk[i].next) {
-        const lk_t *l = &s_lk[i];
+    FILE_EACH(c, vpart_file(k), k) {
+        const lk_t *l = &s_lk[c - 1u];
         if (!key_eq(&l->key, k) || l->owner == owner || !overlap(l->start, l->end, start, end)) continue;
         if (type != VFS_LK_WRITE && l->type != VFS_LK_WRITE) continue;
         if (conf) { conf->owner = l->owner; conf->type = l->type; conf->start = l->start; conf->end = l->end; }
@@ -150,16 +183,17 @@ int vfs_lock_test(const vfs_lkey_t *k, uint64_t owner, uint32_t type, uint64_t s
 }
 
 /* 持ち主のロックから [s, e] を削る。消した / 削った / 割ったら *changed。type_skip の種類は触らない(0 = 全部)*/
-static void carve(const vfs_lkey_t *k, uint64_t owner, uint64_t s, uint64_t e, uint32_t type_skip, int *changed,
-                  int *weakened)
+/* *spare = 割れたときに使う枠(使ったら NONE にする)*/
+static void carve(uint32_t p, const vfs_lkey_t *k, uint64_t owner, uint64_t s, uint64_t e, uint32_t type_skip, uint32_t *spare,
+                  int *changed, int *weakened)
 {
-    uint32_t i = s_head[hash(k)];
-    while (i != NIL) {
-        lk_t *l = &s_lk[i];
+    uint32_t c = s_head[p][hash(k)];
+    while (c) {
+        lk_t *l = &s_lk[c - 1u];
         const uint32_t nx = l->next;
         if (!key_eq(&l->key, k) || l->owner != owner || !overlap(l->start, l->end, s, e) ||
             (type_skip && l->type == type_skip)) {
-            i = nx;
+            c = nx;
             continue;
         }
         *changed = 1;
@@ -167,15 +201,16 @@ static void carve(const vfs_lkey_t *k, uint64_t owner, uint64_t s, uint64_t e, u
         if (l->start < s && l->end > e) {          /* 真ん中を抜く: 後ろ半分を足す */
             const uint64_t oe = l->end;
             l->end = s - 1u;
-            insert(k, owner, l->type, e + 1u, oe);   /* 頭に入るので、この先の走査には出てこない */
+            insert(p, *spare, k, owner, l->type, e + 1u, oe);
+            *spare = NONE;   /* 割れるのは高々 1 つ(自分のロックは重ならない)。 足したものは頭に入るので、この先の走査には出てこない */
         } else if (l->start < s) {
             l->end = s - 1u;
         } else if (l->end > e) {
             l->start = e + 1u;
         } else {
-            unlink_i(i);
+            unlink_i(p, c - 1u);
         }
-        i = nx;
+        c = nx;
     }
 }
 
@@ -184,24 +219,28 @@ int vfs_lock_set(const vfs_lkey_t *k, uint64_t owner, uint32_t type, uint64_t st
     init();
     if (start > end || (type != VFS_LK_READ && type != VFS_LK_WRITE)) return 1;
     if (conflict(k, owner, type, start, end, conf)) return 1;
-    if (s_nfree < 2u) return -1;   /* 割る 1 つ + 新しい 1 つ */
+    const uint32_t p = vpart_file(k);
+    const uint32_t me = take(p);   /* 新しい 1 つと、割れたときの 1 つ */
+    uint32_t spare = me != NONE ? take(p) : NONE;
+    if (spare == NONE) { untake(me); return -1; }
     /* 同じ種類で重なる / 接するものをまとめる */
     uint64_t ns = start, ne = end;
-    uint32_t i = s_head[hash(k)];
-    while (i != NIL) {
-        lk_t *l = &s_lk[i];
+    uint32_t c = s_head[p][hash(k)];
+    while (c) {
+        lk_t *l = &s_lk[c - 1u];
         const uint32_t nx = l->next;
         if (key_eq(&l->key, k) && l->owner == owner && l->type == type && touch(l->start, l->end, start, end)) {
             if (l->start < ns) ns = l->start;
             if (l->end > ne) ne = l->end;
-            unlink_i(i);
+            unlink_i(p, c - 1u);
         }
-        i = nx;
+        c = nx;
     }
     /* 違う種類の自分のロックから [start, end] を削る(書き -> 読みの置き換えは弱めること)*/
     int changed = 0, weakened = 0;
-    carve(k, owner, start, end, type, &changed, &weakened);
-    insert(k, owner, type, ns, ne);
+    carve(p, k, owner, start, end, type, &spare, &changed, &weakened);
+    insert(p, me, k, owner, type, ns, ne);
+    untake(spare);
     if (weakened) notify(k);
     return 0;
 }
@@ -211,53 +250,70 @@ int vfs_lock_unlock(const vfs_lkey_t *k, uint64_t owner, uint64_t start, uint64_
     init();
     if (start > end) return 0;
     /* 割れるのは高々 1 つ(自分のロックは重ならない)*/
+    const uint32_t p = vpart_file(k);
     int need = 0;
-    for (uint32_t i = s_head[hash(k)]; i != NIL; i = s_lk[i].next) {
-        const lk_t *l = &s_lk[i];
+    FILE_EACH(c, p, k) {
+        const lk_t *l = &s_lk[c - 1u];
         if (key_eq(&l->key, k) && l->owner == owner && l->start < start && l->end > end) need = 1;
     }
-    if (need && s_nfree < 1u) return -1;
+    uint32_t spare = need ? take(p) : NONE;
+    if (need && spare == NONE) return -1;
     int changed = 0, weakened = 0;
-    carve(k, owner, start, end, 0, &changed, &weakened);
+    carve(p, k, owner, start, end, 0, &spare, &changed, &weakened);
+    untake(spare);
     if (changed) notify(k);
     return 0;
 }
 
 /* 使っている印を番号の順に辿り、持ち主の影で pred を呼ぶ(当たったものだけ本体に触る)。外すのは辿っている語の
  * 写しから次を選ぶので、外しても辿り方は崩れない。notify の中で同じ表を触らない約束(vfs_lock.h)は前のまま */
-uint32_t vfs_lock_release_if(int (*pred)(uint64_t owner, void *arg), void *arg)
+uint32_t vfs_lock_release_part(uint32_t part, int (*pred)(uint64_t owner, void *arg), void *arg)
 {
     init();
     uint32_t n = 0;
     for (uint32_t w = 0; w < VFS_LOCKS / 64u; w++) {
-        uint64_t m = s_used[w];
+        uint64_t m = __atomic_load_n(&s_used[w], __ATOMIC_RELAXED);
         while (m != 0u) {
             const uint32_t i = w * 64u + (uint32_t)__builtin_ctzll(m);
             m &= m - 1u;
+            const uint32_t g = __atomic_load_n(&s_lgrp[i], __ATOMIC_ACQUIRE);
+            if (g == 0) continue;   /* 取っただけで、まだ書いていない */
+            const uint32_t p = vpart_own(VPART_FILE, g - 1u);
+            if (part != VPART_MAX && p != part) continue;
             if (!pred(s_lown[i], arg)) continue;
             const vfs_lkey_t k = s_lk[i].key;
             if (s_release_hook) s_release_hook(&k, s_lk[i].owner, s_lk[i].start, s_lk[i].end);
-            unlink_i(i);
+            unlink_i(p, i);
             n++;
             notify(&k);
         }
     }
     return n;
 }
+uint32_t vfs_lock_release_if(int (*pred)(uint64_t owner, void *arg), void *arg) { return vfs_lock_release_part(VPART_MAX, pred, arg); }
 
 void vfs_lock_clear(void)
 {
-    s_inited = 0;
     init();
+    for (uint32_t p = 0; p < vpart_n(); p++) {
+        kmemset(s_head[p], 0, sizeof(s_head[p]));
+        kmemset(s_ohead[p], 0, sizeof(s_ohead[p]));
+        kmemset(s_ghead[p], 0, sizeof(s_ghead[p]));
+    }
+    kmemset(s_used, 0, sizeof(s_used));
+    kmemset(s_lgrp, 0, sizeof(s_lgrp));
+    kmemset(s_ocnt, 0, sizeof(s_ocnt));
+    kmemset(s_gcnt, 0, sizeof(s_gcnt));
+    kmemset(s_cnt, 0, sizeof(s_cnt));
 }
 
-uint32_t vfs_lock_count(void) { init(); return VFS_LOCKS - s_nfree; }
+uint32_t vfs_lock_count(void) { return kcnt_sum(s_cnt); }
 
 int vfs_lock_held(const vfs_lkey_t *k, uint64_t owner, uint64_t start, uint64_t end, uint32_t type)
 {
     init();
-    for (uint32_t i = s_head[hash(k)]; i != NIL; i = s_lk[i].next) {
-        const lk_t *l = &s_lk[i];
+    FILE_EACH(c, vpart_file(k), k) {
+        const lk_t *l = &s_lk[c - 1u];
         if (key_eq(&l->key, k) && l->owner == owner && l->start <= start && l->end >= end && (type == 0 || l->type == type))
             return 1;
     }
@@ -267,15 +323,17 @@ int vfs_lock_held(const vfs_lkey_t *k, uint64_t owner, uint64_t start, uint64_t 
 int vfs_lock_owner_has(const vfs_lkey_t *k, uint64_t owner)
 {
     init();
-    for (uint32_t i = s_head[hash(k)]; i != NIL; i = s_lk[i].next)
-        if (key_eq(&s_lk[i].key, k) && s_lk[i].owner == owner) return 1;
+    FILE_EACH(c, vpart_file(k), k)
+        if (key_eq(&s_lk[c - 1u].key, k) && s_lk[c - 1u].owner == owner) return 1;
     return 0;
 }
 
 int vfs_lock_owner_any(uint64_t owner)
 {
     init();
-    for (uint32_t i = s_ohead[ohash(owner)]; i != NIL; i = s_lk[i].onext) if (s_lk[i].owner == owner) return 1;
+    if (__atomic_load_n(&s_ocnt[ohash(owner)], __ATOMIC_RELAXED) == 0) return 0;
+    for (uint32_t p = 0; p < vpart_n(); p++)
+        for (uint32_t c = s_ohead[p][ohash(owner)]; c; c = s_lk[c - 1u].onext) if (s_lk[c - 1u].owner == owner) return 1;
     return 0;
 }
 
@@ -283,7 +341,9 @@ int vfs_lock_group_any(uint64_t owner)
 {
     init();
     const uint64_t g = owner >> 32;
-    for (uint32_t i = s_ghead[ghash(owner)]; i != NIL; i = s_lk[i].gnext) if ((s_lk[i].owner >> 32) == g) return 1;
+    if (__atomic_load_n(&s_gcnt[ghash(owner)], __ATOMIC_RELAXED) == 0) return 0;
+    for (uint32_t p = 0; p < vpart_n(); p++)
+        for (uint32_t c = s_ghead[p][ghash(owner)]; c; c = s_lk[c - 1u].gnext) if ((s_lk[c - 1u].owner >> 32) == g) return 1;
     return 0;
 }
 
@@ -339,11 +399,10 @@ void vfs_lock_grace_end(void) { s_grace_end_us = 0; }
 void vfs_lock_foreach(int (*fn)(const vfs_lkey_t *k, const vfs_lconf_t *l, void *arg), void *arg)
 {
     init();
-    for (uint32_t h = 0; h < VFS_LOCK_HASH; h++) {
-        for (uint32_t i = s_head[h]; i != NIL; i = s_lk[i].next) {
-            const lk_t *l = &s_lk[i];
-            const vfs_lconf_t c = { l->owner, l->type, l->start, l->end };
-            if (fn(&l->key, &c, arg)) return;
-        }
+    for (uint32_t i = 0; i < VFS_LOCKS; i++) {
+        if (s_lgrp[i] == 0) continue;
+        const lk_t *l = &s_lk[i];
+        const vfs_lconf_t c = { l->owner, l->type, l->start, l->end };
+        if (fn(&l->key, &c, arg)) return;
     }
 }

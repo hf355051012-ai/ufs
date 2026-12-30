@@ -35,13 +35,13 @@
  * 相方は持ち主の状態が変わるたびに送り直す(0 なら外す)。所有者の客の開く・書くが相方の持ち主を落とす要があれば RECALL
  * (VFS_SHARE_RECALL_SMB | 印)を送り、相方は自分の客へブレークを出す。相方から来た書き込みは vfs_share_peer_wrote で所有者の客の R を落とす。
  *
- * freestanding(klib だけ)。呼ぶのはプロトコルのコアから。
+ * freestanding(klib だけ)。そのファイルの区画(vfs_part.h)を受け持つコアから呼ぶ(段階 29.4)。
  * ===============================================================*/
 #include <stdint.h>
 #include "vfs_lock.h"
 
 #define VFS_SHARES      49152u   /* 相方の客の SMB の開いたもの 16,384 × 2(共有モードと持ち主。U17)+ NFSv4・NLM の 16,384 */
-#define VFS_SHARE_HASH  16384u
+#define VFS_SHARE_HASH  8192u   /* 区画ごとの桶(段階 29.4)*/
 #define VFS_SOWN_NLM    (1ull << 56)
 #define VFS_SOWN_NFS4   (2ull << 56)
 #define VFS_SOWN_NFS4D  (3ull << 56)

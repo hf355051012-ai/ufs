@@ -80,7 +80,7 @@ int smb2_user_add(const char *name, const char *password, uint32_t uid, uint32_t
         if (!s_users[i].in_use && slot < 0) slot = (int)i;
     }
     if (slot < 0) return -1;
-    static uint8_t u16[512];
+    uint8_t u16[512];
     const int pl = smb_utf8_to_utf16(password, u16, sizeof(u16));
     if (pl < 0) return -1;
     kstrlcpy(s_users[slot].name, name, sizeof(s_users[slot].name));
@@ -460,7 +460,7 @@ static int check_auth(smb_ntlm_t *n, const uint8_t *a, uint32_t al)
         o += 4u + l;
     }
     if (avf & 0x2u) {
-        static uint8_t tmp[4096];
+        uint8_t tmp[4096];
         if (al < 88u || al > sizeof(tmp)) return -2;
         uint8_t mic[16];
         kmemcpy(tmp, a, al);
@@ -507,7 +507,7 @@ static int gss_apreq(const uint8_t *tok, uint32_t tlen, const uint8_t **req, uin
 
 int smb_krb5_apreq(const uint8_t *sec, uint32_t len, const uint8_t **req, uint32_t *rl)
 {
-    static smb_ntlm_t tmp;   /* mechTypes の写しの置き場(プロトコルのコアだけが使う)*/
+    smb_ntlm_t tmp;   /* mechTypes の写しの置き場 */
     const uint8_t *tok, *mic;
     uint32_t tlen, mlen;
     if (krb5_keytab_count() == 0u || len < 2u || sec[0] != 0x60u) return -1;

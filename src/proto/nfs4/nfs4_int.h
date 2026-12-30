@@ -206,6 +206,7 @@ typedef struct {
     uint32_t            rdattr_error;
     const vfs_ace_t    *acl;         /* 引いた ACL(NULL = 引いていない: a->has_acl なら acl を返さない、無ければ mode から組み立てる)*/
     uint32_t            nacl;
+    uint32_t            minor;       /* その COMPOUND の minorversion */
 } n4_attrsrc_t;
 
 /* SETATTR で受けた ACL(段階 5、D7)。buf / cap は呼び出し側が用意する */
@@ -216,9 +217,8 @@ typedef struct {
     int        present;
 } n4_aclin_t;
 
-void     n4a_supported(uint32_t bm[FATTR4_WORDS]);
-/* いまの COMPOUND の minorversion(属性の supported が版で違う: xattr_support は 4.2 だけ。knfsd と同じ)*/
-extern uint32_t g_n4_minor;
+/* minor = その COMPOUND の minorversion(属性の supported が版で違う: xattr_support は 4.2 だけ。knfsd と同じ。段階 29.4 で引数にした)*/
+void     n4a_supported(uint32_t bm[FATTR4_WORDS], uint32_t minor);
 int      n4a_needs_fsstat(const uint32_t req[FATTR4_WORDS]);
 /* fattr4 を書く(bitmap4 + attrlist4)。返したものだけをビットに立てる */
 void     n4a_encode(xdr_enc_t *e, const uint32_t req[FATTR4_WORDS], const n4_attrsrc_t *s);
@@ -227,7 +227,7 @@ void     n4a_get_bitmap(xdr_dec_t *d, uint32_t bm[FATTR4_WORDS]);
 void     n4a_put_bitmap(xdr_enc_t *e, const uint32_t bm[FATTR4_WORDS]);
 /* SETATTR / CREATE / OPEN の fattr4 を sattr へ。0 / NFS4ERR_*(ATTRNOTSUPP / INVAL / BADOWNER / BADXDR)。
  * set には受けた属性のビット(attrsset)。atime / mtime の「サーバの時刻」も sattr の印にする */
-uint32_t n4a_decode_sattr(xdr_dec_t *d, vfs_sattr_t *sa, uint32_t set[FATTR4_WORDS], n4_aclin_t *acl);   /* acl = NULL: acl を受けない(ATTRNOTSUPP)*/
+uint32_t n4a_decode_sattr(xdr_dec_t *d, uint32_t minor, vfs_sattr_t *sa, uint32_t set[FATTR4_WORDS], n4_aclin_t *acl);   /* acl = NULL: acl を受けない(ATTRNOTSUPP)*/
 /* owner / owner_group の文字列(数字の文字列、または 名前@ドメイン の固定の表)*/
 uint32_t n4a_name_to_id(const uint8_t *s, uint32_t n, int group, uint32_t *id);
 uint32_t n4a_type(uint32_t vfs_type);

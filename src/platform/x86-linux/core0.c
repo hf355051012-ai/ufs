@@ -77,6 +77,7 @@ static struct {
     uint32_t pos, k;
     uint32_t wrote, zeroed;
     uint64_t steps, max_us, over50;
+    uint32_t max_st;             /* 一番長かった step の段階(C0_*)*/
     volatile int back_req;      /* コア 0 が戻った(coreback 0)*/
     uint32_t backs;
 } s_c0;
@@ -200,6 +201,7 @@ static job_result_t c0_step(job_t *self)
     const unsigned me = s_c0.core;
     if (smp_core_index() != me) return JOB_WAITING;
     const uint64_t t0 = timer_now();
+    const uint32_t st0 = (uint32_t)s_c0.st;
     switch (s_c0.st) {
     case C0_WATCH: {
         if (s_c0.t_check != 0u && get_us_from(s_c0.t_check) < 10000u) break;
@@ -262,7 +264,7 @@ static job_result_t c0_step(job_t *self)
         break;
     }
     case C0_RESTORE:
-        if (c0_restore_step()) {
+        if (c0_restore_step()) {   /* この step だけは 50 us を超える(75 us 前後。止まったときだけなので例外とする)*/
             c0_restart();
             s_c0.st = C0_DONE;
         }
@@ -291,7 +293,7 @@ static job_result_t c0_step(job_t *self)
     }
     const uint64_t us = get_us_from(t0);
     s_c0.steps++;
-    if (us > s_c0.max_us) s_c0.max_us = us;
+    if (us > s_c0.max_us) { s_c0.max_us = us; s_c0.max_st = st0 * 10u + (uint32_t)s_c0.st; }
     if (us > 50u) s_c0.over50++;
     return JOB_WAITING;
 }
@@ -328,7 +330,7 @@ int core0_arm(unsigned core)
 void core0_show(void)
 {
     static const char *const st[] = { "見張っていない", "見張っている", "止めている", "流し切りを待つ", "戻している", "立て直した", "失敗" };
-    uart_printf("core0: %s(役 core%u、止まりの判定 %u ms)、像 %u ページ、step %llu 回(最大 %llu us、50 us 超え %llu)\n",
+    uart_printf("core0: %s(役 core%u、止まりの判定 %u ms)、像 %u ページ、step %llu 回(最大 %llu us(段階 %u → %u)、50 us 超え %llu)\n",
                 st[s_c0.st], s_c0.core, (unsigned)g_core0_dead_ms, s_c0.nsnap, (unsigned long long)s_c0.steps,
-                (unsigned long long)s_c0.max_us, (unsigned long long)s_c0.over50);
+                (unsigned long long)s_c0.max_us, s_c0.max_st / 10u, s_c0.max_st % 10u, (unsigned long long)s_c0.over50);
 }

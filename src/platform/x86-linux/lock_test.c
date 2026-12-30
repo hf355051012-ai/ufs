@@ -11,6 +11,7 @@
  * ===============================================================*/
 #include "lock_test.h"
 #include "vfs_lock.h"
+#include "vfs_part.h"
 #include "uart.h"
 #include <string.h>
 
@@ -77,6 +78,8 @@ int lock_model_test(uint32_t seed, int nops)
     uint32_t sets = 0, conflicts = 0, unlocks = 0, tests = 0, lend = 0;
     int fail = 0;
     for (int i = 0; i < nops && !fail; i++) {
+        /* 段階 29.4: 途中でファイルの組をほかの区画へ渡す(区画が 1 つなら何も起きない)*/
+        if (i % 7 == 0) { const vfs_lkey_t mk = key(rnd() % LT_FILES); (void)vpart_move(VPART_FILE, vpart_kgrp(&mk), rnd() % vpart_n()); }
         const uint32_t f = rnd() % LT_FILES, o = rnd() % LT_OWNERS;
         uint32_t s = rnd() % LT_BYTES, e = rnd() % LT_BYTES;
         if (s > e) { const uint32_t t = s; s = e; e = t; }

@@ -280,10 +280,9 @@ uint32_t smb_sd_compose(uint8_t *out, uint32_t cap, const uint8_t *const src[3],
 uint32_t smb_sd_norm(const uint8_t *sd, uint32_t len, uint32_t parts, uint8_t *out, uint32_t cap);
 /* FS の権限(uid・gid・mode・ACL)のハッシュ。置いた SD がいまの FS の権限と合うかを見る */
 uint64_t smb_sd_hash(const vfs_attr_t *a, const vfs_ace_t *acl, uint32_t n);
-/* セッション / ツリーが消える: その上の開いたものを閉じる(ti = ~0 ならセッションの全部)*/
-void smb2_file_drop(uint32_t si, uint32_t ti);
-/* 接続の切れ: セッションの durable な開いたものを切れた形で残す(すぐ後に smb2_file_drop(si, ~0u) を呼ぶ)*/
-void smb2_file_detach(uint32_t si);
+/* セッション / ツリーが消える: その上の開いたものを閉じる(ti = ~0 ならセッションの全部)。det = 1 なら durable な開いたものは切れた
+ * 形で残す(接続の切れ・LOGOFF・繋ぎ直し)*/
+void smb2_file_drop(uint32_t si, uint32_t ti, int det);
 /* 多くの開いたものの片付けを step に分けて進める(段階 15.3)。reaping が 0 でない間は、ほかの要求を進めないこと */
 void smb2_file_reap(uint64_t t0);
 uint32_t smb2_file_reaping(void);

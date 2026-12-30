@@ -55,6 +55,8 @@
 #include "krb5.h"
 #include "tcpq.h"
 #include "kcmem.h"
+#include "vfs_part.h"
+#include "part_test.h"
 #include "timestamp.h"
 #include "icmp.h"
 #include "ipfrag.h"
@@ -1740,6 +1742,18 @@ static void dispatch(char *line)
         } else if (!strncmp(arg, "clear", 5)) { nlm_clear(); uart_printf("nlm: 全部捨てた\n"); }
         else if (!strncmp(arg, "stat clear", 10)) nlm_stat_clear();
         else { nlm_show(); rpc_clnt_show(); }
+    } else if (!strcmp(line, "vpart")) {
+        /* vpart [show] | set <区画の数 1〜64> | shake <1 秒に渡す組の数。0 = 止める>(段階 29.4)*/
+        if (!strncmp(arg, "set", 3)) {
+            if (vpart_set((uint32_t)strtoul(arg + 3, NULL, 0)) < 0) uart_printf("vpart: 1〜%u\n", VPART_MAX);
+        } else if (!strncmp(arg, "shake", 5)) part_shake((uint32_t)strtoul(arg + 5, NULL, 0));
+        vpart_show();
+    } else if (!strcmp(line, "parttest")) {
+        /* parttest <seed> <回数> <スレッド> [neg]: 状態の表を区画ごとに別のスレッドから同時に触る(段階 29.4)*/
+        unsigned long seed = 1, ops = 200000, thr = 4;
+        char mode[8] = "";
+        (void)sscanf(arg, "%lu %lu %lu %7s", &seed, &ops, &thr, mode);
+        (void)part_test((uint32_t)seed, (uint32_t)ops, (uint32_t)thr, !strcmp(mode, "neg"));
     } else if (!strcmp(line, "locktest")) {
         /* locktest <seed> <回数>: 範囲ロックの表をバイトごとの模型と突き合わせる */
         char *e1;
@@ -1930,6 +1944,10 @@ int main(int argc, char **argv)
     if (smp_cores_init() != 0) return 1;
     smp_pin_main();
     if (cmem_init() != 0) { uart_printf("[main] コアごとのメモリを取れない\n"); return 1; }
+    {   /* 段階 29.4: プロトコルの状態をコアの数に分ける。UFS_PARTS で変えられる(試験)*/
+        const char *np = getenv("UFS_PARTS");
+        if (vpart_set(np != NULL && atoi(np) > 0 ? (uint32_t)atoi(np) : smp_ncores()) < 0) { uart_printf("[main] UFS_PARTS は 1〜%u\n", VPART_MAX); return 1; }
+    }
     uart_puts("\nufs -- ファイルストレージの試作(NFS / SMB -> 自製 FS -> ブロック側の模擬)\n\n");
     /* ファイル側に渡す領域を起動時に取る(RTOS で起動時に受け取る領域の代わり)*/
     const size_t arena = osal_region_avail();

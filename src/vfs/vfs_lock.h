@@ -14,7 +14,7 @@
  * メモリは静的(VFS_LOCKS 個)。割れる分の空きが無ければ -1(NLM の DENIED_NOLOCKS)。
  * 外した・弱めた(書き -> 読み)ときは notify を呼ぶ(待っているロックを見直すため。中で同じ表を触らないこと)。
  *
- * freestanding(klib だけ)。呼ぶのは 1 つのコアから(プロトコルのジョブ)。
+ * freestanding(klib だけ)。1 つのファイルの操作は、そのファイルの区画(vfs_part.h)を受け持つコアから呼ぶ(段階 29.4)。
  * ===============================================================*/
 #include <stdint.h>
 
@@ -46,6 +46,8 @@ int  vfs_lock_set(const vfs_lkey_t *k, uint64_t owner, uint32_t type, uint64_t s
 int  vfs_lock_unlock(const vfs_lkey_t *k, uint64_t owner, uint64_t start, uint64_t end);
 /* 持ち主を選んで全部外す。pred が 1 を返した持ち主のロックを外す。戻り値 = 外した数 */
 uint32_t vfs_lock_release_if(int (*pred)(uint64_t owner, void *arg), void *arg);
+/* 区画 part の分だけ(段階 29.4。その区画を受け持つコアが呼ぶ)*/
+uint32_t vfs_lock_release_part(uint32_t part, int (*pred)(uint64_t owner, void *arg), void *arg);
 void vfs_lock_clear(void);
 uint32_t vfs_lock_count(void);
 /* 持ち主がこのファイルに持っているか(試験・表示用)*/
