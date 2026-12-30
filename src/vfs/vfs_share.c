@@ -91,6 +91,7 @@ void vfs_share_clear(void)
     kmemset(s_pn, 0, sizeof(s_pn));
     kmemset(s_used, 0, sizeof(s_used));
     for (uint32_t i = 0; i < VFS_SHARES; i++) s_sh[i].grp = 0;
+    vfs_dir_deleg_clear(VFS_DD_PEER);
 }
 
 uint32_t vfs_share_count(void)
@@ -225,6 +226,7 @@ static uint32_t add(const vfs_lkey_t *k, uint64_t owner)
     *h = (uint16_t)(i + 1u);
     s_pn[p].n++;
     s->grp = vpart_kgrp(k) + 1u;
+    if (VFS_SOWN_TAG(owner) == VFS_SOWN_NFS4DD) vfs_dir_deleg(VFS_DD_PEER, k->fsid, k->ino, 1);
     return i;
 }
 
@@ -240,6 +242,7 @@ static void drop(uint32_t i)
         s_sh[j - 1u].next = s->next;
     }
     s_pn[p].n--;
+    if (VFS_SOWN_TAG(s->owner) == VFS_SOWN_NFS4DD) vfs_dir_deleg(VFS_DD_PEER, s->key.fsid, s->key.ino, -1);
     s->grp = 0;
     kpool_put(s_used, i);
 }
@@ -296,8 +299,13 @@ void vfs_share_exec(vfs_op_t *op)
     const uint32_t me = find(&k, owner);
     if ((tag == VFS_SOWN_NFS4D || tag == VFS_SOWN_SMBL || tag == VFS_SOWN_NFS4DD) && access != 0) {   /* 相方の客の delegation / リースを置く(照らすのは渡す前に済んでいる)*/
         /* ディレクトリの delegation: 所有者の側で門を通って変えている途中なら渡させない(変更が後から入る)*/
-        if (tag == VFS_SOWN_NFS4DD && me == NONE && vfs_dir_busy(k.fsid, k.ino)) { op->status = VFS_EBUSY; return; }
+        const int dd = tag == VFS_SOWN_NFS4DD && me == NONE;
+        if (dd) {   /* 数を足してから見る(段階 29.5a、vfs_dir_deleg)*/
+            vfs_dir_deleg(VFS_DD_PEER, k.fsid, k.ino, 1);
+            if (vfs_dir_busy(k.fsid, k.ino)) { vfs_dir_deleg(VFS_DD_PEER, k.fsid, k.ino, -1); op->status = VFS_EBUSY; return; }
+        }
         const uint32_t i = me != NONE ? me : add(&k, owner);
+        if (dd) vfs_dir_deleg(VFS_DD_PEER, k.fsid, k.ino, -1);   /* 表に置いた分は add が足した */
         if (i == NONE) { op->status = VFS_ENOLCK; return; }
         s_sh[i].access = access;
         s_sh[i].deny = 0;

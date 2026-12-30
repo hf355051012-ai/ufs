@@ -2643,7 +2643,10 @@ static int gdd_done(n4c_t *c)
             xdr_put_bool(E(c), 0);
             return done(c, NFS4_OK);
         }
-        dl = n4s_state_new(N4S_DELEG, ci, N4_OWNERS, &k, N4_STATES);
+        /* 数を足してから、変えている途中のものが無いのを見る(段階 29.5a。ほかのコアから出す操作は、数が 0 なら門に聞かない)*/
+        vfs_dir_deleg(VFS_DD_NFS4, k.fsid, k.ino, 1);
+        if (!vfs_dir_busy(k.fsid, k.ino)) dl = n4s_state_new(N4S_DELEG, ci, N4_OWNERS, &k, N4_STATES);
+        if (dl == NULL) vfs_dir_deleg(VFS_DD_NFS4, k.fsid, k.ino, -1);
         if (dl) {
             dl->fh = c->cur.fh;
             dl->exp_id = c->cur.exp_id;

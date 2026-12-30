@@ -4478,6 +4478,8 @@ void fs_cmd(const char *args)
     else if (!strcmp(tok[0], "partidle")) { g_fs_part_idle_ms = n > 1 ? (uint32_t)atoi(tok[1]) : 3000u; uart_printf("fs partidle %u ms\n", g_fs_part_idle_ms); }
     else if (!strcmp(tok[0], "partup")) { g_fs_part_up = n > 1 ? (uint32_t)atoi(tok[1]) : 25u; uart_printf("fs partup %u %%\n", g_fs_part_up); }
     else if (!strcmp(tok[0], "partnocf")) { g_fs_part_nocf = n > 1 ? (uint32_t)atoi(tok[1]) : 0u; uart_printf("fs partnocf %u\n", g_fs_part_nocf); }
+    else if (!strcmp(tok[0], "fiqdrop")) { extern uint32_t g_fs_test_fiqdrop; g_fs_test_fiqdrop = n > 1 ? (uint32_t)atoi(tok[1]) : 0u; uart_printf("fs fiqdrop %u\n", g_fs_test_fiqdrop); }
+    else if (!strcmp(tok[0], "mkprio")) { extern uint32_t g_fs_test_mkprio; g_fs_test_mkprio = n > 1 ? (uint32_t)atoi(tok[1]) : 0u; uart_printf("fs mkprio %u\n", g_fs_test_mkprio); }
     else if (!strcmp(tok[0], "laneshake")) { g_fs_lane_shake = n > 1 ? (uint32_t)atoi(tok[1]) : 0u; uart_printf("fs laneshake %u us\n", g_fs_lane_shake); }
     else if (!strcmp(tok[0], "lanenodrain")) { g_fs_lane_nodrain = n > 1 ? (uint32_t)atoi(tok[1]) : 0u; uart_printf("fs lanenodrain %u\n", g_fs_lane_nodrain); }
     else if (!strcmp(tok[0], "lanescan")) { g_fs_lane_scan = n > 1 ? (uint32_t)atoi(tok[1]) : 0u; uart_printf("fs lanescan %u\n", g_fs_lane_scan); }
@@ -4822,44 +4824,55 @@ size_t fs_memplan(unsigned cores, unsigned nodes, size_t cut)
 /* ---- 負荷を中から入れる(段階 29.2、`fsload [深さ] [ms] [ファイル数]`)----
  * 客の CPU が先に尽きて装置の側の伸びが測れないので、プロトコルの層が使うのと同じ口(vfs_submit)へ、コア 0 から操作を入れる。
  * 完了したものはその場で次を出す(出している数がいつも depth)。網とプロトコルは通らないので、値は FS から下だけのもの。
- * 今は送り手が 1 つ(コア 0)なので、送り手が詰まるまでしか伸びない。全部のコアから入れる形は、プロトコルを並列にする 29.5 で足す。
+ * cores = 操作を出すコアの数(0 = コア 0 だけ。段階 29.5a: コアごとに深さ depth ずつ出し、完了も出したコアで受ける)。
  * ボリューム 3 に作り直すので、FS を mount していないときに使う。 */
 #define LD_MAX   512u
 #define LD_FILES 8192u
 #define LD_DIRS  64u
 enum { LD_FILL = 0, LD_WRITE, LD_READ, LD_ATTR, LD_CREATE, LD_REMOVE, LD_N };
-static struct {
+/* 1 つのコアの分。番号は core, core + n, core + 2n … を受け持つ(コアの間で書く場所を分け合わない)*/
+typedef struct {
     vfs_op_t op[LD_MAX];
     uint64_t t[LD_MAX];
     uint8_t  buf[LD_MAX][4096] __attribute__((aligned(64)));
     char     name[LD_MAX][24];
-    vfs_fh_t dir[LD_DIRS], fh[LD_FILES];
-    uint32_t nf, made, next, limit;    /* made = 作ったファイル、next = 次に出す番号、limit = 出す数の上限 */
-    uint32_t left, bad;
+    uint32_t core, next, made, left, bad;   /* made = 作ったファイルの番号の終わり(消すのはここまで)*/
     uint64_t done, lat_sum, lat_max;
-    int      kind, stop;
+    job_t   *job;
+    volatile uint32_t run, idle;       /* 始める段の番号と、終えた段の番号 */
+} __attribute__((aligned(64))) ld_t;
+static ld_t *s_ldc;                    /* 操作を出すコアの数だけ */
+static struct {
+    vfs_fh_t dir[LD_DIRS], fh[LD_FILES];
+    uint32_t nf, n, depth, limit;      /* n = 操作を出すコアの数、limit = 出す数の上限(全部のコアで)*/
+    int      kind;
+    volatile int stop;
+    volatile uint32_t run;
 } s_ld;
-static void ld_submit(uint32_t i);
+static void ld_submit(ld_t *l, uint32_t i);
 static void ld_cb(vfs_op_t *op)
 {
-    const uint32_t i = (uint32_t)(op - s_ld.op);
-    const uint64_t d = timer_now() - s_ld.t[i];
-    if (op->status != VFS_OK && s_ld.bad++ < 4u) uart_printf("  NG fsload %s: %d(%u 行)\n", vfs_op_name(op->type), op->status, op->p.why);
-    s_ld.done++;
-    s_ld.lat_sum += d;
-    if (d > s_ld.lat_max) s_ld.lat_max = d;
-    s_ld.left--;
-    if (s_ld.kind == LD_FILL && op->type == VFS_OP_CREATE) s_ld.fh[(uintptr_t)op->ctx] = op->out_fh;
-    ld_submit(i);
+    ld_t *const l = &s_ldc[(uintptr_t)op->ctx >> 40];
+    const uint32_t i = (uint32_t)(op - l->op);
+    const uint64_t d = timer_now() - l->t[i];
+    if (op->status != VFS_OK && l->bad++ < 4u) uart_printf("  NG fsload %s: %d(%u 行)\n", vfs_op_name(op->type), op->status, op->p.why);
+    if (smp_core_index() != l->core && l->bad++ < 4u) uart_printf("  NG fsload コア %u の操作の完了がコア %u で呼ばれた\n", l->core, smp_core_index());
+    l->done++;
+    l->lat_sum += d;
+    if (d > l->lat_max) l->lat_max = d;
+    l->left--;
+    if (s_ld.kind == LD_FILL && op->type == VFS_OP_CREATE) s_ld.fh[(uint32_t)(uintptr_t)op->ctx] = op->out_fh;
+    ld_submit(l, i);
 }
-static void ld_submit(uint32_t i)
+static void ld_submit(ld_t *l, uint32_t i)
 {
-    if (s_ld.stop || s_ld.next >= s_ld.limit) return;
-    vfs_op_t *op = &s_ld.op[i];
-    const uint32_t n = s_ld.next++;
+    const uint32_t n = l->next;
+    if (s_ld.stop || n >= s_ld.limit || (s_ld.kind == LD_REMOVE && n >= l->made)) return;
+    vfs_op_t *op = &l->op[i];
+    l->next += s_ld.n;
     memset(op, 0, sizeof(*op));
-    op->ctx = (void *)(uintptr_t)n;
-    op->buf = s_ld.buf[i];
+    op->ctx = (void *)((uintptr_t)(l - s_ldc) << 40 | n);
+    op->buf = l->buf[i];
     op->len = 4096;
     switch (s_ld.kind) {
     case LD_FILL: case LD_CREATE:
@@ -4868,14 +4881,14 @@ static void ld_submit(uint32_t i)
         op->flags = VFS_CF_EXCL;
         op->sattr.mask = VFS_SA_MODE;
         op->sattr.mode = 0644;
-        snprintf(s_ld.name[i], sizeof(s_ld.name[i]), "%c%u", s_ld.kind == LD_FILL ? 'f' : 'c', n);
-        op->name = s_ld.name[i];
+        snprintf(l->name[i], sizeof(l->name[i]), "%c%u", s_ld.kind == LD_FILL ? 'f' : 'c', n);
+        op->name = l->name[i];
         break;
     case LD_REMOVE:
         op->type = VFS_OP_REMOVE;
         op->fh = s_ld.dir[n % LD_DIRS];
-        snprintf(s_ld.name[i], sizeof(s_ld.name[i]), "c%u", n);
-        op->name = s_ld.name[i];
+        snprintf(l->name[i], sizeof(l->name[i]), "c%u", n);
+        op->name = l->name[i];
         break;
     default:
         op->type = s_ld.kind == LD_WRITE ? VFS_OP_WRITE : s_ld.kind == LD_READ ? VFS_OP_READ : VFS_OP_GETATTR;
@@ -4883,68 +4896,111 @@ static void ld_submit(uint32_t i)
         break;
     }
     op->done = ld_cb;
-    s_ld.t[i] = timer_now();
-    s_ld.left++;
-    if (vfs_submit(0, op) != 0) { s_ld.left--; s_ld.bad++; s_ld.stop = 1; }
+    l->t[i] = timer_now();
+    l->left++;
+    if (vfs_submit(0, op) != 0) { l->left--; l->bad++; s_ld.stop = 1; }
 }
-static int ld_phase(int kind, uint32_t depth, uint32_t ms, uint32_t limit, const char *what)
+static job_result_t ld_step(job_t *self)
+{
+    ld_t *const l = (ld_t *)self->ctx;
+    const uint32_t r = __atomic_load_n(&s_ld.run, __ATOMIC_ACQUIRE);
+    if (l->run != r) {
+        l->run = r;
+        if (r == 0xFFFFFFFFu) return JOB_DONE;
+        l->made = l->next;
+        l->next = (uint32_t)(l - s_ldc);
+        l->done = l->lat_sum = l->lat_max = 0;
+        for (uint32_t i = 0; i < s_ld.depth; i++) ld_submit(l, i);
+    }
+    if (l->left == 0 && l->idle != r) __atomic_store_n(&l->idle, r, __ATOMIC_RELEASE);
+    return JOB_WAITING;
+}
+static int ld_phase(int kind, uint32_t ms, uint32_t limit, const char *what)
 {
     s_ld.kind = kind;
-    s_ld.next = 0;
     s_ld.limit = limit;
     s_ld.stop = 0;
-    s_ld.done = s_ld.lat_sum = s_ld.lat_max = 0;
-    const uint32_t bad0 = s_ld.bad;
+    uint32_t bad0 = 0, bad = 0, idle = 0;
+    uint64_t done = 0, sum = 0, mx = 0;
+    for (uint32_t c = 0; c < s_ld.n; c++) bad0 += s_ldc[c].bad;
     job_cpustat_start();
     const uint64_t t0 = timer_now();
-    for (uint32_t i = 0; i < depth; i++) ld_submit(i);
-    while (s_ld.left && s_ld.next < s_ld.limit && !(ms && timeout_ms(t0, ms))) job_scheduler_tick();
-    s_ld.stop = ms != 0;
-    const uint64_t t1 = timer_now();
-    while (s_ld.left && !timeout_ms(t1, 20000)) job_scheduler_tick();
-    const uint64_t us = get_us_from(t0), n = s_ld.done ? s_ld.done : 1u;
-    uart_printf("  %-14s %8llu 件 %7llu ms %8llu 件/秒、平均 %llu us、最大 %llu us\n", what, (unsigned long long)s_ld.done, (unsigned long long)(us / 1000u),
-                (unsigned long long)(s_ld.done * 1000000u / (us ? us : 1u)), (unsigned long long)ticks_to_us(s_ld.lat_sum / n), (unsigned long long)ticks_to_us(s_ld.lat_max));
+    const uint32_t r = __atomic_add_fetch(&s_ld.run, 1u, __ATOMIC_ACQ_REL);
+    while (idle < s_ld.n && !timeout_ms(t0, ms + 20000u)) {
+        job_scheduler_tick();
+        if (ms && timeout_ms(t0, ms)) s_ld.stop = 1;
+        for (idle = 0; idle < s_ld.n && __atomic_load_n(&s_ldc[idle].idle, __ATOMIC_ACQUIRE) == r; idle++) { }
+    }
+    const uint64_t us = get_us_from(t0);
+    for (uint32_t c = 0; c < s_ld.n; c++) {
+        done += s_ldc[c].done;
+        sum += s_ldc[c].lat_sum;
+        if (s_ldc[c].lat_max > mx) mx = s_ldc[c].lat_max;
+        bad += s_ldc[c].bad;
+    }
+    uart_printf("  %-14s %8llu 件 %7llu ms %8llu 件/秒、平均 %llu us、最大 %llu us\n", what, (unsigned long long)done, (unsigned long long)(us / 1000u),
+                (unsigned long long)(done * 1000000u / (us ? us : 1u)), (unsigned long long)ticks_to_us(sum / (done ? done : 1u)), (unsigned long long)ticks_to_us(mx));
     job_cpustat_dump();
     job_cpustat_stop();
-    return s_ld.left != 0 || s_ld.bad != bad0 ? -1 : 0;
+    return idle != s_ld.n || bad != bad0 ? -1 : 0;
 }
-int fs_load_test(uint32_t depth, uint32_t ms, uint32_t nf)
+int fs_load_test(uint32_t depth, uint32_t ms, uint32_t nf, uint32_t cores)
 {
-    if (depth < 1u || depth > LD_MAX || nf < LD_DIRS || nf > LD_FILES || ms == 0) { uart_printf("usage: fsload [深さ 1..%u] [ms] [ファイル数 %u..%u]\n", LD_MAX, LD_DIRS, LD_FILES); return -1; }
+    if (depth < 1u || depth > LD_MAX || nf < LD_DIRS || nf > LD_FILES || ms == 0) { uart_printf("usage: fsload [深さ 1..%u] [ms] [ファイル数 %u..%u] [操作を出すコアの数]\n", LD_MAX, LD_DIRS, LD_FILES); return -1; }
     memset(&s_ld, 0, sizeof(s_ld));
     s_ld.nf = nf;
+    s_ld.depth = depth;
+    s_ld.n = cores == 0 || fs_node_count() + fs_node_cfg_count() <= 2u ? 1u : cores < smp_ncores() ? cores : smp_ncores();
+    s_ldc = (ld_t *)aligned_alloc(64, sizeof(ld_t) * s_ld.n);
+    memset(s_ldc, 0, sizeof(ld_t) * s_ld.n);
     static const fs_mkfs_opts_t o0;   /* 組・ジャーナル・AG は容量から決める */
     model_reset(&s_m);
     fs_test_init();
     blk_emul_vol_delete(3);
     if (blk_emul_vol_create_sparse(3, 1024) != 0 || fs_mkfs(blk_emul_ops(), 3, &o0) != 0 || do_mount(3) != 0) { uart_printf("[fsload] 不合格(用意)\n"); return -1; }
-    uart_printf("[fsload] コア %u、FS のノード %u、深さ %u、1 つ %u ms、ファイル %u 個\n", smp_ncores(), fs_node_count(), depth, ms, nf);
-    vfs_op_t *op = &s_ld.op[0];
+    uart_printf("[fsload] コア %u、FS のノード %u、操作を出すコア %u、深さ %u、1 つ %u ms、ファイル %u 個\n", smp_ncores(), fs_node_count(), s_ld.n, depth, ms, nf);
+    vfs_op_t *op = &s_ldc[0].op[0];
     int bad = 0;
     for (uint32_t k = 0; k < LD_DIRS; k++) {
         memset(op, 0, sizeof(*op));
         op->type = VFS_OP_MKDIR;
         op->fh = fh_of_node(&s_m, 0);
-        snprintf(s_ld.name[0], sizeof(s_ld.name[0]), "d%u", k);
-        op->name = s_ld.name[0];
+        snprintf(s_ldc[0].name[0], sizeof(s_ldc[0].name[0]), "d%u", k);
+        op->name = s_ldc[0].name[0];
         op->sattr.mask = VFS_SA_MODE;
         op->sattr.mode = 0755;
         if (run_op(op) != VFS_OK) bad = 1;
         s_ld.dir[k] = op->out_fh;
     }
-    if (bad == 0) {
-        bad |= ld_phase(LD_FILL, depth, 0, nf, "作成(用意)");
-        bad |= ld_phase(LD_WRITE, depth, 0, nf, "書き(用意)");
-        bad |= ld_phase(LD_WRITE, depth, ms, 0xFFFFFFFFu, "4K 上書き");
-        bad |= ld_phase(LD_READ, depth, ms, 0xFFFFFFFFu, "4K 読み");
-        bad |= ld_phase(LD_ATTR, depth, ms, 0xFFFFFFFFu, "GETATTR");
-        bad |= ld_phase(LD_CREATE, depth, ms, 0xFFFFFFFFu, "作成");
-        const uint32_t made = s_ld.next;
-        bad |= ld_phase(LD_REMOVE, depth, 0, made, "削除");
+    for (uint32_t c = 0; c < s_ld.n && !bad; c++) {
+        s_ldc[c].core = c;
+        if (c && smp_boot_core(c) != 0) { bad = 1; break; }
+        s_ldc[c].job = job_spawn(ld_step, &s_ldc[c], "fsload");
+        if (s_ldc[c].job == NULL) { bad = 1; break; }
+        job_pin_to_core(s_ldc[c].job, c);
     }
+    if (bad == 0) {
+        bad |= ld_phase(LD_FILL, 0, nf, "作成(用意)");
+        bad |= ld_phase(LD_WRITE, 0, nf, "書き(用意)");
+        bad |= ld_phase(LD_WRITE, ms, 0xF0000000u, "4K 上書き");
+        bad |= ld_phase(LD_READ, ms, 0xF0000000u, "4K 読み");
+        bad |= ld_phase(LD_ATTR, ms, 0xF0000000u, "GETATTR");
+        bad |= ld_phase(LD_CREATE, ms, 0xF0000000u, "作成");
+        bad |= ld_phase(LD_REMOVE, 0, 0xF0000000u, "削除");
+    }
+    __atomic_store_n(&s_ld.run, 0xFFFFFFFFu, __ATOMIC_RELEASE);
+    for (const uint64_t t = timer_now(); !timeout_ms(t, 20);) job_scheduler_tick();   /* ジョブが終わる */
     const int u = do_unmount(), fk = fsck_vol(3, 0, NULL);
     blk_emul_vol_delete(3);
     uart_printf("[fsload] %s(unmount %d、fsck %d)\n", !bad && !u && !fk ? "合格" : "不合格", u, fk);
     return bad || u || fk ? 1 : 0;
 }
+
+/* snd_test.c から: ボリュームを作り直して mount する / fsck する */
+int fs_test_vol(uint32_t vol, uint32_t mib)
+{
+    fs_test_init();
+    blk_emul_vol_delete(vol);
+    return blk_emul_vol_create(vol, mib) != 0 || fs_mkfs(blk_emul_ops(), vol, &s_mkopt) != 0 || do_mount(vol) != 0 ? -1 : 0;
+}
+int fs_test_fsck(uint32_t vol) { return fsck_vol(vol, 0, NULL); }

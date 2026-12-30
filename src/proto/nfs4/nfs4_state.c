@@ -589,7 +589,7 @@ static void state_drop(n4_state_t *s)
     if (s->kind == N4S_OPEN) kcnt_add(s_nst_open, p, -1);
     if (s->kind == N4S_LOCK) kcnt_add(s_nst_lock, p, -1);
     kcnt_add(s_nst, p, -1);
-    if (s->kind == N4S_DELEG && s->dtype == N4_DT_DIR && A_GET(g_n4_ndirdeleg)) A_DEC(g_n4_ndirdeleg);   /* 段階 10 */
+    if (s->kind == N4S_DELEG && s->dtype == N4_DT_DIR && A_GET(g_n4_ndirdeleg)) { A_DEC(g_n4_ndirdeleg); vfs_dir_deleg(VFS_DD_NFS4, s->key.fsid, s->key.ino, -1); }   /* 段階 10 */
     s->in_use = 0;
     kpool_put(s_st_used, i);   /* 最後に空ける(ほかのコアがすぐに取る)*/
 }
@@ -741,6 +741,7 @@ void n4s_restart(void)
     kmemset(s_nst_open, 0, sizeof(s_nst_open)); kmemset(s_nst_lock, 0, sizeof(s_nst_lock)); kmemset(s_nst, 0, sizeof(s_nst));
     kmemset(s_cl_used, 0, sizeof(s_cl_used)); kmemset(s_ses_used, 0, sizeof(s_ses_used));
     g_n4_ndirdeleg = 0;
+    vfs_dir_deleg_clear(VFS_DD_NFS4);
     kmemset(s_nlink, 0, sizeof(s_nlink));
     kmemset(s_ochead, 0, sizeof(s_ochead)); kmemset(s_oclink, 0, sizeof(s_oclink));
     kmemset(s_own_used, 0, sizeof(s_own_used));

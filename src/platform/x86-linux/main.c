@@ -1656,10 +1656,16 @@ static void dispatch(char *line)
     } else if (!strcmp(line, "fsshare")) {
         (void)fs_share_test(!strcmp(arg, "nowake"));   /* 段階 17.1b: 資源を FS の間で分け合う */
     } else if (!strcmp(line, "fsload")) {   /* 段階 29.2: 客を使わずに、中から FS へ操作を入れる */
-        extern int fs_load_test(uint32_t depth, uint32_t ms, uint32_t nf);
-        unsigned d = 64, ms = 2000, nf = 4096;
-        (void)sscanf(arg, "%u %u %u", &d, &ms, &nf);
-        (void)fs_load_test(d, ms, nf);
+        extern int fs_load_test(uint32_t depth, uint32_t ms, uint32_t nf, uint32_t cores);
+        unsigned d = 64, ms = 2000, nf = 4096, nc = 0;
+        (void)sscanf(arg, "%u %u %u %u", &d, &ms, &nf, &nc);
+        (void)fs_load_test(d, ms, nf, nc);
+    } else if (!strcmp(line, "fssnd")) {   /* 段階 29.5a: 全部のコアから同時に操作を出す */
+        extern int fs_snd_test(uint32_t seed, uint32_t n, const char *mode, uint32_t node);
+        unsigned sd = 1, n = 3000, k = 1;
+        char mode[16] = "";
+        (void)sscanf(arg, "%u %u %15s %u", &sd, &n, mode, &k);
+        (void)fs_snd_test(sd, n, mode, k);
     } else if (!strcmp(line, "fspart")) {
         unsigned nf = 256, nl = 8;
         (void)sscanf(arg, "%u %u", &nf, &nl);

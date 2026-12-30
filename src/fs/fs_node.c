@@ -190,24 +190,54 @@ static volatile uint32_t s_stop[FS_NODES_MAX];      /* 止める点 + 1(試験)*
 /* 古い操作を優先する(livelock を防ぐ): 各ノードがトークンを待っている一番古い操作の番号を出す。一番古いノードは、
  * 若いノードに求められても返さない(同じ組のトークンを取り合って両方が返し続けるのを断つ)。sh->prio・sh->tkt */
 uint32_t g_fs_dead_ms = 500;
-static unsigned s_sub_core;
-static uint64_t s_recoveries, s_resubmits, s_rec_answered, s_rec_us_max;
+static uint64_t s_recoveries, s_rec_us_max;
 
-/* ---- 知らせの輪(送り手 1・受け手 1)。端点 0.. = ノード、最後 = 送り手 ---- */
+/* ---- 送り手(段階 12。段階 29.5a でコアごとに)----
+ * vfs_submit を呼んだコアの送り手が、操作をノードへ送り、完了を受けて、呼んだコアで done を呼ぶ。番号 = コアの番号で、書くのはそのコアだけ。
+ * 0 番はプロトコルのコアの送り手: ディレクトリの門と口・運用の操作の完了もここが受ける。コア 0 が止まったら 0 番を別のコアへ移す
+ * (その間、そのコアの操作は 0 番が受ける)*/
+typedef struct {
+    vfs_op_t *pend_h, *pend_t;   /* まだ送っていない */
+    vfs_op_t *infl;              /* ノードへ送った(送った先は p.fnode)*/
+    volatile uint32_t n;         /* 上の 2 つの数。unmount の側が読む */
+} fs_sndq_t;
+typedef struct {
+    volatile unsigned core;      /* 載っているコア */
+    volatile int      drain;     /* コアが止まった: 古い操作の完了・知らせを捨てる */
+    job_t            *job;
+    uint32_t          seen_eg;
+    uint64_t          live;      /* 答えていない操作の数(0 なら輪を見ない)*/
+    uint64_t          pendw[(FS_SHS + 63u) / 64u];             /* 待っている操作のある FS(段階 17.1c)*/
+    uint64_t          gate_waits, full, lane_held, lane_back, resubmits, answered, routed[FS_NODES_MAX];
+    volatile uint64_t ep_ch[(FS_SHS + 63u) / 64u] __attribute__((aligned(64)));   /* epoch の変わった FS(段階 17.1e)。立てるのはどのコアからでも */
+    fs_sndq_t         q[FS_SHS] __attribute__((aligned(64)));
+} __attribute__((aligned(64))) fs_snd_t;
+static fs_snd_t *s_snd;          /* g_fs_sz.cores 個 */
+static uint32_t *s_snd_seen;     /* [送り手][FS][ノード]: 見終えた epoch */
+static volatile uint8_t s_snd_of[SMP_MAX_CORES];   /* コア → 使う送り手 */
+#define NSND g_fs_sz.cores
+#define SND_EACH(d) for (fs_snd_t *d = s_snd, *d##_e = s_snd + NSND; d < d##_e; d++)
+static inline uint32_t snd_id(const fs_snd_t *d) { return (uint32_t)(d - s_snd); }
+static inline uint32_t *snd_seen(const fs_snd_t *d, const fs_sh_t *sh) { return &s_snd_seen[((size_t)snd_id(d) * FS_SHS + sh->id) * g_fs_sz.nodes]; }
+static inline fs_sndq_t *snd_q(fs_snd_t *d, const fs_sh_t *sh) { return &d->q[sh->id]; }
+
+/* ---- 知らせの輪(書く側 1・読む側 1)。端点 0.. = ノード、EP_SND(s) = 送り手 s。送り手どうしの輪は無い ---- */
 enum { M_TOKREQ = 1, M_FREE, M_ACK, M_OP, M_DONE, M_HOOK, M_BACK /* 受け持ちでないので返す(段階 29.3b)*/ };
 #define MSG(sh, t, a, b, c, d) { (uint8_t)(t), (sh)->gen, (uint16_t)(sh)->id, (a), (b), (c), (d) }
 #define RING_N g_fs_sz.ring
-#define EP_SUB g_fs_sz.nodes
+#define EP_SND(s) (g_fs_sz.nodes + (s))
 typedef struct {
     volatile uint32_t w __attribute__((aligned(64)));
     volatile uint32_t r __attribute__((aligned(64)));
     fs_msg_t m[] __attribute__((aligned(64)));   /* RING_N 個 */
 } fs_ring_t;
-static uint8_t *s_ring;   /* 端点の数の 2 乗の輪 */
+static uint8_t *s_ring;   /* ノード×ノード、送り手×ノード、ノード×送り手 の順 */
 static inline size_t ring_bytes(uint32_t depth) { return sizeof(fs_ring_t) + (size_t)depth * sizeof(fs_msg_t); }
 static inline fs_ring_t *ring_at(uint32_t src, uint32_t dst)
 {
-    return (fs_ring_t *)(void *)(s_ring + ((size_t)src * (EP_SUB + 1u) + dst) * ring_bytes(RING_N));
+    const size_t n = g_fs_sz.nodes;
+    const size_t i = dst < n ? (size_t)src * n + dst : (n + NSND) * n + (size_t)src * NSND + (dst - n);
+    return (fs_ring_t *)(void *)(s_ring + i * ring_bytes(RING_N));
 }
 
 /* ---- 起動時の切り分け(段階 29.2)---- */
@@ -239,7 +269,10 @@ void fs_cmem(cmem_t *m)
     fs_io_t *io = NULL;
     CMEM(m, io, (size_t)k * z.ios, "FS: I/O の管理表");
     if (io != NULL) for (unsigned i = 0; i < k; i++) g_fs_core[i].ios = io + (size_t)i * z.ios;
-    CMEM(m, s_ring, (size_t)(k + 1u) * (k + 1u) * ring_bytes(z.ring), "FS: ノードの間の輪");
+    CMEM(m, s_ring, (size_t)(k + 2u * m->ncores) * k * ring_bytes(z.ring), "FS: ノードと送り手の間の輪");
+    CMEM(m, s_snd, m->ncores, "FS: コアごとの送り手");
+    CMEM(m, s_snd_seen, (size_t)m->ncores * FS_SHS * k, "FS: 送り手が見終えた引き継ぎ");
+    if (m->base) for (unsigned c = 0; c < m->ncores; c++) { s_snd[c].core = c; s_snd_of[c] = (uint8_t)c; }
     fs_alloc_cmem(m, &z);
     fs_ops_cmem(m, &z);
 }
@@ -318,7 +351,7 @@ unsigned fs_node_place(uint32_t k, unsigned dflt)
     if (fs_core_active(&g_fs_core[k])) return g_fs_core[k].core;
     const unsigned c = k ? s_cfg_core[k] : dflt;
     if (!(s_dead_cores >> (c & 63u) & 1u)) return c;
-    return k && fs_core_active(&g_fs_core[0]) ? g_fs_core[0].core : s_sub_core;
+    return k && fs_core_active(&g_fs_core[0]) ? g_fs_core[0].core : s_snd[0].core;
 }
 int fs_node_gone(fs_sh_t *sh, uint32_t k)
 {
@@ -336,7 +369,7 @@ int fs_node_settled(fs_sh_t *sh)
 
 /* トークンをやり取りするノード(動いている・参加の途中・引き継ぎの途中)*/
 static inline int tok_live(fs_sh_t *sh, uint32_t k) { const uint32_t st = sh->state[k]; return st == NS_UP || st == NS_JOIN || st == NS_RECOVER; }
-unsigned fs_node_sub_core(void) { return s_sub_core; }
+unsigned fs_node_sub_core(void) { return s_snd[0].core; }
 
 int fs_node_config(uint32_t n, const unsigned *cores)
 {
@@ -498,7 +531,8 @@ static int yielding(const fs_t *fs, uint32_t slot)
 
 /* 待っている一番古い操作の番号を出し直す(終わった操作の番号を外す)。ほかのノードに頼んだ作成を待っている操作は数えない: このノードが
  * トークンを持ち続けても進まず、頼まれた側がこのノードのトークンを待っていると、どちらも進まない。前は、同じノードにトークンを待つ操作が
- * 1 つも無くなったときに返して抜けていたが、若い操作が待ち続けると抜けられなかった(レーンを 30 us ごとに渡し続けて止まった。段階 29.3b)*/
+ * 1 つも無くなったときに返して抜けていたが、若い操作が待ち続けると抜けられなかった(レーンを 30 us ごとに渡し続けて止まった。段階 29.3b)。
+ * その操作と同じ名前を作ろうとして待っている操作も同じ(8 ノードから同じ名前を作り合って止まった。U23、段階 29.5a)*/
 static void prio_step(fs_t *fs)
 {
     fs_sh_t *const sh = fs->sh;
@@ -506,7 +540,7 @@ static void prio_step(fs_t *fs)
     unsigned n = 0;
     fs->old_mrd = 0;
     for (const vfs_op_t *op = fs->ops_head; op != NULL && n < 4096u; op = op->p.next, n++)
-        if (op->p.tkt && op->p.wait != FS_W_MK && (m == 0 || op->p.tkt < m)) { m = op->p.tkt; fs->old_mrd = op->p.mrd; }
+        if (op->p.tkt && op->p.wait != FS_W_MK && op->p.wait != FS_W_MKNM && (m == 0 || op->p.tkt < m)) { m = op->p.tkt; fs->old_mrd = op->p.mrd; }
     __atomic_store_n(&sh->prio[fs->node], m, __ATOMIC_RELEASE);
 }
 
@@ -1025,6 +1059,23 @@ static void fi_ack_in(fs_t *fs, uint32_t owner, uint64_t seq)
     fs_wake(fs);
 }
 
+uint32_t g_fs_test_fiqdrop;   /* 試験: 1 = 受けの一覧が一杯なら、番号によらず捨てる(U24 の前の形、`fs fiqdrop 1`。陰性対照)*/
+/* 受けの一覧が一杯: 当てる順番が一番遠いものと入れ替える(外したものは出した側が送り直す)。前は来たものを捨てていて、一覧が先の番号
+ * ばかりで埋まると、次に当てる番号のものが入れず、当てるものが無いまま止まった(8 ノードの削除の後の unmount。U24)*/
+static fs_fiq_t *fi_in_evict(fs_t *fs, uint32_t src, uint64_t seq)
+{
+    fs_fiq_t *far = NULL;
+    uint64_t gap = seq - fs->fi_applied[src];
+    if (g_fs_test_fiqdrop) return NULL;
+    for (uint32_t i = 0; i < fs->nfiq_in; i++) {
+        fs_fiq_t *q = &fs->fiq_in[i];
+        if (q->st != 1 || q->seq <= fs->fi_applied[q->src]) continue;
+        const uint64_t g = q->seq - fs->fi_applied[q->src];
+        if (g > gap) { gap = g; far = q; }
+    }
+    return far;
+}
+
 /* 受けたもの: 当て済み(番号 <= 当てた最後)なら返事だけ。次の番号なら当てる候補 */
 static void fi_free_in(fs_t *fs, uint32_t src, uint64_t pblk, uint64_t seq, uint64_t d)
 {
@@ -1035,8 +1086,8 @@ static void fi_free_in(fs_t *fs, uint32_t src, uint64_t pblk, uint64_t seq, uint
         return;
     }
     for (uint32_t i = 0; i < fs->nfiq_in; i++) if (fs->fiq_in[i].src == src && fs->fiq_in[i].seq == seq) return;
-    if (fs->nfiq_in >= FS_FIQ) return;   /* 送り直しを待つ */
-    fs_fiq_t *q = &fs->fiq_in[fs->nfiq_in++];
+    fs_fiq_t *q = fs->nfiq_in < FS_FIQ ? &fs->fiq_in[fs->nfiq_in++] : fi_in_evict(fs, src, seq);
+    if (q == NULL) return;   /* 送り直しを待つ */
     kmemset(q, 0, sizeof(*q));
     q->pblk = pblk;
     q->seq = seq;
@@ -1277,61 +1328,79 @@ int fs_node_stop(fs_sh_t *sh, uint32_t node, int point)
     const uint32_t cn = fs_node_cn(sh, node);
     const int mg = (point & FS_SP_F_MERGED) != 0;
     point &= ~FS_SP_F_MERGED;
-    if (cn == 0u || point < 0 || point >= FS_SP_N || (point && g_fs_core[cn].job && g_fs_core[cn].core == s_sub_core)) return -VFS_EINVAL;   /* 送り手のコアは止めない */
+    if (cn == 0u || point < 0 || point >= FS_SP_N || (point && g_fs_core[cn].job && g_fs_core[cn].core == s_snd[0].core)) return -VFS_EINVAL;   /* プロトコルのコアは止めない */
     s_stop_mg[cn].base = fs_node_fs(sh, node)->st.bt_merges;
     s_stop_mg[cn].on = mg;
     __atomic_store_n(&s_stop[cn], point == 0 ? 0u : (uint32_t)point + 1u, __ATOMIC_RELEASE);   /* 0 = 仕掛けを外す */
     return 0;
 }
 
-/* ---- 送り手へ返す(完了・ディレクトリが変わった知らせ)----
- * 順を守るため、溢れたら自分の待ちに積み、待ちが空になるまで後のものも待ちへ */
-static int cn_post(uint32_t cn, const fs_msg_t *m)
+/* ---- 送り手へ返す(完了・受け持ちでない操作・ディレクトリが変わった知らせ)----
+ * 輪が一杯なら自分の待ちに積み、待ちが空になるまで後のものも待ちへ。返す操作は op を送り手ごとの鎖につなぐので、溢れて失うことは無い。
+ * 知らせ(送り手 0 だけに送る)は、後の完了より先に届くようにする */
+static void sub_complete(vfs_op_t *op);
+static inline int snd_drain(uint32_t s) { return __atomic_load_n(&s_snd[s].drain, __ATOMIC_ACQUIRE); }
+
+static void op_return(uint32_t cn, fs_sh_t *sh, vfs_op_t *op, uint8_t type)
 {
+    const uint32_t s = op->p.snd;
     fs_core_t *const cr = &g_fs_core[cn];
-    if (cr->nsubq == 0 && ring_push(cn, EP_SUB, m) == 0) return 0;
-    if (cr->nsubq >= FS_SUBQ) return -1;
-    cr->subq[(cr->subq_h + cr->nsubq) % FS_SUBQ] = *m;
-    cr->nsubq++;
-    return 0;
-}
-static int sub_post(fs_t *fs, const fs_msg_t *m)
-{
-    const int r = cn_post(fs->cn, m);
-    if (r == 0) fs->ns.msgs_out++; else fs->ns.msg_full++;
-    return r;
+    if (snd_drain(s)) return;
+    if (type == M_DONE && cr->core == s_snd[s].core) { sub_complete(op); return; }
+    const fs_msg_t m = MSG(sh, type, 0, (uint64_t)(uintptr_t)op, 0, 0);
+    if (!(cr->bq_w >> s & 1u) && (s != 0u || cr->nsubq == 0u) && ring_push(cn, EP_SND(s), &m) == 0) return;
+    op->p.rtype = type;
+    op->p.bnext = NULL;
+    if (cr->bq_w >> s & 1u) cr->bq_t[s]->p.bnext = op; else cr->bq_h[s] = op;
+    cr->bq_t[s] = op;
+    cr->bq_w |= 1ull << s;
 }
 
 static void subq_flush(uint32_t cn)
 {
     fs_core_t *cr = &g_fs_core[cn];
+    if (cr->nsubq && snd_drain(0)) cr->nsubq = 0;
     while (cr->nsubq) {
-        if (ring_push(cn, EP_SUB, &cr->subq[cr->subq_h]) != 0) return;
+        if (ring_push(cn, EP_SND(0), &cr->subq[cr->subq_h]) != 0) break;
         cr->subq_h = (cr->subq_h + 1u) % FS_SUBQ;
         cr->nsubq--;
     }
+    for (uint64_t b = cr->bq_w; b; b &= b - 1u) {
+        const uint32_t s = (uint32_t)__builtin_ctzll(b);
+        if (s == 0u && cr->nsubq) continue;
+        vfs_op_t *op = cr->bq_h[s];
+        while (op != NULL && !snd_drain(s)) {
+            vfs_op_t *const next = op->p.bnext;   /* 送った後は送り手のもの */
+            fs_sh_t *const sh = (fs_sh_t *)op->p.sh;
+            const fs_msg_t m = MSG(sh, op->p.rtype, 0, (uint64_t)(uintptr_t)op, 0, 0);
+            if (ring_push(cn, EP_SND(s), &m) != 0) break;
+            op = next;
+        }
+        cr->bq_h[s] = op;
+        if (op == NULL || snd_drain(s)) cr->bq_w &= ~(1ull << s);
+    }
 }
-
-static void sub_complete(vfs_op_t *op);
-
-static volatile int s_sub_drain;   /* コア 0 が止まった: 古い操作の完了・知らせを捨てる(プロトコルを立て直すまで)*/
 
 void fs_node_op_done(fs_t *fs, vfs_op_t *op)
 {
+    fs_core_t *const cr = fs->cr;
+    const uint32_t s = op->p.snd;
     if (op->p.lane1) { fs->lane_ops[op->p.lane1 - 1u]--; op->p.lane1 = 0; }   /* 渡すレーンの操作が終わるのを待つため(段階 29.3b)*/
-    __atomic_store_n(&fs->ns.ops_done, fs->ns.ops_done + 1u, __ATOMIC_RELEASE);
-    if (__atomic_load_n(&s_sub_drain, __ATOMIC_ACQUIRE)) return;
-    if (fs->core == s_sub_core) { sub_complete(op); return; }
-    const fs_msg_t m = MSG(fs->sh, M_DONE, 0, (uint64_t)(uintptr_t)op, 0, 0);
-    if (sub_post(fs, &m) != 0) osal_log(OSAL_LOG_ERR, "fs%d: 完了を送り手へ返せない(待ちが一杯)\n", fs->node);
+    __atomic_store_n(&cr->sdone[s], cr->sdone[s] + 1u, __ATOMIC_RELEASE);
+    fs->ns.msgs_out++;
+    op_return(fs->cn, fs->sh, op, M_DONE);
 }
 
 void fs_node_hook(fs_t *fs, uint64_t fsid, uint64_t ino, uint32_t origin)
 {
-    if (__atomic_load_n(&s_sub_drain, __ATOMIC_ACQUIRE)) return;
-    if (fs->core == s_sub_core) { fs_ops_dir_hook(fsid, ino, origin); return; }
+    fs_core_t *const cr = fs->cr;
+    if (snd_drain(0)) return;
+    if (fs->core == s_snd[0].core) { fs_ops_dir_hook(fsid, ino, origin); return; }
     const fs_msg_t m = MSG(fs->sh, M_HOOK, origin, fsid, ino, 0);
-    (void)sub_post(fs, &m);
+    if (cr->nsubq == 0u && !(cr->bq_w & 1u) && ring_push(fs->cn, EP_SND(0), &m) == 0) { fs->ns.msgs_out++; return; }
+    if (cr->nsubq >= FS_SUBQ) { fs->ns.msg_full++; return; }
+    cr->subq[(cr->subq_h + cr->nsubq) % FS_SUBQ] = m;
+    cr->nsubq++;
 }
 
 /* ---- 知らせを読んで FS へ配る(ノードのジョブの頭で 1 回。段階 17.1c)----
@@ -1351,6 +1420,8 @@ static int lane_take(fs_t *fs, vfs_op_t *op)
     return 0;
 }
 
+static inline uint32_t up_ep(const fs_sh_t *sh, uint32_t n) { return __atomic_load_n(&sh->up_epoch[n], __ATOMIC_ACQUIRE); }
+
 /* 下の 3 つの node は資源の組(コア)の番号 */
 void fs_node_beat(uint32_t node) { __atomic_store_n(&s_hb[node].v, s_hb[node].v + 1u, __ATOMIC_RELEASE); }
 
@@ -1358,8 +1429,9 @@ void fs_node_rx(uint32_t node)
 {
     fs_msg_t m;
     unsigned budget = 512;
-    for (unsigned src = 0; src <= EP_SUB && budget; src++) {
-        if (src == node || (src < EP_SUB && src >= s_nn)) continue;
+    for (unsigned i = 0; i < s_nn + NSND && budget; i++) {
+        const unsigned src = i < s_nn ? i : EP_SND(i - s_nn);
+        if (src == node) continue;
         while (budget && ring_pop(src, node, &m)) {
             budget--;
             if (m.fs >= FS_SHS) continue;
@@ -1369,15 +1441,11 @@ void fs_node_rx(uint32_t node)
             if (fs != &s_fs_none) fs->ns.msgs_in++;
             if (m.gen != sh->gen || !(fs->mounted || fs->tok_ready)) {   /* 再生が済むまでは求められても返さない(本来の場所が古い)*/
                 vfs_op_t *const op = (vfs_op_t *)(uintptr_t)m.b;
-                if (m.type == M_OP && m.gen == sh->gen && op->p.routed) {   /* 下りた: 答えないと送った側が待ち続ける */
+                if (m.type == M_OP && m.gen == sh->gen && op->p.routed && m.a == up_ep(sh, nk)) {   /* 下りた: 答えないと送った側が待ち続ける */
                     if (op->p.snap && !fs_snap_held(op->p.snap - 1u)) {   /* 外したスナップショット */
-                        fs->ns.ops_in++;
                         op->status = VFS_ESTALE;
-                        fs_node_op_done(fs, op);
-                    } else if (!__atomic_load_n(&s_sub_drain, __ATOMIC_ACQUIRE)) {   /* 抜けたノード(段階 29.3c)・載せ直しているスナップショット: 送り直させる */
-                        const fs_msg_t b = MSG(sh, M_BACK, 0, (uint64_t)(uintptr_t)op, 0, 0);
-                        if (cn_post(node, &b) != 0) osal_log(OSAL_LOG_ERR, "fs: コア %u: 操作を送り手へ返せない(待ちが一杯)\n", node);
-                    }
+                        op_return(node, sh, op, M_DONE);
+                    } else op_return(node, sh, op, M_BACK);   /* 抜けたノード(段階 29.3c)・載せ直しているスナップショット: 送り直させる */
                 }
                 continue;
             }
@@ -1390,17 +1458,16 @@ void fs_node_rx(uint32_t node)
             case M_ACK:    fi_ack_in(fs, m.a, m.c); break;
             case M_OP: {
                 vfs_op_t *op = (vfs_op_t *)(uintptr_t)m.b;
-                /* 送り手からの操作だけ数える(コア 0 の停止で ops_done と比べる)。入れる前に見る(終えたら送り手が使い直す)*/
                 if (op->p.routed) {
+                    if (m.a != up_ep(sh, nk)) break;   /* 引き継ぎの前に送られたもの: 送り手が引き継ぎを見て出し直す(段階 29.5a)*/
                     fs->ns.ops_in++;
                     if (lane_take(fs, op)) {
-                        const fs_msg_t b = MSG(sh, M_BACK, 0, (uint64_t)(uintptr_t)op, 0, 0);
-                        __atomic_store_n(&fs->ns.ops_done, fs->ns.ops_done + 1u, __ATOMIC_RELEASE);
                         fs->ns.lane_back++;
-                        if (!__atomic_load_n(&s_sub_drain, __ATOMIC_ACQUIRE) && sub_post(fs, &b) != 0)
-                            osal_log(OSAL_LOG_ERR, "fs%d: 操作を送り手へ返せない(待ちが一杯)\n", fs->node);
+                        op_return(node, sh, op, M_BACK);
                         break;
                     }
+                    /* 送り手からの操作だけ数える(送り手のコアが止まったときに、終わるのを待つ)*/
+                    __atomic_store_n(&fs->cr->sin[op->p.snd], fs->cr->sin[op->p.snd] + 1u, __ATOMIC_RELEASE);
                 }
                 fs_op_enqueue(fs, op);
                 break;
@@ -1492,71 +1559,81 @@ static void freeze_step(fs_t *fs)
     __atomic_store_n(&sh->freeze_ack[fs->node], g, __ATOMIC_RELEASE);
 }
 
-/* ---- 送り手(プロトコルのコア)---- */
-static job_t *s_sub_job;
-static uint64_t s_pendw[(FS_SHS + 63u) / 64u];   /* 送り手: 待っている操作のある FS(段階 17.1c)*/
-static volatile uint32_t s_epoch_gen;            /* どれかの FS のノードを引き継いだ数。変わったときだけ全部の FS の epoch を見る */
-static uint32_t s_seen_eg;
-static volatile uint64_t s_ep_ch[(FS_SHS + 63u) / 64u];   /* epoch の変わった FS(段階 17.1e。前は変わるたびに全部の FS を見ていた)*/
+/* ---- 送り手(どのコアでも。操作はそのコアの送り手だけが触る)---- */
+static volatile uint32_t s_epoch_gen;            /* どれかの FS のノードを引き継いだ数。変わったときだけ、epoch の変わった FS を見る */
+/* 全部の送り手に、この FS の epoch を見直させる */
+static void epoch_tell(fs_sh_t *sh)
+{
+    SND_EACH(d) __atomic_fetch_or(&d->ep_ch[sh->id / 64u], 1ull << (sh->id & 63u), __ATOMIC_ACQ_REL);
+    __atomic_add_fetch(&s_epoch_gen, 1u, __ATOMIC_ACQ_REL);
+}
 static void epoch_bump(fs_sh_t *sh, uint32_t n)
 {
     __atomic_add_fetch(&sh->epoch[n], 1u, __ATOMIC_ACQ_REL);
-    __atomic_fetch_or(&s_ep_ch[sh->id / 64u], 1ull << (sh->id & 63u), __ATOMIC_ACQ_REL);
-    __atomic_add_fetch(&s_epoch_gen, 1u, __ATOMIC_ACQ_REL);
+    epoch_tell(sh);
 }
-static uint64_t s_lane_held, s_lane_back;   /* 渡す途中のレーンのために待たせた(見た回数)・返ってきた */
-static uint64_t s_sub_gate_waits, s_sub_full, s_sub_routed[FS_NODES_MAX];
 
-static void pend_push(fs_sh_t *sh, vfs_op_t *op, int front)
+static void pend_push(fs_snd_t *d, fs_sh_t *sh, vfs_op_t *op, int front)
 {
+    fs_sndq_t *const q = snd_q(d, sh);
     op->p.fnext = NULL;
-    s_pendw[sh->id / 64u] |= 1ull << (sh->id & 63u);
-    if (sh->pend_h == NULL) { sh->pend_h = sh->pend_t = op; return; }
-    if (front) { op->p.fnext = sh->pend_h; sh->pend_h = op; return; }
-    sh->pend_t->p.fnext = op;
-    sh->pend_t = op;
+    d->pendw[sh->id / 64u] |= 1ull << (sh->id & 63u);
+    if (q->pend_h == NULL) { q->pend_h = q->pend_t = op; return; }
+    if (front) { op->p.fnext = q->pend_h; q->pend_h = op; return; }
+    q->pend_t->p.fnext = op;
+    q->pend_t = op;
 }
 
-static void infl_add(fs_sh_t *sh, uint32_t n, vfs_op_t *op)
+static void infl_add(fs_sndq_t *q, vfs_op_t *op)
 {
     op->p.fprev = NULL;
-    op->p.fnext = sh->infl[n];
-    if (sh->infl[n]) sh->infl[n]->p.fprev = op;
-    sh->infl[n] = op;
+    op->p.fnext = q->infl;
+    if (q->infl) q->infl->p.fprev = op;
+    q->infl = op;
 }
 
-static void infl_remove(fs_sh_t *sh, uint32_t n, vfs_op_t *op)
+static void infl_remove(fs_sndq_t *q, vfs_op_t *op)
 {
-    if (op->p.fprev) op->p.fprev->p.fnext = op->p.fnext; else sh->infl[n] = op->p.fnext;
+    if (op->p.fprev) op->p.fprev->p.fnext = op->p.fnext; else q->infl = op->p.fnext;
     if (op->p.fnext) op->p.fnext->p.fprev = op->p.fprev;
     op->p.fnext = op->p.fprev = NULL;
 }
+static void snd_count(fs_snd_t *d, fs_sndq_t *q, int add)
+{
+    d->live += add ? 1u : ~0ull;
+    __atomic_store_n(&q->n, add ? q->n + 1u : q->n - 1u, __ATOMIC_RELEASE);
+}
 
 /* ノードへ送っていない操作に答える(待ちの列から外した後に)*/
-static void sub_fail(vfs_op_t *op, int status)
+static void sub_fail(fs_snd_t *d, fs_sndq_t *q, vfs_op_t *op, int status)
 {
     fs_ops_gate_release(op);
     op->p.in_list = 0;
     op->status = status;
+    snd_count(d, q, 0);
     if (op->done) op->done(op);
 }
 
 static void sub_complete(vfs_op_t *op)
 {
-    fs_sh_t *const sh = (fs_sh_t *)op->p.sh;
-    infl_remove(sh, op->p.fnode, op);
+    fs_snd_t *const d = &s_snd[op->p.snd];
+    fs_sndq_t *const q = snd_q(d, (const fs_sh_t *)op->p.sh);
+    infl_remove(q, op);
     fs_ops_gate_release(op);
     op->p.in_list = 0;
+    snd_count(d, q, 0);
     if (op->done) op->done(op);
 }
 
 /* 出せるものを出す(門・ノードが動いているか・輪の空き)*/
-static void sub_dispatch(fs_sh_t *sh)
+static void sub_dispatch(fs_snd_t *d, fs_sh_t *sh)
 {
-    vfs_op_t *prev = NULL, *op = sh->pend_h, *dead = NULL;
+    fs_sndq_t *const q = snd_q(d, sh);
+    const uint32_t *const seen = snd_seen(d, sh);
+    vfs_op_t *prev = NULL, *op = q->pend_h, *dead = NULL;
     while (op != NULL) {
         vfs_op_t *next = op->p.fnext;
-        int sent = 0, held = 0;
+        int sent = 0, held = 0, gone = 0;
         /* 受け持ちは待っている間にも変わるので、出すときに引く。渡す途中のレーンのものは出さずに待つ(段階 29.3b)*/
         if (!op->p.snap && op->fh.ino != FS_SNAPDIR_INO) {
             const uint32_t w = lane_w(sh, fs_ino_lane(op->fh.ino));
@@ -1564,109 +1641,107 @@ static void sub_dispatch(fs_sh_t *sh)
             held = (w >> 8) != 0u && !sh->shut && !g_fs_lane_stale;
         }
         const uint32_t dst = __atomic_load_n(&sh->state[op->p.fnode], __ATOMIC_ACQUIRE);
-        if (dst == NS_LOST || (dst == NS_OFF && sh->shut)) {   /* 進めるノードがもう無い: 答えるのは列を見終えてから(答えると次の操作が入る)*/
-            if (prev) prev->p.fnext = next; else sh->pend_h = next;
-            if (sh->pend_t == op) sh->pend_t = prev;
-            op->p.fnext = dead;
-            dead = op;
-            op = next;
-            continue;
-        }
         if (op->p.snap && fs_snap_held(op->p.snap - 1u)) held = 1;   /* スナップショットを載せ直している間は待たせる */
-        if (held) {
-            s_lane_held++;
+        if (op->p.gate == 2u && fs_ops_gate_take(op) != 0) {   /* 門に聞いている間は、答えが来るまで動かさない */
+            d->gate_waits++;
+        } else if (dst == NS_LOST || (dst == NS_OFF && sh->shut)) {
+            gone = 1;   /* 進めるノードがもう無い */
+        } else if (held) {
+            d->lane_held++;
         } else if (!op->p.gate && fs_ops_gate_take(op) != 0) {
-            s_sub_gate_waits++;
+            d->gate_waits++;
         } else {
             const uint32_t n = op->p.fnode;
             /* 引き継ぎを見終える(出していた操作を sub_recovered が片付ける)前に送ると、今送った操作まで「止まったノードに出していた」と
              * して出し直し、同じ操作を 2 度実行する(FS 256 個の引き継ぎで RENAME が ESTALE になって見つけた。段階 17.1e)*/
-            if (__atomic_load_n(&sh->state[n], __ATOMIC_ACQUIRE) == NS_UP && sh->seen_epoch[n] == sh->up_epoch[n]) {
-                if (sh->host[n] == s_sub_core) {
+            const uint32_t ue = up_ep(sh, n);
+            if (__atomic_load_n(&sh->state[n], __ATOMIC_ACQUIRE) == NS_UP && seen[n] == ue) {
+                if (sh->host[n] == d->core) {
                     fs_t *const f = op_fs(sh, n, op);
                     if (!op->p.snap || f->mounted) {
+                        if (lane_take(f, op)) { f->ns.lane_back++; prev = op; op = next; continue; }   /* 渡す途中(試験で印を見なかったとき)*/
                         f->ns.ops_in++;
-                        if (lane_take(f, op)) { f->ns.ops_in--; f->ns.lane_back++; prev = op; op = next; continue; }   /* 渡す途中(試験で印を見なかったとき)*/
+                        __atomic_store_n(&f->cr->sin[snd_id(d)], f->cr->sin[snd_id(d)] + 1u, __ATOMIC_RELEASE);
                         fs_op_enqueue(f, op);
                         sent = 1;
-                    } else {   /* 外したスナップショット */
-                        if (prev) prev->p.fnext = next; else sh->pend_h = next;
-                        if (sh->pend_t == op) sh->pend_t = prev;
-                        op->p.fnext = dead;
-                        dead = op;
-                        op = next;
-                        continue;
-                    }
+                    } else gone = 1;   /* 外したスナップショット */
                 } else {
-                    const fs_msg_t m = MSG(sh, M_OP, 0, (uint64_t)(uintptr_t)op, 0, 0);
-                    if (ring_push(EP_SUB, fs_node_cn(sh, n), &m) == 0) sent = 1; else s_sub_full++;
+                    const fs_msg_t m = MSG(sh, M_OP, ue, (uint64_t)(uintptr_t)op, 0, 0);
+                    /* 送った操作は、返事を読むまで送り手の列に居る(返事を読むのも自分なので、足すのは後でよい)*/
+                    if (ring_push(EP_SND(snd_id(d)), fs_node_cn(sh, n), &m) == 0) sent = 1; else d->full++;
                 }
             }
-            if (sent) {
-                if (prev) prev->p.fnext = next; else sh->pend_h = next;
-                if (sh->pend_t == op) sh->pend_t = prev;
-                op->p.in_list = 1;
-                infl_add(sh, n, op);
-                s_sub_routed[n]++;
-                op = next;
-                continue;
-            }
         }
-        prev = op;
+        if (sent || gone) {
+            if (prev) prev->p.fnext = next; else q->pend_h = next;
+            if (q->pend_t == op) q->pend_t = prev;
+            if (sent) {
+                op->p.in_list = 1;
+                infl_add(q, op);
+                d->routed[op->p.fnode]++;
+            } else {   /* 答えるのは列を見終えてから(答えると次の操作が入る)*/
+                op->p.fnext = dead;
+                dead = op;
+            }
+        } else prev = op;
         op = next;
     }
-    if (sh->pend_h == NULL) s_pendw[sh->id / 64u] &= ~(1ull << (sh->id & 63u));
+    if (q->pend_h == NULL) d->pendw[sh->id / 64u] &= ~(1ull << (sh->id & 63u));
     while (dead != NULL) {
         vfs_op_t *const o = dead;
         dead = o->p.fnext;
         o->p.fnext = NULL;
-        sub_fail(o, o->p.snap ? VFS_ESTALE : VFS_EIO);
+        sub_fail(d, q, o, o->p.snap ? VFS_ESTALE : VFS_EIO);
     }
 }
 
 int fs_node_submit(fs_sh_t *sh, vfs_op_t *op, uint32_t snap)
 {
-    if (sh->unmounting) return -VFS_EINVAL;
-    if (smp_core_index() != s_sub_core) {   /* 送り手の待ち行列と輪は送り手のコア(初めはコア 0)だけが触る(1 対 1 の輪)*/
-        static int warned;
-        if (!warned) { warned = 1; osal_log(OSAL_LOG_ERR, "fs: vfs_submit がコア %u から呼ばれた(送り手のコア %u だけ)\n", smp_core_index(), s_sub_core); }
-        return -VFS_EINVAL;
-    }
+    fs_snd_t *const d = &s_snd[s_snd_of[smp_core_index()]];
+    fs_sndq_t *const q = snd_q(d, sh);
+    if (d->drain || d->job == NULL) return -VFS_EINVAL;
+    /* 数えてから unmount の印を見る(unmount の側は、印を立ててから全部の送り手の数を見る)*/
+    snd_count(d, q, 1);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (sh->unmounting) { snd_count(d, q, 0); return -VFS_EINVAL; }
     op->p.routed = 1;
+    op->p.snd = (uint8_t)snd_id(d);
     op->p.sh = sh;
     /* .snapshot(仮想のディレクトリ)はノード 0: スナップショットの FS を知っているのはノード 0 だけ */
     op->p.snap = (uint8_t)snap;
     op->p.fnode = 0;   /* ほかは sub_dispatch が出すときに決める */
     op->p.in_list = 1;
-    pend_push(sh, op, 0);
-    sub_dispatch(sh);
+    pend_push(d, sh, op, 0);
+    sub_dispatch(d, sh);
     return 0;
 }
 
 /* 引き継いだノードに出していた操作: 確定したもの(答えを作って確定を待っていた)はそのまま答え、ほかは出し直す */
-static void sub_recovered(fs_sh_t *sh, uint32_t n)
+static void sub_recovered(fs_snd_t *d, fs_sh_t *sh, uint32_t n)
 {
-    vfs_op_t *op = sh->infl[n];
+    fs_sndq_t *const q = snd_q(d, sh);
+    vfs_op_t *op = q->infl;
     const uint32_t st = sh->state[n];
     while (op != NULL) {
         vfs_op_t *next = op->p.fnext;
-        if (st != NS_UP && (st != NS_OFF || sh->shut)) {   /* 引き継げなかった */
+        if (op->p.fnode != n) {
+        } else if (st != NS_UP && (st != NS_OFF || sh->shut)) {   /* 引き継げなかった */
             op->status = VFS_EIO;
             sub_complete(op);
         } else if (op->p.state == FS_OP_ST_FINAL && op->p.txn && op->p.txn <= sh->rec_committed[n]) {
-            s_rec_answered++;
+            d->answered++;
             sub_complete(op);
         } else {
-            infl_remove(sh, n, op);
+            infl_remove(q, op);
             fs_ops_priv_reset(op);
-            pend_push(sh, op, 1);
-            s_resubmits++;
+            pend_push(d, sh, op, 1);
+            d->resubmits++;
         }
         op = next;
     }
 }
 
-static void sub_msg(const fs_msg_t *m)
+static void sub_msg(fs_snd_t *d, const fs_msg_t *m)
 {
     if (m->gen != g_fs_sh[m->fs].gen) return;   /* 前の mount のもの */
     if (m->type == M_DONE) sub_complete((vfs_op_t *)(uintptr_t)m->b);
@@ -1674,56 +1749,94 @@ static void sub_msg(const fs_msg_t *m)
     else if (m->type == M_BACK) {   /* 送っている間に受け持ちが変わった: 今の受け持ちへ出し直す */
         vfs_op_t *const op = (vfs_op_t *)(uintptr_t)m->b;
         fs_sh_t *const sh = (fs_sh_t *)op->p.sh;
-        infl_remove(sh, op->p.fnode, op);
+        infl_remove(snd_q(d, sh), op);
         fs_ops_priv_reset(op);
-        pend_push(sh, op, 1);
-        s_lane_back++;
+        pend_push(d, sh, op, 1);
+        d->lane_back++;
     }
+}
+
+/* 送り手 d が出した古い操作を、ノードが全部終えたか(終えるまで、操作の置き場を使い直せない)*/
+static int snd_drained(const fs_snd_t *d)
+{
+    const uint32_t s = snd_id(d);
+    for (uint32_t k = 0; k < s_nn; k++) {
+        const fs_core_t *cr = &g_fs_core[k];
+        if (cr->job == NULL) continue;
+        const fs_ring_t *r = ring_at(EP_SND(s), k);
+        if (__atomic_load_n(&r->w, __ATOMIC_ACQUIRE) != __atomic_load_n(&r->r, __ATOMIC_ACQUIRE) || (__atomic_load_n(&cr->bq_w, __ATOMIC_ACQUIRE) >> s & 1u)) return 0;
+        if (__atomic_load_n(&cr->sdone[s], __ATOMIC_ACQUIRE) != __atomic_load_n(&cr->sin[s], __ATOMIC_ACQUIRE)) return 0;
+    }
+    return 1;
+}
+/* 送り手の載っていたコアが止まった: 出していた操作を捨てる(操作の置き場は、そのコアのプロトコルと一緒に失われる)*/
+static void snd_lost(fs_snd_t *d)
+{
+    __atomic_store_n(&d->drain, 1, __ATOMIC_RELEASE);
+    for (uint32_t i = 0; i < FS_SHS; i++) {
+        d->q[i].pend_h = d->q[i].pend_t = d->q[i].infl = NULL;
+        __atomic_store_n(&d->q[i].n, 0u, __ATOMIC_RELEASE);
+    }
+    d->live = 0;
+    kmemset(d->pendw, 0, sizeof(d->pendw));
+    fs_ops_gate_reset(snd_id(d));
+}
+/* 流し切りを終える。送った操作は捨ててあるので、引き継ぎを見る要は無い(新しい操作を出し直させない)*/
+static void snd_resume(fs_snd_t *d)
+{
+    FS_SH_EACH(sh) for (uint32_t k = 0; k < g_fs_sz.nodes; k++) snd_seen(d, sh)[k] = __atomic_load_n(&sh->epoch[k], __ATOMIC_ACQUIRE);
+    epoch_tell(FS_SH0);   /* 合わせている間に変わった分は、次の step で見る(印はどれも残っている)*/
+    __atomic_store_n(&d->drain, 0, __ATOMIC_RELEASE);
 }
 
 static job_result_t sub_step(job_t *self)
 {
-    (void)self;
+    fs_snd_t *const d = (fs_snd_t *)self->ctx;
+    const uint32_t s = snd_id(d);
     fs_msg_t m;
-    fs_ext_poll();
-    if (__atomic_load_n(&s_sub_drain, __ATOMIC_ACQUIRE)) {
-        /* コア 0 が止まった後: 古い操作の完了と知らせを読み捨てる(操作の置き場はプロトコルと一緒に立て直す)*/
+    if (s == 0u) fs_ext_poll();
+    if (d->drain) {
+        /* コアが止まった後: 古い操作の完了と知らせを読み捨てる(操作の置き場はプロトコルと一緒に立て直す)*/
         for (uint32_t n = 0; n < s_nn; n++) {
             unsigned budget = 256;
-            while (budget-- && ring_pop(n, EP_SUB, &m)) { }   /* epoch は流し切りを終えるときに合わせる(fs_node_core0_resume)*/
+            while (budget-- && ring_pop(n, EP_SND(s), &m)) { }   /* epoch は流し切りを終えるときに合わせる(snd_resume)*/
         }
+        if (s != 0u && snd_drained(d)) snd_resume(d);   /* コアが戻った。0 番はプロトコルを立て直した後(fs_node_core0_resume)*/
         return JOB_WAITING;
     }
+    if (s == 0u) fs_ops_gate_serve(0);
     const uint32_t eg = __atomic_load_n(&s_epoch_gen, __ATOMIC_ACQUIRE);
+    if (s != 0u && d->live == 0u && eg == d->seen_eg) return JOB_WAITING;   /* 知らせ(M_HOOK)は 0 番にだけ来る */
     for (uint32_t n = 0; n < s_nn; n++) {
         unsigned budget = 256;
-        while (budget-- && ring_pop(n, EP_SUB, &m)) sub_msg(&m);
+        while (budget-- && ring_pop(n, EP_SND(s), &m)) sub_msg(d, &m);
     }
-    if (eg != s_seen_eg) {
+    if (eg != d->seen_eg) {
         int left = 0;
         unsigned nfs = 0;
-        for (uint32_t w = 0; w < (FS_SHS + 63u) / 64u; w++) for (uint64_t b = __atomic_load_n(&s_ep_ch[w], __ATOMIC_ACQUIRE); b; b &= b - 1u) {
+        for (uint32_t w = 0; w < (FS_SHS + 63u) / 64u; w++) for (uint64_t b = __atomic_load_n(&d->ep_ch[w], __ATOMIC_ACQUIRE); b; b &= b - 1u) {
             fs_sh_t *const sh = &g_fs_sh[w * 64u + (uint32_t)__builtin_ctzll(b)];
+            uint32_t *const seen = snd_seen(d, sh);
             int again = 0;
-            __atomic_fetch_and(&s_ep_ch[w], ~(b & -b), __ATOMIC_ACQ_REL);   /* 見る前に下ろす(見ている間に変われば、また立つ)*/
+            __atomic_fetch_and(&d->ep_ch[w], ~(b & -b), __ATOMIC_ACQ_REL);   /* 見る前に下ろす(見ている間に変われば、また立つ)*/
             for (uint32_t n = 0; n < s_nn; n++) {
                 const uint32_t e = __atomic_load_n(&sh->epoch[n], __ATOMIC_ACQUIRE);
-                if (e == sh->seen_epoch[n]) continue;
+                if (e == seen[n]) continue;
                 const uint32_t st = __atomic_load_n(&sh->state[n], __ATOMIC_ACQUIRE);
                 if (st == NS_RECOVER || st == NS_JOIN) { again = 1; continue; }
                 /* 古い持ち主の完了を全部読んでから(止まったコアはもう書かない)*/
-                while (ring_pop(fs_node_cn(sh, n), EP_SUB, &m)) sub_msg(&m);
-                sh->seen_epoch[n] = e;
-                sub_recovered(sh, n);
+                while (ring_pop(fs_node_cn(sh, n), EP_SND(s), &m)) sub_msg(d, &m);
+                seen[n] = e;
+                sub_recovered(d, sh, n);
                 nfs++;
             }
-            if (again) { __atomic_fetch_or(&s_ep_ch[w], b & -b, __ATOMIC_ACQ_REL); left = 1; }
+            if (again) { __atomic_fetch_or(&d->ep_ch[w], b & -b, __ATOMIC_ACQ_REL); left = 1; }
             if (nfs >= 16u) { left = 1; break; }   /* 残りは次の step(まだ引き継いでいる FS は数えない)*/
         }
-        if (!left) s_seen_eg = eg;
+        if (!left) d->seen_eg = eg;
     }
     for (uint32_t w = 0; w < (FS_SHS + 63u) / 64u; w++)
-        for (uint64_t b = s_pendw[w]; b; b &= b - 1u) sub_dispatch(&g_fs_sh[w * 64u + (uint32_t)__builtin_ctzll(b)]);
+        for (uint64_t b = d->pendw[w]; b; b &= b - 1u) sub_dispatch(d, &g_fs_sh[w * 64u + (uint32_t)__builtin_ctzll(b)]);
     return JOB_WAITING;
 }
 
@@ -1739,16 +1852,10 @@ uint64_t fs_node_heartbeat(uint32_t k) { return k < FS_NODES_MAX ? __atomic_load
 static uint32_t s_c0_pos;   /* 流し切ったのを確かめた FS の数 */
 int fs_node_core0_lost(unsigned core)
 {
-    if (s_nn <= 1u || s_sub_job == NULL) return -VFS_EINVAL;
-    __atomic_store_n(&s_sub_drain, 1, __ATOMIC_RELEASE);
-    FS_SH_EACH(sh) {
-        sh->pend_h = sh->pend_t = NULL;
-        for (uint32_t n = 0; n < FS_NODES_MAX; n++) sh->infl[n] = NULL;
-    }
-    kmemset(s_pendw, 0, sizeof(s_pendw));
-    fs_ops_gate_reset();
-    s_sub_core = core;
-    job_pin_to_core(s_sub_job, core);
+    if (s_nn <= 1u || s_snd[0].job == NULL) return -VFS_EINVAL;
+    snd_lost(&s_snd[0]);
+    s_snd[0].core = core;
+    s_snd_of[core] = 0;   /* そのコアにいたプロトコルが、0 番で続ける。ジョブは呼んだ側が移す(step の途中で止まった印を外す job_repin_halted で)*/
     /* コア 0 に載っていたノードを全部止まったことにする。ノード 0 がコア 0 に載っていなければ(戻せずにほかのコアに残っている)、
      * ノード 0 は止まっていない。引き継がず、流し切りを待つ側に入れる(引き継ぐと、生きているノード 0 のコアを止めて締め出した。
      * 2026-12-13)*/
@@ -1772,28 +1879,20 @@ int fs_node_core0_drained(void)
         if (s_nd[k].st != ND_OK) return 0;
         const fs_core_t *cr = &g_fs_core[k];
         if (!fs_core_active(cr)) continue;
-        const fs_ring_t *r = ring_at(EP_SUB, k);
-        if (__atomic_load_n(&r->w, __ATOMIC_ACQUIRE) != __atomic_load_n(&r->r, __ATOMIC_ACQUIRE) || cr->nsubq != 0u) return 0;
+        if (cr->nsubq != 0u) return 0;
     }
-    for (uint32_t i = FS_SHS; i < FS_MAX_MOUNTS; i++)
-        if (g_fs[i].jon && __atomic_load_n(&g_fs[i].ns.ops_done, __ATOMIC_ACQUIRE) != __atomic_load_n(&g_fs[i].ns.ops_in, __ATOMIC_ACQUIRE)) return 0;
+    if (!snd_drained(&s_snd[0])) return 0;
     for (unsigned n = 0; s_c0_pos < FS_SHS && n < 32u; n++, s_c0_pos++) {
         fs_sh_t *const sh = &g_fs_sh[s_c0_pos];
-        for (uint32_t k = 0; k < sh->nn; k++) {
-            const uint32_t st = __atomic_load_n(&sh->state[k], __ATOMIC_ACQUIRE);
-            if (st == NS_RECOVER) return 0;
-            const fs_t *f = sh->fsn[k];
-            if (f->jon && __atomic_load_n(&f->ns.ops_done, __ATOMIC_ACQUIRE) != __atomic_load_n(&f->ns.ops_in, __ATOMIC_ACQUIRE)) return 0;
-        }
+        for (uint32_t k = 0; k < sh->nn; k++) if (__atomic_load_n(&sh->state[k], __ATOMIC_ACQUIRE) == NS_RECOVER) return 0;
     }
     return s_c0_pos >= FS_SHS;
 }
 
 void fs_node_core0_resume(void)
 {
-    /* 送った操作は捨ててあるので、引き継ぎを見る要は無い(新しい操作を出し直させない)*/
-    FS_SH_EACH(sh) for (uint32_t k = 0; k < FS_NODES_MAX; k++) sh->seen_epoch[k] = __atomic_load_n(&sh->epoch[k], __ATOMIC_ACQUIRE);
-    __atomic_store_n(&s_sub_drain, 0, __ATOMIC_RELEASE);
+    snd_resume(&s_snd[0]);
+    fs_ops_gate_serve(1);   /* ほかの送り手が聞いていた門(印を取った後で止まったかもしれない)*/
 }
 
 /* ---- 止まったコアを戻す(段階 12、2026-12-13)----
@@ -1824,9 +1923,13 @@ int fs_node_move_step(uint32_t node)
 {
     fs_core_t *cr = &g_fs_core[node];
     const unsigned c = cr->move_core1 - 1u, from = cr->core;
-    const fs_ring_t *r = ring_at(node, EP_SUB);   /* 送り手へ返す向き(逆向きは書きが続く限り空かない)*/
-    const int quiet = cr->fly == 0u &&
-                      (c != s_sub_core || (cr->nsubq == 0u && __atomic_load_n(&r->w, __ATOMIC_ACQUIRE) == __atomic_load_n(&r->r, __ATOMIC_ACQUIRE)));
+    int quiet = cr->fly == 0u;
+    SND_EACH(d) {
+        if (d->core != c) continue;
+        const uint32_t s = snd_id(d);
+        const fs_ring_t *r = ring_at(node, EP_SND(s));   /* 送り手へ返す向き(逆向きは書きが続く限り空かない)*/
+        if ((s == 0u && cr->nsubq) || (cr->bq_w >> s & 1u) || __atomic_load_n(&r->w, __ATOMIC_ACQUIRE) != __atomic_load_n(&r->r, __ATOMIC_ACQUIRE)) quiet = 0;
+    }
     if (!quiet) {
         if (get_us_from(cr->move_t0) / 1000u < 2000u) return 1;
         osal_log(OSAL_LOG_WARN, "fs: ノード %u を core%u へ戻せない(2 秒で I/O が空かない)。このまま core%u で続ける\n", node, c, from);
@@ -1847,11 +1950,14 @@ int fs_node_move_step(uint32_t node)
     return 1;
 }
 
-/* 送り手を core へ移す(送り手のコアの上で、step の外から呼ぶ。コア 0 が戻ったとき)*/
+/* プロトコルのコアの送り手を core へ移す(載っているコアの上で、step の外から呼ぶ。コア 0 が戻ったとき)*/
 void fs_node_sub_move(unsigned core)
 {
-    s_sub_core = core;
-    if (s_sub_job) job_pin_to_core(s_sub_job, core);
+    const unsigned from = s_snd[0].core;
+    s_snd_of[from] = (uint8_t)from;
+    s_snd_of[core] = 0;
+    s_snd[0].core = core;
+    if (s_snd[0].job) job_pin_to_core(s_snd[0].job, core);
 }
 
 /* ---- 引き継ぎ(リーダのノードのジョブで進める。段階 17.1d で FS ごとからノードごとに)---- */
@@ -1946,7 +2052,10 @@ static void rec_step(uint32_t me)
         /* 送り手からの操作の知らせを捨てる(送り手が出し直す)。ほかのノードからの知らせも捨てる: 作成の頼み(区切り 3)は
          * 頼んだノードが引き継ぎを見て同じ枠で頼み直すので、残すと同じ操作を 2 度受けて操作の列が輪になる(止める試験の
          * copy で、コア 0 の step が戻らなくなった)。解放の記録とその返事、トークンの求めは、届かなければ送り直される */
-        ring_discard(EP_SUB, n);
+        SND_EACH(d) {
+            ring_discard(EP_SND(snd_id(d)), n);
+            if (snd_id(d) != 0u && d->core == cr->core && s_snd[0].core != cr->core) snd_lost(d);   /* そのコアの送り手が出していた操作(段階 29.5a)*/
+        }
         for (uint32_t k = 0; k < g_fs_sz.nodes; k++) if (k != n) ring_discard(k, n);
         /* 前のジョブは止まったコアに残る。そのコアが戻っても走らないように捨てる(段階 12。枠も返す)*/
         job_discard_halted(cr->job);
@@ -1957,6 +2066,8 @@ static void rec_step(uint32_t me)
         cr->wipe_pos = 0;
         cr->wipe = 1;
         cr->subq_h = cr->nsubq = 0;
+        cr->bq_w = 0;
+        for (uint32_t s = 0; s < NSND; s++) cr->sin[s] = cr->sdone[s] = 0;   /* 受けていた操作も、送り手が出し直す */
         fs_alloc_node_lost(n);
         __atomic_fetch_or(&s_dead_cores, 1ull << (cr->core & 63u), __ATOMIC_ACQ_REL);
         fs_snaps_lost(n);
@@ -2029,8 +2140,12 @@ static void rec_step(uint32_t me)
 static int cn_pending(uint32_t cn)
 {
     if (g_fs_core[cn].job == NULL) return 0;
-    const fs_ring_t *r = ring_at(EP_SUB, cn);
-    return __atomic_load_n(&r->w, __ATOMIC_ACQUIRE) != __atomic_load_n(&r->r, __ATOMIC_ACQUIRE) || g_fs_core[cn].nsubq != 0u;
+    if (g_fs_core[cn].nsubq || __atomic_load_n(&g_fs_core[cn].bq_w, __ATOMIC_ACQUIRE)) return 1;
+    SND_EACH(d) {
+        const fs_ring_t *r = ring_at(EP_SND(snd_id(d)), cn);
+        if (__atomic_load_n(&r->w, __ATOMIC_ACQUIRE) != __atomic_load_n(&r->r, __ATOMIC_ACQUIRE)) return 1;
+    }
+    return 0;
 }
 void fs_node_watch(uint32_t me)
 {
@@ -2684,7 +2799,10 @@ int fs_node_reset_shared(fs_sh_t *sh, uint64_t nblocks)
     fs_node_trim(sh, 1);
     if (!fs_node_others(sh)) {
         /* 輪の残りを捨てる。FS の無いコアも輪を読んでいるので、読む側の位置を進めるだけにする(重なって読まれたものは世代で捨てられる)*/
-        for (uint32_t s = 0; s <= EP_SUB; s++) for (uint32_t d = 0; d <= EP_SUB; d++) ring_discard(s, d);
+        for (uint32_t n = 0; n < g_fs_sz.nodes; n++) {
+            for (uint32_t i = 0; i < EP_SND(NSND); i++) ring_discard(i, n);
+            SND_EACH(d) ring_discard(n, EP_SND(snd_id(d)));
+        }
         for (uint32_t k = 0; k < FS_NODES_MAX; k++) s_stop[k] = 0;
         s_nn = s_cfg_n;
     }
@@ -2720,14 +2838,19 @@ int fs_node_reset_shared(fs_sh_t *sh, uint64_t nblocks)
     for (uint32_t k = 0; k < FS_NODES_MAX; k++) {
         sh->state[k] = NS_OFF;
         sh->epoch[k] = 0;
-        sh->seen_epoch[k] = 0;
         sh->up_epoch[k] = 0;
         sh->um_ep[k] = 0;
         sh->rescan[k] = 0;
         sh->freeze_ack[k] = 0;
-        sh->infl[k] = NULL;
     }
-    sh->pend_h = sh->pend_t = NULL;
+    /* 捨てた FS(ufs_abandon)に出していた操作が残っていれば外す(試験だけ)*/
+    SND_EACH(d) {
+        fs_sndq_t *const q = snd_q(d, sh);
+        if (q->n == 0u) continue;
+        q->pend_h = q->pend_t = q->infl = NULL;
+        q->n = 0;
+    }
+    epoch_tell(sh);   /* epoch を 0 に戻したので、送り手に合わせさせる */
     sh->round = 1;
     sh->round_mask = 0;
     sh->round_req = 0;
@@ -2756,11 +2879,15 @@ int fs_node_tables_clear(fs_t *fs)
 /* 送り手のジョブを用意する(mount の前。ノード 0 が送り手と別のコアに載ることがある。段階 29.3c)*/
 int fs_node_sub_ready(unsigned sub_core)
 {
-    if (s_sub_job == NULL) s_sub_core = sub_core;   /* 送り手のジョブができた後は、載っているコアのまま(コア 0 の停止で移っていることがある)*/
-    if (s_nn <= 1u || s_sub_job != NULL) return 0;
-    s_sub_job = job_spawn(sub_step, NULL, "fs-sub");
-    if (s_sub_job == NULL) return -VFS_ENOSPC;
-    job_pin_to_core(s_sub_job, s_sub_core);
+    (void)sub_core;   /* プロトコルのコアは送り手 0 の載っているコア(初めはコア 0。コア 0 の停止で移る)*/
+    if (s_nn <= 1u) return 0;
+    SND_EACH(d) {
+        if (d->job != NULL) continue;
+        job_t *const j = job_spawn(sub_step, d, "fs-sub");
+        if (j == NULL) return -VFS_ENOSPC;
+        job_pin_to_core(j, d->core);
+        __atomic_store_n(&d->job, j, __ATOMIC_RELEASE);
+    }
     return 0;
 }
 /* ノード 0 の mount が終わった */
@@ -2812,12 +2939,12 @@ int fs_node_quiet(fs_sh_t *sh)
         }
     }
     if (sh->q_on) {
-        for (uint32_t s = 0; s <= EP_SUB; s++) for (uint32_t k = 0; k < sh->nn; k++)
+        for (uint32_t s = 0; s < s_nn; s++) for (uint32_t k = 0; k < sh->nn; k++)
             if ((int32_t)(__atomic_load_n(&ring_at(s, fs_node_cn(sh, k))->r, __ATOMIC_ACQUIRE) - sh->q_w[s][k]) < 0) return 0;
         sh->q_on = 0;
         if (++sh->q_n >= 2u) { sh->q_n = 0; return 1; }
     }
-    for (uint32_t s = 0; s <= EP_SUB; s++) for (uint32_t k = 0; k < sh->nn; k++) sh->q_w[s][k] = __atomic_load_n(&ring_at(s, fs_node_cn(sh, k))->w, __ATOMIC_ACQUIRE);
+    for (uint32_t s = 0; s < s_nn; s++) for (uint32_t k = 0; k < sh->nn; k++) sh->q_w[s][k] = __atomic_load_n(&ring_at(s, fs_node_cn(sh, k))->w, __ATOMIC_ACQUIRE);
     sh->q_on = 1;
     return 0;
 }
@@ -2854,30 +2981,44 @@ int fs_node_all_up(fs_sh_t *sh)
 
 int fs_node_idle(fs_sh_t *sh)
 {
-    if (sh->pend_h) return 0;
-    for (uint32_t k = 0; k < sh->nn; k++) if (sh->infl[k]) return 0;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* sh->unmounting を立ててから数を見る(fs_node_submit と対)*/
+    SND_EACH(d) if (__atomic_load_n(&snd_q(d, sh)->n, __ATOMIC_ACQUIRE)) return 0;
     return 1;
 }
 
 /* ---- 表示 ---- */
 void fs_node_dump(fs_sh_t *sh, void (*pr)(const char *fmt, ...))
 {
-    pr("fsnodes: ノード 0 の multi %d mounted %d 操作 %u 送り手の待ち %u、設定 %u(", fs_node_fs(sh, 0)->multi, fs_node_fs(sh, 0)->mounted, fs_node_fs(sh, 0)->nops, sh->pend_h != NULL, s_cfg_n);
+    uint64_t lane_held = 0, lane_back = 0, resub = 0, answered = 0, gate = 0, full = 0, routed[FS_NODES_MAX] = { 0 };
+    uint32_t npend = 0;
+    SND_EACH(d) {   /* 動いているコアの値を読むので目安 */
+        lane_held += d->lane_held; lane_back += d->lane_back; resub += d->resubmits; answered += d->answered; gate += d->gate_waits; full += d->full;
+        for (uint32_t k = 0; k < FS_NODES_MAX; k++) routed[k] += d->routed[k];
+        npend += snd_q(d, sh)->n;
+    }
+    pr("fsnodes: ノード 0 の multi %d mounted %d 操作 %u 送り手の操作 %u、設定 %u(", fs_node_fs(sh, 0)->multi, fs_node_fs(sh, 0)->mounted, fs_node_fs(sh, 0)->nops, npend, s_cfg_n);
     for (uint32_t k = 0; k < s_cfg_n; k++) pr("%s%u", k ? "," : "", s_cfg_core[k]);
     pr(")、参加 %u(目標 %u、上限 %u、起点のコア %u。増やした %llu 回 最長 %llu us、減らした %llu 回 最長 %llu us)、心拍の期限 %u ms、stamp %llu、周回 %llu(求め %llu、印 0x%llx)\n", sh->nn, sh->nt, sh->nmax, sh->base,
        (unsigned long long)sh->pt_up_n, (unsigned long long)sh->pt_up_us, (unsigned long long)sh->pt_down_n, (unsigned long long)sh->pt_down_us, g_fs_dead_ms,
        (unsigned long long)fs_stamp_now(sh), (unsigned long long)fs_node_round(sh), (unsigned long long)sh->round_req, (unsigned long long)sh->round_mask);
-    pr("  送り手: 渡す途中のレーンで待たせた %llu 回、返ってきた %llu\n", (unsigned long long)s_lane_held, (unsigned long long)s_lane_back);
+    pr("  送り手: 渡す途中のレーンで待たせた %llu 回、返ってきた %llu\n", (unsigned long long)lane_held, (unsigned long long)lane_back);
+    pr("  送り手ごとの操作:");
+    SND_EACH(d) {
+        uint64_t t = 0;
+        for (uint32_t k = 0; k < FS_NODES_MAX; k++) t += d->routed[k];
+        if (t) pr(" [%u]コア %u %llu%s", snd_id(d), d->core, (unsigned long long)t, d->drain ? "(捨てている)" : "");
+    }
+    pr("\n");
     pr("  引き継ぎ %llu 回(最長 %llu ms)、出し直し %llu、確定済みで答えた %llu、送り手: 門で待った %llu、輪が一杯 %llu\n",
-       (unsigned long long)s_recoveries, (unsigned long long)(s_rec_us_max / 1000u), (unsigned long long)s_resubmits,
-       (unsigned long long)s_rec_answered, (unsigned long long)s_sub_gate_waits, (unsigned long long)s_sub_full);
+       (unsigned long long)s_recoveries, (unsigned long long)(s_rec_us_max / 1000u), (unsigned long long)resub,
+       (unsigned long long)answered, (unsigned long long)gate, (unsigned long long)full);
     for (uint32_t k = 0; k < sh->nn; k++) {
         const fs_t *f = fs_node_fs(sh, k);
         pr("  node %u: %s コア %u epoch %u 送った操作 %llu、操作 %u、トークン 取得 %llu 待ち %llu 昇格 %llu 違反 %llu "
            "handle で待った %llu、返した %llu(書き %llu 捨て %llu、最長 %llu us、古い操作のため待った %llu、錠を外した %llu)、知らせ 受 %llu 送 %llu 溢れ %llu、"
            "予備 %u(補充 %llu)、解放の記録 出 %llu(残り %u)受 %llu 返事 %llu、AG 譲った %llu 受けた %llu 求めた %llu 断った %llu、"
            "step 最大 %llu us(%s)50 us 超 %llu(1 つの操作 %llu / 積み %llu / jnl %llu)<50 %llu <100 %llu >=100 %llu、ノードの処理 最大 %llu us 50 us 超 %llu\n",
-           k, s_nsname[sh->state[k] < 5u ? sh->state[k] : 0], sh->host[k], sh->epoch[k], (unsigned long long)s_sub_routed[k], f->nops,
+           k, s_nsname[sh->state[k] < 5u ? sh->state[k] : 0], sh->host[k], sh->epoch[k], (unsigned long long)routed[k], f->nops,
            (unsigned long long)f->ns.tok_gets, (unsigned long long)f->ns.tok_waits, (unsigned long long)f->ns.tok_upgrades,
            (unsigned long long)f->ns.tok_violations, (unsigned long long)f->ns.tok_wait_handle, (unsigned long long)f->ns.yields,
            (unsigned long long)f->ns.yield_homes, (unsigned long long)f->ns.yield_drops, (unsigned long long)f->ns.yield_max_us, (unsigned long long)f->ns.yield_defer,
@@ -2936,15 +3077,21 @@ void fs_node_dump_wait(fs_sh_t *sh, void (*pr)(const char *fmt, ...))
            "消しかけ %u(片付け中 %d、溢れ %d)、記録 出 %u 受 %u\n", sh->state[k], sh->rb_done[k], sh->rb_gen, sh->ad_ack[k], sh->ad_gen, sh->cf_ack[k], sh->cf_req,
            (unsigned long long)sh->cf_pm[k], (unsigned long long)sh->cf_pi[k], f->lv_st, f->lv_req, f->gv_ph, f->gv_st, f->gv_n, f->nbusy, f->nmyl, f->nlg,
            f->norphan, f->reap_busy, f->orphan_ovf, f->nfiq_out, f->nfiq_in);
-        for (uint32_t i = 0; i < f->nwant && i < 6u; i++) {
+        for (uint32_t i = 0; i < f->nwant && i < 32u; i++) {
             const fs_tok_t w = tload(sh, f->want[i].slot);
             pr("    待つ 枠 %u(%s)持つ %llx%s 求め %u/%d\n", f->want[i].slot, f->want[i].mode == TK_W ? "書き" : "読み",
                (unsigned long long)w.hold, w.st & TS_WR ? " 書き" : "", ts_node(&w), ts_mode(&w));
         }
-        for (uint32_t i = 0; i < f->nyld && i < 6u; i++) {
+        for (uint32_t i = 0; i < f->nyld && i < 32u; i++) {
             const fs_tok_t w = tload(sh, f->yld[i].slot);
             pr("    返す 枠 %u(先 %u)持つ %llx%s 求め %u/%d 錠 %d 古い %d\n", f->yld[i].slot, f->yld[i].io, (unsigned long long)w.hold,
                w.st & TS_WR ? " 書き" : "", ts_node(&w), ts_mode(&w), ino_locked(f, f->yld[i].slot), senior(f, f->yld[i].slot));
+            uint32_t it[2] = { 0, 0 };
+            for (int b; !fs_tok_is_ino(sh, f->yld[i].slot) && (b = fs_cb_slot_next((fs_t *)f, f->yld[i].slot, it)) >= 0;) {
+                const fs_cb_t *c = &f->cbs[b];
+                if (c->state != CB_VALID || c->txn || c->in_commit || c->yhome || c->ckpt)
+                    pr("      ブロック %llu 状態 %d txn %llu 確定中 %d 戻し %d ckpt %d\n", (unsigned long long)c->blkno, c->state, (unsigned long long)c->txn, c->in_commit, c->yhome, c->ckpt != 0);
+            }
         }
         for (uint32_t i = 0; i < f->nfiq_in && i < 6u; i++)
             pr("    受けた記録 出し手 %u 番号 %llu 状態 %u(当てた %llu)\n", f->fiq_in[i].src, (unsigned long long)f->fiq_in[i].seq,
@@ -2956,10 +3103,10 @@ void fs_node_dump_wait(fs_sh_t *sh, void (*pr)(const char *fmt, ...))
            fs_busy_room((fs_t *)f), fs_fi_room((fs_t *)f, 160u) == 0, f->frozen, f->space_t0 != 0, f->giving);
         unsigned n = 0;
         for (const vfs_op_t *op = f->ops_head; op != NULL && n < 4096u; op = op->p.next, n++)
-            if (n < 4u || (op->p.nlocks && n < 64u))   /* 錠を持つ操作は先頭の 4 件の外でも出す(段階 12)*/
-            pr("    操作 %s tkt %llu 状態 %d/%d 待ち %d(%s %u 行)錠 %u(%llu)handle %u 出し直し %u\n", vfs_op_name(op->type),
+            if (n < 64u)
+            pr("    操作 %s tkt %llu 状態 %d/%d 待ち %d(%s %u 行)錠 %u(%llu)handle %u 出し直し %u 起 %u/%u mrd %u\n", vfs_op_name(op->type),
                (unsigned long long)op->p.tkt, (int)op->off, op->p.state, op->p.wait, op->p.why >= 100000u ? "fs_file.c" : "fs_ops.c",
-               op->p.why % 100000u, op->p.nlocks, (unsigned long long)op->p.locks[0], op->p.handle, op->p.restarts);
+               op->p.why % 100000u, op->p.nlocks, (unsigned long long)op->p.locks[0], op->p.handle, op->p.restarts, (unsigned)op->p.wait_gen, (unsigned)f->event_gen, op->p.mrd);
         {
             uint32_t used = 0, run = 0, best = 0;
             for (uint32_t i = 0; i < f->cr->nslots; i++) {

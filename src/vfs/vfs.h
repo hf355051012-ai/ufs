@@ -227,7 +227,10 @@ typedef struct {
     uint8_t  in_list;
     uint8_t  dirtied;        /* 何かを txn に入れた(確定を待つ)*/
     uint8_t  lazy;           /* 変えたのが時刻だけ: 確定を待たずに答える(区切り J、WRITE の上書き)*/
-    uint8_t  gate;           /* ディレクトリの delegation の門を通った(段階 10。通ったら変えているディレクトリの表に載る)*/
+    uint8_t  gate;           /* ディレクトリの delegation の門: 1 = 通った(段階 10。通ったら変えているディレクトリの表に載る)、2 = プロトコルのコアに聞いている(段階 29.5a)*/
+    uint8_t  gslot;          /* 聞いている枠(段階 29.5a)*/
+    uint8_t  snd;            /* 出した送り手の番号(段階 29.5a)*/
+    uint8_t  rtype;          /* ノード: 送り手へ返すのを待っている知らせの種類(段階 29.5a)*/
     uint64_t txn;
     uint64_t t_submit;
     uint64_t tkt;            /* 段階 12: トークンを初めて待った順の番号(古いほど優先。0 = まだ待っていない)*/
@@ -236,8 +239,9 @@ typedef struct {
     uint64_t fwd_tag;        /* vfs_op_t の fwd_tag を受けたもの(段階 13.4)*/
     uint64_t only_ino, only_gen;   /* vfs_op_t の only_* を受けたもの(U16)*/
     struct vfs_op *next, *prev;
-    /* 複数コア(段階 12): 送り手(プロトコルのコア)だけが触る。ノードは触らない */
+    /* 複数コア(段階 12): 送り手だけが触る。ノードは触らない */
     struct vfs_op *fnext, *fprev;
+    struct vfs_op *bnext;    /* ノード: 送り手への輪が一杯のときの待ちの鎖(段階 29.5a)*/
     uint8_t  routed;         /* ノードへ送った(完了は送り手へ返す)*/
     uint8_t  fnode;          /* 送ったノード */
     uint16_t lane1;          /* ノード: 数えているレーン + 1(0 = 数えていない。段階 29.3b)*/
@@ -327,11 +331,19 @@ typedef int (*vfs_dir_gate_t)(uint64_t fsid, uint64_t ino, uint32_t origin);
 vfs_dir_gate_t vfs_set_dir_gate(vfs_dir_gate_t g);   /* 前の門を返す */
 /* 門を通って変えている途中の操作があるディレクトリか(その間は delegation を渡さない。渡すと変更が後から入る)*/
 int vfs_dir_busy(uint64_t fsid, uint64_t ino);
+/* ディレクトリの delegation の数を d だけ変える(段階 29.5a)。操作を出すコアは、変えるディレクトリの数が 0 なら門に聞かずに進む。
+ * 渡す側は「足す → vfs_dir_busy が 0 なのを見る → 渡す」の順にし、渡さなければ引く(操作の側は「変えている途中の印を付ける → 数を見る」
+ * なので、少なくとも一方が相手を見る)。who = 数える側(プロトコルの立て直しで、自分の分だけを 0 に戻す)*/
+enum { VFS_DD_NFS4 = 0, VFS_DD_PEER = 1, VFS_DD_N };
+void vfs_dir_deleg(uint32_t who, uint64_t fsid, uint64_t ino, int d);
+void vfs_dir_deleg_clear(uint32_t who);
 uint64_t vfs_dir_gate_waits(void);   /* 門で待たせた操作の数(表示)*/
 
 /* 受けたら 0(完了は done で)。受けられなければ負(done は呼ばない)。 */
 /* 段階 13.4: FS id を mount したときに再生した txn に、転送された操作の番号 tag があったか(= 前の所有者で確定済み)*/
 int vfs_fwd_committed(vfs_fs_t id, uint64_t tag);
+/* 段階 29.5a: どのコアから呼んでもよい(FS のノードが 2 つ以上のとき)。done は呼んだコアで呼ぶ。ノードが 1 つのときと、相方の FS への
+ * 転送は、プロトコルのコアだけ(ほかのコアからは -VFS_EINVAL)*/
 int vfs_submit(vfs_fs_t fs, vfs_op_t *op);
 /* FS の根のハンドル(mount している間。根は作り直さないので世代はいつも 1)。0 = 成功 */
 int vfs_root(vfs_fs_t fs, vfs_fh_t *fh);

@@ -193,6 +193,7 @@ typedef struct {
 #define FS_TOK_CHUNKS 512u
 enum { TK_R = 1, TK_W = 2 };
 #define FS_W_MK 7   /* p.wait: ほかのノードに頼んだ inode の作成を待っている(fs_ops.c の W_MK)*/
+#define FS_W_MKNM 8 /* p.wait: 同じ名前の作成を頼んでいる操作(FS_W_MK)が終わるのを待っている(U23)*/
 typedef struct { volatile uint64_t hold, st; } __attribute__((aligned(16))) fs_tok_t;   /* 1 枠(中身は fs_node.c の「トークン」)*/
 #define FS_WANTS      256u
 #define FS_YIELDS     256u
@@ -388,17 +389,13 @@ typedef struct fs_sh {
     volatile uint64_t ag_claim_t[FS_NODES_MAX];
     volatile uint32_t ag_gift[FS_NODES_MAX];       /* 受ける AG + 1 */
     volatile uint32_t ag_claim_ag[FS_NODES_MAX];   /* 譲る途中の AG(求めを取った譲り手が置く。FS_MAX_AGS = まだ / 無い)*/
-    /* 送り手のコアだけが触る */
-    vfs_op_t         *infl[FS_NODES_MAX] __attribute__((aligned(64)));
-    vfs_op_t         *pend_h, *pend_t;
-    uint32_t          seen_epoch[FS_NODES_MAX];
-    uint32_t          up_epoch[FS_NODES_MAX];   /* 最後の引き継ぎの epoch(動いている印より先に書く)。送り手は seen_epoch が追い付くまで送らない */
+    uint32_t          up_epoch[FS_NODES_MAX] __attribute__((aligned(64)));   /* 最後の引き継ぎの epoch(動いている印より先に書く)。送り手は自分の見終えた epoch が追い付くまで送らない */
     /* unmount: 知らせを読み終えたかを見る(fs_node_quiet)。写しを取った時点の輪の書きの位置 */
     blk_done_fn       um_cb;                       /* ノード 0 が途中で止まったら、引き継いだ後に続ける */
     void             *um_arg;
     uint32_t          um_ep[FS_NODES_MAX];         /* 下りるように頼んだときの epoch + 1(変われば頼み直す)*/
     int               q_on;
-    uint32_t          q_n, q_w[FS_NODES_MAX + 1u][FS_NODES_MAX];
+    uint32_t          q_n, q_w[FS_NODES_MAX][FS_NODES_MAX];
     /* 拡張と縮小(fs_resize.c)*/
     fs_sz_t           sz __attribute__((aligned(64)));                          /* 公開した(確定した)大きさ */
     fs_sz_t           rq;                          /* 求め。seq が sz.seq より大きい間だけ有効 */
@@ -472,9 +469,14 @@ typedef struct fs_core {
     uint8_t        *jmem;            /* njb * (FS_TXN_MAX_BLOCKS + 2) * 4,160 */
     fs_use_t       *jb_own[FS_JBUFS_MAX];
     fs_use_t       *jb_last;         /* 最後に返した FS(待っている FS があれば譲る)*/
-    /* 送り手への知らせの輪が一杯のときの待ち */
+    /* 送り手への知らせの輪が一杯のときの待ち。ディレクトリが変わった知らせ(プロトコルのコア宛て)は subq、返す操作は送り手ごとの鎖
+     * (1 つの送り手が止まっても、ほかの送り手への返事を塞がない。段階 29.5a)*/
     uint32_t        subq_h, nsubq;
     fs_msg_t        subq[FS_SUBQ];
+    volatile uint64_t bq_w;          /* 鎖のある送り手 */
+    vfs_op_t       *bq_h[SMP_MAX_CORES], *bq_t[SMP_MAX_CORES];
+    /* 送り手ごとに、受けた操作と返した操作の数(書くのはこのノードのコアだけ。止まった送り手の流し切りを待つ)*/
+    volatile uint32_t sin[SMP_MAX_CORES], sdone[SMP_MAX_CORES];
     fs_use_t        use[FS_USES];    /* 0.. = 本体の FS、FS_SHS.. = スナップショット */
     fs_io_t        *ios;             /* nios 個 */
     uint32_t        nslots, nios, njb;   /* 1 ノードの取り分(g_fs_sz)*/
@@ -721,7 +723,6 @@ typedef struct fs {
         uint64_t msgs_in, msgs_out, msg_full;
         uint64_t pool_fills, fi_out, fi_in, fi_acks;
         uint64_t ops_in, ops_routed;
-        volatile uint64_t ops_done;   /* 送り手から受けて終えた操作(コア 0 の停止で流し切りを待つ、段階 12)*/
         uint64_t mk_remote, mk_local, mk_collide, rm_remote, fi_ino, only_fast, only_read;
         uint64_t lane_given, lane_got, lane_back, lane_viol, lane_max_us;   /* レーンを渡した・受けた・行き違いを返した・受け持ちでないのに読み書きした・渡すのに掛かった最長 */
    /* 作成・削除をほかのノードへ頼んだ(区切り 3)*/
@@ -914,12 +915,13 @@ int      fs_reap_step(fs_t *fs, vfs_op_t *op);       /* orphan の中身を解�
 
 /* ---- fs_ops.c(複数コア、段階 12)---- */
 void     fs_op_enqueue(fs_t *fs, vfs_op_t *op);      /* 操作の一覧へ入れる(ノードのコアで)*/
-int      fs_ops_gate_take(vfs_op_t *op);             /* 送り手: 門を通す(0 = 通った、印を付けた)*/
+int      fs_ops_gate_take(vfs_op_t *op);             /* 送り手: 門を通す(0 = 通った、印を付けた。op->p.snd の送り手のコアで)*/
+void     fs_ops_gate_serve(int all);                 /* プロトコルのコアで: ほかの送り手の聞いている門に答える(all = 頼みの印を見ずに全部)*/
 void     fs_ops_gate_release(vfs_op_t *op);
 void     fs_ops_dir_hook(uint64_t fsid, uint64_t ino, uint32_t origin);
 void     fs_ops_proto_hook(uint64_t fsid, uint64_t ino, uint32_t origin);   /* プロトコルの口へだけ(相方からの知らせ。段階 13.3)*/
 void     fs_ops_priv_reset(vfs_op_t *op);            /* 出し直す前に内側の状態を消す */
-void     fs_ops_gate_reset(void);                    /* コア 0 の停止: 門の印を全部外す */
+void     fs_ops_gate_reset(uint32_t snd);            /* 送り手のコアの停止: 門の印を全部外す */
 int      fs_mount_node(fs_sh_t *sh, uint32_t node, unsigned core, int recover, blk_done_fn cb, void *arg);
 int      fs_join_again(fs_sh_t *sh, uint32_t node, unsigned core);   /* 参加の途中で止まったノード: 別のコアで初めから */
 void     fs_unmount_again(fs_sh_t *sh);              /* unmount の途中でノード 0 が止まった: 引き継いだ後に続ける */
@@ -960,6 +962,7 @@ int      fs_snap_held(uint32_t i);                 /* fs_ops.c: 載せ直して�
 void     fs_ext_poll(void);                        /* fs_ops.c: 送り手のコアで、終わった運用の操作の cb を呼ぶ */
 int      fs_part_settled(fs_sh_t *sh);             /* fs_part_ready で、レーンも分け終えた */
 int      fs_node_sub_ready(unsigned sub_core);
+unsigned fs_node_sub_core(void);                   /* プロトコルのコア(送り手 0 の載っているコア)*/
 int      fs_ctl_resize(fs_t *fs, uint64_t nblk, blk_done_fn cb, void *arg);
 int      fs_alloc_release_bulk(fs_t *fs);          /* gv_nt で渡す AG の全部。0 = 渡してよい */
 int      fs_alloc_bulk_count(fs_t *fs, uint32_t nt);  /* 1 = 続き、0 = 数え終えた(gv_free・gv_n)*/

@@ -19,7 +19,7 @@
 
 fs_t g_fs[FS_MAX_MOUNTS];
 
-enum { W_NONE = 0, W_EVENT = 1, W_COMMIT = 2, W_IO = 3, W_PAR = 4, W_IOQ = 5, W_GATE = 6, W_MK = FS_W_MK };
+enum { W_NONE = 0, W_EVENT = 1, W_COMMIT = 2, W_IO = 3, W_PAR = 4, W_IOQ = 5, W_GATE = 6, W_MK = FS_W_MK, W_MKNM = FS_W_MKNM };
 extern uint32_t g_fs_io_depth;
 enum { ST_FINAL = 1000 };   /* 確定を待っている(答える直前)*/
 
@@ -373,9 +373,23 @@ vfs_dir_hook_t vfs_set_dir_hook(vfs_dir_hook_t h) { const vfs_dir_hook_t o = s_d
 
 /* ディレクトリを変える前の門と、変えている途中のディレクトリの表(段階 10、vfs_set_dir_gate / vfs_dir_busy)*/
 static vfs_dir_gate_t s_dir_gate;
-#define GATE_BUSY 64u
-static struct { uint64_t fsid, ino; uint32_t n; } s_busy[GATE_BUSY];
-static uint32_t s_busy_over;      /* 表に入らなかった数(0 でなければどのディレクトリも変えている途中と見る)*/
+/* 変えている途中のディレクトリの数: 送り手ごとの散らしの表(書くのはその送り手のコアだけ。段階 29.5a。前は送り手が 1 つで 64 個の表)。
+ * 別のディレクトリが同じ所に当たると「変えている途中」に見えるが、その間 delegation を渡さないだけ */
+#define GATE_H 4096u
+typedef struct { volatile uint16_t n[GATE_H]; } gate_busy_t;
+static gate_busy_t *s_busy;
+static uint32_t s_busy_n;
+/* delegation のあるディレクトリの数(vfs_dir_deleg)*/
+static volatile uint32_t s_dd_n[VFS_DD_N][GATE_H];
+/* 門(プロトコルの状態を見て、呼び戻しを出す)はプロトコルのコアでしか呼べない。ほかの送り手は、delegation がありそうなときだけ枠に置いて聞く。
+ * 枠の状態は 1 = 聞いている → 2 = 通ってよい / 3 = 待て。答える側が途中で止まっても、枠は 1 のままなので次のコアが答える */
+#define GATE_ASKS 16u
+typedef struct {
+    struct { vfs_op_t *volatile op; volatile uint32_t st; } a[GATE_ASKS];
+} __attribute__((aligned(64))) gate_ask_t;
+static gate_ask_t *s_ask;
+static volatile uint64_t s_ask_w[(SMP_MAX_CORES + 63u) / 64u];   /* 聞いている送り手 */
+static uint32_t gate_hash(uint64_t fsid, uint64_t ino) { return (uint32_t)(((fsid * 0x9E3779B97F4A7C15ull) ^ (ino * 0xC2B2AE3D27D4EB4Full)) >> 40) & (GATE_H - 1u); }
 static uint64_t s_gate_waits;     /* 門で待たせた回数(fs の表示)*/
 vfs_dir_gate_t vfs_set_dir_gate(vfs_dir_gate_t g) { const vfs_dir_gate_t o = s_dir_gate; s_dir_gate = g; return o; }
 uint64_t vfs_dir_gate_waits(void) { return s_gate_waits; }
@@ -421,39 +435,92 @@ static void busy_mark(const vfs_op_t *op, int add)
     const vfs_fh_t *k[2];
     const uint32_t n = gate_keys(op, k);
     for (uint32_t i = 0; i < n; i++) {
-        uint32_t j, freej = GATE_BUSY;
-        for (j = 0; j < GATE_BUSY; j++) {
-            if (s_busy[j].n && s_busy[j].fsid == k[i]->fsid && s_busy[j].ino == k[i]->ino) break;
-            if (!s_busy[j].n && freej == GATE_BUSY) freej = j;
-        }
-        if (add) {
-            if (j == GATE_BUSY) j = freej;
-            if (j == GATE_BUSY) { s_busy_over++; continue; }
-            s_busy[j].fsid = k[i]->fsid;
-            s_busy[j].ino = k[i]->ino;
-            s_busy[j].n++;
-        } else if (j < GATE_BUSY) s_busy[j].n--;
-        else if (s_busy_over) s_busy_over--;
+        volatile uint16_t *const b = &s_busy[op->p.snd].n[gate_hash(k[i]->fsid, k[i]->ino)];
+        __atomic_store_n(b, (uint16_t)(add ? *b + 1u : *b - 1u), __ATOMIC_RELEASE);
     }
 }
 
-/* 複数コア(段階 12): 門と表は送り手のコアで見る */
+void vfs_dir_deleg(uint32_t who, uint64_t fsid, uint64_t ino, int d)
+{
+    __atomic_fetch_add(&s_dd_n[who][gate_hash(fsid, ino)], (uint32_t)d, __ATOMIC_SEQ_CST);
+}
+void vfs_dir_deleg_clear(uint32_t who)
+{
+    for (uint32_t i = 0; i < GATE_H; i++) __atomic_store_n(&s_dd_n[who][i], 0u, __ATOMIC_RELAXED);
+}
+
+/* 複数コア(段階 12): 送り手のコアで。プロトコルのコアの送り手(0)は門を直に呼び、ほかの送り手(段階 29.5a)は、印を付けてから
+ * delegation の数を見て、0 でなければプロトコルのコアに聞く(聞いている間は印を付けたままなので、通してよいと答えた後に渡されない)*/
 int fs_ops_gate_take(vfs_op_t *op)
 {
-    if (gate_blocked(op)) return -1;
-    op->p.gate = 1;
+    const uint32_t s = op->p.snd;
+    if (s == 0u) {
+        if (gate_blocked(op)) return -1;
+        op->p.gate = 1;
+        busy_mark(op, 1);
+        return 0;
+    }
+    gate_ask_t *const q = &s_ask[s];
+    if (op->p.gate == 2u) {
+        volatile uint32_t *const st = &q->a[op->p.gslot].st;
+        const uint32_t v = __atomic_load_n(st, __ATOMIC_ACQUIRE);
+        if (v == 1u) return -1;
+        __atomic_store_n(st, 0u, __ATOMIC_RELEASE);
+        if (v == 2u) { op->p.gate = 1; return 0; }
+        busy_mark(op, 0);
+        op->p.gate = 0;
+        return -1;   /* 次に見るときにまた聞く */
+    }
+    const vfs_fh_t *k[2];
+    const uint32_t n = gate_keys(op, k);
+    uint32_t dd = 0;
     busy_mark(op, 1);
-    return 0;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t h = gate_hash(k[i]->fsid, k[i]->ino);
+        for (uint32_t w = 0; w < VFS_DD_N; w++) dd |= __atomic_load_n(&s_dd_n[w][h], __ATOMIC_ACQUIRE);
+    }
+    if (dd == 0u) { op->p.gate = 1; return 0; }
+    for (uint32_t i = 0; i < GATE_ASKS; i++) {
+        if (q->a[i].st) continue;
+        op->p.gate = 2;
+        op->p.gslot = (uint8_t)i;
+        q->a[i].op = op;
+        __atomic_store_n(&q->a[i].st, 1u, __ATOMIC_RELEASE);
+        __atomic_fetch_or(&s_ask_w[s / 64u], 1ull << (s & 63u), __ATOMIC_ACQ_REL);
+        return -1;
+    }
+    busy_mark(op, 0);
+    return -1;
 }
-/* コア 0 の停止(段階 12): 送り手を移すとき、古い操作が付けた印を全部外す */
-void fs_ops_gate_reset(void)
+void fs_ops_gate_serve(int all)
 {
-    kmemset(s_busy, 0, sizeof(s_busy));
-    s_busy_over = 0;
+    for (uint32_t w = 0; w < (s_busy_n + 63u) / 64u; w++) {
+        if (!all && __atomic_load_n(&s_ask_w[w], __ATOMIC_RELAXED) == 0u) continue;
+        uint64_t m = __atomic_exchange_n(&s_ask_w[w], 0u, __ATOMIC_ACQ_REL);
+        if (all) m = ~0ull;
+        for (; m; m &= m - 1u) {
+            const uint32_t s = w * 64u + (uint32_t)__builtin_ctzll(m);
+            if (s >= s_busy_n) break;
+            for (uint32_t i = 0; i < GATE_ASKS; i++) {
+                if (__atomic_load_n(&s_ask[s].a[i].st, __ATOMIC_ACQUIRE) != 1u) continue;
+                uint32_t one = 1u;
+                const uint32_t ans = gate_blocked(s_ask[s].a[i].op) ? 3u : 2u;
+                (void)__atomic_compare_exchange_n(&s_ask[s].a[i].st, &one, ans, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);   /* 送り手が止まって枠が空いたら書かない */
+            }
+        }
+    }
+}
+/* 送り手のコアの停止(段階 12): 古い操作が付けた印を全部外す。プロトコルのコア(0)なら、立て直すので delegation も無い */
+void fs_ops_gate_reset(uint32_t snd)
+{
+    for (uint32_t i = 0; i < GATE_H; i++) s_busy[snd].n[i] = 0;
+    for (uint32_t i = 0; i < GATE_ASKS; i++) __atomic_store_n(&s_ask[snd].a[i].st, 0u, __ATOMIC_RELEASE);
+    if (snd == 0u) for (uint32_t w = 0; w < VFS_DD_N; w++) vfs_dir_deleg_clear(w);
 }
 void fs_ops_gate_release(vfs_op_t *op)
 {
-    if (op->p.gate) { busy_mark(op, 0); op->p.gate = 0; }
+    if (op->p.gate == 1u) { busy_mark(op, 0); op->p.gate = 0; }
 }
 /* 送り手のコアで呼ぶ。自分のプロトコルの口と、相方(段階 13.3、相方の客の delegation)へ */
 void fs_ops_dir_hook(uint64_t fsid, uint64_t ino, uint32_t origin)
@@ -467,8 +534,9 @@ void fs_ops_proto_hook(uint64_t fsid, uint64_t ino, uint32_t origin) { if (s_dir
 
 int vfs_dir_busy(uint64_t fsid, uint64_t ino)
 {
-    if (s_busy_over) return 1;
-    for (uint32_t j = 0; j < GATE_BUSY; j++) if (s_busy[j].n && s_busy[j].fsid == fsid && s_busy[j].ino == ino) return 1;
+    const uint32_t h = gate_hash(fsid, ino);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    for (uint32_t s = 0; s < s_busy_n; s++) if (__atomic_load_n(&s_busy[s].n[h], __ATOMIC_ACQUIRE)) return 1;
     return 0;
 }
 
@@ -1307,6 +1375,9 @@ void fs_ops_cmem(cmem_t *m, const fs_sizes_t *z)
 {
     CMEM(m, s_ig, (size_t)m->nnodes << z->ig_bits, "FS: inode の世代の覚え");
     CMEM(m, s_mk, m->nnodes, "FS: ほかのノードへの作成の頼み");
+    CMEM(m, s_busy, m->ncores, "FS: 変えている途中のディレクトリ");
+    CMEM(m, s_ask, m->ncores, "FS: 門への問い合わせ");
+    if (m->base) s_busy_n = m->ncores;
 }
 
 /* 頼んだ操作が出し直された(引き継ぎ)などで、枠を見ている操作が居ない */
@@ -1345,12 +1416,14 @@ static void mk_put(fs_t *fs, vfs_op_t *op)
     fs_wake(fs);   /* 同じ名前を待っているもの */
 }
 
-static int mk_busy(const fs_t *fs, uint64_t dino, uint64_t cookie, const vfs_op_t *op)
+uint32_t g_fs_test_mkprio;   /* 試験: 1 = 同じ名前の作成を待つ操作も「一番古い操作」に数える(U23 の前の形、`fs mkprio 1`。陰性対照)*/
+/* 同じ名前の作成を頼んでいる枠があれば、その番号 + 1 */
+static uint32_t mk_busy(const fs_t *fs, uint64_t dino, uint64_t cookie, const vfs_op_t *op)
 {
     const fs_mkslot_t *t = s_mk[fs->cn];
     for (uint32_t i = 0; i < FS_MKSLOTS; i++) {
         const fs_mkslot_t *m = &t[i];
-        if (m->state != 0 && m->parent != op && !mk_orphan(m) && m->sh == fs->sh && m->dino == dino && m->cookie == cookie) return 1;
+        if (m->state != 0 && m->parent != op && !mk_orphan(m) && m->sh == fs->sh && m->dino == dino && m->cookie == cookie) return i + 1u;
     }
     return 0;
 }
@@ -1504,7 +1577,17 @@ static int op_make(fs_t *fs, vfs_op_t *op)
     const fs_key_t dk = cookie;
     uint32_t itgt = make_target(fs, type, dp->ino, cookie);
     fs_mkslot_t *ms = (fs_mkslot_t *)op->p.mk;
-    if (ms == NULL && fs->multi && mk_busy(fs, dp->ino, cookie, op)) WAIT_EVENT(fs, op);   /* 同じ名前を頼んでいる途中 */
+    const uint32_t same = ms == NULL && fs->multi ? mk_busy(fs, dp->ino, cookie, op) : 0u;
+    if (same) {
+        /* 同じ名前を頼んでいる途中: その枠が空くまで待つ。前はどの知らせでも起き、起きるたびに古い番号でディレクトリのトークンを
+         * 取り直しては待ちに戻って返していたので、ほかのノードが進めなくなった(U23)*/
+        if (g_fs_test_mkprio) WAIT_EVENT(fs, op);
+        op->p.wait = W_MKNM;
+        op->p.wait_gen = same - 1u;
+        op->p.wait_txn = cookie;
+        op->p.why = __LINE__;
+        return 0;
+    }
     if (ms == NULL && itgt != FS_INO_ANY && itgt != (uint32_t)fs->node) {
         /* 受け持ちのノードへ頼む(区切り 3)。頼めなければ自分の範囲に作る */
         if (n_inh > FS_MK_ACES || !fs_node_up(fs->sh, itgt) || (ms = mk_get(fs)) == NULL) {
@@ -3001,6 +3084,10 @@ static int runnable(fs_t *fs, vfs_op_t *op)
 {
     switch (op->p.wait) {
     case W_EVENT:  return op->p.wait_gen != fs->event_gen;
+    case W_MKNM: {
+        const fs_mkslot_t *m = &s_mk[fs->cn][op->p.wait_gen];
+        return m->state == 0 || mk_orphan(m) || m->sh != fs->sh || m->cookie != op->p.wait_txn;
+    }
     case W_COMMIT: return fs->committed_seq >= op->p.wait_txn || fs->failed;
     case W_IO:     return op->p.io_pending == 0;
     case W_IOQ:    return op->p.io_pending < g_fs_io_depth;   /* 出している区間の I/O が深さより少なくなった(段階 10)*/
@@ -3060,7 +3147,7 @@ void fs_op_enqueue(fs_t *fs, vfs_op_t *op) { list_add(fs, op); }
 /* 出し直す前に内側の状態を消す(送り手の印は残す。段階 12)*/
 void fs_ops_priv_reset(vfs_op_t *op)
 {
-    const uint8_t fnode = op->p.fnode, gate = op->p.gate, snap = op->p.snap;
+    const uint8_t fnode = op->p.fnode, gate = op->p.gate, snap = op->p.snap, snd = op->p.snd;
     void *const sh = op->p.sh;
     const uint32_t origin = op->p.origin;
     const uint64_t t = op->p.t_submit, ftag = op->p.fwd_tag, oino = op->p.only_ino, ogen = op->p.only_gen;
@@ -3071,6 +3158,7 @@ void fs_ops_priv_reset(vfs_op_t *op)
     op->p.routed = 1;
     op->p.fnode = fnode;
     op->p.snap = snap;
+    op->p.snd = snd;
     op->p.sh = sh;
     op->p.gate = gate;
     op->p.origin = origin;
@@ -3255,7 +3343,10 @@ static int fs_step1(fs_t *fs, int *busy)
     if (!fs->use->on && fs->ops_head == NULL) { if (fs->abandon) fs->abandon = fs->mounted = fs->tok_ready = 0; return 1; }
     if (fs->abandon) {
         /* 捨てる: 操作を捨て、出した I/O の完了を待つ(ufs_abandon が待つ)*/
-        while (fs->ops_head) list_remove(fs, fs->ops_head);
+        while (fs->ops_head) {
+            if (fs->ops_head->p.routed) fs->cr->sdone[fs->ops_head->p.snd]++;   /* 受けた数と合わせる */
+            list_remove(fs, fs->ops_head);
+        }
         fs->failed = 1;
         fs->mounted = 0;
         fs->tok_ready = 0;
@@ -3512,6 +3603,12 @@ int vfs_fsid_ok(vfs_fs_t id, uint64_t fsid)
 int vfs_submit(vfs_fs_t id, vfs_op_t *op)
 {
     id = vfs_fwd_local(id);   /* 段階 13.4: 引き継いだ FS は自分の FS へ */
+    const int one = vfs_fwd_remote(id) || fs_node_count() <= 1u;
+    if (one && smp_core_index() != fs_node_sub_core()) {   /* 転送と、ノードが 1 つの FS は、プロトコルのコアの状態を直に触る(段階 29.5a)*/
+        static int warned;
+        if (!warned) { warned = 1; osal_log(OSAL_LOG_ERR, "fs: vfs_submit がコア %u から呼ばれた(この FS はコア %u だけ)\n", smp_core_index(), fs_node_sub_core()); }
+        return -VFS_EINVAL;
+    }
     if (vfs_fwd_remote(id)) return vfs_fwd_submit(id, op);   /* 所有者でない FS: 所有者へ転送(段階 13.3)*/
     if (id >= FS_MAX_MOUNTS || op == NULL || op->type <= 0 || op->type >= VFS_OP_MOUNT_) return -VFS_EINVAL;
     if (op->type >= VFS_OP_LOCK && op->type <= VFS_OP_SHARE) return -VFS_EINVAL;   /* 自分の FS のロック・共有の予約は vfs_lock_* / vfs_share_* を直に */
