@@ -22,6 +22,7 @@
  *   クッキーは項目が変わっても変わらない(消しても他の項目の key は動かない)。"." と ".." は持たない(クッキー 1 / 2 で返す)。
  * ===============================================================*/
 #include <stdint.h>
+#include "osal.h"   /* SMP_MAX_CORES */
 
 #define FS_BLOCK        4096u
 #define FS_BLOCK_LBAS   8u
@@ -40,7 +41,8 @@
  *             拡張の上限の既定を初めの容量の 128 倍にして、AG の数を増やす(段階 29.1)*/
 #define FS_DRAFT        8u
 #define FS_SB2_BLK      4095u
-/* inode のレーンの数(スーパーブロックの nlanes)。レーン l はノード l * ノードの数 / nlanes が受け持つ */
+/* inode のレーンの数(スーパーブロックの nlanes)。受け持つノードは mount のときに l * ノードの数 / nlanes で決め、
+ * 動いている間に変わる(メモリだけの表 sh->lane。段階 29.3b)*/
 #define FS_LANES_MIN    64u
 #define FS_LANES_MAX    256u
 #define FS_LANES_DEF    256u
@@ -49,7 +51,7 @@
  * ジャーナルと解放の記録をコアごとに持ち、AG の記述子を 1 ブロックに 1 つにした(AG の持ち主のコアだけが書く)。
  * メタデータのブロックの頭の gen は**全部のコアで通しの番号(stamp)**にした: 同じブロックの写しが複数のジャーナルに残っても、
  * 番号の大きいほうが新しい(5.3 の「6c の前に解くこと」の (4))。版 1 のボリュームは mount で断る(mkfs し直す)*/
-#define FS_NODES_MAX    8u        /* 同時に動くノードの数の上限(メモリの中の表の大きさ。ディスクの形とは関係が無い)*/
+#define FS_NODES_MAX    SMP_MAX_CORES        /* 同時に動くノードの数の上限(メモリの中の表の大きさ。ディスクの形とは関係が無い)*/
 /* 組(段階 29.1)= ジャーナル 1 本 + ノードの記録 1 ブロック + 解放の記録 FS_FI_BLOCKS ブロック。数(nsets)は mkfs が決める。
  * 組の番号はノードの番号ではない: mount のたびに割り当てる(fs_int.h の fs_set_of)。mount は、ノードの数に関係なく
  * 全部の組を再生して空にするので、ノードの数を変えて mount してよい */
@@ -57,7 +59,7 @@
 #define FS_SETS_MAX     64u
 #define FS_SETS_BIG_BLOCKS (1ull << 23)   /* 32 GiB 以上のボリュームは初めから 64 組 */
 #define FS_FI_BLOCKS    4u        /* 1 組の解放の記録(ほかのコアの AG のブロックを解放した印)のブロック数 */
-_Static_assert(FS_NODES_MAX <= FS_SETS_MIN, "ノードは 1 つずつ組を持つ");
+_Static_assert(FS_NODES_MAX <= FS_SETS_MAX, "ノードは 1 つずつ組を持つ");   /* 組のほうが少ない FS には、組の数のノードだけが参加する */
 
 /* ---- メタデータのブロックの頭 ---- */
 typedef struct {

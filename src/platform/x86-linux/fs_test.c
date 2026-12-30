@@ -954,14 +954,16 @@ int fs_crash_test(uint32_t seed, int nops, int stride)
     return ok ? 0 : 1;
 }
 
-/* fsnodechg <種> <操作> <k の間隔> [few]: n1 ノードで使って落とした像を n2 ノードで mount する(段階 29.1)。few = 陰性対照: 今の
- * ノードの数の組だけを再生すると、使われていた残りの組の確定した変更が消えること */
-int fs_nodechg_test(uint32_t seed, int nops, int stride, int few)
+/* fsnodechg <種> <操作> <k の間隔> [few | big]: n1 ノードで使って落とした像を n2 ノードで mount する(段階 29.1)。few = 陰性対照: 今の
+ * ノードの数の組だけを再生すると、使われていた残りの組の確定した変更が消えること。
+ * big = 14 ノードと 4 ノードの間(段階 29.3。14 コア以上で起動し、64 組にして使う)*/
+int fs_nodechg_test(uint32_t seed, int nops, int stride, int few, int big)
 {
-    static const uint8_t P[4][2] = { { 8, 1 }, { 8, 4 }, { 1, 8 }, { 4, 8 } };
+    static const uint8_t PS[4][2] = { { 8, 1 }, { 8, 4 }, { 1, 8 }, { 4, 8 } }, PB[2][2] = { { 14, 4 }, { 4, 14 } };
+    const uint8_t (*P)[2] = big ? PB : PS;
     extern int g_fs_test_replay_few;
     int bad = 0;
-    for (int i = 0; i < (few ? 1 : 4); i++) {
+    for (int i = 0; i < (few ? 1 : big ? 2 : 4); i++) {
         s_chg_sets = s_chg_txns = s_chg_fi = s_chg_imgs = 0;
         s_crash_n1 = P[i][0];
         s_crash_n2 = P[i][1];
@@ -1214,7 +1216,8 @@ int fs_conc_test(uint32_t seed, int nfiles, int rounds)
         }
         nops_total += (uint64_t)n;
     }
-    const uint64_t commits = commits_all() - commits0;
+    /* 引き継いだノードの統計は 0 からになる: 引くと負になりうるので、そのときは全体の数で見る */
+    const uint64_t commits1 = commits_all(), commits = commits1 >= commits0 ? commits1 - commits0 : commits1;
     const int e = compare_fs(&s_m, NULL, -1, 0);
     stat_show();
     if (fs_node_count() > 1u) fs_node_dump(FS_SH0, uart_printf);
@@ -1226,8 +1229,10 @@ int fs_conc_test(uint32_t seed, int nfiles, int rounds)
                 (unsigned long long)nops_total, bad_status, (unsigned long long)commits, per10 / 10u, per10 % 10u,
                 e, u, fk ? "誤りあり" : "誤り無し");
     if (viol) uart_printf("  NG トークンの破れ %u 回\n", viol);
-    const int ok = bad_status == 0 && e == 0 && u == 0 && fk == 0 && commits < nops_total && viol == 0;
-    uart_printf("[fsconc] %s\n", ok ? "合格(まとめて確定した)" : "不合格");
+    /* まとめて確定したかは、1 ノードに 4 ファイル以上あるときだけ見る(少ないと、まとめる相手が居ない。段階 29.3)*/
+    const int few = (uint32_t)nfiles < 4u * FS_SH0->nn;
+    const int ok = bad_status == 0 && e == 0 && u == 0 && fk == 0 && (few || commits < nops_total) && viol == 0;
+    uart_printf("[fsconc] %s\n", !ok ? "不合格" : few ? "合格(まとめて確定したかは、ファイルが少ないので見ていない)" : "合格(まとめて確定した)");
     return ok ? 0 : 1;
 }
 
@@ -3111,7 +3116,7 @@ int fs_max_test(uint32_t nfs, uint32_t ms, int stop)
     memset(s_mf, 0, sizeof(s_mf));
     fs_test_init();
     uart_printf("[fsmax] FS %u 個、%u ノード、キャッシュ 1 ノード %u MiB、fs_t %u、固定の表(FS の状態 %u MiB、トークン %u MiB、AG %u MiB)\n", nfs, fs_node_cfg_count(), s_cache_mib,
-                (unsigned)sizeof(fs_t), (unsigned)((sizeof(fs_t) * g_fs_sz.nodes * FS_SHS) >> 20), (unsigned)(((size_t)FS_TOK_CHUNKS * FS_TOK_CHUNK * 8u) >> 20),
+                (unsigned)sizeof(fs_t), (unsigned)((sizeof(fs_t) * g_fs_sz.nodes * FS_SHS) >> 20), (unsigned)(((size_t)FS_TOK_CHUNKS * FS_TOK_CHUNK * sizeof(fs_tok_t)) >> 20),
                 (unsigned)(((size_t)FS_AGC_N * FS_AGC_AGS * (sizeof(fs_agt_t) + 1u)) >> 20));
     uint64_t t = timer_now();
     for (uint32_t i = 0; i < nfs; i++) {
@@ -4036,8 +4041,8 @@ int fs_mkfs_test(int noclear)
 
 static int sp_parse(const char *s)
 {
-    static const char *const nm[] = { "", "step", "dirty", "copy", "home", "yield", "any", "give", "gift", "size", "merge", "unmap" };
-    for (int i = 1; i <= FS_SP_UNMAP; i++) if (!strcmp(s, nm[i])) return i;
+    static const char *const nm[] = { "", "step", "dirty", "copy", "home", "yield", "any", "give", "gift", "size", "merge", "unmap", "lgive", "lane", "laned" };
+    for (int i = 1; i < FS_SP_N; i++) if (!strcmp(s, nm[i])) return i;
     return atoi(s);
 }
 
@@ -4062,9 +4067,9 @@ void fs_cmd(const char *args)
 {
     char buf[256];
     snprintf(buf, sizeof(buf), "%s", args ? args : "");
-    char *tok[12];
+    char *tok[FS_NODES_MAX + 4u];
     int n = 0;
-    for (char *t = strtok(buf, " "); t && n < 12; t = strtok(NULL, " ")) tok[n++] = t;
+    for (char *t = strtok(buf, " "); t && n < (int)(sizeof(tok) / sizeof(tok[0])); t = strtok(NULL, " ")) tok[n++] = t;
     if (n == 0 || !strcmp(tok[0], "help")) {
         uart_printf("fs mkfs | mount | umount | fsck | stat | nojournal on|off | nowait on|off   (試験のボリューム %u)\n"
                     "fsmodel <種> <回数> [比較の間隔]、fscrash <種> <回数> [k の間隔]、fstorn <種> <回数>\n", s_T);
@@ -4130,6 +4135,11 @@ void fs_cmd(const char *args)
         if (n > 4) g_fs_test_nosum = (uint32_t)atoi(tok[4]);
         uart_printf("fs hot: 組 %u 枚、枠 %u 枚、捨てる %u、要約を直さない %u\n", g_fs_hot_max, g_fs_bfr_max, g_fs_test_bmdrop, g_fs_test_nosum);
     }
+    else if (!strcmp(tok[0], "laneshake")) { g_fs_lane_shake = n > 1 ? (uint32_t)atoi(tok[1]) : 0u; uart_printf("fs laneshake %u us\n", g_fs_lane_shake); }
+    else if (!strcmp(tok[0], "lanenodrain")) { g_fs_lane_nodrain = n > 1 ? (uint32_t)atoi(tok[1]) : 0u; uart_printf("fs lanenodrain %u\n", g_fs_lane_nodrain); }
+    else if (!strcmp(tok[0], "lanestale")) { g_fs_lane_stale = n > 1 ? (uint32_t)atoi(tok[1]) : 0u; uart_printf("fs lanestale %u\n", g_fs_lane_stale); }
+    else if (!strcmp(tok[0], "lanebal")) { g_fs_lane_nobal = n > 1 && atoi(tok[1]) == 0; uart_printf("fs lanebal %u\n", !g_fs_lane_nobal); }
+    else if (!strcmp(tok[0], "toknoreg")) { extern uint32_t g_fs_tok_noreg; g_fs_tok_noreg = n > 1 ? (uint32_t)atoi(tok[1]) : 0u; uart_printf("fs toknoreg %u\n", g_fs_tok_noreg); }   /* 段階 29.3: 陰性対照 */
     else if (!strcmp(tok[0], "agsettle")) {   /* 段階 12: 知らせる前に止まった譲り渡しを代わりに知らせるか */
         extern uint32_t g_fs_ag_settle;
         if (n > 1) g_fs_ag_settle = (uint32_t)atoi(tok[1]);
@@ -4451,15 +4461,15 @@ int fs_gate_test(int nogate)
 }
 
 /* 固定のメモリの計算(段階 29.2、`memplan <コアの数> [ノードの数]`): 起動時の切り分けと同じ関数に数だけを渡す。cut = そのうち FS の分。
- * ノードが 9 個以上のときの「常に持つ分」は 29.3 で作るので、設計値(1 組 16 KiB)を足す */
+ * sh = FS ごとの共有の状態(ノードごとの配列を含む)*/
 size_t fs_memplan(unsigned cores, unsigned nodes, size_t cut)
 {
     fs_sizes_t z;
     fs_sizes(&z, cores, nodes, nodes);
-    const size_t io = fs_core_io_bytes(&z) * nodes, st = sizeof(g_fs), tok = (size_t)FS_TOK_CHUNKS * FS_TOK_CHUNK * 8u,
-                 ag = (size_t)FS_AGC_N * FS_AGC_AGS * (sizeof(fs_agt_t) + 1u), keep = nodes > FS_NODES_MAX ? (size_t)FS_SHS * nodes * 16384u : 0u;
+    const size_t io = fs_core_io_bytes(&z) * nodes, st = sizeof(g_fs), tok = (size_t)FS_TOK_CHUNKS * FS_TOK_CHUNK * sizeof(fs_tok_t),
+                 ag = (size_t)FS_AGC_N * FS_AGC_AGS * (sizeof(fs_agt_t) + 1u), keep = sizeof(g_fs_sh);
     uart_printf("  1 ノードの取り分: 枠 %u、I/O %u、組み立て %u、解放待ち %u、世代の覚え 2^%u、輪の深さ %u\n", z.slots, z.ios, z.jbufs, z.bfr, z.ig_bits, z.ring);
-    uart_printf("  FS の固定のメモリ: 切り分け %llu + 枠と組み立て %llu + 本体の状態 %llu + トークン %llu + AG %llu + 常に持つ分(設計値)%llu = %llu MiB(キャッシュは別)\n",
+    uart_printf("  FS の固定のメモリ: 切り分け %llu + 枠と組み立て %llu + 本体の状態 %llu + トークン %llu + AG %llu + FS ごとの共有の状態 %llu = %llu MiB(キャッシュは別)\n",
                 (unsigned long long)(cut >> 20), (unsigned long long)(io >> 20), (unsigned long long)(st >> 20), (unsigned long long)(tok >> 20),
                 (unsigned long long)(ag >> 20), (unsigned long long)(keep >> 20), (unsigned long long)((cut + io + st + tok + ag + keep) >> 20));
     return cut + io + st + tok + ag + keep;

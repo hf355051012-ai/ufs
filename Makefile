@@ -11,7 +11,7 @@
 #   --gc-sections       到達しない関数をリンクから落とす
 
 CC      := gcc
-CFLAGS  := -Wall -Wextra -O2 -ffunction-sections -fdata-sections -MMD -MP \
+CFLAGS  := -Wall -Wextra -O2 -mcx16 -ffunction-sections -fdata-sections -MMD -MP \
            -Iinclude -Isrc -Isrc/klib -Isrc/proto/rpc -Isrc/proto/nfs3 -Isrc/proto/nfs4 -Isrc/proto/smb -Isrc/proto/krb5 -Isrc/fs -Isrc/vfs -Isrc/platform/x86-linux -msse4.2 -mpclmul -pthread -D_GNU_SOURCE
 HARDEN_CFLAGS  := -fstack-protector-strong -fstack-clash-protection -fcf-protection=full -fPIE \
                   -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3

@@ -120,7 +120,7 @@ void fs_size_step(fs_t *fs)
     if (fs->node == 0 && ld(&fs->sh->live.seq) != fs->sz_seq && fs_size_current(fs)) {
         if (fs->multi) {
             if (!fs_node_all_up(fs->sh)) return;
-            for (uint32_t k = 0; k < fs_node_count(); k++) if (ld(&fs->sh->sz_ack[k]) != fs->sz_seq) return;
+            for (uint32_t k = 0; k < fs->sh->nn; k++) if (ld(&fs->sh->sz_ack[k]) != fs->sz_seq) return;
         }
         live_set(fs->sh, &fs->sbc);
     }

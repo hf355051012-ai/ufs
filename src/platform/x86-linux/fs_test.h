@@ -5,7 +5,7 @@
 /* FS の試験(PLAN.md 7 章の段階 2)。0 = 合格 */
 int  fs_model_test(uint32_t seed, int nops, int check_every);
 int  fs_crash_test(uint32_t seed, int nops, int stride);
-int  fs_nodechg_test(uint32_t seed, int nops, int stride, int few);   /* 段階 29.1。落とした後にノードの数を変えて mount する */
+int  fs_nodechg_test(uint32_t seed, int nops, int stride, int few, int big);   /* 段階 29.1。落とした後にノードの数を変えて mount する */
 int  fs_lane_test(int nfiles, int phase);   /* レーン(段階 16.2)*/
 int  fs_orph_test(int nfiles);
 int  fs_name_test(uint32_t seed, int rounds);

@@ -1061,6 +1061,7 @@ static void orphan_remove(fs_t *fs, uint64_t ino)
     for (uint32_t i = 0; i < fs->norphan; i++) {
         if (fs->orphan[i] == ino) {
             fs->orphan[i] = fs->orphan[--fs->norphan];
+            fs->orphan_far[i] = fs->orphan_far[fs->norphan];
             return;
         }
     }

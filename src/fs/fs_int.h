@@ -185,13 +185,15 @@ typedef struct {
 /* 枠の番号: ブロック = [0, 2^20)(番号の下 20 ビット)、inode = [2^20, 2^21)(番号の散らし)。前は両方が同じ 2^20 を分け合い、
  * inode の錠の枠とブロックの枠が偶然同じ番号になると、錠を持つ操作が無関係のブロックを返させずに止まった(4 ノードの SMB の
  * メタデータの測定で、ノード 3 の REAP の錠の inode 0x300002d3e の枠 = ブロック 30299 の枠)*/
-/* 表の大きさは FS ごとに違う(段階 17.1e): 前半 2^tok_bits 枠がブロック、後半が inode。置き場 64 MiB を 128 KiB ずつ渡す。
+/* 表の大きさは FS ごとに違う(段階 17.1e): 前半 2^tok_bits 枠がブロック、後半が inode。置き場 128 MiB を 256 KiB ずつ渡す。
  * ブロックの枠は「いちばん大きい表での枠」の上の桁なので、キャッシュの鎖(fs_bc.c の hslot)は表の大きさによらず長くならない */
-#define FS_TOK_BITS   20u                       /* 一番大きい表(16 MiB)*/
-#define FS_TOK_BITS_MIN 13u                     /* 一番小さい表(128 KiB)*/
-#define FS_TOK_CHUNK  (2u << FS_TOK_BITS_MIN)   /* 1 つの区画の語の数 */
+#define FS_TOK_BITS   20u                       /* 一番大きい表(32 MiB)*/
+#define FS_TOK_BITS_MIN 13u                     /* 一番小さい表(256 KiB)*/
+#define FS_TOK_CHUNK  (2u << FS_TOK_BITS_MIN)   /* 1 つの区画の枠の数 */
 #define FS_TOK_CHUNKS 512u
 enum { TK_R = 1, TK_W = 2 };
+#define FS_W_MK 7   /* p.wait: ほかのノードに頼んだ inode の作成を待っている(fs_ops.c の W_MK)*/
+typedef struct { volatile uint64_t hold, st; } __attribute__((aligned(16))) fs_tok_t;   /* 1 枠(中身は fs_node.c の「トークン」)*/
 #define FS_WANTS      256u
 #define FS_YIELDS     256u
 #define FS_POOL       64u
@@ -234,7 +236,8 @@ typedef struct {
 } fs_mkslot_t;
 /* 試験で止める点(fsnode stop)*/
 enum { FS_SP_STEP = 1, FS_SP_DIRTY, FS_SP_COPY, FS_SP_HOME, FS_SP_YIELD, FS_SP_ANY, FS_SP_GIVE, FS_SP_GIFT, FS_SP_SIZE,
-       FS_SP_MERGE /* 節の併合の途中 */, FS_SP_UNMAP /* メタデータの UNMAP を出した直後 */ };
+       FS_SP_MERGE /* 節の併合の途中 */, FS_SP_UNMAP /* メタデータの UNMAP を出した直後 */,
+       FS_SP_LGIVE /* レーンを渡す印を立てた後 */, FS_SP_LANE /* 受け持ちの表を書き換える前 */, FS_SP_LANED /* 書き換えた後、知らせる前 */, FS_SP_N };
 #define FS_SP_F_MERGED 0x100   /* 併合が入った txn のときだけ止める(COPY・HOME・YIELD は、それが確定する・した後)。段階 16.5 */
    /* GIVE: AG を譲る途中(求めを取った後)。GIFT: 表を書き換えた後、知らせる前 */
 #define FS_OP_ST_FINAL 1000   /* fs_ops.c の ST_FINAL(確定を待っている)*/
@@ -324,20 +327,25 @@ typedef struct fs_sh {
     volatile uint8_t  gen;                         /* mount の世代(知らせに入れる)*/
     uint64_t          mid;                         /* mount ごとの通しの番号(inode の世代の覚え ig_t の鍵。全部の FS で重ならない)*/
     struct fs        *fsn[FS_NODES_MAX];           /* ノードごとの状態 */
-    uint64_t         *tok;                         /* トークンの表(2 << tok_bits 語。NULL = 1 ノードなので持たない)*/
+    fs_tok_t         *tok;                         /* トークンの表(2 << tok_bits 枠。NULL = 1 ノードなので持たない)*/
     uint32_t          tok_bits;
     uint32_t          tok_c0, tok_cn;              /* 置き場の中の区画 */
     uint32_t          agc_n;                       /* AG の表の区画の数 */
     uint16_t          agc[FS_MAX_AGS / FS_AGC_AGS];/* 区画の番号(0 = 無い)*/
     fs_own_t          own[FS_NODES_MAX];           /* ノードごとの空きの合計 */
+    uint32_t          nn;                          /* この FS に参加するノードの数 = min(働いているノード, 組, AG)(段階 29.3)*/
     uint32_t          set0, nlanes;                /* mount ごと: ノード 0 の組の番号、レーンの数(段階 29.1。ノード 0 の mount が決める)*/
+    /* レーンの受け持ちの表(段階 29.3b、fs_node.c の「レーンの受け持ち」)。下 8 ビット = 受け持つノード、上 8 ビット = 渡す先 + 1(0 = 渡して
+     * いない)。書くのは受け持つノードだけ。lane_gen は変えるたびに増やす */
+    volatile uint16_t lane[FS_LANES_MAX] __attribute__((aligned(64)));
+    volatile uint32_t lane_gen;
     /* 通しの番号(全部のノードが CAS / 加算で変える)*/
     volatile uint64_t stamp __attribute__((aligned(64)));   /* 写しの頭の gen */
     volatile uint64_t tkt __attribute__((aligned(64)));     /* 操作の古さの番号(1 = mount)*/
     volatile uint64_t prio[FS_NODES_MAX] __attribute__((aligned(64)));   /* 待っている一番古い操作の番号 */
     /* 周回(解放したメタデータの使い回し)*/
     volatile uint64_t round, round_req;
-    volatile uint32_t round_mask;
+    volatile uint64_t round_mask;
     /* ノードの状態 */
     volatile uint32_t state[FS_NODES_MAX] __attribute__((aligned(64)));
     volatile uint32_t host[FS_NODES_MAX];          /* 載っているコア */
@@ -472,6 +480,7 @@ extern int       g_fs_test_replay_short;
 extern uint32_t  g_fs_use_max_pct, g_fs_jbufs;   /* FS が 2 つ以上のときの 1 つの上限(%)、組み立ての場所の数(試験で減らす)*/
 
 /* ---- FS の実体 ---- */
+#define FS_LGS 16u   /* 1 つのノードが同時に渡すレーンの数 */
 typedef struct fs {
     /* ここから in_use の前までは、mount の消去で残す */
     fs_sh_t        *sh;              /* FS ごとの共有の状態 */
@@ -569,6 +578,10 @@ typedef struct fs {
     uint32_t        idle_n;          /* 続けて用事が無かった回数 */
     /* orphan(nlink 0 で中身の解放がまだ)*/
     uint64_t        orphan[FS_ORPHANS];
+    uint8_t         orphan_far[FS_ORPHANS];   /* 1 = 受け持ちのレーンと関係なく、このノードが片付ける(渡すレーンに付けない)*/
+    uint64_t        lscan[FS_LANES_MAX / 64u];   /* 消しかけの木から拾うレーン(orphan_ovf が立っている間)*/
+    int             lscan_far;           /* 受け持ちでないレーンからも、消したノードが片付ける印(FS_IF_RFAR)のものを拾う */
+    uint32_t        lscan_pos;           /* 次に見るレーン */
     uint32_t        norphan;
     int             orphan_ovf;          /* 一覧に載らなかったものがある: 空いたら消しかけの木から拾う */
     vfs_op_t        reap_op;
@@ -580,6 +593,16 @@ typedef struct fs {
     uint64_t        rsz_arg, rsz_hid, rsz_t0;
     vfs_op_t        rsz_op;              /* 拡張の txn(最後の AG の所有者)*/
     int             rsz_busy;
+    /* レーンの受け持ち(段階 29.3b)*/
+    uint32_t        lane_seen;           /* 取り込んだ表の番号 */
+    uint32_t        nmyl;                /* 受け持っていて、渡す途中でないレーン */
+    uint8_t         mylane[FS_LANES_MAX];
+    uint64_t        lknown[FS_LANES_MAX / 64u];
+    uint16_t        lane_ops[FS_LANES_MAX];   /* 受けて終えていない操作の数 */
+    struct { uint8_t lane, to; uint64_t t0; } lg[FS_LGS];   /* 渡す途中 */
+    uint32_t        nlg;
+    uint64_t        lane_t;              /* 最後に表の偏りを見た時刻 */
+    uint32_t        lane_rng;
     /* mount / unmount / freeze / thaw の操作と完了の知らせ(段階 7 で FS ごとに)*/
     vfs_op_t       *mount_op;
     vfs_op_t        ctl_op;
@@ -599,6 +622,7 @@ typedef struct fs {
     uint32_t        nwant;
     fs_yield_t      yld[FS_YIELDS];  /* ほかのコアに求められて返す途中のトークン */
     uint32_t        nyld;
+    uint32_t        yld_pos;         /* 次に見る位置(yield_step)*/
     struct { uint64_t blk; uint8_t ok; } pool[FS_POOL];   /* メタデータに使う空きブロックの予備(書きのトークンを先に取る)*/
     uint32_t        npool;
     int32_t         giving;          /* 譲っている途中の AG(-1 = 無し)*/
@@ -665,7 +689,9 @@ typedef struct fs {
         uint64_t pool_fills, fi_out, fi_in, fi_acks;
         uint64_t ops_in, ops_routed;
         volatile uint64_t ops_done;   /* 送り手から受けて終えた操作(コア 0 の停止で流し切りを待つ、段階 12)*/
-        uint64_t mk_remote, mk_local, mk_collide, rm_remote, fi_ino, only_fast, only_read;   /* 作成・削除をほかのノードへ頼んだ(区切り 3)*/
+        uint64_t mk_remote, mk_local, mk_collide, rm_remote, fi_ino, only_fast, only_read;
+        uint64_t lane_given, lane_got, lane_back, lane_viol, lane_max_us;   /* レーンを渡した・受けた・行き違いを返した・受け持ちでないのに読み書きした・渡すのに掛かった最長 */
+   /* 作成・削除をほかのノードへ頼んだ(区切り 3)*/
     } ns;
 } fs_t;
 
@@ -783,7 +809,7 @@ extern uint32_t g_fs_data_win;
 void     fs_free(fs_t *fs, uint64_t pblk, uint32_t len, int meta);
 /* 新しい inode の番号(版 4): 自分の受け持つレーンの次の番号。lane は fs_lane_pick() で選ぶ */
 #define FS_INO_ANY 0xFFFFFFFFu   /* make_target: ノードを選ばない(1 ノード)*/
-uint32_t fs_lane_pick(const fs_t *fs, uint64_t parent, uint64_t cookie);
+uint32_t fs_lane_pick(fs_t *fs, uint64_t parent, uint64_t cookie);
 /* どちらも 0 / FS_MISS(レーンの記録を読んでいる)/ -VFS_ENOSPC / -VFS_EIO。fs_peek_ino が 0 の後、同じ step の fs_alloc_ino は待たない */
 int      fs_alloc_ino(fs_t *fs, uint64_t *ino, uint32_t lane, vfs_op_t *op);
 int      fs_peek_ino(fs_t *fs, uint64_t *ino, uint32_t lane, vfs_op_t *op);
@@ -832,7 +858,7 @@ enum { TOK_INODE = 1, TOK_DIR = 2, TOK_AG = 3 };
 enum { TOK_READ = 1, TOK_WRITE = 2 };
 int      fs_tok_acquire(fs_t *fs, int kind, uint64_t id, int mode, vfs_op_t *op);
 void     fs_tok_release(fs_t *fs, int kind, uint64_t id);
-void     fs_orphan_add(fs_t *fs, uint64_t ino);
+void     fs_orphan_add(fs_t *fs, uint64_t ino, int far);
 void     fs_drop_link(fs_t *fs, vfs_op_t *op, fs_inode_t *ip, uint32_t icb, int is_dir);
 /* 消しかけの木(版 4): prep は txn の前(0 / FS_MISS / 負)、put / del は txn の中(すでに在る・無いはそのまま。0 / 負)*/
 int      fs_orph_prep(fs_t *fs, uint64_t ino, vfs_op_t *op);
@@ -937,6 +963,7 @@ int      fs_node_busy(const fs_t *fs);             /* ノードの間の用事�
 int      fs_node_others(const fs_sh_t *sh);        /* ほかに mount している(途中の)本体の FS がある */
 int      fs_node_tables_clear(fs_t *fs);           /* mount の初め: トークンの表を区切って消す。1 = 続きがある */
 int      fs_node_ag_map(fs_sh_t *sh, uint32_t nag); /* AG の表の置き場を nag 個分にする。1 = 続きがある、負 = 置き場が無い */
+void     fs_node_trim(fs_sh_t *sh, uint32_t n);      /* 参加するノードを n 個まで減らす */
 void     fs_node_tables_free(fs_sh_t *sh);         /* 下りた FS の表を置き場へ返す */
 uint32_t fs_pin_est(void);                         /* 1 つの FS が 1 ノードのキャッシュに持ち続けるブロックの数の見込み */
 /* 眠っている FS を起こす。fs_hot はノードのコアから、fs_kick はどのコアからでも(段階 17.1c)*/
@@ -952,6 +979,12 @@ fs_t    *fs_node_fs(fs_sh_t *sh, uint32_t k);
 int      fs_node_up(fs_sh_t *sh, uint32_t k);
 uint32_t fs_route_ino(const fs_sh_t *sh, uint64_t ino);
 uint32_t fs_route_lane(const fs_sh_t *sh, uint32_t lane);
+void     fs_lanes_init(fs_sh_t *sh);                    /* ノード 0 の mount が、参加するノードの数を決めた後 */
+void     fs_lanes_sync(fs_t *fs);                       /* 表が変わっていれば取り込む */
+/* 受け持っていて、渡す途中でもない */
+static inline int fs_lane_mine(const fs_t *fs, uint32_t lane) { return !fs->multi || (lane < fs->sh->nlanes && __atomic_load_n(&fs->sh->lane[lane], __ATOMIC_ACQUIRE) == (uint16_t)fs->node); }
+static inline int fs_lane_known(const fs_t *fs, uint32_t lane) { return (int)(fs->lknown[lane / 64u] >> (lane & 63u) & 1u); }
+extern uint32_t g_fs_lane_shake, g_fs_lane_nodrain, g_fs_lane_nobal, g_fs_lane_stale;   /* 試験 */
 uint64_t fs_stamp_next(fs_sh_t *sh);
 uint64_t fs_stamp_now(fs_sh_t *sh);
 void     fs_stamp_raise(fs_sh_t *sh, uint64_t v);
@@ -960,6 +993,7 @@ void     fs_node_round_want(fs_sh_t *sh, uint64_t r);
 void     fs_node_ckpt_done(fs_t *fs);
 int      fs_tok_blk_needed(fs_t *fs, uint64_t blk);
 int      fs_tok_get(fs_t *fs, uint32_t slot, int mode, vfs_op_t *op);   /* 0 / FS_MISS(求めて待つ)*/
+int      fs_tok_ahead(fs_t *fs, uint32_t slot);                         /* 先読み用に読みで取る。1 = 取れた */
 int      fs_tok_try(fs_t *fs, uint32_t slot, int mode);                 /* 1 = 持っている・取れた */
 int      fs_tok_held(fs_t *fs, uint32_t slot, int mode);
 int      fs_tok_steady(fs_t *fs, uint64_t blk);

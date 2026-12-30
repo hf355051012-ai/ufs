@@ -210,7 +210,7 @@ uint64_t fs_free_blocks_total(fs_t *fs)
 {
     if (fs->rdonly) return fs->ro_free;
     uint64_t n = 0;
-    for (uint32_t k = 0; k < FS_NODES_MAX; k++) n += own_get(fs, k);
+    for (uint32_t k = 0; k < fs->sh->nn; k++) n += own_get(fs, k);
     return n;
 }
 uint64_t fs_free_blocks(fs_t *fs)
@@ -861,16 +861,12 @@ void fs_busy_unmap_done(fs_t *fs, uint64_t blk, uint32_t len)
 
 /* 新しい inode のレーン(版 4): 受け持つレーンの中で、親のディレクトリごとに続いた 8 本(まで)に名前で散らす。
  * 同じディレクトリのファイルの inode が少ない葉に続いて入り、ノードの数を変えて mount しても 1 つのノードに寄らない */
-uint32_t fs_lane_pick(const fs_t *fs, uint64_t parent, uint64_t cookie)
+uint32_t fs_lane_pick(fs_t *fs, uint64_t parent, uint64_t cookie)
 {
-    uint32_t lo = 0, n = fs->sbc.nlanes;
-    if (fs->multi) {   /* fs_route_lane が自分になる範囲(レーンはノードより多いので空にならない)*/
-        const uint32_t nn = fs_node_count(), k = (uint32_t)fs->node;
-        lo = (k * n + nn - 1u) / nn;
-        n = ((k + 1u) * n + nn - 1u) / nn - lo;
-    }
-    const uint32_t h = (uint32_t)((parent * 0x9E3779B97F4A7C15ull) >> 40);
-    return lo + (h + (uint32_t)((cookie >> 16) & 7u)) % n;
+    const uint32_t h = (uint32_t)((parent * 0x9E3779B97F4A7C15ull) >> 40) + (uint32_t)((cookie >> 16) & 7u);
+    if (!fs->multi) return h % fs->sbc.nlanes;
+    fs_lanes_sync(fs);   /* 受け持ちは変わる(段階 29.3b)。最後の 1 本は渡さないので空にならない */
+    return fs->nmyl ? fs->mylane[h % fs->nmyl] : 0u;
 }
 
 /* レーンの記録(受け持つノードだけが読み書きする)を揃える。キャッシュの番号 / FS_MISS / -VFS_EIO。前は mount で全部を読んで固定していた。
