@@ -7,7 +7,7 @@
  * (vfio_nvme の SPEC 23.2)。ファイル側(SMB / NFS の運び手・FS)は 1 つのコア(ファイル側のコア)で
  * 動くので、その間を接続ごとの 2 本のリング(受信と送信。どちらも書き手 1 つ・読み手 1 つ)でつなぐ。
  *
- *   網のコア k(ジョブ "tcpq-k"): TCP の受信 -> 受信のリング、送信のリング -> TCP の短経路の非同期送信、
+ *   網のコア k(ジョブ "tcpq-k"): TCP の受信 -> 受信のリング、送信のリングと参照 -> tcp_send_ref_nowait()(写さず、待たない)、
  *                                   閉じる(tcp_close_begin / tcp_close_done)
  *   ファイル側のコア          : tcpq_accept / tcpq_recv / tcpq_send / tcpq_close
  *

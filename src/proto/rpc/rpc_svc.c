@@ -493,7 +493,7 @@ int rpc_svc_conn_call(uint64_t id, const void *msg, uint32_t len)
     svc_slot_t *sl = slot_get(c);
     if (sl == NULL) { s_cb_fail++; return -1; }
     kmemcpy(sl->rep + 4, msg, len);
-    slot_reply(sl, len);   /* 応答と同じ並びで送る(短経路)*/
+    slot_reply(sl, len);   /* 応答と同じ並びで送る */
     s_cb_sent++;
     return 0;
 }
@@ -534,7 +534,7 @@ uint32_t rpc_svc_tcp_drop_ip(uint32_t ip)
 
 #define RPC_SVC_TX_CHUNK (32u * 1024u)   /* 段階 10: 大きい応答を続けて送ると 64 KiB ずつでは step が 50 us を超えた */
 
-/* p[*off..len) を送信のリングへ写す(網のコアが MSS ずつ送る)。0 = 写し切った、1 = まだ(次の step)、-1 = 失敗 */
+/* p[*off..len) を送信のリングへ写す(網のコアがリングを指したまま、1 回に 32 KiB まで送る)。0 = 写し切った、1 = まだ(次の step)、-1 = 失敗 */
 static int send_bytes(svc_tcp_t *s, svc_conn_t *c, const uint8_t *p, uint32_t len, uint32_t *off, uint64_t t0)
 {
     while (*off < len) {
@@ -594,7 +594,7 @@ static int tls_ref_flush(svc_conn_t *c, svc_slot_t *sl, uint64_t t0)
     return c->tx_off >= sl->reply_len ? 0 : 1;
 }
 
-/* 並んだ応答を短経路で送る。TLS なら握手 / alert を先に、応答は 16 KiB までずつ暗号化して送る。
+/* 並んだ応答を tcpq へ渡す(網のコアが送る)。TLS なら握手 / alert を先に、応答は 16 KiB までずつ暗号化して送る。
  * 0 = 送り切った、1 = まだ(次の step)、-1 = 失敗 */
 static int conn_flush(svc_tcp_t *s, svc_conn_t *c, uint64_t t0)
 {
