@@ -13,6 +13,7 @@
  *   - delegation の呼び戻し・取り消し・CB_GETATTR(back channel を使うので)
  *   - どのコアからも操作を出せる FS でないもの(相手のコントローラが所有者の FS、ノードが 1 つの FS)
  * ===============================================================*/
+#include "vfs_undo.h"   /* 一番初めに(書き込みの記録。段階 29.6a)*/
 #include "nfs4_int.h"
 #include "vfs_part.h"
 #include "nfs3.h"
@@ -694,6 +695,8 @@ static int seq_slot(n4c_t *c, n4_session_t *s, n4_slot_t *sl, uint32_t seq, uint
     if (!cachethis) n4s_rc_put(sl);   /* 前の応答の塊を返す(cachethis なら同じ塊に書き直す。区切り E)*/
     sl->cached = 0;
     sl->seqid = seq;
+    vundo_keep(&c->sess, sizeof(c->sess));   /* n4_lost が見る(枠は記録を取る領域の外)*/
+    vundo_keep(&c->slot, sizeof(c->slot));
     c->sess = (int)(s - g_n4_session);
     c->sess_gen = g_n4_ses_gen[c->sess];
     c->slot = (int)slot;
@@ -727,10 +730,10 @@ static int op_sequence(n4c_t *c)
     /* スロットは busy を取った側だけが触る(同じスロットの要求が、別のコアの接続に来うる。段階 29.5c)。取れない = 処理中: 同じ通番の
      * 再送は DELAY、ほかは SEQ_MISORDERED(knfsd の check_slot_seqid と同じ)*/
     uint8_t zero = 0;
-    if (!__atomic_compare_exchange_n(&sl->busy, &zero, 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+    if (!__atomic_compare_exchange_n(&sl->busy, &zero, (uint8_t)(smp_core_index() + 1u), 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
         return done_err(c, __atomic_load_n(&sl->seqid, __ATOMIC_RELAXED) == seq ? NFS4ERR_DELAY : NFS4ERR_SEQ_MISORDERED);
     const int r = seq_slot(c, s, sl, seq, slot, cachethis);
-    if (c->slot < 0) __atomic_store_n(&sl->busy, 0u, __ATOMIC_RELEASE);   /* 新しい要求でなかった: 返す */
+    if (c->slot < 0) vundo_late8(&sl->busy, 0);   /* 新しい要求でなかった: 返す */
     return r;
 }
 
@@ -2760,6 +2763,7 @@ static int gdd_grant(n4c_t *c)   /* ディレクトリの区画のロックの�
             return done(c, NFS4_OK);
         }
         /* 数を足してから、変えている途中のものが無いのを見る(段階 29.5a。ほかのコアから出す操作は、数が 0 なら門に聞かない)*/
+        vundo_split();   /* FS の側の数えは戻せない */
         A_INC(g_n4_ndirdeleg);   /* 門(dd_dir_gate)はこの数が 0 なら見ないので、先に足す(段階 29.5c)*/
         vfs_dir_deleg(VFS_DD_NFS4, k.fsid, k.ino, 1);
         if (!vfs_dir_busy(k.fsid, k.ino)) dl = n4s_state_new(N4S_DELEG, ci, N4_OWNERS, &k, N4_STATES);
@@ -2952,9 +2956,10 @@ static void finish(n4c_t *c)
                 n4s_rc_put(sl);
                 sl->cached = 1;
             }
-            __atomic_store_n(&sl->busy, 0u, __ATOMIC_RELEASE);
+            vundo_late8(&sl->busy, 0);
         }
     }
+    vundo_keep(&c->finished, sizeof(c->finished));
     c->finished = 1;   /* 答えるのは区間を出てから(resume / nfs4_dispatch)*/
 }
 
@@ -3074,18 +3079,27 @@ static void resume(n4c_t *c, int at)
 
 /* 接続のコアが止まり、進めていた COMPOUND を捨てる(引き継いだコアで)。答えていないので、スロットを受ける前へ戻す: 客が繋ぎ直して同じ
  * 通番で送り直せば、もう一度行う(戻さないと、処理中のままで DELAY を返し続ける)*/
+int g_n4_lost_neg;    /* 陰性対照: 片付けた印を付けない(段階 29.6a の初めの形)*/
+int g_n4_lost_stop;   /* 試験: 次に片付けるコアを、片付けの中の n 個目の点で止める */
 static void n4_lost(rpc_call_t *call)
 {
     n4c_t *const c = (n4c_t *)(void *)call->proc;
     if (c->finished || c->sess < 0 || c->slot < 0) return;
     if (vsec_enter_wait() != 0) return;
+    if (__builtin_expect(g_n4_lost_stop != 0, 0) && smp_core_index() != 0u) { vundo_stop_at(smp_core_index(), (uint32_t)g_n4_lost_stop, NULL); g_n4_lost_stop = 0; }
     n4_session_t *const s = cur_sess(c);
     if (s) {
         n4_slot_t *const sl = &s->slot[c->slot];
+        /* 片付けているコアも止まりうる。確定した後で枠を返す前に止まると、次のコアがもう一度ここへ来る: 二度戻すと、客の通番と
+         * 合わなくなり、そのスロットの要求が終わらない */
+        if (!g_n4_lost_neg) {
+            vundo_keep(&c->finished, sizeof(c->finished));
+            c->finished = 1;
+        }
         n4s_rc_put(sl);
         sl->cached = 0;
         sl->seqid--;
-        __atomic_store_n(&sl->busy, 0u, __ATOMIC_RELEASE);
+        vundo_late8(&sl->busy, 0);
         s_st.lost++;
     }
     vsec_leave();

@@ -7,6 +7,7 @@
  * 開いたもの(open_t)は FileId(Persistent = 表の番号 | 世代 << 32、Volatile = 乱数)で引く。
  * 名前は UTF-8 で持ち、区切りは '/' に直す。
  * ===============================================================*/
+#include "vfs_undo.h"   /* 一番初めに(書き込みの記録。段階 29.6a)*/
 #include "smb_int.h"
 #include "smb2.h"
 #include "smb_share.h"
@@ -523,7 +524,7 @@ static void open_free(open_t *o)
     if (s_o_dl[i]) { s_o_dl[i] = 0; A_DEC(s_disc_n); }
     bit_off(s_odie, i, &s_odie_n);
     bit_off(s_odel, i, &s_odel_n);
-    kpool_put(s_odet, i);
+    kpool_off(s_odet, i);
     lk_drop_open(i, o->gen);
     ol_release(o);
     nt_release(o);
@@ -546,7 +547,7 @@ static open_t *open_new(smb_slot_t *sl, uint64_t *p, uint64_t *v)
     if (i >= SMB_OPENS) return NULL;
     open_t *o = &s_open[i];
     /* 前の一生の番号で見に来るコアが、作りかけのものを使わないように、世代を先に変えて、使っている印を最後に立てる */
-    __atomic_store_n(&o->gen, __atomic_add_fetch(&s_open_gen, 1u, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
+    __atomic_store_n(&o->gen, vundo_seq32(&s_open_gen), __ATOMIC_RELEASE);
     kmemset((uint8_t *)o + offsetof(open_t, vol), 0, sizeof(*o) - offsetof(open_t, vol));
     A_INC(s_open_n);
     (void)osal_random(&o->vol, sizeof(o->vol));
@@ -1791,7 +1792,7 @@ static void die_run(uint64_t t0, int all)
     const uint64_t now = osal_wallclock_ns();
     for (unsigned w = 0; w < SMB_OPENS / 64u; w++) while (s_odet[w]) {
         const uint32_t i = w * 64u + (unsigned)__builtin_ctzll(s_odet[w]);
-        kpool_put(s_odet, i);
+        kpool_off(s_odet, i);
         if (dur_keep(i, now)) bit_off(s_odie, i, &s_odie_n);
         if (!all && get_us_from(t0) >= SMB_REAP_US) return;
     }
@@ -3273,7 +3274,7 @@ static int sh_ask(smb_slot_t *sl, uint32_t a3, uint32_t dfl, uint32_t want, uint
 {
     vfs_op_t *op = &sl->r.shop;
     kmemset(op, 0, sizeof(*op));
-    do sl->r.sh_id = __atomic_add_fetch(&s_sh_seq, 1u, __ATOMIC_RELAXED); while (sl->r.sh_id == 0);
+    do sl->r.sh_id = vundo_seq32(&s_sh_seq); while (sl->r.sh_id == 0);
     op->fh = sl->r.op.out_fh;
     op->lk_owner = VFS_SOWN_SMB | sl->r.sh_id;
     /* データを触らない開きは、ほかの開きと共有モードで当たらない(share_one と同じ)。所有者の表の照らし(deny & access / access & deny)

@@ -9,6 +9,7 @@
  * CB_GETATTR は答えを待つ(呼んだ COMPOUND は答えか 5 秒の時間切れで続きへ)。CB_RECALL は答えを待たない(返すのは
  * 客の DELEGRETURN。返らなければ lease で取り消す = nfs4.c)。
  * ===============================================================*/
+#include "vfs_undo.h"   /* 一番初めに(書き込みの記録。段階 29.6a)*/
 #include "nfs4_int.h"
 #include "rpc_svc.h"
 #include "klib.h"
@@ -111,7 +112,7 @@ static int cb_send(n4_state_t *d, uint32_t kind, void (*done)(void *, int, uint6
     uint8_t msg[CB_MSG];
     xdr_enc_t e;
     xdr_enc_init(&e, msg, sizeof(msg));
-    cb->xid = __atomic_add_fetch(&s_xid, 1u, __ATOMIC_RELAXED);
+    cb->xid = vundo_seq32(&s_xid);
     put_head(&e, s, cb->xid, 2u);
     const nfs_export_t *x = nfs_export_get_gen(d->exp_id, d->exp_gen);
     uint8_t fh[NFS_FH_SIZE];
@@ -132,6 +133,7 @@ static int cb_send(n4_state_t *d, uint32_t kind, void (*done)(void *, int, uint6
         bm_set(bm, FATTR4_SIZE);
         n4a_put_bitmap(&e, bm);
     }
+    vundo_split();   /* 送ったものは取り消せない */
     cb->conn = s->back_conn;
     cb->kind = kind;
     cb->sent = timer_now();
@@ -158,6 +160,7 @@ static void finish(cb_t *cb, int ok, uint64_t change, uint64_t size)
 {
     void (*fn)(void *, int, uint64_t, uint64_t) = cb->done;
     void *ctx = cb->ctx;
+    if (fn) vundo_split();   /* 待っている処理を起こす: 二度起こさない */
     __atomic_store_n(&cb->in_use, 0, __ATOMIC_RELEASE);
     if (fn) fn(ctx, ok, change, size);
 }

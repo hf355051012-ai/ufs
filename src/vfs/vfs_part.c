@@ -1,6 +1,7 @@
 /* プロトコルの状態の受け持ちの表。説明は vfs_part.h */
 #include "vfs_part.h"
-#include "klock.h"
+#define VUNDO_SELF
+#include "vfs_undo.h"
 #include "osal.h"
 #include "vfs.h"
 
@@ -14,7 +15,7 @@ static uint64_t s_moved;
 typedef struct { volatile uint32_t own; uint32_t depth; } __attribute__((aligned(64))) plock_t;
 static plock_t s_lock[VPART_KINDS][VPART_MAX];
 /* コアごと。in = 区間の深さ(独占を始めるコアが読む)*/
-static struct { volatile uint32_t in; uint32_t want, nfile; uint64_t waits, two; } __attribute__((aligned(64))) s_c[SMP_MAX_CORES];
+static struct { volatile uint32_t in; uint32_t want, nfile; uint64_t two; } __attribute__((aligned(64))) s_c[SMP_MAX_CORES];
 static volatile uint32_t s_excl __attribute__((aligned(64)));   /* 独占しているコア + 1 */
 static uint32_t s_excl_depth;
 static volatile uint32_t s_broken, s_watched;
@@ -27,15 +28,11 @@ void vpart_lock(uint32_t kind, uint32_t p)
     if (g_vpart_nolock) return;
     plock_t *const l = &s_lock[kind][p];
     const uint32_t c = smp_core_index();
-    if (__atomic_load_n(&l->own, __ATOMIC_RELAXED) == c + 1u) { l->depth++; return; }
+    if (__atomic_load_n(&l->own, __ATOMIC_RELAXED) == c + 1u && l->depth++ != 0u) return;   /* 深さ 0 = 放し残していた(vfs_undo.h)*/
     if (kind == VPART_FILE && s_c[c].nfile++ != 0u && !vsec_excl()) s_c[c].two++;   /* 決まりに反している(試験が見る)*/
-    uint32_t z = 0u;
-    if (!__atomic_compare_exchange_n(&l->own, &z, c + 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-        s_c[c].waits++;
-        /* 持ったまま止まったコアから取り上げたとき: 中身は書きかけかもしれない。そのコアは区間の中で止まっているので、vsec_core_lost が
-         * 見つけて全部を立て直す。それまでの間も、鎖は途中まで書かれていても辿れる(番号は表の範囲を出ない)*/
-        (void)klock_take(&l->own);
-    }
+    /* 持ったまま止まったコアから取り上げたとき: 途中の変更は元へ戻してある。戻せなかったときは、vsec_core_lost が見つけて全部を立て直す。
+     * それまでの間も、鎖は途中まで書かれていても辿れる(番号は表の範囲を出ない)*/
+    (void)vundo_lock(&l->own);
     l->depth = 1;
     if (__builtin_expect(g_vsec_stop != 0u && g_vsec_stop == c && s_c[c].in != 0u, 0)) { g_vsec_stop = 0u; osal_core_halt(c); for (;;) { } }
 }
@@ -45,7 +42,7 @@ void vpart_unlock(uint32_t kind, uint32_t p)
     plock_t *const l = &s_lock[kind][p];
     if (--l->depth != 0u) return;
     if (kind == VPART_FILE) s_c[smp_core_index()].nfile--;
-    klock_give(&l->own);
+    vundo_unlock(&l->own);
 }
 
 /* ---- 区間と独占 ---- */
@@ -56,7 +53,7 @@ int vsec_enter(void)
     __atomic_store_n(&s_c[c].in, 1u, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* 印を付けてから見る(独占の側は、印を立ててから区間を見る)*/
     const uint32_t x = __atomic_load_n(&s_excl, __ATOMIC_ACQUIRE);
-    if (x == 0u || x == c + 1u) return 0;
+    if (x == 0u || x == c + 1u) { vundo_begin(); return 0; }
     __atomic_store_n(&s_c[c].in, 0u, __ATOMIC_RELEASE);
     __atomic_fetch_add(&s_refused, 1u, __ATOMIC_RELAXED);
     return -1;
@@ -72,7 +69,18 @@ int vsec_enter_wait(void)
 void vsec_leave(void)
 {
     const uint32_t c = smp_core_index();
+    if (s_c[c].in == 1u) vundo_end();
     __atomic_store_n(&s_c[c].in, s_c[c].in - 1u, __ATOMIC_RELEASE);
+}
+void vsec_point(void) { if (s_c[smp_core_index()].in == 1u) vundo_commit(); }
+/* 止まったコア d が区間の中なら、途中の変更を戻して、区間を出たことにする。-1 = 戻せない */
+static int sec_recover(uint32_t d)
+{
+    if (__atomic_load_n(&s_c[d].in, __ATOMIC_ACQUIRE) == 0u) return 0;
+    if (vundo_recover(d) != 0) return -1;
+    s_c[d].want = s_c[d].nfile = 0;
+    __atomic_store_n(&s_c[d].in, 0u, __ATOMIC_RELEASE);
+    return 1;
 }
 void vsec_excl_begin(void)
 {
@@ -82,7 +90,7 @@ void vsec_excl_begin(void)
     __atomic_store_n(&s_excl, c + 1u, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     for (uint32_t i = 0; i < smp_ncores(); i++)
-        while (i != c && __atomic_load_n(&s_c[i].in, __ATOMIC_ACQUIRE) != 0u && !smp_core_halted(i)) { }
+        while (i != c && __atomic_load_n(&s_c[i].in, __ATOMIC_ACQUIRE) != 0u) if (smp_core_halted(i) && sec_recover(i) != 0) break;
     s_excl_depth = 1;
     s_nexcl++;
     const uint64_t us = get_us_from(t0);
@@ -101,7 +109,9 @@ uint32_t vsec_pending(void) { return s_c[smp_core_index()].want; }
 
 void vsec_core_lost(unsigned d)
 {
-    if (__atomic_load_n(&s_c[d].in, __ATOMIC_ACQUIRE) == 0u) return;
+    const int r = sec_recover(d);
+    if (r > 0) osal_log(OSAL_LOG_WARN, "vpart: コア %u がプロトコルの状態を書いている途中で止まった。途中の変更を元へ戻した\n", d);
+    if (r >= 0) return;
     if (!s_watched) osal_panic("プロトコルの状態を書いている途中のコアが止まり、立て直す役がいない");
     osal_log(OSAL_LOG_WARN, "vpart: コア %u がプロトコルの状態を書いている途中で止まった。プロトコルを立て直す\n", d);
     __atomic_store_n(&s_broken, 1u, __ATOMIC_RELEASE);
@@ -109,9 +119,23 @@ void vsec_core_lost(unsigned d)
 void vpart_net_core_lost(unsigned d) { vfs_core_lost(d); vsec_core_lost(d); }
 int vsec_broken(void) { return (int)__atomic_load_n(&s_broken, __ATOMIC_ACQUIRE); }
 void vsec_set_watched(int on) { s_watched = on ? 1u : 0u; }
+/* 試験: *p はこのファイルの変数(ロックの語・区間の印)か、持たれているロックの数 */
+int vpart_is_own(const void *p)
+{
+    const uintptr_t a = (uintptr_t)p;
+    return a - (uintptr_t)s_lock < sizeof(s_lock) || a - (uintptr_t)s_c < sizeof(s_c);
+}
+uint32_t vpart_nexcl(void) { return __atomic_load_n(&s_excl, __ATOMIC_ACQUIRE) ? ~0u : (uint32_t)s_nexcl; }
+uint32_t vpart_held(void)
+{
+    uint32_t n = 0;
+    for (uint32_t k = 0; k < VPART_KINDS; k++) for (uint32_t i = 0; i < VPART_MAX; i++) n += s_lock[k][i].own != 0u;
+    return n;
+}
 void vsec_reboot(void)
 {
     kmemset(s_lock, 0, sizeof(s_lock));
+    vundo_reset();
     for (uint32_t i = 0; i < smp_ncores(); i++) { s_c[i].in = 0; s_c[i].want = s_c[i].nfile = 0; }
     s_excl_depth = 0;
     s_broken = 0;
@@ -163,9 +187,10 @@ void vpart_show(void)
         osal_log(OSAL_LOG_INFO, "vpart: %s: %u 区画、組 %u(1 区画 %u〜%u)、渡した組の合計 %llu\n", k == VPART_FILE ? "ファイルの状態" : "客の状態",
                  vpart_n(), VPART_GROUPS, mn, mx, (unsigned long long)s_moved);
     }
-    uint64_t w = 0, two = 0;
-    for (uint32_t i = 0; i < smp_ncores(); i++) { w += s_c[i].waits; two += s_c[i].two; }
-    osal_log(OSAL_LOG_INFO, "vpart: ロックを待った %llu 回、独占 %llu 回(始めるまでの待ちの最大 %llu us、その間に渡された要求 %llu)%s\n",
-             (unsigned long long)w, (unsigned long long)s_nexcl, (unsigned long long)s_excl_max_us, (unsigned long long)s_refused,
+    uint64_t two = 0;
+    for (uint32_t i = 0; i < smp_ncores(); i++) two += s_c[i].two;
+    osal_log(OSAL_LOG_INFO, "vpart: 独占 %llu 回(始めるまでの待ちの最大 %llu us、その間に渡された要求 %llu)%s\n",
+             (unsigned long long)s_nexcl, (unsigned long long)s_excl_max_us, (unsigned long long)s_refused,
              two ? "、!! ファイルのロックを 2 つの区画で持った" : "");
+    vundo_show();
 }

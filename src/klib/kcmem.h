@@ -40,4 +40,5 @@ void job_cmem(cmem_t *m);
 void fs_cmem(cmem_t *m);
 void rpc_svc_cmem(cmem_t *m);
 void smb_svc_cmem(cmem_t *m);
+void vundo_cmem(cmem_t *m);
 #endif

@@ -30,6 +30,8 @@ static inline int kpool_claim(uint64_t *bm, uint32_t i)
     return (__atomic_fetch_or(&bm[i >> 6], b, __ATOMIC_ACQUIRE) & b) == 0;
 }
 static inline void kpool_put(uint64_t *bm, uint32_t i) { __atomic_fetch_and(&bm[i >> 6], ~(1ull << (i & 63u)), __ATOMIC_RELEASE); }
+/* 空きではない印(使っている項目の並びの目印)を下ろす。取り消しの記録(vfs_undo.h)では、kpool_put と違ってすぐに下ろす */
+static inline void kpool_off(uint64_t *bm, uint32_t i) { kpool_put(bm, i); }
 static inline int  kpool_has(const uint64_t *bm, uint32_t i) { return (int)((__atomic_load_n(&bm[i >> 6], __ATOMIC_RELAXED) >> (i & 63u)) & 1u); }
 
 /* 数え。コアごとに別のキャッシュ行へ足し、読むときに合計する。1 つの枠は負にもなる(足した枠と引いた枠が違うとき)が、合計は正しい */

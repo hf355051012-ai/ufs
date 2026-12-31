@@ -15,6 +15,7 @@
  * 間使われなければ空け、NSM の記録(安定記憶の欄)も消す(印を先に消す)。ロックを持つかは範囲ロックの表で確かめる
  * (LOCK を受けたことのある客だけ。1 回の step で 1 客まで)。grace の間と、SM_NOTIFY を送っている間は片付けない。
  * ===============================================================*/
+#include "vfs_undo.h"   /* 一番初めに(書き込みの記録。段階 29.6a)*/
 #include "nlm.h"
 #include "vfs_part.h"
 #include "kpool.h"
@@ -176,7 +177,7 @@ static void ip_str(char *b, uint32_t n, const netaddr_t *a)
 /* ---- ビット表と鎖の小物(段階 10)---- */
 static int  bm_get(const uint64_t *bm, uint32_t i) { return (int)((bm[i / 64u] >> (i % 64u)) & 1u); }
 static void bm_on(uint64_t *bm, uint32_t i) { (void)kpool_claim(bm, i); }
-static void bm_off(uint64_t *bm, uint32_t i) { kpool_put(bm, i); }
+static void bm_off(uint64_t *bm, uint32_t i) { kpool_off(bm, i); }
 /* from 以上で立っている一番小さい番号(無ければ n)*/
 static uint32_t bm_next(const uint64_t *bm, uint32_t n, uint32_t from)
 {
@@ -239,7 +240,7 @@ static void host_unlink(uint32_t hi)
     bm_off(s_host_ntf, hi);
     A_DEC(s_nhosts);
     h->in_use = 0;
-    bm_off(s_host_used, hi);   /* 最後に空ける(ほかのコアがすぐに取る)*/
+    kpool_put(s_host_used, hi);   /* 最後に空ける(ほかのコアがすぐに取る)*/
 }
 
 /* 引くだけ。NLM_HOSTS = 居ない */
@@ -600,7 +601,7 @@ static void share_free(uint32_t i)
     chain_del(&s_sh_head[vpart_file(&s_share[i].key)][key_hash(&s_share[i].key)], s_sh_next, i);
     if (s_host_nshare[s_share_host[i]]) A_DEC(s_host_nshare[s_share_host[i]]);
     A_DEC(s_nshares);
-    bm_off(s_share_used, i);
+    kpool_put(s_share_used, i);
 }
 
 static uint32_t release_hosts(const uint8_t *set)   /* 独占の中 */
@@ -764,7 +765,7 @@ static uint32_t wait_add(nlm_wait_t *w, uint32_t hi, const vfs_lkey_t *k, uint64
         kmemcpy(w->fh, fh, w->fhlen);
         w->ohlen = ohlen > NLM_OH_MAX ? NLM_OH_MAX : ohlen;
         kmemcpy(w->oh, oh, w->ohlen);
-        w->cookie = __atomic_add_fetch(&s_cookie, 1u, __ATOMIC_RELAXED);
+        w->cookie = vundo_seq32(&s_cookie);
         w->vers = ver;
     }
     w->type = type;

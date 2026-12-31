@@ -30,7 +30,7 @@ endif
 TARGET := $(BUILD_DIR)/ufs
 
 # x86-linux のプラットフォーム(HAL・osal・ブロック側の模擬・入口)
-PLATFORM_OBJS := console hal_timer hal_smp hal_dma vfio osal_linux blk_emul dc_ntb klib_test rpc_test fs_test lock_test tls_test share_test part_test snd_test core0 main
+PLATFORM_OBJS := console hal_timer hal_smp hal_dma vfio osal_linux blk_emul dc_ntb klib_test rpc_test fs_test lock_test tls_test share_test part_test undo_test snd_test core0 main
 
 # vfio_nvme から写した部品(NOTICE_vfio_nvme.md)
 CORE_OBJS := crc32c crc16t10 dif crypto crypto_dh crypto_aes crypto_aes_x86 crypto_x25519 crypto_mlkem crypto_p256 crypto_smb tls13 \
@@ -41,7 +41,7 @@ CORE_OBJS := crc32c crc16t10 dif crypto crypto_dh crypto_aes crypto_aes_x86 cryp
 KLIB_OBJS := kmem kcmem kfmt kpi ksort kpar kbig ksip
 PROTO_OBJS := xdr rpc_rm rpc rpc_gss rpcbind rpc_svc rpc_clnt nfs_export nfs3 mount3 nlm4 nfs4 nfs4_state nfs4_attr nfs4_cb \
               smb_svc smb_share smb2 smb2_ntlm smb2_file smb2_sec krb5_crypto krb5_asn1 krb5_ap krb5_gss
-VFS_OBJS   := vfs_part vfs_lock vfs_stable vfs_acl vfs_fwd vfs_share
+VFS_OBJS   := vfs_part vfs_undo vfs_lock vfs_stable vfs_acl vfs_fwd vfs_share
 FS_OBJS    := fs_bc fs_bt fs_alloc fs_jnl fs_ops fs_file fs_mkfs fs_fsck fs_node fs_resize
 
 OBJS := $(addprefix $(BUILD_DIR)/,$(addsuffix .o,$(PLATFORM_OBJS) $(CORE_OBJS) $(KLIB_OBJS) $(PROTO_OBJS) $(VFS_OBJS) $(FS_OBJS)))
@@ -71,6 +71,18 @@ $(BUILD_DIR)/nfs_export.o: src/proto/nfs3/nfs_export.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(BUILD_DIR)/smb_share.o: src/proto/smb/smb_share.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+# 段階 29.6a(取り消しの記録、src/vfs/vfs_undo.h): 状態を書くファイルでは、コンパイラに書き込み 1 つずつの直前の関数の呼び出しを入れさせる
+# (検査の道具の実行時の部品は使わない。関数は vfs_undo.c が用意する)。SAN=… のときは同じ名前を検査の道具が使うので入れない(記録なし)
+UNDO_OBJS := $(addprefix $(BUILD_DIR)/,nfs4.o nfs4_state.o nfs4_cb.o nlm4.o smb2.o smb2_file.o vfs_lock.o vfs_share.o)
+ifeq ($(SAN),)
+$(UNDO_OBJS): PROTO_CFLAGS += -fsanitize=kernel-address --param asan-instrumentation-with-call-threshold=0 --param asan-stack=0 \
+    --param asan-globals=0 --param asan-instrument-reads=0
+UNDO_DEF := -DVUNDO_BUILD
+endif
+# 記録そのものは巻き戻す領域に置かない
+$(BUILD_DIR)/vfs_undo.o: src/vfs/vfs_undo.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(UNDO_DEF) -c $< -o $@
 
 $(BUILD_DIR)/%.o: src/proto/rpc/%.c | $(BUILD_DIR)
 	$(proto_cc)

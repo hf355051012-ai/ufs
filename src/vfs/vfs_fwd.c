@@ -9,6 +9,8 @@
 #include "vfs_fwd.h"
 #include "vfs_lock.h"
 #include "vfs_share.h"
+#define VUNDO_SELF
+#include "vfs_undo.h"
 #include "klib.h"
 #include "klock.h"
 #include "osal.h"
@@ -626,6 +628,7 @@ int vfs_fwd_hooking(void) { return s_on; }
 /* 知らせの並びに入れる(段階 29.5c: どのコアからでも。取り出すのは転送のジョブだけ)*/
 static int hq_put(uint64_t fsid, uint64_t ino, uint32_t origin, uint32_t kind)
 {
+    vundo_split();   /* 相方への知らせは取り消せない(段階 29.6a)*/
     (void)klock_take(&s_hq_l);
     const uint32_t t = s_hq_t, nt = (t + 1u) % FWD_HOOKQ;
     if (nt == __atomic_load_n(&s_hq_h, __ATOMIC_ACQUIRE)) { s_st.hook_drop++; klock_give(&s_hq_l); return -1; }
@@ -679,6 +682,7 @@ static void iop_done(vfs_op_t *op)
 static void post_fs(int fs, uint64_t fsid, uint64_t ino, int type, uint64_t owner, uint32_t lk_type, uint64_t off, uint64_t len)
 {
     if (!vfs_fwd_remote((vfs_fs_t)fs)) return;
+    vundo_split();   /* 相方への送りは取り消せない(段階 29.6a)*/
     if (s_post_n == FWD_POSTS) {
         if (s_st.lk_unlock_drop++ == 0) osal_log(OSAL_LOG_ERR, "vfs-fwd: !! 外しの環が一杯で落とした(所有者の表に残る)\n");
         return;

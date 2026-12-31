@@ -17,6 +17,7 @@
  *   - ここでは進められない要求は SMB2_MOVE を返す(SESSION_SETUP など。ファイルの側も)。枠ごとプロトコルのコアへ渡し(SMB_MOVE)、
  *     独占の中で、いまの要求(MV_RUN)・続き(MV_CONT)・待ちのやり直し(MV_RERUN)を始めからやり直す。
  * ===============================================================*/
+#include "vfs_undo.h"   /* 一番初めに(書き込みの記録。段階 29.6a)*/
 #include "smb2.h"
 #include "vfs_part.h"
 #include "kpool.h"
@@ -27,6 +28,11 @@
 #include "osal.h"
 #include "klib.h"
 #include "krb5.h"
+/* 記録を取らない関数のうち、プロトコルの領域へ書くもの(引数を 2 回評価する: 副作用のある式を渡さない)*/
+#define crypto_wipe(p, n)            (vundo_note((p), (n)), (crypto_wipe)((p), (n)))
+#define crypto_aesgcm_init(k, a, n)  (vundo_note((k), sizeof(*(k))), (crypto_aesgcm_init)((k), (a), (n)))
+#define crypto_aescmac_init(k, a, n) (vundo_note((k), sizeof(*(k))), (crypto_aescmac_init)((k), (a), (n)))
+#define smb_svc_remote(c, ip)        (vundo_note((ip), sizeof(*(ip))), (smb_svc_remote)((c), (ip)))
 
 /* ---- 定数(MS-SMB2 2.2)---- */
 enum {
@@ -338,6 +344,7 @@ static void sha512_2(uint8_t h[64], const uint8_t *m, uint32_t n)
     crypto_hash_init(&c, CRYPTO_SHA512);
     crypto_hash_update(&c, h, 64);
     crypto_hash_update(&c, m, n);
+    vundo_note(h, 64);
     crypto_hash_final(&c, h);
 }
 
@@ -475,7 +482,7 @@ static uint32_t s_tomb_next;
 
 static void tomb_put(uint64_t id, uint32_t ci, uint32_t cgen, const signk_t *sk)
 {
-    tomb_t *t = &s_tomb[__atomic_fetch_add(&s_tomb_next, 1u, __ATOMIC_RELAXED) % SMB_TOMBS];
+    tomb_t *t = &s_tomb[vundo_seq32(&s_tomb_next) % SMB_TOMBS];
     crypto_wipe(t, sizeof(*t));
     t->id = id;
     t->ci = ci;
@@ -827,8 +834,9 @@ static int auth_step(smb_slot_t *sl, smb_ntlm_t *n, const uint8_t *in, uint32_t 
 {
     n->pre_krb = sl->w.krb;
     sl->w.krb = 0;
+    vundo_note(n, sizeof(*n));
     const int rc = smb_ntlm_step(n, in, inlen, out, cap, outlen);
-    if (n->pre_krb) { krb5_ap_end(n->pre_krb - 1); n->pre_krb = 0; }
+    if (n->pre_krb) { vundo_split(); krb5_ap_end(n->pre_krb - 1); n->pre_krb = 0; }
     return rc;
 }
 
@@ -1009,7 +1017,7 @@ static int do_session_setup(smb_slot_t *sl)
         sess_t *s = &s_sess[si];
         kmemset(s, 0, sizeof(*s));
         s->st = SS_IN_PROGRESS;
-        s->id = (__atomic_add_fetch(&s_sess_ctr, 1u, __ATOMIC_RELAXED) << 16) | (0x1000u + si);
+        s->id = (vundo_seq(&s_sess_ctr) << 16) | (0x1000u + si);
         s->ci = sl->ci;
         s->cgen = sl->gen;
         sess_own(si);
@@ -1160,7 +1168,7 @@ static int do_tree_connect(smb_slot_t *sl)
     tree_t *t = &s_tree[ti];
     t->in_use = 1;
     /* TreeId = 数え(上 20 ビット)+ 番号 + 1(下 12 ビット)。tree_find() が直に引く(段階 10)*/
-    t->id = ((__atomic_fetch_add(&s_tree_ctr, 1u, __ATOMIC_RELAXED) % 0xFFFFEu + 1u) << 12) | (ti + 1u);
+    t->id = ((vundo_seq32(&s_tree_ctr) % 0xFFFFEu + 1u) << 12) | (ti + 1u);
     t->si = sl->r.sess_idx;
     s_tcnt[sl->r.sess_idx]++;
     t->sess_id = s->id;
@@ -1608,7 +1616,7 @@ static int x_open_final(smb_work_t *w, const sess_t *s, const void *in, void *ou
 static void tf_nonce(sess_t *s, uint8_t *tf)
 {
     kmemcpy(tf + 20, s->nonce_pfx, 4);
-    uint64_t n = __atomic_add_fetch(&s->nonce_ctr, 1u, __ATOMIC_RELAXED);
+    uint64_t n = vundo_seq(&s->nonce_ctr);
     if (ccm_of(s->cipher)) n &= 0x00FFFFFFFFFFFFFFull;
     kst_le64(tf + 24, n);
 }
@@ -1877,7 +1885,7 @@ static void async_ready_one(uint32_t i, uint32_t final)
     as_sh_t *x = &s_ash[i];
     if (final && a->final == 0) a->final = final;
     if (x->st == AS_RUN) { a->rewake = 1; return; }
-    if (x->st == AS_WAIT) { as_set_st(i, AS_READY); x->seq = __atomic_add_fetch(&s_seq, 1u, __ATOMIC_RELAXED); s_as.woken++; smb_svc_kick(x->ci); }
+    if (x->st == AS_WAIT) { as_set_st(i, AS_READY); x->seq = vundo_seq(&s_seq); s_as.woken++; smb_svc_kick(x->ci); }
 }
 
 /* 起こすものは表の番号の順に見る(同じ接続で一緒に起きたものの順 = seq の順が前と同じになるように)。
@@ -2013,7 +2021,7 @@ int smb2_notice_push(uint32_t ci, uint32_t gen, uint32_t si, const uint8_t *body
     kmemcpy(n->body, body, len);
     /* 接続の鎖の後ろへ(seq は増える一方なので、鎖は古い順に並ぶ)*/
     al_take();
-    n->seq = __atomic_add_fetch(&s_seq, 1u, __ATOMIC_RELAXED);
+    n->seq = vundo_seq(&s_seq);
     n->next = 0;
     if (s_ntail[ci] != 0u) s_notice[s_ntail[ci] - 1u].next = (uint16_t)(i + 1u);
     else s_nhead[ci] = (uint16_t)(i + 1u);
@@ -2159,7 +2167,7 @@ static uint32_t park(smb_slot_t *sl)
         if (!r->park_deadline && x->deadline) A_DEC(s_async_dl);
         x->deadline = r->park_deadline;
         as_dl_note(x->deadline);
-        if (a->rewake || a->final) { as_set_st(i, AS_READY); x->seq = __atomic_add_fetch(&s_seq, 1u, __ATOMIC_RELAXED); } else as_set_st(i, AS_WAIT);
+        if (a->rewake || a->final) { as_set_st(i, AS_READY); x->seq = vundo_seq(&s_seq); } else as_set_st(i, AS_WAIT);
         a->rewake = 0;
         const int rdy = x->st == AS_READY;
         al_give();
@@ -2194,7 +2202,7 @@ static uint32_t park(smb_slot_t *sl)
     x->msg_id = kld_le64(h + 24);
     /* AsyncId = 数え(上)+ 番号 + 1(下 12 ビット)。CANCEL が直に引く(段階 10、PLAN.md 7.1 の区切り D。客には今まで通り
      * 意味を持たない一意の値。上の数えで古い ID を弾く)*/
-    a->async_id = (__atomic_add_fetch(&s_async_ctr, 1u, __ATOMIC_RELAXED) << 12) | (ai + 1u);
+    a->async_id = (vundo_seq(&s_async_ctr) << 12) | (ai + 1u);
     x->oi = r->park_oi;
     x->ogen = r->park_ogen;
     x->key = r->park_key;
@@ -2253,6 +2261,7 @@ static uint32_t rerun_end(smb_slot_t *sl)
     s_fin[k].n++;
     const uint32_t ai = r->ai - 1u;
     const uint32_t asi = s_ash[ai].si;
+    vundo_keep(&r->ai, sizeof(r->ai));   /* smb2_slot_lost が見る */
     r->ai = 0;
     /* 消しかけのセッションの待ち: 答えに署名 / 暗号を掛けるまで鍵を残す(その後、smb2_async_tick が消す)*/
     if (asi < SMB_SESSIONS && s_sess[asi].st == SS_DYING && s_fin[k].hold == 0u) { A_INC(s_shold[asi]); s_fin[k].hold = asi + 1u; }
@@ -2336,6 +2345,7 @@ uint32_t smb2_async_run(smb_slot_t *sl)
     kmemcpy(sl->plain, a->req, a->len);
     sl->plain_len = a->len;
     const uint8_t *h = sl->plain;
+    vundo_keep(&r->ai, sizeof(r->ai));
     r->ai = ai + 1u;
     r->can_park = 1;
     r->in_off = 0;
@@ -2548,6 +2558,7 @@ void smb2_slot_lost(smb_slot_t *sl)
 {
     if (sl->r.ai == 0u) return;
     const uint32_t i = sl->r.ai - 1u;
+    vundo_keep(&sl->r.ai, sizeof(sl->r.ai));   /* 片付けているコアも止まりうる */
     sl->r.ai = 0;
     al_take();
     if (i < SMB_ASYNCS && s_ash[i].st == AS_RUN) async_free(i);

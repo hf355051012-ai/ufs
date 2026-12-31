@@ -57,6 +57,7 @@
 #include "kcmem.h"
 #include "vfs_part.h"
 #include "part_test.h"
+#include "undo_test.h"
 #include "timestamp.h"
 #include "icmp.h"
 #include "ipfrag.h"
@@ -1510,10 +1511,23 @@ static void dispatch1(char *line)
         else if (!strcmp(arg, "stop")) job_cpustat_stop();
         job_cpustat_dump();
     }
-    else if (!strcmp(line, "netstop")) {   /* 段階 12: 網のコアを止める試験。netstop <コア> [lock | sec](lock = ロックを持ったまま、sec = プロトコルの状態を書いている途中で。段階 29.5c)*/
+    else if (!strcmp(line, "netstop")) {   /* 段階 12: 網のコアを止める試験。netstop <コア> [lock | sec | undo <n> | lost <n> [neg]](lock = ロックを持ったまま、sec = プロトコルの状態を書いている途中で。段階 29.5c)*/
         const unsigned c = (unsigned)strtoul(arg, NULL, 0);
         if (c == 0u || g_net_mt_cores <= 1u || !net_core_in(c)) uart_printf("netstop: 網のコアは %u から %u 個(コア 0 は core0stop)\n", (unsigned)g_net_mt_lo, (unsigned)g_net_mt_cores);
         else if (strstr(arg, "lock")) g_net_stop_lock = c;
+        else if (strstr(arg, "lost")) {   /* このコアを止め、その要求を片付けるコアも、片付けの n 個目の点で止める(neg = 直す前の形)*/
+            extern int g_n4_lost_stop, g_n4_lost_neg;
+            g_n4_lost_neg = strstr(arg, "neg") != NULL;
+            g_n4_lost_stop = (int)strtol(strstr(arg, "lost") + 4, NULL, 0);
+            uart_printf("[試験] core%u を止め、片付けるコアを %d 個目の点で止める\n", c, g_n4_lost_stop);
+            smp_core_halt(c);
+        }
+        else if (strstr(arg, "undo")) {   /* 状態を書いている途中の n 個目の点で(段階 29.6a)*/
+            extern void vundo_stop_at(unsigned core, uint32_t n, void (*fn)(void));
+            const unsigned long n = strtoul(strstr(arg, "undo") + 4, NULL, 0);
+            uart_printf("[試験] core%u を、状態を書いている途中の %lu 個目の点で止める(0 = やめる)\n", c, n);
+            vundo_stop_at(c, (uint32_t)n, NULL);
+        }
         else if (strstr(arg, "sec")) { uart_printf("[試験] core%u を、状態を書いている途中で止める\n", c); g_vsec_stop = c; }
         else { uart_printf("[試験] core%u を止める\n", c); smp_core_halt(c); }
     }
@@ -1825,12 +1839,24 @@ static void dispatch1(char *line)
         } else if (!strncmp(arg, "shake", 5)) part_shake((uint32_t)strtoul(arg + 5, NULL, 0));
         else if (!strncmp(arg, "nolock", 6)) { extern int g_vpart_nolock; g_vpart_nolock = atoi(arg + 6); uart_printf("vpart: ロックを取らない = %d(陰性対照)\n", g_vpart_nolock); }
         vpart_show();
+    } else if (!strcmp(line, "undotest")) {
+        /* undotest <seed> <単位の数> [neg]: 状態を書いている途中の全部の点で止めて、元へ戻す(段階 29.6a)*/
+        unsigned long seed = 1, n = 200;
+        char mode[8] = "";
+        (void)sscanf(arg, "%lu %lu %7s", &seed, &n, mode);
+        (void)undo_test((uint32_t)seed, (uint32_t)n, !strcmp(mode, "neg"));
+    } else if (!strcmp(line, "undo")) {   /* undo [off | on | check <N>]: 取り消しの記録の様子・切り替え */
+        extern int g_vundo_off;
+        extern void vundo_show(void);
+        if (!strncmp(arg, "check", 5)) { undo_check((uint32_t)strtoul(arg + 5, NULL, 0)); return; }
+        if (*arg) g_vundo_off = !strcmp(arg, "off");
+        vundo_show();
     } else if (!strcmp(line, "parttest")) {
-        /* parttest <seed> <回数> <スレッド> [neg]: 状態の表を区画ごとに別のスレッドから同時に触る(段階 29.4)*/
+        /* parttest <seed> <回数> <スレッド> [neg | stop]: 状態の表を区画ごとに別のスレッドから同時に触る(段階 29.4)*/
         unsigned long seed = 1, ops = 200000, thr = 4;
         char mode[8] = "";
         (void)sscanf(arg, "%lu %lu %lu %7s", &seed, &ops, &thr, mode);
-        (void)part_test((uint32_t)seed, (uint32_t)ops, (uint32_t)thr, !strcmp(mode, "neg"));
+        (void)part_test((uint32_t)seed, (uint32_t)ops, (uint32_t)thr, !strcmp(mode, "neg") ? 1 : !strcmp(mode, "stop") ? 2 : 0);
     } else if (!strcmp(line, "locktest")) {
         /* locktest <seed> <回数>: 範囲ロックの表をバイトごとの模型と突き合わせる */
         char *e1;
@@ -1988,6 +2014,7 @@ static void cmem_walk(cmem_t *m, size_t *net)
     krb5_ap_cmem(m);
     rpc_svc_cmem(m);
     smb_svc_cmem(m);
+    vundo_cmem(m);
     ts_cmem(m);
     net_buf_cmem(m);
     icmp_cmem(m);
@@ -2022,6 +2049,7 @@ int main(int argc, char **argv)
     signals_setup();
     if (smp_cores_init() != 0) return 1;
     smp_pin_main();
+    { extern void proto_undo_setup(void); proto_undo_setup(); }   /* 取り消しの記録を取る領域(段階 29.6a)*/
     if (cmem_init() != 0) { uart_printf("[main] コアごとのメモリを取れない\n"); return 1; }
     {   /* プロトコルの状態を分ける数 = 区画のロックの細かさ(コアの数によらない。段階 29.5c)。UFS_PARTS で変えられる(試験)*/
         const char *np = getenv("UFS_PARTS");

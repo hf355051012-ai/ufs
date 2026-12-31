@@ -39,6 +39,7 @@
  *   セッションを作る・捨てるのは、プロトコルのコアの独占の中だけ。だから区間の中では、引いた client とセッションは消えない。
  *   持ち主は、state の数と使っている途中の参照を合わせて数え、0 になったら空ける。
  * ===============================================================*/
+#include "vfs_undo.h"   /* 一番初めに(書き込みの記録。段階 29.6a)*/
 #include "nfs4_int.h"
 #include "nlm.h"
 #include "vfs_stable.h"
@@ -159,7 +160,7 @@ static uint32_t cohash(const uint8_t *d, uint32_t len)
     return (h ^ (h >> 16)) & (N4_CHASH - 1u);
 }
 
-static void sha256(const uint8_t *d, uint32_t len, uint8_t out[32]) { (void)crypto_hash(CRYPTO_SHA256, d, len, out); }
+static void sha256(const uint8_t *d, uint32_t len, uint8_t out[32]) { vundo_note(out, 32); (void)crypto_hash(CRYPTO_SHA256, d, len, out); }
 
 /* 再起動の前に状態を持っていた client(co_ownerid の要約。段階 10 で要約にした)*/
 typedef struct { uint8_t dig[32]; uint32_t len; uint8_t in_use, seen; uint16_t next; } n4_rec_t;
@@ -431,6 +432,7 @@ void n4s_client_set_owner(n4_client_t *c, const uint8_t *owner, uint32_t len, ui
         (void)crypto_hash_init(&h, CRYPTO_SHA256);
         crypto_hash_update(&h, t, 4);
         crypto_hash_update(&h, owner, len);
+        vundo_note(c->odig, 32);
         crypto_hash_final(&h, c->odig);
     }
     const uint32_t b = cohash(owner, len);
@@ -442,12 +444,12 @@ n4_client_t *n4s_client_new(void)
 {
     /* 直前に空いた番号をすぐに使い回さないように、探し始める所を進める */
     static uint32_t hint;
-    const uint32_t i = kpool_take(s_cl_used, N4_CLIENTS, __atomic_fetch_add(&hint, 1u, __ATOMIC_RELAXED) % (N4_CLIENTS / 64u));
+    const uint32_t i = kpool_take(s_cl_used, N4_CLIENTS, vundo_seq32(&hint) % (N4_CLIENTS / 64u));
     if (i < N4_CLIENTS) {
         n4_client_t *c = &g_n4_client[i];
         kmemset(c, 0, sizeof(*c));   /* 前に使った欄(reclaim_done / cs_reply など)を残さない */
         /* clientid = 起動(上 32 ビット)+ 数え(20 ビット)+ 番号(下 12 ビット。n4s_client_by_id が直に引く)*/
-        c->clientid = ((uint64_t)g_n4_boot << 32) | ((uint64_t)(__atomic_fetch_add(&s_clid_ctr, 1u, __ATOMIC_RELAXED) % 0xFFFFEu + 1u) << 12) | i;
+        c->clientid = ((uint64_t)g_n4_boot << 32) | ((uint64_t)(vundo_seq32(&s_clid_ctr) % 0xFFFFEu + 1u) << 12) | i;
         c->seq = 1;
         c->renewed = timer_now();
         c->in_use = 1;
@@ -592,7 +594,7 @@ static void state_drop(n4_state_t *s)
     if (s->kind == N4S_OPEN) kcnt_add(s_nst_open, p, -1);
     if (s->kind == N4S_LOCK) kcnt_add(s_nst_lock, p, -1);
     kcnt_add(s_nst, p, -1);
-    if (s->kind == N4S_DELEG && s->dtype == N4_DT_DIR && A_GET(g_n4_ndirdeleg)) { A_DEC(g_n4_ndirdeleg); vfs_dir_deleg(VFS_DD_NFS4, s->key.fsid, s->key.ino, -1); }   /* 段階 10 */
+    if (s->kind == N4S_DELEG && s->dtype == N4_DT_DIR && A_GET(g_n4_ndirdeleg)) { vundo_split(); A_DEC(g_n4_ndirdeleg); vfs_dir_deleg(VFS_DD_NFS4, s->key.fsid, s->key.ino, -1); }   /* 段階 10 */
     s->in_use = 0;
     kpool_put(s_st_used, i);   /* 最後に空ける(ほかのコアがすぐに取る)*/
 }
@@ -907,7 +909,7 @@ n4_state_t *n4s_state_new(uint8_t kind, uint32_t client, uint32_t owner, const v
     kmemset(s, 0, sizeof(*s));
     s->kind = kind;
     s->seqid = 1;
-    s->idx_gen = __atomic_add_fetch(&s_gen, 1u, __ATOMIC_RELAXED);
+    s->idx_gen = vundo_seq32(&s_gen);
     s->set_.client = client;
     s->set_.owner = owner;
     s->set_.open = kind == N4S_LOCK ? open : N4_STATES;

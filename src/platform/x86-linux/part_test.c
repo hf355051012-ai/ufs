@@ -16,11 +16,14 @@
 #include "vfs_lock.h"
 #include "vfs_part.h"
 #include "vfs_share.h"
+#define VUNDO_SELF
+#include "vfs_undo.h"
 #include "job.h"
 #include "smp.h"
 #include "timer.h"
 #include "uart.h"
 #include <pthread.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -120,6 +123,34 @@ static void one_share(thr_t *t)
 }
 
 static void (*s_one)(thr_t *t);
+/* 止める(段階 29.6a): 区間の中の乱数の点で処理を捨て、引き継ぐコアの代わりに元へ戻す。戻したら、模型も操作の前へ戻す */
+static int s_stopping;
+static uint32_t s_nstop, s_nback;
+static __thread sigjmp_buf t_jb;
+static void stop_jump(void) { if (vundo_on()) siglongjmp(t_jb, 1); }   /* 戻せない単位では止めない(全体の立て直しになる)*/
+static void one_stop(thr_t *t)
+{
+    static thr_t sv[PT_THR];
+    thr_t *const s = &sv[t->t];
+    memcpy(s, t, sizeof(*s));
+    const uint64_t u0 = vundo_undone(t->t);
+    vundo_stop_at(t->t, 1u + rn(t) % 60u, stop_jump);
+    if (sigsetjmp(t_jb, 0) == 0) {
+        if (vsec_enter_wait() != 0) { NG("区間に入れない"); return; }
+        s_one(t);
+        vsec_leave();
+        vundo_stop_at(t->t, 0, NULL);
+        return;
+    }
+    vsec_core_lost(t->t);
+    __atomic_fetch_add(&s_nstop, 1u, __ATOMIC_RELAXED);
+    if (vundo_undone(t->t) == u0) return;   /* 確定の途中だった: 行ったことになる */
+    __atomic_fetch_add(&s_nback, 1u, __ATOMIC_RELAXED);
+    if (t->bad) return;
+    memcpy(t->m, s->m, sizeof(t->m));
+    memcpy(t->sa, s->sa, sizeof(t->sa));
+    memcpy(t->sd, s->sd, sizeof(t->sd));
+}
 static void *worker(void *arg)
 {
     thr_t *t = (thr_t *)arg;
@@ -133,6 +164,7 @@ static void *worker(void *arg)
             s_one(t);
             continue;
         }
+        if (s_stopping) { one_stop(t); continue; }
         if (vsec_enter_wait() != 0) { NG("区間に入れない"); break; }
         s_one(t);
         vsec_leave();
@@ -218,6 +250,29 @@ int part_test(uint32_t seed, uint32_t ops, uint32_t threads, int neg)
     if (threads == 0 || threads > PT_THR) threads = 4u;
     if (threads > smp_ncores()) threads = smp_ncores();
     int bad;
+    if (neg == 2) {
+        if (!vundo_ready()) { uart_printf("[parttest] 取り消しの記録がない作り方なので流さない\n"); return 0; }
+        vsec_set_watched(1);
+        s_stopping = s_mix = 1;
+        s_nstop = s_nback = 0;
+        bad = 0;
+        const uint32_t parts[2] = { 2u, VPART_MAX };
+        for (uint32_t i = 0; i < 2u; i++) {
+            (void)vpart_set(parts[i]);
+            vfs_lock_clear();
+            vfs_share_clear();
+            bad |= run("lock(止める)", one_lock, seed + i, ops, threads);
+            bad |= run("share(止める)", one_share, seed + i + 9u, ops, threads);
+            bad |= vsec_broken() || vpart_held() != 0u;
+        }
+        vfs_lock_clear();
+        vfs_share_clear();
+        s_stopping = 0;
+        vsec_set_watched(0);
+        (void)vpart_set(n0);
+        uart_printf("[parttest] %s(途中で止めた %u 回、元へ戻した %u 回、seed %u)\n", bad ? "不合格(止める)" : "合格(止める)", s_nstop, s_nback, seed);
+        return bad ? -1 : 0;
+    }
     if (!neg) {
         bad = 0;
         const uint32_t parts[3] = { 1u, threads, VPART_MAX };

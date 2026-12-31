@@ -76,6 +76,8 @@ int  vsec_enter(void);        /* 0 = 入った、-1 = 独占の間(入ってい�
 /* 渡す先が無いとき(FS の口の中など): 独占が終わるのを待って入る。-1 = 独占しているコアが止まっている(全部が立て直される)*/
 int  vsec_enter_wait(void);
 void vsec_leave(void);
+/* 区間の中で、ここまでの変更を確定する(要求 1 つを終えて、別のコアや次の要求へ渡す前に。重ねた区間の中なら何もしない。vfs_undo.h)*/
+void vsec_point(void);
 void vsec_excl_begin(void);   /* 重ねてよい */
 void vsec_excl_end(void);
 int  vsec_excl(void);         /* このコアが独占しているか */
@@ -83,7 +85,7 @@ enum { VSEC_NONE = 0, VSEC_HOME, VSEC_EXCL };   /* VSEC_HOME = プロトコル�
 void vsec_want(uint32_t w);
 uint32_t vsec_wanted(void);   /* 読んで、無しに戻す */
 uint32_t vsec_pending(void);  /* 読むだけ */
-/* コア d が止まった(引き継いだコアで)。区間の中で止まっていれば、状態が書きかけかもしれないので、vsec_broken が 1 になる */
+/* コア d が止まった(引き継いだコアで)。区間の中で止まっていれば、途中の変更を元へ戻す(段階 29.6a)。戻せなければ vsec_broken が 1 になる */
 void vsec_core_lost(unsigned d);
 int  vsec_broken(void);
 /* 網のコア d の停止を引き継いだコアで、運び手の片付けより先に 1 度だけ(tcpq_on_core_lost): vfs_core_lost と vsec_core_lost */
@@ -93,5 +95,8 @@ void vsec_set_watched(int on);
 /* プロトコルの領域を像へ戻した後に: ロック・区間・独占を初めの状態にする */
 void vsec_reboot(void);
 extern volatile uint32_t g_vsec_stop;   /* 試験(`netstop <コア> sec`): このコアが、次に区間の中で区画のロックを取った所で自分を止める */
+int vpart_is_own(const void *p);   /* 試験用(vfs_part.c)*/
+uint32_t vpart_held(void);
+uint32_t vpart_nexcl(void);   /* 独占の回数。独占の最中なら ~0 */
 extern int g_vpart_nolock;    /* 陰性対照: 区画のロックを取らない */
 #endif

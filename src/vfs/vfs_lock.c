@@ -17,6 +17,7 @@
  * 区画をまたぐ vfs_lock_owner_any / group_any / release_if は、区画を 1 つずつ取る。全部を捨てる vfs_lock_clear は独占で行う。
  * notify の口(NLM の待ちの見直しの印)は、区画のロックを持ったまま呼ぶ。
  * ===============================================================*/
+#include "vfs_undo.h"   /* 一番初めに(書き込みの記録。段階 29.6a)*/
 #include "vfs.h"
 #include "vfs_fwd.h"
 #include "vfs_lock.h"

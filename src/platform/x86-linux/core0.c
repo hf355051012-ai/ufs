@@ -39,6 +39,8 @@
 #include "smb2.h"
 #include "rpc_svc.h"
 #include "vfs_part.h"
+#define VUNDO_SELF
+#include "vfs_undo.h"
 
 #include <stdint.h>
 #include <string.h>
@@ -85,6 +87,13 @@ static struct {
     volatile int back_req;      /* コア 0 が戻った(coreback 0)*/
     uint32_t backs;
 } s_c0;
+
+/* 取り消しの記録(vfs_undo.h)を取る領域 = プロトコルの層の変数 */
+void proto_undo_setup(void)
+{
+    vundo_region(__start_ufs_pbss, (size_t)(__stop_ufs_pbss - __start_ufs_pbss));
+    if (__start_ufs_pdata) vundo_region(__start_ufs_pdata, (size_t)(__stop_ufs_pdata - __start_ufs_pdata));
+}
 
 static void *c0_mem(size_t n)
 {

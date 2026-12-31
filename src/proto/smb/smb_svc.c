@@ -275,13 +275,28 @@ int smb_svc_big_rep(smb_slot_t *sl, uint32_t body_need)
     return 0;
 }
 
+/* 持ったまま止まったコアから取り上げたら、並びは書きかけかもしれない: 待っている印のある枠から作り直す(順は枠の番号になる)*/
+static void bigw_take(void)
+{
+    if (!klock_take(&s_bigw_lock)) return;
+    smb_slot_t *h = NULL, *t = NULL;
+    for (uint32_t i = 0; i < s_nslots; i++) {
+        smb_slot_t *const x = &s_slots[i];
+        if (x->bigw == 0u) continue;
+        x->big_next = NULL;
+        if (t) t->big_next = x; else h = x;
+        t = x;
+    }
+    s_bigw_head = h;
+    s_bigw_tail = t;
+}
 void smb_svc_big_wait(smb_slot_t *sl, uint32_t body_need)
 {
     smb_part_t *const p = part_at(sl);
     sl->big_need = body_need;
+    bigw_take();
     sl->big_next = NULL;
-    sl->bigw = (uint8_t)(p->id + 1u);
-    (void)klock_take(&s_bigw_lock);
+    sl->bigw = (uint8_t)(p->id + 1u);   /* ロックの中で: 先に付けると、並びを作り直したコアがこの枠も入れ、下でもう一度入る(並びが輪になる)*/
     if (s_bigw_tail) s_bigw_tail->big_next = sl; else s_bigw_head = sl;
     s_bigw_tail = sl;
     /* 借りてよいのは並びの頭だけ(kbig が覚える「待つ者」を頭にする)。kbig に任せると、並びの後ろの者が待つ者になったとき、
@@ -296,7 +311,7 @@ static void big_wait_step(const smb_part_t *p)
 {
     for (;;) {
         if (__atomic_load_n(&s_bigw_head, __ATOMIC_ACQUIRE) == NULL) return;
-        (void)klock_take(&s_bigw_lock);
+        bigw_take();
         smb_slot_t *const sl = s_bigw_head;
         if (sl == NULL || sl->bigw != p->id + 1u) { klock_give(&s_bigw_lock); return; }
         __atomic_store_n(&s_big.waiter, sl, __ATOMIC_RELEASE);
@@ -710,6 +725,7 @@ static void process(smb_conn_t *c, smb_slot_t *sl)
     sl->mid = sl->plain_len >= 64u ? kld_le64(sl->msg + 24) : 0u;
     const uint64_t tp = timer_now();
     const uint32_t ret = smb2_process(sl);
+    vsec_point();   /* 渡す・送る前に確定する(vfs_undo.h)*/
     const uint64_t up = get_us_from(tp);
     if (up > p->s.max_proc_us) p->s.max_proc_us = up;
     part_add(p, PT_PROC, up);
@@ -763,6 +779,7 @@ static int async_step(smb_conn_t *c, uint64_t t0)
         sl->cmd = 0xFFFEu;
         const uint64_t tp = timer_now();
         const uint32_t ret = smb2_async_run(sl);
+        vsec_point();
         const uint64_t up = get_us_from(tp);
         if (up > p->s.max_proc_us) p->s.max_proc_us = up;
         proc_note(p, 19u, up);
@@ -1140,7 +1157,7 @@ static void lost_step(smb_part_t *p)
         return;
     case 3: {
         uint32_t nf = 0, nk = 0, nc = 0;
-        (void)klock_take(&s_bigw_lock);   /* 応答の置き場を待っていた枠を並びから外す */
+        bigw_take();   /* 応答の置き場を待っていた枠を並びから外す */
         smb_slot_t *h = s_bigw_head, *nh = NULL, *nt = NULL;
         for (smb_slot_t *x = h, *n; x; x = n) {
             n = x->big_next;
