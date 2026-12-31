@@ -10,6 +10,7 @@
 #include "vfs_lock.h"
 #include "vfs_share.h"
 #include "klib.h"
+#include "klock.h"
 #include "osal.h"
 #include "timer.h"
 #include "job.h"
@@ -141,6 +142,7 @@ static post_t   s_post[FWD_POSTS];
 static uint32_t s_post_h, s_post_n, s_post_max;
 static uint64_t s_fseq;
 static uint32_t s_hq_h, s_hq_t;
+static volatile uint32_t s_hq_l;   /* 入れる側の klock(段階 29.5c)*/
 static uint32_t s_rootq, s_roota_fs[VFS_FWD_NFS], s_roota_n;   /* s_rootq = 聞く FS のビット */
 /* 折り返しの形: [長さ 4 バイト][メッセージ] の環 */
 static uint8_t  s_loopbuf[FWD_LOOP] __attribute__((aligned(64)));
@@ -621,18 +623,27 @@ uint32_t vfs_fwd_origin_local(uint32_t origin, int *skip)
 
 int vfs_fwd_hooking(void) { return s_on; }
 
+/* 知らせの並びに入れる(段階 29.5c: どのコアからでも。取り出すのは転送のジョブだけ)*/
+static int hq_put(uint64_t fsid, uint64_t ino, uint32_t origin, uint32_t kind)
+{
+    (void)klock_take(&s_hq_l);
+    const uint32_t t = s_hq_t, nt = (t + 1u) % FWD_HOOKQ;
+    if (nt == __atomic_load_n(&s_hq_h, __ATOMIC_ACQUIRE)) { s_st.hook_drop++; klock_give(&s_hq_l); return -1; }
+    s_hq[t].fsid = fsid;
+    s_hq[t].ino = ino;
+    s_hq[t].origin = origin;
+    s_hq[t].kind = kind;
+    __atomic_store_n(&s_hq_t, nt, __ATOMIC_RELEASE);
+    klock_give(&s_hq_l);
+    return 0;
+}
+
 void vfs_fwd_dir_changed(uint64_t fsid, uint64_t ino, uint32_t origin)
 {
     if (!s_on) return;
     /* 相方の客の番号へ戻す。こちらの客のものは相方には「分からない」*/
     const uint32_t o = origin == VFS_ORIGIN_GONE ? origin : is_remote_origin(origin) ? (origin & ~VFS_ORIGIN_REMOTE) : 0u;
-    const uint32_t nt = (s_hq_t + 1u) % FWD_HOOKQ;
-    if (nt == s_hq_h) { s_st.hook_drop++; return; }
-    s_hq[s_hq_t].fsid = fsid;
-    s_hq[s_hq_t].ino = ino;
-    s_hq[s_hq_t].origin = o;
-    s_hq[s_hq_t].kind = M_HOOK;
-    s_hq_t = nt;
+    (void)hq_put(fsid, ino, o, M_HOOK);
 }
 
 /* ---- 範囲ロック(段階 13.3)---- */
@@ -647,25 +658,13 @@ int vfs_fwd_fsid_fs(uint64_t fsid)
 void vfs_fwd_lock_changed(uint64_t fsid, uint64_t ino)
 {
     if (!s_on || s_loop || vfs_fwd_fsid_fs(fsid) >= 0) return;   /* 写しの表の変化は知らせない(所有者が知らせる)*/
-    const uint32_t nt = (s_hq_t + 1u) % FWD_HOOKQ;
-    if (nt == s_hq_h) { s_st.hook_drop++; return; }
-    s_hq[s_hq_t].fsid = fsid;
-    s_hq[s_hq_t].ino = ino;
-    s_hq[s_hq_t].origin = 0;
-    s_hq[s_hq_t].kind = M_LKNOTE;
-    s_hq_t = nt;
+    (void)hq_put(fsid, ino, 0, M_LKNOTE);
 }
 
 void vfs_fwd_recall_send(uint64_t fsid, uint64_t ino, uint32_t access)
 {
     if (!s_on || s_loop) return;
-    const uint32_t nt = (s_hq_t + 1u) % FWD_HOOKQ;
-    if (nt == s_hq_h) { s_st.hook_drop++; return; }
-    s_hq[s_hq_t].fsid = fsid;
-    s_hq[s_hq_t].ino = ino;
-    s_hq[s_hq_t].origin = access;
-    s_hq[s_hq_t].kind = M_RECALL;
-    s_hq_t = nt;
+    (void)hq_put(fsid, ino, access, M_RECALL);
     s_st.recall_tx++;
 }
 
@@ -916,7 +915,7 @@ static job_result_t fwd_step(job_t *self)
         }
     }
     /* 知らせ(軽い)を先に */
-    while (s_hq_h != s_hq_t) {
+    while (s_hq_h != __atomic_load_n(&s_hq_t, __ATOMIC_ACQUIRE)) {
         m_hook_t m;
         kmemset(&m, 0, sizeof(m));
         m.h.type = s_hq[s_hq_h].kind;
@@ -926,7 +925,7 @@ static job_result_t fwd_step(job_t *self)
         m.origin = s_hq[s_hq_h].origin;
         if (tx(&m, sizeof(m)) != 0) break;
         if (m.h.type == M_HOOK) s_st.hooks_tx++;
-        s_hq_h = (s_hq_h + 1u) % FWD_HOOKQ;
+        __atomic_store_n(&s_hq_h, (s_hq_h + 1u) % FWD_HOOKQ, __ATOMIC_RELEASE);
     }
     for (uint32_t k = 0; k < VFS_FWD_NFS; k++) {
         if (!(s_rootq & (1u << k))) {
@@ -1048,13 +1047,7 @@ void vfs_fwd_set_hol(int on) { s_hol = on; }
 
 void vfs_fwd_ctl_send(uint32_t kind, uint32_t arg)
 {
-    const uint32_t nt = (s_hq_t + 1u) % FWD_HOOKQ;
-    if (nt == s_hq_h) { s_st.hook_drop++; return; }
-    s_hq[s_hq_t].fsid = kind;
-    s_hq[s_hq_t].ino = arg;
-    s_hq[s_hq_t].origin = 0;
-    s_hq[s_hq_t].kind = M_CTL;
-    s_hq_t = nt;
+    (void)hq_put(kind, arg, 0, M_CTL);
 }
 int vfs_fwd_peer_dead(void) { return (int)s_dead; }
 

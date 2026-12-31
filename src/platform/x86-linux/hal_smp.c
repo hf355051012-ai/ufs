@@ -141,6 +141,7 @@ static void set_affinity(unsigned core)
     CPU_SET(s_cpu[core], &set);
     if (pthread_setaffinity_np(pthread_self(), sizeof(set), &set) != 0) uart_printf("[コア] core%u を CPU %u に固定できない\n", core, s_cpu[core]);
 }
+void smp_test_core_index(unsigned c) { t_core_index = c; set_affinity(c); }
 
 /*=================================================================
  * core1 ワーカスレッドの本体。自分の CPU へ pin した後、

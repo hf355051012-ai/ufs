@@ -11,12 +11,14 @@
 #include "krb5.h"
 #include "klib.h"
 #include "osal.h"
-#include "smp.h"   /* smp_core_index だけ(錠はここで持つ)*/
+#include "klock.h"
 #include "kcmem.h"
 
 /* 錠: 持つ間は短い(表を写す・8 つを比べる)ので、空くまで回る */
-static inline void kr_lock(uint32_t *l) { while (__atomic_exchange_n(l, 1u, __ATOMIC_ACQUIRE) != 0u) while (__atomic_load_n(l, __ATOMIC_RELAXED) != 0u) { } }
-static inline void kr_unlock(uint32_t *l) { __atomic_store_n(l, 0u, __ATOMIC_RELEASE); }
+/* 持ったままコアが止まったら取り上げる(段階 29.5b)。守るのは鍵の表(書くのは設定のときだけ)と再送の控えの 1 項目で、書きかけの控えは
+ * どの要求にも合わないので、そのまま続けてよい */
+static inline void kr_lock(uint32_t *l) { (void)klock_take(l); }
+static inline void kr_unlock(uint32_t *l) { klock_give(l); }
 
 #define KT_MAX      64u
 #define WORK_MAX    16384u      /* チケット(PAC を含む)と authenticator を解く場所の大きさ */

@@ -54,7 +54,7 @@ uint32_t vfs_lock_count(void);
 int  vfs_lock_held(const vfs_lkey_t *k, uint64_t owner, uint64_t start, uint64_t end, uint32_t type);
 /* 持ち主がこのファイルに何か 1 つでもロックを持っているか(NFSv4 の CLOSE の LOCKS_HELD)*/
 int  vfs_lock_owner_has(const vfs_lkey_t *k, uint64_t owner);
-/* 持ち主がどこかのファイルに 1 つでも持っているか(全部を見る)*/
+/* 持ち主がどこかのファイルに 1 つでも持っているか(区画を 1 つずつ見る。区画のロックを持って呼ばない)*/
 int  vfs_lock_owner_any(uint64_t owner);
 /* 上の 32 ビット(種類と NLM の客)が owner と同じ持ち主のロックがあるか(NLM の客の片付け。持ち主の組の鎖だけを見る)*/
 int  vfs_lock_group_any(uint64_t owner);

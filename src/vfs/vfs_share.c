@@ -3,7 +3,7 @@
  *
  * この表は所有者が持つ「相方の客の予約」だけ。(ファイル, 持ち主) に 1 つで、ファイルのハッシュの鎖に掛ける。
  * 段階 29.4: 鎖の頭は区画ごと(vfs_part.h)、空きは kpool。どの操作もファイルで決まるので、そのファイルの区画だけを触る。全部を見るのは
- * VFS_SHARE_CLEAR(相方のプロトコルの再起動)だけ。
+ * VFS_SHARE_CLEAR(相方のプロトコルの再起動)だけ。段階 29.5c: ここの関数が区画のロックを取る。
  */
 #include "vfs.h"
 #include "vfs_fwd.h"
@@ -87,11 +87,13 @@ static void init(void)
 void vfs_share_clear(void)
 {
     init();
+    vsec_excl_begin();
     for (uint32_t p = 0; p < vpart_n(); p++) kmemset(s_head[p], 0, sizeof(s_head[p]));
     kmemset(s_pn, 0, sizeof(s_pn));
     kmemset(s_used, 0, sizeof(s_used));
     for (uint32_t i = 0; i < VFS_SHARES; i++) s_sh[i].grp = 0;
     vfs_dir_deleg_clear(VFS_DD_PEER);
+    vsec_excl_end();
 }
 
 uint32_t vfs_share_count(void)
@@ -141,6 +143,8 @@ int vfs_share_peer_dir_gate(uint64_t fsid, uint64_t ino)
 {
     const vfs_lkey_t k = { fsid, ino };
     int n = 0;
+    if (s_pn[vpart_file(&k)].n == 0u) return 0;
+    const uint32_t lp = vpart_flock(&k);
     for (uint32_t c = first(&k); c; c = s_sh[c - 1u].next) {
         sh_t *s = &s_sh[c - 1u];
         if (s->key.fsid != fsid || s->key.ino != ino || VFS_SOWN_TAG(s->owner) != VFS_SOWN_NFS4DD) continue;
@@ -153,6 +157,7 @@ int vfs_share_peer_dir_gate(uint64_t fsid, uint64_t ino)
             break;   /* 1 回の頼みで相方はそのディレクトリの全部を呼び戻す */
         }
     }
+    vpart_funlock(lp);
     return n != 0;
 }
 
@@ -168,6 +173,7 @@ void vfs_share_peer_wrote(const vfs_lkey_t *k) { if (s_smb_wrote) s_smb_wrote(k)
 uint32_t vfs_share_peer_list(const vfs_lkey_t *k, uint64_t tag, uint64_t *owner, uint32_t *access, uint32_t max)
 {
     uint32_t n = 0;
+    const uint32_t lp = vpart_flock(k);
     for (uint32_t c = first(k); c && n < max; c = s_sh[c - 1u].next) {
         const sh_t *s = &s_sh[c - 1u];
         if (s->key.fsid != k->fsid || s->key.ino != k->ino || VFS_SOWN_TAG(s->owner) != tag) continue;
@@ -175,30 +181,38 @@ uint32_t vfs_share_peer_list(const vfs_lkey_t *k, uint64_t tag, uint64_t *owner,
         if (access) access[n] = s->access;
         n++;
     }
+    vpart_funlock(lp);
     return n;
 }
 
 int vfs_share_peer_deleg_conflict(const vfs_lkey_t *k, uint32_t access)
 {
+    int r = 0;
+    if (s_pn[vpart_file(k)].n == 0u) return 0;
+    const uint32_t lp = vpart_flock(k);
     for (uint32_t c = first(k); c; c = s_sh[c - 1u].next) {
         const sh_t *s = &s_sh[c - 1u];
         if (s->key.fsid != k->fsid || s->key.ino != k->ino || VFS_SOWN_TAG(s->owner) != VFS_SOWN_NFS4D) continue;
         /* 読みの delegation には書きの open、書きの delegation には何でも */
-        if (s->access == 2u || (access & 2u)) { vfs_fwd_recall_send(k->fsid, k->ino, access); return 1; }
+        if (s->access == 2u || (access & 2u)) { vfs_fwd_recall_send(k->fsid, k->ino, access); r = 1; break; }
     }
-    return 0;
+    vpart_funlock(lp);
+    return r;
 }
 
 int vfs_share_peer_blocks_deleg(const vfs_lkey_t *k, uint32_t dtype)
 {
-    for (uint32_t c = first(k); c; c = s_sh[c - 1u].next) {
+    int r = 0;
+    const uint32_t lp = vpart_flock(k);
+    for (uint32_t c = first(k); c && !r; c = s_sh[c - 1u].next) {
         const sh_t *s = &s_sh[c - 1u];
         if (s->key.fsid != k->fsid || s->key.ino != k->ino) continue;
         const uint64_t tag = VFS_SOWN_TAG(s->owner);
-        if (tag == VFS_SOWN_NFS4 && (dtype == 2u || (s->access & 2u))) return 1;    /* 相方の客の open */
-        if (tag == VFS_SOWN_NFS4D && (dtype == 2u || s->access == 2u)) return 1;   /* 相方の客の delegation */
+        if (tag == VFS_SOWN_NFS4 && (dtype == 2u || (s->access & 2u))) r = 1;    /* 相方の客の open */
+        if (tag == VFS_SOWN_NFS4D && (dtype == 2u || s->access == 2u)) r = 1;   /* 相方の客の delegation */
     }
-    return 0;
+    vpart_funlock(lp);
+    return r;
 }
 
 /* 番号(無ければ NONE)*/
@@ -259,7 +273,10 @@ static int peer_conflict(const vfs_lkey_t *k, uint64_t tag, uint32_t access, uin
 
 int vfs_share_peer_conflict(const vfs_lkey_t *k, uint64_t tag, uint32_t access, uint32_t deny)
 {
-    return peer_conflict(k, tag, access, deny, ~0ull);
+    const uint32_t lp = vpart_flock(k);
+    const int r = peer_conflict(k, tag, access, deny, ~0ull);
+    vpart_funlock(lp);
+    return r;
 }
 
 int vfs_share_submit(vfs_op_t *op)
@@ -277,12 +294,11 @@ void vfs_share_send(const vfs_lkey_t *k, uint64_t owner, uint32_t access, uint32
 
 void vfs_share_clear_send(uint64_t tag) { vfs_fwd_post_all(VFS_OP_SHARE, tag, VFS_SHARE_CLEAR); }
 
-void vfs_share_exec(vfs_op_t *op)
+static void share_exec(vfs_op_t *op)
 {
-    init();
     const vfs_lkey_t k = { op->fh.fsid, op->fh.ino };
     const uint64_t owner = op->lk_owner, tag = VFS_SOWN_TAG(owner);
-    if (op->lk_type == VFS_SHARE_CLEAR) {   /* 相方の客の tag の予約を全部外す */
+    if (op->lk_type == VFS_SHARE_CLEAR) {   /* 相方の客の tag の予約を全部外す(独占の中)*/
         for (uint32_t w = 0; w < VFS_SHARES / 64u; w++)
             for (uint64_t m = s_used[w]; m; m &= m - 1u) {
                 const uint32_t i = w * 64u + (uint32_t)__builtin_ctzll(m);
@@ -344,7 +360,7 @@ void vfs_share_exec(vfs_op_t *op)
             d.lk_owner = VFS_SOWN_SMBL | VFS_LOWN_PEER | (op->off & ((1ull << 56) - 1u));
             const uint32_t j = find(&k, d.lk_owner);
             d.lk_type = cap | (j != NONE ? s_sh[j].access : 0u);   /* 同じリースの前の開きの分は残す(相方が送り直す)*/
-            vfs_share_exec(&d);
+            share_exec(&d);
             if (d.status == VFS_OK) op->count = cap;
         }
         return;
@@ -355,7 +371,26 @@ void vfs_share_exec(vfs_op_t *op)
         d.fh = op->fh;
         d.lk_owner = VFS_SOWN_NFS4D | VFS_LOWN_PEER | (op->off & 0xFFFFFFFFu);
         d.lk_type = want_dlg;
-        vfs_share_exec(&d);
+        share_exec(&d);
         if (d.status == VFS_OK) op->count = want_dlg;
     }
+}
+
+/* 所有者のプロトコルのコアで。照らす相手が lease の切れた NFSv4 の client なら、独占の中でやり直す(client を捨てるので。段階 29.5c)*/
+void vfs_share_exec(vfs_op_t *op)
+{
+    init();
+    const int clear = op->lk_type == VFS_SHARE_CLEAR;
+    const vfs_lkey_t k = { op->fh.fsid, op->fh.ino };
+    (void)vsec_wanted();
+    if (!clear) {
+        const uint32_t lp = vpart_flock(&k);
+        share_exec(op);
+        vpart_funlock(lp);
+        if (vsec_wanted() == VSEC_NONE) return;
+    }
+    vsec_excl_begin();
+    share_exec(op);
+    vsec_excl_end();
+    (void)vsec_wanted();
 }

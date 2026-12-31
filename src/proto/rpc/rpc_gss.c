@@ -14,6 +14,7 @@
 #include "klib.h"
 #include "osal.h"
 #include "timer.h"
+#include "klock.h"
 
 enum { G_NONE = 0, G_INIT, G_IN, G_DISP, G_FIN, G_WAIT, G_OUT };
 #define CHUNK 2048u                     /* 1 回の暗号の仕事(AES はソフトウェアで 8 KiB に 100 us 近い。2 KiB で 25 us ほど)*/
@@ -52,19 +53,36 @@ typedef struct {
 static gss_user_t s_users[RPC_GSS_USERS];
 static struct { uint32_t in_use; char name[64]; uint32_t gid; } s_groups[RPC_GSS_USERS];
 
-static struct {
+/* 統計(コアごと。段階 29.5b)。初めの GSS_SUMS 個は合計、残りは最大(diff_drop_min だけは最小)*/
+typedef struct {
     uint64_t init_ok, init_fail, init_sync, destroy, data[4], ctx_missing, ctx_expired, bad_mic, bad_body, seq_drop, seq_old, seq_dup,
         maxseq, evicted, anon, work_calls, work_max_us, init_max_step_us, in_max_us, disp_max_us, out_max_us, diff_ok_max, diff_drop_min, diff_drop_max;
     uint32_t last_krb_err;
-} s_st;
+} __attribute__((aligned(64))) gss_st_t;
+#define GSS_SUMS (offsetof(gss_st_t, work_max_us) / 8u)
+static gss_st_t s_stc[SMP_MAX_CORES];
+#define s_st (s_stc[smp_core_index()])
+static void gss_st_sum(gss_st_t *t)
+{
+    uint64_t *const d = (uint64_t *)(void *)t;
+    kmemset(t, 0, sizeof(*t));
+    for (unsigned c = 0; c < smp_ncores(); c++) {
+        const uint64_t *const v = (const uint64_t *)(const void *)&s_stc[c];
+        for (uint32_t k = 0; k < offsetof(gss_st_t, last_krb_err) / 8u; k++) {
+            if (k < GSS_SUMS) d[k] += v[k];
+            else if (k == offsetof(gss_st_t, diff_drop_min) / 8u) { if (v[k] && (d[k] == 0u || v[k] < d[k])) d[k] = v[k]; }
+            else if (v[k] > d[k]) d[k] = v[k];
+        }
+        if (s_stc[c].last_krb_err) t->last_krb_err = s_stc[c].last_krb_err;
+    }
+}
 
 /* 錠は 2 種類(段階 29.4)。文脈 1 つごとの錠(通番の窓・参照の数・世代)と、空きを選ぶときの錠(INIT だけ)。要求ごとに取るのは
  * 自分の文脈の錠だけなので、文脈の違う客どうしは待ち合わない。順は 空きの錠 → 文脈の錠 */
 static struct { volatile uint32_t v __attribute__((aligned(64))); } s_cxlk[RPC_GSS_CTXS];
-static void lk_take(volatile uint32_t *l) { while (__atomic_exchange_n(l, 1u, __ATOMIC_ACQUIRE)) { } }
-static void lk_give(volatile uint32_t *l) { __atomic_store_n(l, 0u, __ATOMIC_RELEASE); }
-static void cx_lock(uint32_t i) { lk_take(&s_cxlk[i].v); }
-static void cx_unlock(uint32_t i) { lk_give(&s_cxlk[i].v); }
+/* 持ったままコアが止まったら取り上げる(段階 29.5b)。文脈の中身は書きかけかもしれないので、もう使わせない(客は文脈を作り直す)*/
+static void cx_lock(uint32_t i) { if (klock_take(&s_cxlk[i].v)) s_cx[i].dead = 1; }
+static void cx_unlock(uint32_t i) { klock_give(&s_cxlk[i].v); }
 static uint64_t tick(void) { return __atomic_add_fetch(&s_tick, 1u, __ATOMIC_RELAXED); }
 
 static int64_t now_sec(void) { return (int64_t)(osal_wallclock_ns() / 1000000000ull); }
@@ -382,7 +400,7 @@ static void init_reply(rpc_call_t *c)
     gss_cx_t *x = NULL;
     uint32_t idx = 0, gen = 0;
     if (rc == 0) {
-        lk_take(&s_lock);
+        (void)klock_take(&s_lock);   /* 空きを選ぶ順だけ。書きかけは残らない */
         x = cx_alloc();
         if (x) {
             idx = (uint32_t)(x - s_cx);
@@ -401,7 +419,7 @@ static void init_reply(rpc_call_t *c)
             x->refs = 1;   /* 答えを作り終えるまで */
             cx_unlock(idx);
         }
-        lk_give(&s_lock);
+        klock_give(&s_lock);
     }
     int ok = rc == 0 && x != NULL;
     if (ok) {
@@ -462,7 +480,7 @@ static int dispatch(rpc_call_t *c)
     c->head = e->len;
     const rpc_program_t *p = (const rpc_program_t *)c->prog;
     g->phase = G_DISP;
-    int st = p->dispatch(&c->ctx, &args, e);
+    int st = rpc_run(p, &c->ctx, &args, e);
     if (st == RPC_ASYNC) {
         if (g->phase != G_FIN) { g->phase = G_WAIT; return 0; }   /* 手続きが後で rpc_call_finish を呼ぶ */
         st = g->fin_st;
@@ -702,17 +720,20 @@ int rpc_call_work(rpc_call_t *c, uint64_t t0, uint32_t budget_us)
 void rpc_call_release(rpc_call_t *c)
 {
     rpc_gss_req_t *g = &c->gss;
-    if (g->ap) { krb5_ap_end(g->ap - 1); g->ap = 0; }
-    if (g->svc && g->cx < RPC_GSS_CTXS) cx_unref(g->cx);
-    g->cx = ~0u;
+    if (g->ap) { const int h = g->ap - 1; *(volatile __typeof__(g->ap) *)&g->ap = 0; krb5_ap_end(h); }
+    const uint32_t cx = g->svc ? g->cx : ~0u;
+    *(volatile uint32_t *)&g->cx = ~0u;   /* 欄を空けてから返す(途中でコアが止まっても、片付けが 2 回返さないように。段階 29.5b)*/
+    if (cx < RPC_GSS_CTXS) cx_unref(cx);
     g->svc = 0;
     g->phase = G_NONE;
 }
 
-void rpc_gss_stat_clear(void) { kmemset(&s_st, 0, sizeof(s_st)); }
+void rpc_gss_stat_clear(void) { kmemset(s_stc, 0, sizeof(s_stc)); }
 
 void rpc_gss_show(void)
 {
+    gss_st_t t;
+    gss_st_sum(&t);
     uint32_t n = 0, dead = 0, refs = 0;
     for (unsigned i = 0; i < RPC_GSS_CTXS; i++) {
         if (s_cx[i].gen == 0) continue;
@@ -721,18 +742,18 @@ void rpc_gss_show(void)
         refs += s_cx[i].refs;
     }
     osal_log(OSAL_LOG_INFO, "rpc: RPCSEC_GSS: 文脈 %u(消す印 %u、使用中の参照 %u)、INIT 通った %llu / 断った %llu(その場で検証 %llu、"
-             "最後の KRB-ERROR %u)、DESTROY %llu、追い出した %llu\n", n, dead, refs, (unsigned long long)s_st.init_ok,
-             (unsigned long long)s_st.init_fail, (unsigned long long)s_st.init_sync, s_st.last_krb_err,
-             (unsigned long long)s_st.destroy, (unsigned long long)s_st.evicted);
+             "最後の KRB-ERROR %u)、DESTROY %llu、追い出した %llu\n", n, dead, refs, (unsigned long long)t.init_ok,
+             (unsigned long long)t.init_fail, (unsigned long long)t.init_sync, t.last_krb_err,
+             (unsigned long long)t.destroy, (unsigned long long)t.evicted);
     osal_log(OSAL_LOG_INFO, "rpc: RPCSEC_GSS: DATA krb5 %llu / krb5i %llu / krb5p %llu(nobody %llu)、文脈が無い %llu、期限切れ %llu、"
              "MIC が合わない %llu、本体が壊れている %llu、窓で捨てた %llu(古い %llu / 見た %llu、頭からの差: 受けた最大 %llu / 捨てた %llu〜%llu)、MAXSEQ %llu、仕事 %llu 回(1 段の最大: INIT %llu / 解く %llu / 手続き %llu / 包む %llu us)\n",
-             (unsigned long long)s_st.data[1], (unsigned long long)s_st.data[2], (unsigned long long)s_st.data[3],
-             (unsigned long long)s_st.anon, (unsigned long long)s_st.ctx_missing, (unsigned long long)s_st.ctx_expired,
-             (unsigned long long)s_st.bad_mic, (unsigned long long)s_st.bad_body, (unsigned long long)s_st.seq_drop,
-             (unsigned long long)s_st.seq_old, (unsigned long long)s_st.seq_dup,
-             (unsigned long long)s_st.diff_ok_max, (unsigned long long)s_st.diff_drop_min, (unsigned long long)s_st.diff_drop_max,
-             (unsigned long long)s_st.maxseq, (unsigned long long)s_st.work_calls, (unsigned long long)s_st.init_max_step_us,
-             (unsigned long long)s_st.in_max_us, (unsigned long long)s_st.disp_max_us, (unsigned long long)s_st.out_max_us);
+             (unsigned long long)t.data[1], (unsigned long long)t.data[2], (unsigned long long)t.data[3],
+             (unsigned long long)t.anon, (unsigned long long)t.ctx_missing, (unsigned long long)t.ctx_expired,
+             (unsigned long long)t.bad_mic, (unsigned long long)t.bad_body, (unsigned long long)t.seq_drop,
+             (unsigned long long)t.seq_old, (unsigned long long)t.seq_dup,
+             (unsigned long long)t.diff_ok_max, (unsigned long long)t.diff_drop_min, (unsigned long long)t.diff_drop_max,
+             (unsigned long long)t.maxseq, (unsigned long long)t.work_calls, (unsigned long long)t.init_max_step_us,
+             (unsigned long long)t.in_max_us, (unsigned long long)t.disp_max_us, (unsigned long long)t.out_max_us);
     for (unsigned i = 0; i < RPC_GSS_USERS; i++)
         if (s_users[i].in_use)
             osal_log(OSAL_LOG_INFO, "rpc: RPCSEC_GSS: 利用者 %s -> uid %u gid %u(補助 %u)\n", s_users[i].name, s_users[i].uid,

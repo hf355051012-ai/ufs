@@ -115,6 +115,8 @@ extern n4_session_t g_n4_session[N4_SESSIONS];
 /* セッションの持ち主の影(段階 10): client の番号 + 1(0 = 使っていない)。client ごとのセッションを、1 つ約 100 KiB の
  * セッションの構造体を舐めずに探すため。n4s_session_new / n4s_session_free / n4s_client_free / n4s_restart が書く */
 extern uint32_t     g_n4_sess_cl[N4_SESSIONS];
+/* セッションの世代(段階 29.5c): 捨てるたびに進む。途中の COMPOUND が、使い回されたセッションに触らないため */
+extern uint32_t     g_n4_ses_gen[N4_SESSIONS];
 extern n4_owner_t   g_n4_owner[N4_OWNERS];
 extern n4_state_t   g_n4_state[N4_STATES];
 /* ディレクトリの delegation(段階 10): dtype、生きている数(state_drop が減らし、再起動で 0。0 なら FS の口はすぐ戻る)*/
@@ -158,8 +160,13 @@ void     n4s_rc_put(n4_slot_t *sl);
 uint8_t *n4s_rc_data(const n4_slot_t *sl);
 void     n4s_rc_set_limit(uint32_t n);
 
+/* 参照を 1 つ持って返す。使い終えたら n4s_owner_put(段階 29.5c。state と参照が無くなれば空く)*/
 uint32_t n4s_owner_get(uint32_t client, uint8_t kind, const uint8_t *d, uint32_t len, int create);   /* N4_OWNERS = 無い */
 
+void     n4s_owner_put(uint32_t client, uint32_t oi);
+
+/* 段階 29.5c の決まり: state の関数は、そのファイルの区画のロック(vpart_flock)を持って呼ぶ。client・セッションを作る・捨てるものは
+ * 独占(vsec_excl_begin)の中で呼ぶ。n4s_courtesy_expire は、独占の中でなければ捨てずに vsec_want(VSEC_EXCL) を立てる */
 /* stateid: 0 = 見つかった(*out)、NFS4ERR_* */
 uint32_t n4s_state_find(const nfs4_stateid_t *sid, uint64_t want_client, n4_state_t **out);
 /* 作って鎖に掛ける。鍵の欄(client / owner / open / key)はここでだけ決まる(段階 10)。owner は無ければ N4_OWNERS、

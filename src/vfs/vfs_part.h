@@ -11,18 +11,26 @@
  * 決まり:
  *   - 項目の置き場は全体で 1 つ(番号は stateid や FileId に入るので、受け持ちが変わっても動かさない)。空きは kpool.h で取る。
  *     上限は分けた数に関係なく同じになる。
- *   - 項目をつなぐ鎖の頭は区画ごとに持つ。鎖を書き換えるのは、その区画を受け持つコアだけ。
+ *   - 項目をつなぐ鎖の頭は区画ごとに持つ。鎖に触るのは、その区画のロック(vpart_lock)を持つ間だけ(段階 29.5c)。
  *   - 区画をまたぐ数・通し番号は原子的に足す。
  *   - 組の受け持ちを変えるときは、各モジュールが vpart_on_move で渡した関数が、その組の項目を前の区画の鎖から外し、次の区画の鎖へ
- *     つなぐ。渡している間は、前と次のどちらの区画も仕事をしていないこと(呼ぶ側が決める)。
+ *     つなぐ。独占(下)の中で行う。
  *
- * 段階 29.4 では、プロトコルの処理はまだコア 0 が全部の区画を受け持つ。段階 29.5 で、区画 = コアにする。
+ * 並べて進める決まり(段階 29.5c、PLAN.md 3.8 の (8c)): 区画をコアに結び付けて要求を渡すのではなく、接続を受けたコアが、区画の短い
+ * ロックを取って最後まで処理する(渡して待つ手間が無く、コアが止まっても受け持ちを移さなくてよい)。区画の数はロックの細かさなので、
+ * コアの数によらず VPART_MAX にする。
+ *   - 区画のロックは 2 種類(ファイル・客)。同じコアは重ねて取れる。順はファイル → 客。ファイルのロックは同時に 1 つの区画だけ。
+ *   - 処理の区間: プロトコルのコア(下)でないコアは、状態に触る間を vsec_enter / vsec_leave で囲む。
+ *   - 独占: client・セッション・NLM の客の表を変える、エクスポートを変える、組を渡す、再起動の模擬などのまれな仕事は、プロトコルのコア
+ *     (コア 0。止まったら立て直した先)だけが行い、vsec_excl_begin / end で囲む。begin は、ほかのコアが区間を出るのを待ち、end までは
+ *     ほかのコアは区間に入れない(入れなければ、その要求をプロトコルのコアへ渡す)。独占を始めるときは区画のロックを持たない。
+ *   - 処理の途中で独占かプロトコルのコアが要ると分かったら、vsec_want に書いて失敗の形で戻る。操作の外側が見て、始めからやり直す。
  * ===============================================================*/
 #include <stdint.h>
 #include "klib.h"
 #include "vfs_lock.h"
 
-#define VPART_MAX    64u     /* 区画の数の上限(= SMP_MAX_CORES)*/
+#define VPART_MAX    64u     /* 区画の数の上限で、既定 */
 #define VPART_GROUPS 1024u   /* 組の数(2 の冪)*/
 #define VPART_NOGRP  0xFFFFu /* 組の影: 使っていない項目 */
 enum { VPART_FILE = 0, VPART_CLIENT = 1, VPART_KINDS };
@@ -56,4 +64,32 @@ int vpart_move(uint32_t kind, uint32_t g, uint32_t to);
 /* 組を渡すときに呼ぶ関数を加える(同じ関数は 1 度だけ)。0 = 加えた、-1 = 一杯 */
 int vpart_on_move(void (*fn)(uint32_t kind, uint32_t g, uint32_t from, uint32_t to));
 void vpart_show(void);
+
+/* ---- 区画のロックと独占(段階 29.5c。説明は上)---- */
+void vpart_lock(uint32_t kind, uint32_t p);
+void vpart_unlock(uint32_t kind, uint32_t p);
+/* ファイル k の区画のロック。戻り値 = 区画(vpart_unlock に渡す)*/
+static inline uint32_t vpart_flock(const vfs_lkey_t *k) { const uint32_t p = vpart_file(k); vpart_lock(VPART_FILE, p); return p; }
+static inline void vpart_funlock(uint32_t p) { vpart_unlock(VPART_FILE, p); }
+
+int  vsec_enter(void);        /* 0 = 入った、-1 = 独占の間(入っていない)*/
+/* 渡す先が無いとき(FS の口の中など): 独占が終わるのを待って入る。-1 = 独占しているコアが止まっている(全部が立て直される)*/
+int  vsec_enter_wait(void);
+void vsec_leave(void);
+void vsec_excl_begin(void);   /* 重ねてよい */
+void vsec_excl_end(void);
+int  vsec_excl(void);         /* このコアが独占しているか */
+enum { VSEC_NONE = 0, VSEC_HOME, VSEC_EXCL };   /* VSEC_HOME = プロトコルのコアで、VSEC_EXCL = そこの独占で */
+void vsec_want(uint32_t w);
+uint32_t vsec_wanted(void);   /* 読んで、無しに戻す */
+uint32_t vsec_pending(void);  /* 読むだけ */
+/* コア d が止まった(引き継いだコアで)。区間の中で止まっていれば、状態が書きかけかもしれないので、vsec_broken が 1 になる */
+void vsec_core_lost(unsigned d);
+int  vsec_broken(void);
+/* 立て直す役がいるか(core0.c)。いないときに区間の中で止まったら、続けられないのでコントローラの障害にする */
+void vsec_set_watched(int on);
+/* プロトコルの領域を像へ戻した後に: ロック・区間・独占を初めの状態にする */
+void vsec_reboot(void);
+extern volatile uint32_t g_vsec_stop;   /* 試験(`netstop <コア> sec`): このコアが、次に区間の中で区画のロックを取った所で自分を止める */
+extern int g_vpart_nolock;    /* 陰性対照: 区画のロックを取らない */
 #endif

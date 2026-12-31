@@ -511,6 +511,13 @@ void fs_ops_gate_serve(int all)
         }
     }
 }
+void vfs_gate_pass(void)
+{
+    for (uint32_t s = 0; s < s_busy_n; s++) for (uint32_t i = 0; i < GATE_ASKS; i++) {
+        uint32_t one = 1u;
+        (void)__atomic_compare_exchange_n(&s_ask[s].a[i].st, &one, 2u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    }
+}
 /* 送り手のコアの停止(段階 12): 古い操作が付けた印を全部外す。プロトコルのコア(0)なら、立て直すので delegation も無い */
 void fs_ops_gate_reset(uint32_t snd)
 {
@@ -3599,6 +3606,8 @@ int vfs_fsid_ok(vfs_fs_t id, uint64_t fsid)
     for (uint32_t k = FS_SHS; k < FS_MAX_MOUNTS; k++) if (snap_child(id, k) && s_pub[k].fsid == fsid) return 1;
     return 0;
 }
+
+int vfs_any_core(vfs_fs_t id) { return fs_node_count() > 1u && !vfs_fwd_remote(vfs_fwd_local(id)); }
 
 int vfs_submit(vfs_fs_t id, vfs_op_t *op)
 {

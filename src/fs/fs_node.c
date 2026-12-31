@@ -1789,6 +1789,15 @@ static void snd_resume(fs_snd_t *d)
     __atomic_store_n(&d->drain, 0, __ATOMIC_RELEASE);
 }
 
+/* 段階 29.5b: 送り手のコアが止まった・戻った(コア 0 のほか)。FS のノードの載っているコアなら、ノードの引き継ぎも同じことをする
+ * (どちらが先でもよい。止まっている間は新しい操作は入らない)*/
+void vfs_core_lost(unsigned c)
+{
+    if (c == 0u || c >= NSND || s_snd[c].job == NULL || s_snd_of[c] != c || snd_drain(c)) return;
+    snd_lost(&s_snd[c]);
+}
+int vfs_core_drained(unsigned c) { return c >= NSND || s_snd[c].job == NULL || snd_drained(&s_snd[c]); }
+
 static job_result_t sub_step(job_t *self)
 {
     fs_snd_t *const d = (fs_snd_t *)self->ctx;

@@ -25,6 +25,7 @@
 #include "xdr.h"
 #include "netaddr.h"
 #include "rpc_gss.h"
+#include "osal.h"
 
 #define RPC_VERS 2u
 
@@ -89,6 +90,12 @@ typedef struct {
 /* 手続きの戻り値: RPC_SUCCESS(res に結果を書いた)/ RPC_PROC_UNAVAIL / RPC_GARBAGE_ARGS / RPC_SYSTEM_ERR /
  * RPC_ASYNC(後で答える。ctx->call があるときだけ。結果は ctx->call->enc に書いて rpc_call_finish() を呼ぶ)*/
 #define RPC_ASYNC 100
+/* 段階 29.5b: 「この呼び出しはプロトコルのコアで動かしてほしい」。any_core のプログラムが、call->away のときだけ返せる(操作を出す前に)。
+ * 呼び出しは引数の頭から、プロトコルのコアでもう一度手続きに渡される */
+#define RPC_HOME 101
+/* 段階 29.5c: 途中まで進めたものを、プロトコルのコアで続ける(call->home_fn を入れておく)。call->away のときだけ */
+#define RPC_MOVE 102
+enum { RPC_AWAY = 1, RPC_AT_HOME = 2 };   /* rpc_call_t の away */
 #define RPC_REPLY_PENDING 0xFFFFFFFFu   /* rpc_process() の戻り値: 後で答える */
 #define RPC_CALL_PROC_BYTES 4096u
 
@@ -111,6 +118,16 @@ typedef struct rpc_call {
     rpc_gss_req_t gss;
     const void *prog;
     void     (*queue_work)(struct rpc_call *c);
+    /* 段階 29.5b: 接続のコアとプロトコルのコアの間の受け渡し。away: 0 = 手続きはこのコアで動かす、RPC_AWAY = プロトコルのコアでない
+     * コアで受けた(any_core でない手続きは渡す)、RPC_AT_HOME = 渡されてプロトコルのコアにある。hand = 渡す、back = 返す */
+    uint8_t    away;
+    int        fin_st;
+    xdr_dec_t  args;
+    const void *hprog;
+    void     (*home_fn)(struct rpc_call *c);   /* RPC_MOVE: プロトコルのコアで呼ぶ(NULL = 手続きを始めから)*/
+    void     (*lost)(struct rpc_call *c);      /* 接続のコアが止まり、終わらないまま捨てる(引き継いだコアで。段階 29.5c)*/
+    void     (*hand)(struct rpc_call *c);
+    void     (*back)(struct rpc_call *c);
     uint64_t   proc_align;
     uint8_t    proc[RPC_CALL_PROC_BYTES];   /* 手続き(NFS など)の状態 */
 } rpc_call_t;
@@ -120,18 +137,26 @@ void rpc_call_finish(rpc_call_t *c, int st);
 /* 並べた仕事を進める(トランスポートの step から。t0 からの時間が budget_us を超えたら戻る。budget_us 0 = 全部)。
  * 1 = 続きがある(並べたまま)、0 = 抜けた(答えた / 手続きが後で答える)。 */
 int  rpc_call_work(rpc_call_t *c, uint64_t t0, uint32_t budget_us);
+/* 手続きへ渡す(段階 29.5b)。プロトコルのコアで動かすものは並びへ渡し、RPC_ASYNC を返す */
+struct rpc_program;
+int  rpc_run(const struct rpc_program *p, rpc_ctx_t *ctx, xdr_dec_t *args, xdr_enc_t *res);
+/* 後で答える手続きの途中から、プロトコルのコアで fn を続ける(この後 c に触らない。段階 29.5c)*/
+void rpc_call_move(rpc_call_t *c, void (*fn)(rpc_call_t *c));
+void rpc_call_run_home(rpc_call_t *c);   /* プロトコルのコアで: 渡された手続きを動かす */
+void rpc_call_returned(rpc_call_t *c);   /* 接続のコアで: 返ってきた呼び出しを答える */
 /* 枠を返す前に(GSS の文脈の参照と検証の文脈を返す)*/
 void rpc_call_release(rpc_call_t *c);
 /* 応答の置き場を need バイトまで広げる(既に足りれば 0)。-1 = 広げられない(呼び出し側は短く答える)*/
 int  rpc_call_grow(rpc_call_t *c, uint32_t need);
 typedef int (*rpc_dispatch_fn)(rpc_ctx_t *ctx, xdr_dec_t *args, xdr_enc_t *res);
 
-typedef struct {
+typedef struct rpc_program {
     uint32_t        prog;
     uint32_t        vers_lo, vers_hi;
     const char     *name;
     rpc_dispatch_fn dispatch;
     uint32_t        vers_skip;   /* 範囲の中で受けない版のビット(1u << 版)。PROG_MISMATCH(lo, hi)で答える(NLM の版 2)*/
+    uint8_t         any_core;    /* 1 = 手続きをどのコアでも動かせる(段階 29.5b。NFSv3)*/
 } rpc_program_t;
 
 #define RPC_MAX_PROGRAMS 16u
@@ -165,7 +190,9 @@ typedef struct {
     uint32_t reply_too_big;
     uint32_t starttls;        /* AUTH_TLS の問い合わせに STARTTLS で答えた(段階 8)*/
     uint32_t gss_denied, gss_drop;   /* RPCSEC_GSS で断った / 窓で捨てた(段階 14.3)*/
-} rpc_stat_t;
-extern rpc_stat_t g_rpc_stat;
+} __attribute__((aligned(64))) rpc_stat_t;
+extern rpc_stat_t g_rpc_stats[SMP_MAX_CORES];   /* コアごと(段階 29.5b)*/
+#define g_rpc_stat (g_rpc_stats[smp_core_index()])
+void rpc_stat_sum(rpc_stat_t *t);
 
 #endif /* RPC_H */

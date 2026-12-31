@@ -217,6 +217,7 @@ static uint32_t wait_hash(uint64_t owner, const vfs_lkey_t *k, uint64_t s, uint6
 
 /* 客を引く(無ければ作る)。NLM_HOSTS = 空きが無い */
 static void host_store(uint32_t hi);
+static nsm_disk_host_t *disk_hosts(void);
 
 /* 客を鎖に掛ける(中身を書いた後)/ 外す */
 static void host_link(uint32_t hi)
@@ -241,7 +242,8 @@ static void host_unlink(uint32_t hi)
     bm_off(s_host_used, hi);   /* 最後に空ける(ほかのコアがすぐに取る)*/
 }
 
-static uint32_t host_get(const char *name, uint32_t nlen, const netaddr_t *addr, const netaddr_t *local)
+/* 引くだけ。NLM_HOSTS = 居ない */
+static uint32_t host_find(const char *name, uint32_t nlen, const netaddr_t *addr, const netaddr_t *local)
 {
     if (nlen > NLM_NAME_MAX) nlen = NLM_NAME_MAX;
     /* 名前の鎖で探す(段階 10)。同じ客が何度も居れば前と同じく番号の一番小さいもの */
@@ -254,9 +256,18 @@ static uint32_t host_get(const char *name, uint32_t nlen, const netaddr_t *addr,
             netaddr_eq(&h->addr, addr) && netaddr_eq(&h->local, local) && j - 1u < hit)
             hit = j - 1u;
     }
-    if (hit != NLM_HOSTS) { s_host[hit].used_t = timer_now(); return hit; }
+    if (hit != NLM_HOSTS) s_host[hit].used_t = timer_now();
+    return hit;
+}
+/* 無ければ作る(プロトコルのコアだけ。独占の中で足す)*/
+static uint32_t host_get(const char *name, uint32_t nlen, const netaddr_t *addr, const netaddr_t *local)
+{
+    if (nlen > NLM_NAME_MAX) nlen = NLM_NAME_MAX;
+    const uint32_t hit = host_find(name, nlen, addr, local);
+    if (hit != NLM_HOSTS) return hit;
     const uint32_t fr = kpool_take(s_host_used, NLM_HOSTS, vpart_from(vpart_client(name_hash(name, nlen)), NLM_W(NLM_HOSTS)));
-    if (fr == NLM_HOSTS) { s_st.no_host++; return NLM_HOSTS; }
+    if (fr == NLM_HOSTS) { A_INC(s_st.no_host); return NLM_HOSTS; }
+    vsec_excl_begin();
     nlm_host_t *h = &s_host[fr];
     kmemset(h, 0, sizeof(*h));
     h->in_use = 1;
@@ -265,6 +276,7 @@ static uint32_t host_get(const char *name, uint32_t nlen, const netaddr_t *addr,
     h->addr = *addr;
     h->local = *local;
     host_link(fr);
+    vsec_excl_end();
     return fr;
 }
 
@@ -323,13 +335,22 @@ static uint32_t key_of(const nlm_lock_t *l, const rpc_ctx_t *ctx, vfs_lkey_t *k,
 static void put_cookie(xdr_enc_t *r, const uint8_t *c, uint32_t n) { xdr_put_opaque(r, c, n); }
 
 /* 客・鍵・範囲を揃える(knfsd の nlm4svc_retrieve_args と同じ順: 客 -> ファイル -> 範囲)。0 = 揃った */
-static uint32_t host_get(const char *name, uint32_t nlen, const netaddr_t *addr, const netaddr_t *local);
+/* 段階 29.5c: TEST・LOCK・CANCEL・UNLOCK・SHARE・UNSHARE・NM_LOCK は接続を受けたコアで、区間とファイルの区画のロック(vfs_part.h)の
+ * 中で行う。次のときは何も変えずに NLM_HOME で戻り、プロトコルのコアが始めからやり直す: 客を表に足す・記録を直す、相手のコントローラが
+ * 所有者の FS、客へ知らせている途中の待ち(rpc_clnt を使う)。待ちの見直し・知らせ・客の片付けはプロトコルのコアのジョブが行う */
+#define NLM_HOME 0x100u
+static int away(const rpc_ctx_t *ctx) { return ctx->call != NULL && ctx->call->away == RPC_AWAY; }
+static uint32_t host_of(const rpc_ctx_t *ctx, const uint8_t *name, uint32_t nlen)
+{
+    return (away(ctx) ? host_find : host_get)((const char *)name, nlen, &ctx->remote, &ctx->local);
+}
 static uint32_t retrieve(const rpc_ctx_t *ctx, const nlm_lock_t *l, uint32_t *hi, vfs_lkey_t *k, uint64_t *s, uint64_t *e)
 {
-    *hi = host_get((const char *)l->caller, l->caller_len, &ctx->remote, &ctx->local);
-    if (*hi == NLM_HOSTS) return NLM4_DENIED_NOLOCKS;
+    *hi = host_of(ctx, l->caller, l->caller_len);
+    if (*hi == NLM_HOSTS) return away(ctx) ? NLM_HOME : NLM4_DENIED_NOLOCKS;
     const uint32_t ks = key_of(l, ctx, k, NULL);
     if (ks) return ks;
+    if (away(ctx) && vfs_lock_remote(k)) return NLM_HOME;
     return range_of(l, s, e);
 }
 
@@ -398,7 +419,7 @@ static void nlm_move(uint32_t kind, uint32_t g, uint32_t from, uint32_t to)
 
 static void wait_free(nlm_wait_t *w)
 {
-    rpc_clnt_cancel_ctx(w);
+    if (w->st != W_WAIT) rpc_clnt_cancel_ctx(w);   /* 待っているだけなら、出した呼び出しは無い */
     wait_set(w, W_FREE);
 }
 
@@ -416,7 +437,7 @@ static nlm_wait_t *wait_find(uint64_t owner, const vfs_lkey_t *k, uint64_t s, ui
 }
 
 /* ロックが外れた: 同じ区画の待ちだけを見直す(待ちの相手は同じファイルのロックなので、ほかの区画の待ちには関わらない)*/
-static void on_unlock(const vfs_lkey_t *k) { const uint32_t p = vpart_file(k); s_wp[p].rescan = 1; s_wp[p].note_gen++; }
+static void on_unlock(const vfs_lkey_t *k) { const uint32_t p = vpart_file(k); __atomic_store_n(&s_wp[p].rescan, 1, __ATOMIC_RELAXED); A_INC(s_wp[p].note_gen); }
 
 /* ---- 所有者でない FS のロック(段階 13.3)----
  * TEST / LOCK は所有者へ聞いて答える(RPC_ASYNC で後から答える。*_MSG は答えを *_RES で送る)。待つロックの置き直しも所有者へ聞く */
@@ -496,10 +517,8 @@ static void send_granted(nlm_wait_t *w)
     }
 }
 
-static void granted_done(void *ctx, int st, xdr_dec_t *res)
+static void granted_answer(nlm_wait_t *w, int st, xdr_dec_t *res)
 {
-    nlm_wait_t *w = (nlm_wait_t *)ctx;
-    if (w->st != W_GRANTING) return;
     if (st == 0 && res != NULL) {
         const uint8_t *c;
         (void)xdr_get_opaque(res, &c, MAXNETOBJ_SZ);
@@ -519,11 +538,21 @@ static void granted_done(void *ctx, int st, xdr_dec_t *res)
     w->next = timer_now();
 }
 
+static void granted_done(void *ctx, int st, xdr_dec_t *res)
+{
+    nlm_wait_t *w = (nlm_wait_t *)ctx;
+    if (w->st != W_GRANTING) return;   /* この状態から変えるのはプロトコルのコアだけ */
+    const vfs_lkey_t k = w->key;
+    const uint32_t p = vpart_flock(&k);
+    granted_answer(w, st, res);
+    vpart_funlock(p);
+}
+
 /* 外れたロックがあったら、待ちを番号の小さい順に置き直してみる。1 回の step で置いてみるのは NLM_RESCAN_N 個まで
  * (段階 10、PLAN.md 7.1 の区切り D: 1,088 個の待ちを 1 step で全部置き直すと 50 us を超える)。続きは次の step。
  * 見直しの途中でまた外れたら、今の見直しを終えてから頭からもう 1 回 */
 #define NLM_RESCAN_N 16u
-/* 区画 p の分。戻り値 = 見た数 */
+/* 区画 p の分(ロックの中)。戻り値 = 見た数 */
 static uint32_t rescan(uint32_t p, uint32_t max)
 {
     if (s_wp[p].cur == 0) {
@@ -574,7 +603,7 @@ static void share_free(uint32_t i)
     bm_off(s_share_used, i);
 }
 
-static uint32_t release_hosts(const uint8_t *set)
+static uint32_t release_hosts(const uint8_t *set)   /* 独占の中 */
 {
     uint32_t n = vfs_lock_release_if(pred_hosts, (void *)set);
     /* 使っている待ち・共有だけをビット表でたどり、客の番号は影で見る(段階 10)*/
@@ -611,6 +640,7 @@ static int parse_v4(const uint8_t *s, uint32_t n, netaddr_t *out)
  * 外さない。knfsd の statd も同じ)*/
 static uint32_t release_by_name(const uint8_t *name, uint32_t nlen, int32_t state)
 {
+    vsec_excl_begin();
     uint8_t set[NLM_HOSTS];
     kmemset(set, 0, sizeof(set));
     const uint32_t full = nlen;
@@ -633,7 +663,9 @@ static uint32_t release_by_name(const uint8_t *name, uint32_t nlen, int32_t stat
         ip_str(ip, sizeof(ip), &h->addr);
         if (kstrnlen(ip, sizeof(ip)) == nlen && kmemcmp(ip, name, nlen) == 0) { set[i] = 1; any = 1; h->nsm_state = state; }
     }
-    return any ? release_hosts(set) : 0;
+    const uint32_t n = any ? release_hosts(set) : 0;
+    vsec_excl_end();
+    return n;
 }
 
 /* ---- 手続き ---- */
@@ -642,7 +674,7 @@ static void put_res(xdr_enc_t *r, uint32_t ver, const uint8_t *ck, uint32_t ckn,
     stat = cast(stat, ver);
     put_cookie(r, ck, ckn);
     xdr_put_u32(r, stat);
-    if (stat < 10u) s_st.st[stat]++;
+    if (stat < 10u) A_INC(s_st.st[stat]);
 }
 
 static void put_test_denied(xdr_enc_t *r, uint32_t ver, const uint8_t *ck, uint32_t ckn, const vfs_lconf_t *cp);
@@ -681,6 +713,7 @@ static void do_test(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r, int *bad)
     uint32_t hi;
     uint64_t s, e;
     const uint32_t rs = retrieve(ctx, &l, &hi, &k, &s, &e);
+    if (rs == NLM_HOME) { *bad = (int)NLM_HOME; return; }
     if (rs) { put_res(r, ctx->vers, ck, ckn, rs); return; }
     if (nlm_in_grace()) { put_res(r, ctx->vers, ck, ckn, NLM4_DENIED_GRACE_PERIOD); return; }
     if (vfs_lock_remote(&k)) {
@@ -722,7 +755,7 @@ static uint32_t wait_add(nlm_wait_t *w, uint32_t hi, const vfs_lkey_t *k, uint64
 {
     if (w == NULL) {
         const uint32_t wi = kpool_take(s_wait_used, NLM_WAITS, vpart_from(vpart_file(k), NLM_W(NLM_WAITS)));
-        if (wi == NLM_WAITS) { s_st.no_wait++; return NLM4_DENIED_NOLOCKS; }
+        if (wi == NLM_WAITS) { A_INC(s_st.no_wait); return NLM4_DENIED_NOLOCKS; }
         w = &s_wait[wi];
         kmemset(w, 0, sizeof(*w));
         s_wait_host[wi] = (uint16_t)hi; w->key = *k; w->owner = ow; w->start = s; w->end = e;
@@ -756,16 +789,25 @@ static void do_lock(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r, int *bad, int nm
     uint32_t hi;
     uint64_t s, e;
     const uint32_t rs = retrieve(ctx, &l, &hi, &k, &s, &e);
+    if (rs == NLM_HOME) { *bad = (int)NLM_HOME; return; }
     if (rs) { put_res(r, ctx->vers, ck, ckn, rs); return; }
     const int grace = nlm_in_grace();
     if ((grace && !reclaim) || (!grace && reclaim)) { put_res(r, ctx->vers, ck, ckn, NLM4_DENIED_GRACE_PERIOD); return; }
-    if (!nm) { s_host[hi].monitored = 1; s_host[hi].nsm_state = state; host_store(hi); }
-    s_host[hi].may_lock = 1;   /* 片付ける前に範囲ロックの表で確かめる(段階 10)*/
+    if (!nm && away(ctx) && (!s_host[hi].monitored || s_host[hi].nsm_state != state || (!s_host[hi].stored && disk_hosts() != NULL))) {
+        *bad = (int)NLM_HOME;   /* 客の記録を直して安定記憶に書く */
+        return;
+    }
+    if (!nm && !away(ctx)) { s_host[hi].monitored = 1; s_host[hi].nsm_state = state; host_store(hi); }
+    if (!s_host[hi].may_lock) s_host[hi].may_lock = 1;   /* 片付ける前に範囲ロックの表で確かめる(段階 10)*/
     const uint64_t ow = owner_of(hi, l.svid);
     const uint32_t type = excl ? VFS_LK_WRITE : VFS_LK_READ;
     if (vfs_lock_remote(&k)) {
+        const uint32_t pp = vpart_flock(&k);
         nlm_wait_t *pw = wait_find(ow, &k, s, e);
-        if (pw && pw->st == W_PROBE && block) { pw->type = type; put_res(r, ctx->vers, ck, ckn, NLM4_BLOCKED); return; }   /* 聞いている途中 */
+        const int probing = pw && pw->st == W_PROBE && block;
+        if (probing) pw->type = type;
+        vpart_funlock(pp);
+        if (probing) { put_res(r, ctx->vers, ck, ckn, NLM4_BLOCKED); return; }   /* 聞いている途中 */
         nlm_aop_t *ap = remote_start(ctx, A_LOCK, ck, ckn);
         if (ap == NULL) { put_res(r, ctx->vers, ck, ckn, NLM4_DENIED_NOLOCKS); return; }
         ap->hi = hi;
@@ -782,16 +824,19 @@ static void do_lock(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r, int *bad, int nm
         *bad = NLM_LATER;
         return;
     }
+    const uint32_t p = vpart_flock(&k);
     nlm_wait_t *w = wait_find(ow, &k, s, e);
+    if (w && w->st != W_WAIT && away(ctx)) { vpart_funlock(p); *bad = (int)NLM_HOME; return; }
     const int rc = vfs_lock_set(&k, ow, type, s, e, NULL);
+    uint32_t st;
     if (rc == 0) {
         if (w) wait_free(w);   /* 待っていたものが置けた(GRANTED の知らせより先に客が LOCK を送り直した)*/
-        put_res(r, ctx->vers, ck, ckn, NLM4_GRANTED);
-        return;
-    }
-    if (rc < 0) { put_res(r, ctx->vers, ck, ckn, NLM4_DENIED_NOLOCKS); return; }
-    if (!block) { put_res(r, ctx->vers, ck, ckn, NLM4_DENIED); return; }
-    put_res(r, ctx->vers, ck, ckn, wait_add(w, hi, &k, ow, type, s, e, l.svid, l.l_offset, l.l_len, l.fh, l.fhlen, l.oh, l.ohlen, ctx->vers));
+        st = NLM4_GRANTED;
+    } else if (rc < 0) st = NLM4_DENIED_NOLOCKS;
+    else if (!block) st = NLM4_DENIED;
+    else st = wait_add(w, hi, &k, ow, type, s, e, l.svid, l.l_offset, l.l_len, l.fh, l.fhlen, l.oh, l.ohlen, ctx->vers);
+    vpart_funlock(p);
+    put_res(r, ctx->vers, ck, ckn, st);
 }
 
 static void do_cancel(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r, int *bad)
@@ -808,15 +853,19 @@ static void do_cancel(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r, int *bad)
     uint32_t hi;
     uint64_t s, e;
     const uint32_t rs = retrieve(ctx, &l, &hi, &k, &s, &e);
+    if (rs == NLM_HOME) { *bad = (int)NLM_HOME; return; }
     if (rs) { put_res(r, ctx->vers, ck, ckn, rs); return; }
     {
         const uint64_t ow = owner_of(hi, l.svid);
+        const uint32_t p = vpart_flock(&k);
         nlm_wait_t *w = wait_find(ow, &k, s, e);
+        if (w && w->st != W_WAIT && away(ctx)) { vpart_funlock(p); *bad = (int)NLM_HOME; return; }
         if (w) {
             /* 置いて知らせている途中なら置いたものも外す(客は諦めた)*/
             if (w->st == W_GRANTING || w->st == W_REGRANT) (void)vfs_lock_unlock_any(&k, ow, s, e);
             wait_free(w);
         }
+        vpart_funlock(p);
     }
     put_res(r, ctx->vers, ck, ckn, NLM4_GRANTED);
 }
@@ -833,6 +882,7 @@ static void do_unlock(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r, int *bad)
     uint32_t hi;
     uint64_t s, e;
     const uint32_t rs = retrieve(ctx, &l, &hi, &k, &s, &e);
+    if (rs == NLM_HOME) { *bad = (int)NLM_HOME; return; }
     if (rs) { put_res(r, ctx->vers, ck, ckn, rs); return; }
     const int rc = vfs_lock_unlock_any(&k, owner_of(hi, l.svid), s, e);
     put_res(r, ctx->vers, ck, ckn, rc < 0 ? NLM4_DENIED_NOLOCKS : NLM4_GRANTED);
@@ -851,7 +901,7 @@ static void do_granted(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r, int *bad)
 }
 
 /* 段階 13.3: 所有者に断られた仮の共有を戻す(prev = mode | access << 8、0x10000 = 新しく作ったので空ける)*/
-static void share_undo(uint32_t i, uint32_t prev)
+static void share_undo(uint32_t i, uint32_t prev)   /* プロトコルのコアだけ(相手が所有者の FS なので)*/
 {
     if (i >= NLM_SHARES || !bm_get(s_share_used, i)) return;
     if (prev & 0x10000u) { share_free(i); return; }
@@ -863,12 +913,15 @@ static void share_undo(uint32_t i, uint32_t prev)
 /* 段階 13.3: 相方の客の SHARE を所有者の自分が照らす(自分の客の共有と衝突するか)*/
 static int share_check(const vfs_lkey_t *k, uint32_t access, uint32_t mode)
 {
+    const uint32_t p = vpart_flock(k);
+    int hit = 0;
     for (uint16_t j = s_sh_head[vpart_file(k)][key_hash(k)]; j; j = s_sh_next[j - 1u]) {
         const nlm_share_t *s = &s_share[j - 1u];
         if (s->key.fsid != k->fsid || s->key.ino != k->ino) continue;
-        if ((s->access & mode) || (s->mode & access)) return 1;
+        if ((s->access & mode) || (s->mode & access)) hit = 1;
     }
-    return 0;
+    vpart_funlock(p);
+    return hit;
 }
 
 /* SHARE / UNSHARE。res は nlm4_shareres(cookie, stat, sequence)*/
@@ -892,11 +945,13 @@ static void do_share(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r, int *bad, int u
     if (un ? grace : (grace && !reclaim)) stat = NLM4_DENIED_GRACE_PERIOD;
     if (stat == NLM4_GRANTED) stat = key_of(&l, ctx, &k, NULL);
     if (stat == NLM4_GRANTED) {
-        hi = host_get((const char *)l.caller, l.caller_len, &ctx->remote, &ctx->local);
+        hi = host_of(ctx, l.caller, l.caller_len);
+        if (away(ctx) && (hi == NLM_HOSTS || vfs_lock_remote(&k) || vfs_share_remote(&k))) { *bad = (int)NLM_HOME; return; }
         if (hi == NLM_HOSTS) stat = NLM4_DENIED_NOLOCKS;
     }
     const uint32_t ohn = l.ohlen > NLM_OH_MAX ? NLM_OH_MAX : l.ohlen;
     if (stat == NLM4_GRANTED) {
+        const uint32_t p = vpart_flock(&k);
         /* そのファイルの共有だけを鎖で見る(段階 10)。自分のもの(mine)は前と同じく番号の一番大きいもの */
         uint32_t mine = NLM_SHARES;
         for (uint16_t j = s_sh_head[vpart_file(&k)][key_hash(&k)]; j; j = s_sh_next[j - 1u]) {
@@ -934,6 +989,7 @@ static void do_share(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r, int *bad, int u
                 m->mode = mode; m->access = access;
             }
         }
+        vpart_funlock(p);
         /* 段階 13.3: 所有者でない FS: 置いたもの(仮)を所有者に照らしてもらい、後で答える(断られたら戻す)*/
         if (!un && stat == NLM4_GRANTED && vfs_share_remote(&k)) {
             nlm_aop_t *ap = remote_start(ctx, A_SHARE, ck, ckn);
@@ -990,27 +1046,29 @@ static int do_msg(rpc_ctx_t *ctx, xdr_dec_t *a, uint32_t proc)
 }
 
 /* 所有者の答え(段階 13.3)*/
-static void aop_finish(vfs_op_t *op)
+static void aop_finish(vfs_op_t *op)   /* プロトコルのコアで */
 {
     nlm_aop_t *a = (nlm_aop_t *)op;
     const int rc = op->status == VFS_OK ? 0 : op->status == VFS_EAGAIN ? 1 : -1;
     const vfs_lkey_t k = { op->fh.fsid, op->fh.ino };
     if (a->kind == A_SHARE) {   /* 段階 13.3: 所有者の答え。断られたら仮に置いたものを戻す */
-        if (rc != 0) share_undo(a->widx, a->wcookie);
+        if (rc != 0) { const uint32_t p = vpart_flock(&k); share_undo(a->widx, a->wcookie); vpart_funlock(p); }
         put_res(&a->call->enc, a->vers, a->ck, a->ckn, rc == 0 ? NLM4_GRANTED : rc > 0 ? NLM4_DENIED : NLM4_DENIED_NOLOCKS);
         xdr_put_u32(&a->call->enc, 0);   /* sequence */
         rpc_call_finish(a->call, RPC_SUCCESS);
         return;
     }
     if (a->kind == A_PROBE) {
+        const uint32_t p = vpart_flock(&k);
         nlm_wait_t *w = &s_wait[a->widx];
         if (w->st != W_PROBE || w->cookie != a->wcookie) {   /* 待ちが消えた(客が諦めた): 置けたものは外す */
             if (rc == 0) (void)vfs_lock_unlock_any(&k, op->lk_owner, op->off, op->len);
-            return;
+        } else if (rc == 0) send_granted(w);
+        else {
+            wait_set(w, W_WAIT);
+            if (s_wp[p].note_gen != a->note_gen) s_wp[p].rescan = 1;   /* 聞いている間に外れた知らせが来た: もう一度 */
         }
-        if (rc == 0) { send_granted(w); return; }
-        wait_set(w, W_WAIT);
-        if (s_wp[vpart_file(&k)].note_gen != a->note_gen) s_wp[vpart_file(&k)].rescan = 1;   /* 聞いている間に外れた知らせが来た: もう一度 */
+        vpart_funlock(p);
         return;
     }
     uint8_t out[RPC_CLNT_ARGS_MAX];
@@ -1025,6 +1083,7 @@ static void aop_finish(vfs_op_t *op)
             put_test_denied(r, a->vers, a->ck, a->ckn, &c);
         } else put_res(r, a->vers, a->ck, a->ckn, NLM4_DENIED_NOLOCKS);
     } else {
+        const uint32_t p = vpart_flock(&k);
         nlm_wait_t *w = wait_find(op->lk_owner, &k, op->off, op->len);
         if (rc == 0) {
             if (w && w->st != W_GRANTING && w->st != W_REGRANT) wait_free(w);
@@ -1034,8 +1093,9 @@ static void aop_finish(vfs_op_t *op)
         else {
             put_res(r, a->vers, a->ck, a->ckn, wait_add(w, a->hi, &k, op->lk_owner, op->lk_type, op->off, op->len, a->svid, a->l_offset,
                                                a->l_len, a->fh, a->fhlen, a->oh, a->ohlen, a->vers));
-            if (s_wp[vpart_file(&k)].note_gen != a->note_gen) s_wp[vpart_file(&k)].rescan = 1;
+            if (s_wp[p].note_gen != a->note_gen) s_wp[p].rescan = 1;
         }
+        vpart_funlock(p);
     }
     if (a->call) { rpc_call_finish(a->call, RPC_SUCCESS); return; }
     if (r->err) return;
@@ -1056,22 +1116,24 @@ static int do_granted_res(xdr_dec_t *a)
         const uint32_t i = kld_be32(ck + 4);
         if (i < NLM_WAITS && s_wait[i].cookie == kld_be32(ck) && s_wait[i].st != W_FREE && s_wait[i].st != W_WAIT) {
             nlm_wait_t *w = &s_wait[i];
+            const vfs_lkey_t k = w->key;
+            const uint32_t p = vpart_flock(&k);
             if (stat != NLM4_GRANTED) (void)vfs_lock_unlock_any(&w->key, w->owner, w->start, w->end);
             wait_free(w);
+            vpart_funlock(p);
         }
     }
     return RPC_SUCCESS;
 }
 
-static int nlm_dispatch(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r)
+static int nlm_do(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r)
 {
     const uint32_t p = ctx->proc;
+    int bad = 0;
     /* 手続きの数: 版 1 は 17(0〜16)、版 3 / 4 は 24(0〜23)。16〜19 は使っていない番号で、引数を読めない扱い
      * (knfsd の nlmsvc_proc_unused と同じ答え = GARBAGE_ARGS)*/
     if (p >= (ctx->vers == 1u ? 17u : (uint32_t)NLMPROC4_NPROC)) return RPC_PROC_UNAVAIL;
     if (p > NLMPROC4_GRANTED_RES && p < NLMPROC4_SHARE) return RPC_GARBAGE_ARGS;
-    s_st.calls[p]++;
-    int bad = 0;
     switch (p) {
     case NLMPROC4_NULL: return RPC_SUCCESS;
     case NLMPROC4_TEST: do_test(ctx, a, r, &bad); break;
@@ -1092,7 +1154,21 @@ static int nlm_dispatch(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r)
     default: return RPC_PROC_UNAVAIL;
     }
     if (bad == 1) return RPC_GARBAGE_ARGS;
+    if (bad == (int)NLM_HOME) return RPC_HOME;
     return bad == NLM_LATER ? RPC_ASYNC : RPC_SUCCESS;
+}
+static int nlm_dispatch(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r)
+{
+    const uint32_t p = ctx->proc;
+    int st;
+    if (!away(ctx)) st = nlm_do(ctx, a, r);
+    else {
+        if (!(p <= NLMPROC4_UNLOCK || (p >= NLMPROC4_SHARE && p <= NLMPROC4_NM_LOCK)) || vsec_enter() != 0) return RPC_HOME;
+        st = nlm_do(ctx, a, r);
+        vsec_leave();
+    }
+    if (st != RPC_HOME && p < NLMPROC4_NPROC) A_INC(s_st.calls[p]);
+    return st;
 }
 
 /* ---- NSM ---- */
@@ -1144,8 +1220,8 @@ static int nsm_dispatch(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r)
     }
 }
 
-static const rpc_program_t s_nlm_prog = { NLM_PROG, 1u, 4u, "nlockmgr", nlm_dispatch, 1u << 2 };   /* 版 1 / 3 / 4 */
-static const rpc_program_t s_nsm_prog = { NSM_PROG, 1u, 1u, "status", nsm_dispatch, 0 };
+static const rpc_program_t s_nlm_prog = { NLM_PROG, 1u, 4u, "nlockmgr", nlm_dispatch, 1u << 2, 1 };   /* 版 1 / 3 / 4 */
+static const rpc_program_t s_nsm_prog = { NSM_PROG, 1u, 1u, "status", nsm_dispatch, 0, 0 };
 
 static void send_notify(uint32_t hi);
 static void host_gc_step(void);
@@ -1162,8 +1238,13 @@ static job_result_t nlm_step(job_t *self)
      * 全部の区画の合計で数え、続きは次の区画から */
     static uint32_t part, ntf_cur;
     const uint32_t np = vpart_n();
-    for (uint32_t k = 0, left = NLM_RESCAN_N, look = NLM_LOOK_N, send = NLM_SEND_N; s_nwait_used && k < np && left; k++) {
+    for (uint32_t k = 0, left = NLM_RESCAN_N, look = NLM_LOOK_N, send = NLM_SEND_N; __atomic_load_n(&s_nwait_used, __ATOMIC_RELAXED) && k < np && left; k++) {
         const uint32_t p = part < np ? part : 0u;
+        if (s_wp[p].cur == 0u && !__atomic_load_n(&s_wp[p].rescan, __ATOMIC_RELAXED) && bm_next(s_wp[p].rg, NLM_WAITS, 0) == NLM_WAITS) {
+            part = p + 1u < np ? p + 1u : 0u;
+            continue;
+        }
+        vpart_lock(VPART_FILE, p);
         left -= rescan(p, left);
         for (uint32_t wrapped = 0; look && send; look--) {
             const uint32_t i = bm_next(s_wp[p].rg, NLM_WAITS, s_wp[p].rg_cur);
@@ -1172,6 +1253,7 @@ static job_result_t nlm_step(job_t *self)
             nlm_wait_t *w = &s_wait[i];
             if (get_us_from(w->next) >= NLM_REGRANT_US) { send_granted(w); send--; }
         }
+        vpart_unlock(VPART_FILE, p);
         if (left) part = p + 1u < np ? p + 1u : 0u;   /* 上限に当たった区画は、次もそこから */
     }
     for (uint32_t n = 0, sent = 0, wrapped = 0; n < NLM_LOOK_N && sent < NLM_SEND_N; n++) {
@@ -1240,6 +1322,7 @@ static void send_notify(uint32_t hi)
 
 void nlm_clear(void)
 {
+    vsec_excl_begin();
     vfs_lock_clear();
     vfs_share_clear_send(VFS_SOWN_NLM);   /* 段階 13.3: 所有者でない FS の共有を所有者の表から外させる */
     for (uint32_t i = bm_next(s_wait_used, NLM_WAITS, 0); i < NLM_WAITS; i = bm_next(s_wait_used, NLM_WAITS, i + 1u)) wait_free(&s_wait[i]);
@@ -1249,6 +1332,7 @@ void nlm_clear(void)
     kmemset(s_share_used, 0, sizeof(s_share_used));
     kmemset(s_host_nshare, 0, sizeof(s_host_nshare));
     s_nshares = 0;
+    vsec_excl_end();
 }
 
 /* 見張っている客へ「再起動した」と知らせる(状態番号は s_state)*/
@@ -1277,12 +1361,14 @@ static uint32_t notify_all_ex(int now)
 
 void nlm_restart(void)
 {
+    vsec_excl_begin();
     nlm_clear();
     s_state += 2;
     vfs_lock_grace_begin(ticks_to_us(timer_now()), s_grace_s);
     /* 送るのは nlm_step に任せる(段階 10: 1,088 台へ 1 step で送ると 50 us を超える。nlm_step が次の step から
      * 1 回に NLM_SEND_N 台ずつ送る。知らせる客と中身は前と同じ)*/
     const uint32_t n = notify_all_ex(0);
+    vsec_excl_end();
     osal_log(OSAL_LOG_INFO, "nlm: 再起動の模擬: 状態 %d、grace %u 秒、SM_NOTIFY を %u 台へ\n", s_state, s_grace_s, n);
 }
 
@@ -1295,7 +1381,7 @@ static nsm_disk_host_t *disk_hosts(void)
     return a ? (nsm_disk_host_t *)(void *)(a + 64) : NULL;
 }
 
-/* 見張り始めた客を書く(中身の後に印。応答の前に RPC が確定する)*/
+/* 見張り始めた客を書く(プロトコルのコアで。中身の後に印。応答の前に RPC が確定する)*/
 static void host_store(uint32_t hi)
 {
     nlm_host_t *h = &s_host[hi];
@@ -1344,6 +1430,7 @@ void nlm_boot(int fresh)
     kmemcpy(a, &st, sizeof(st));
     vfs_stable_write(VFS_ST_NSM, 0, sizeof(st));
     uint32_t n = 0;
+    vsec_excl_begin();
     if (s_rejoin) {
         /* 段階 13.4: 戻る側。自分の記録は死ぬ前のもの(相手側が引き取って記録し直している)。捨てて、IP を返してもらってから
          * 相手側の記録のコピーから取り込む(今送ると、客の取り戻しが IP をまだ名乗っている相手側へ行く)*/
@@ -1365,6 +1452,7 @@ void nlm_boot(int fresh)
         n++;
     }
     vfs_stable_fence();
+    vsec_excl_end();
     if (n) {
         vfs_lock_grace_begin(ticks_to_us(timer_now()), s_grace_s);
         s_boot_hosts = notify_all_ex(0);
@@ -1445,6 +1533,7 @@ uint32_t nlm_release_ip(uint32_t ip)
     for (uint32_t i = bm_next(s_host_used, NLM_HOSTS, 0); i < NLM_HOSTS; i = bm_next(s_host_used, NLM_HOSTS, i + 1u))
         if (s_host[i].in_use && addr_is(&s_host[i].local, ip)) { set[i] = 1; nh++; }
     if (nh == 0) return 0;
+    vsec_excl_begin();
     const uint32_t freed = release_hosts(set);
     nsm_disk_host_t *d = disk_hosts();
     for (uint32_t i = 0; i < NLM_HOSTS; i++) {
@@ -1455,6 +1544,7 @@ uint32_t nlm_release_ip(uint32_t ip)
         }
         host_unlink(i);
     }
+    vsec_excl_end();
     vfs_stable_fence();
     osal_log(OSAL_LOG_WARN, "nlm: %u.%u.%u.%u の客 %u を片付けた(ロックなど %u 個)\n", (unsigned)(ip >> 24), (unsigned)((ip >> 16) & 0xffu),
              (unsigned)((ip >> 8) & 0xffu), (unsigned)(ip & 0xffu), nh, freed);
@@ -1480,10 +1570,13 @@ static void host_gc_step(void)
         nlm_host_t *h = &s_host[hi];
         if (!h->in_use || bm_get(s_host_ntf, hi) || h->notify_inflight || s_host_nwait[hi] || s_host_nshare[hi]) continue;
         if (get_us_from(h->used_t) < NLM_HOST_IDLE_US) continue;
+        if (looks++ >= NLM_GC_LOCKS) { cur = hi; return; }   /* 続きは次の step */
+        /* 見てから外すまでに、ほかのコアがこの客の要求を受けないように、独占の中で見直す(段階 29.5c)*/
+        vsec_excl_begin();
+        if (s_host_nwait[hi] || s_host_nshare[hi] || get_us_from(h->used_t) < NLM_HOST_IDLE_US) { vsec_excl_end(); continue; }
         if (h->may_lock) {
-            if (looks++ >= NLM_GC_LOCKS) { cur = hi; return; }   /* 続きは次の step */
             s_st.gc_checks++;
-            if (vfs_lock_group_any(owner_of(hi, 0))) { h->used_t = timer_now(); continue; }   /* その客のロックの鎖だけを見る */
+            if (vfs_lock_group_any(owner_of(hi, 0))) { h->used_t = timer_now(); vsec_excl_end(); continue; }   /* その客のロックの鎖だけを見る */
         }
         /* NSM の記録を消す(印を先に消す。中身は残してよい。次に使う客が中身を書いてから印を立てる)*/
         nsm_disk_host_t *d = disk_hosts();
@@ -1492,6 +1585,7 @@ static void host_gc_step(void)
             vfs_stable_write(VFS_ST_NSM, 64u + hi * (uint32_t)sizeof(nsm_disk_host_t), 4u);
         }
         host_unlink(hi);
+        vsec_excl_end();
         s_st.host_gc++;
     }
 }

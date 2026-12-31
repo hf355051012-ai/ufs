@@ -699,7 +699,7 @@ static void rej_accept(void)
 {
     for (unsigned i = 0; i < SMB_REJ; i++) {
         if (s_rej[i].q != NULL) continue;
-        tcpq_conn_t *q = tcpq_accept_n(s.listener, NULL, 0u);   /* 印は立てない(断り口は毎 step 見る。高々 4 本)*/
+        tcpq_conn_t *q = tcpq_accept_n(s.listener, NULL, 0u, 0u, NULL);   /* 印は立てない(断り口は毎 step 見る。高々 4 本)*/
         if (q == NULL) return;
         s_rej[i].q = q;
         s_rej[i].t0 = timer_now();
@@ -784,7 +784,7 @@ static job_result_t smb_step(job_t *self)
     for (unsigned wi = 0; wi < SMB_W && c == NULL; wi++)
         if (s_cfree[wi] != 0u) c = &s_conns[wi * 64u + (unsigned)__builtin_ctzll(s_cfree[wi])];
     const uint32_t nci = c != NULL ? (uint32_t)(c - s_conns) : 0u;
-    tcpq_conn_t *nq = c != NULL ? tcpq_accept_n(s.listener, &s_rd.w[nci >> 6], 1ull << (nci & 63u)) : NULL;   /* 空いた接続の枠があるときだけ受ける */
+    tcpq_conn_t *nq = c != NULL ? tcpq_accept_n(s.listener, &s_rd.w[nci >> 6], 1ull << (nci & 63u), 0u, NULL) : NULL;   /* 空いた接続の枠があるときだけ受ける */
     if (nq != NULL) {
         s_cfree[nci >> 6] &= ~(1ull << (nci & 63u));
         act_set(nci);

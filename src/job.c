@@ -7,7 +7,7 @@
 
 /* 枠の置き場と、コアごとの印の表(ビット i = 枠 i のジョブをこのコアが回す)。印を変えるのは s_job_lock の中だけ、読むのは持ち主の
  * コアがロックなしで。ジョブはいつも 1 つのコアに付いている(JOB_CORE_NOWHERE に移したものは、どの表にも無い)。 */
-#define JOB_PER_CORE 8u      /* 1 コアに付くジョブ(tcpq・fs-node・完了・手伝いなど)*/
+#define JOB_PER_CORE 9u      /* 1 コアに付くジョブ(tcpq・RPC の接続・fs-node・完了・手伝いなど)*/
 #define JOB_FIXED    64u     /* 1 つだけのジョブ(殻・見張り・2 台の間の通信など)*/
 #define JOB_W        ((JOB_FIXED + JOB_PER_CORE * SMP_MAX_CORES + 63u) / 64u)
 typedef struct { uint64_t w[JOB_W]; } __attribute__((aligned(64))) job_mine_t;

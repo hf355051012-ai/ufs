@@ -12,7 +12,14 @@
 #include "klib.h"
 #include "osal.h"
 
-rpc_stat_t g_rpc_stat;
+rpc_stat_t g_rpc_stats[SMP_MAX_CORES];
+void rpc_stat_sum(rpc_stat_t *t)
+{
+    uint32_t *const d = (uint32_t *)(void *)t;
+    kmemset(t, 0, sizeof(*t));
+    for (unsigned c = 0; c < smp_ncores(); c++)
+        for (uint32_t k = 0; k < sizeof(*t) / 4u; k++) d[k] += ((const uint32_t *)(const void *)&g_rpc_stats[c])[k];
+}
 
 static const rpc_program_t *s_progs[RPC_MAX_PROGRAMS];
 static unsigned s_nprogs;
@@ -224,7 +231,7 @@ uint32_t rpc_process_split(const uint8_t *msg, uint32_t split, uint32_t len, con
         c->out = out;
         c->cap = cap;
     }
-    const int st = p->dispatch(ctx, &args, ctx->call ? &ctx->call->enc : &e);
+    const int st = rpc_run(p, ctx, &args, ctx->call ? &ctx->call->enc : &e);
     if (st == RPC_ASYNC && ctx->call) return RPC_REPLY_PENDING;
     if (ctx->call) e = ctx->call->enc;
     if (st == RPC_SUCCESS && !e.err) {
@@ -245,6 +252,46 @@ uint32_t rpc_process_split(const uint8_t *msg, uint32_t split, uint32_t len, con
     return e.err ? 0 : e.len;
 }
 
+int rpc_run(const rpc_program_t *p, rpc_ctx_t *ctx, xdr_dec_t *args, xdr_enc_t *res)
+{
+    rpc_call_t *const c = ctx->call;
+    if (c != NULL) { c->home_fn = NULL; c->lost = NULL; }
+    if (c == NULL || c->away != RPC_AWAY) return p->dispatch(ctx, args, res);
+    const xdr_dec_t a0 = *args;
+    const uint32_t len = res->len;
+    if (p->any_core) {
+        const int st = p->dispatch(ctx, args, res);
+        if (st == RPC_MOVE) { rpc_call_move(c, c->home_fn); return RPC_ASYNC; }
+        if (st != RPC_HOME) return st;
+    }
+    c->args = a0;
+    c->enc.len = len;
+    c->enc.err = 0;
+    c->hprog = p;
+    c->away = RPC_AT_HOME;
+    c->hand(c);   /* この後 c に触らない */
+    return RPC_ASYNC;
+}
+
+void rpc_call_move(rpc_call_t *c, void (*fn)(rpc_call_t *c))
+{
+    c->home_fn = fn;
+    c->away = RPC_AT_HOME;
+    c->hand(c);
+}
+void rpc_call_run_home(rpc_call_t *c)
+{
+    if (c->home_fn) { c->home_fn(c); return; }
+    const int st = ((const rpc_program_t *)c->hprog)->dispatch(&c->ctx, &c->args, &c->enc);
+    if (st != RPC_ASYNC) rpc_call_finish(c, st);
+}
+
+void rpc_call_returned(rpc_call_t *c)
+{
+    c->away = 0;
+    rpc_call_finish(c, c->fin_st);
+}
+
 int rpc_call_grow(rpc_call_t *c, uint32_t need)
 {
     if (c == NULL) return -1;
@@ -260,6 +307,7 @@ int rpc_call_grow(rpc_call_t *c, uint32_t need)
 
 void rpc_call_finish(rpc_call_t *c, int st)
 {
+    if (c->away == RPC_AT_HOME) { c->fin_st = st; c->back(c); return; }   /* 包みと送りは接続のコアで(段階 29.5b)*/
     if (rpc_gss_finish(c, st)) return;   /* integrity / privacy: 結果を包む仕事に並べた */
     xdr_enc_t e = c->enc;
     uint32_t n;

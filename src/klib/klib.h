@@ -82,7 +82,7 @@ void     kpar_show(void);
  * 静的な領域を 2^unit_shift バイトの単位に分け、連続した領域を貸す。map は map_words 語(1 ビット = 1 単位)。
  * kbig_alloc: 借りる(NULL = 空きが無い)。借りられなかった owner を 1 つ覚え、その owner が借りるか kbig_forget するまで
  *             ほかの owner には貸さない(大きい要求が追い越され続けないように)。owner = 要求の枠など(NULL 可)。
- * kbig_can: いま owner が bytes を借りられるか。kbig_free: 返す(bytes は借りたときと同じ)。1 つのコアから呼ぶこと。 */
+ * kbig_can: いま owner が bytes を借りられるか。kbig_free: 返す(bytes は借りたときと同じ)。どのコアからも呼べる(段階 29.5b)。 */
 typedef struct {
     uint8_t    *base;
     uint32_t    shift, units, words, all;   /* all = 初めの単位の数(kbig_limit で units を絞ったとき)*/

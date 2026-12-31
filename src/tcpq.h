@@ -16,6 +16,7 @@
  * 1 コアのとき(`netmt 1`)は網のコアもファイル側と同じコア 0 で、同じ道を通る。
  * ===============================================================*/
 #include <stdint.h>
+#include <stddef.h>
 #include "netaddr.h"
 
 typedef struct tcpq_conn tcpq_conn_t;
@@ -30,8 +31,10 @@ void tcpq_unlisten(int l);
 /* 確立した接続を 1 本受け取る(無ければ NULL)。ファイル側のコアから呼ぶ。 */
 tcpq_conn_t *tcpq_accept(int l);
 /* 同じだが、受信のリングに書かれたとき・FIN・切断のときに *nw へ nb を立てる(網のコアが atomic に OR する)。
- * 多くの接続を持つ側が、印の立った接続だけを読めばよいように(段階 10、1,024 本)。 */
-tcpq_conn_t *tcpq_accept_n(int l, volatile uint64_t *nw, uint64_t nb);
+ * 多くの接続を持つ側が、印の立った接続だけを読めばよいように(段階 10、1,024 本)。
+ * 段階 29.5b: ファイル側をコアごとに分ける運び手は、印の表をコアごとに stride バイトおきに置く(受けたコア k の接続は nw + k * stride へ
+ * 立てる。stride 0 = 全部同じ表)。*core に受けたコアを返す(NULL 可)。受け取った後の q は、そのコアのファイル側だけが触る */
+tcpq_conn_t *tcpq_accept_n(int l, volatile uint64_t *nw, uint64_t nb, size_t stride, unsigned *core);
 
 /* 受信のリングから読む。> 0 = 読んだ量、0 = 相手が閉じた(FIN、全部読み終えた)、-1 = いまは無い。 */
 int tcpq_recv(tcpq_conn_t *q, void *buf, uint32_t max);
@@ -87,6 +90,10 @@ void tcpq_addr(const tcpq_conn_t *q, netaddr_t *local, uint16_t *lport, netaddr_
 unsigned tcpq_live(void);
 /* 段階 12: コア 0 の停止(platform の core0.c)。全部の接続を RST で打ち切らせる / 打ち切り終えたか */
 unsigned tcpq_abort_all(void);
+/* 段階 29.5b: 網のコア d の停止を引き継いだとき(枠を付け替えた後)に、引き継いだコアから呼ぶ口。ファイル側もそのコアで動く運び手のため */
+extern void (*g_tcpq_core_lost_hook)(unsigned d);
+/* 止まったコアのファイル側が留めたままにした数を捨てる(閉じてと頼んだ後、残った要求を全部片付けてから)*/
+void     tcpq_holds_drop(tcpq_conn_t *q);
 int      tcpq_abort_settled(void);
 void tcpq_show(void);
 void tcpq_stat_clear(void);

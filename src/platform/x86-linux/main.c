@@ -563,6 +563,7 @@ static void xvol_add(const char *name, const char *args)
     if (rc != 0 || vfs_root(s_xvol[k].fs, &root) != 0) { uart_printf("nfs vol: %s を mount できない(%d)\n", name, rc); return; }
     char path[40];
     snprintf(path, sizeof(path), "/%s", name);
+    nfs_export_edit_begin();   /* 足してから制限を写し終えるまで、ほかのコアに見せない(段階 29.5b)*/
     const int e = nfs_export_add(path, s_xvol[k].fs, &root);
     if (e >= 0) {
         nfs_export_t *x = nfs_export_mut((uint32_t)e);
@@ -573,6 +574,7 @@ static void xvol_add(const char *name, const char *args)
         x->xprtsec_tls = b->xprtsec_tls; x->nsec = b->nsec;
         memcpy(x->sec, b->sec, sizeof(x->sec));
     }
+    nfs_export_edit_end();
     snprintf(s_xvol[k].name, sizeof(s_xvol[k].name), "%s", name);
     s_xvol[k].exp = e;
     s_xvol[k].share = -1;
@@ -659,8 +661,9 @@ static void export_cmd(const char *arg)
     if (share_args(arg, path, &fs, &root) != 0) return;
     const uint32_t id = opt_val(arg, " id=", v, sizeof(v)) ? (uint32_t)strtoul(v, NULL, 0) : 0u;
     snprintf(pub, sizeof(pub), "%s%s", name[0] == '/' ? "" : "/", name);
+    nfs_export_edit_begin();
     const int e = nfs_export_add_at(id, pub, fs, &root);
-    if (e < 0) { uart_printf("nfs: %s をエクスポートできない(名前は 1 段。同じ名前・番号が無いこと)\n", pub); return; }
+    if (e < 0) { nfs_export_edit_end(); uart_printf("nfs: %s をエクスポートできない(名前は 1 段。同じ名前・番号が無いこと)\n", pub); return; }
     nfs_export_t *x = nfs_export_mut((uint32_t)e);
     const nfs_export_t *b = s_nfs_export > 0 ? nfs_export_get((uint32_t)s_nfs_export) : NULL;
     if (b) {
@@ -671,6 +674,7 @@ static void export_cmd(const char *arg)
     if (al) (void)nfs_export_allow(e, &na, pfx);
     if (strstr(arg, " squash=off")) x->root_squash = 0;
     x->ro = strstr(arg, " ro") != NULL;
+    nfs_export_edit_end();
     uart_printf("nfs: %s = %s をエクスポート(番号 %d、inode %llu%s)\n", pub, path, e, (unsigned long long)root.ino, x->ro ? "、ro" : "");
 }
 /* smb share <名前> <ディレクトリ> [ro] [encrypt] [allow=…] [fs=…] [mkdir] */
@@ -716,6 +720,7 @@ static void many_cmd(const char *arg)
         snprintf(p, sizeof(p), "/many/%s", nm);
         if (share_walk(s_nfs_fs, p, 0, &fh) != 0) break;
         snprintf(p, sizeof(p), "/%s", nm);
+        nfs_export_edit_begin();
         const int e = nfs_export_add(p, s_nfs_fs, &fh);
         const nfs_export_t *b = nfs_export_get((uint32_t)s_nfs_export);
         if (e > 0) {
@@ -723,6 +728,7 @@ static void many_cmd(const char *arg)
             memcpy(x->clients, b->clients, sizeof(x->clients)); x->nclients = b->nclients; x->root_squash = b->root_squash;
             ok++;
         }
+        nfs_export_edit_end();
         oks += smb_share_add(nm, s_nfs_fs, &fh) >= 0;
     }
     uart_printf("nfs many: エクスポート %u 個・共有 %u 個を足した(計 %u・%u)、%llu ms\n", ok, oks, nfs_export_count(), smb_share_count(),
@@ -839,8 +845,10 @@ static void nfs_cmd(const char *arg)
     } else if (!strcmp(a1, "squash") || !strcmp(a1, "ro")) {
         nfs_export_t *x = s_nfs_export > 0 ? nfs_export_mut((uint32_t)s_nfs_export) : NULL;
         if (x == NULL) { uart_printf("nfs: 先に nfs start\n"); return; }
+        nfs_export_edit_begin();
         if (!strcmp(a1, "squash")) x->root_squash = !strcmp(a2, "on");
         else x->ro = !strcmp(a2, "on");
+        nfs_export_edit_end();
         nfs_export_show();
     } else if (!strcmp(a1, "clear")) {
         nfs3_stat_clear();
@@ -874,7 +882,9 @@ static void nfs_cmd(const char *arg)
         nfs_export_t *x = s_nfs_export > 0 ? nfs_export_mut((uint32_t)s_nfs_export) : NULL;
         if (x == NULL) { uart_printf("nfs: 先に nfs start\n"); return; }
         if (strcmp(a2, "tls") != 0 && strcmp(a2, "none") != 0) { uart_printf("nfs: xprtsec tls|none\n"); return; }
+        nfs_export_edit_begin();
         x->xprtsec_tls = !strcmp(a2, "tls");
+        nfs_export_edit_end();
         nfs_export_show();
     } else {
         nfs3_show();
@@ -1455,10 +1465,11 @@ static void dispatch(char *line)
         else if (!strcmp(arg, "stop")) job_cpustat_stop();
         job_cpustat_dump();
     }
-    else if (!strcmp(line, "netstop")) {   /* 段階 12: 網のコアを止める試験。netstop <コア> [lock](lock = ロックを持ったまま)*/
+    else if (!strcmp(line, "netstop")) {   /* 段階 12: 網のコアを止める試験。netstop <コア> [lock | sec](lock = ロックを持ったまま、sec = プロトコルの状態を書いている途中で。段階 29.5c)*/
         const unsigned c = (unsigned)strtoul(arg, NULL, 0);
         if (c == 0u || c > g_net_mt_cores) uart_printf("netstop: 網のコアは 1..%u\n", (unsigned)g_net_mt_cores);
         else if (strstr(arg, "lock")) g_net_stop_lock = c;
+        else if (strstr(arg, "sec")) { uart_printf("[試験] core%u を、状態を書いている途中で止める\n", c); g_vsec_stop = c; }
         else { uart_printf("[試験] core%u を止める\n", c); smp_core_halt(c); }
     }
     else if (!strcmp(line, "core0")) {   /* 段階 12: コア 0 の停止の引き継ぎ。core0 arm [コア] / deadms <ms> / 引数なしで状態 */
@@ -1921,6 +1932,7 @@ static void cmem_walk(cmem_t *m, size_t *net)
     net_buf_cmem(m);
     icmp_cmem(m);
     ipfrag_cmem(m);
+    rpc_svc_cmem(m);
     ipv6_cmem(m);
     udp_cmem(m);
     tcp_cmem(m);
@@ -1952,9 +1964,9 @@ int main(int argc, char **argv)
     if (smp_cores_init() != 0) return 1;
     smp_pin_main();
     if (cmem_init() != 0) { uart_printf("[main] コアごとのメモリを取れない\n"); return 1; }
-    {   /* 段階 29.4: プロトコルの状態をコアの数に分ける。UFS_PARTS で変えられる(試験)*/
+    {   /* プロトコルの状態を分ける数 = 区画のロックの細かさ(コアの数によらない。段階 29.5c)。UFS_PARTS で変えられる(試験)*/
         const char *np = getenv("UFS_PARTS");
-        if (vpart_set(np != NULL && atoi(np) > 0 ? (uint32_t)atoi(np) : smp_ncores()) < 0) { uart_printf("[main] UFS_PARTS は 1〜%u\n", VPART_MAX); return 1; }
+        if (vpart_set(np != NULL && atoi(np) > 0 ? (uint32_t)atoi(np) : VPART_MAX) < 0) { uart_printf("[main] UFS_PARTS は 1〜%u\n", VPART_MAX); return 1; }
     }
     uart_puts("\nufs -- ファイルストレージの試作(NFS / SMB -> 自製 FS -> ブロック側の模擬)\n\n");
     /* ファイル側に渡す領域を起動時に取る(RTOS で起動時に受け取る領域の代わり)*/

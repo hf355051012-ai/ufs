@@ -430,6 +430,7 @@ static job_result_t tcpq_step(job_t *self)
  * (ファイル側は dead を見て閉じる)、閉じた後は me が FREE に戻す。again = 1 は 10 ms ごとの掃き直し(止める前に受け付けを
  * 始めていて、後から d を持ち主にして LIVE になった枠を拾う)。
  * ===============================================================*/
+void (*g_tcpq_core_lost_hook)(unsigned d);
 static void tcpq_core_lost(unsigned d, unsigned me, int again)
 {
     if (d >= smp_ncores() || me >= smp_ncores() || d == me) return;
@@ -448,6 +449,7 @@ static void tcpq_core_lost(unsigned d, unsigned me, int again)
     if (!again) {
         for (unsigned wi = 0; wi < TCPQ_W; wi++) s_own[d].w[wi] = s_kick[d].w[wi] = s_pend[d].w[wi] = 0;
         st_rel(&s_core_n[d], 0u);
+        if (g_tcpq_core_lost_hook) g_tcpq_core_lost_hook(d);
     }
     if (moved != 0u || !again)
         uart_printf("[tcpq] core%u の枠 %u 個を core%u へ付け替えた(切れた扱い%s)\n", d, moved, me, again ? "、掃き直し" : "");
@@ -519,11 +521,9 @@ int tcpq_listen(uint16_t port)
     return -1;
 }
 
-static void q_go_live(tcpq_conn_t *q)
+static void q_go_live(tcpq_conn_t *q, unsigned core)
 {
-    /* 段階 12: 受けた網のコアが止まって引き継がれていれば、引き継いだコアに持たせる(TCP の接続は捨てられて CLOSED なので、
-     * そのコアの最初の step で切れた扱いになる)*/
-    q->core = q->tcp.owner_core < smp_ncores() ? net_core_live(q->tcp.owner_core) : 0u;
+    q->core = core;
     q->local = q->tcp.local_ip;
     q->remote = q->tcp.remote_ip;
     q->lport = q->tcp.local_port;
@@ -554,7 +554,8 @@ void tcpq_unlisten(int l)
         tcpq_conn_t *q = L->armed;
         L->armed = NULL;
         if (tcp_accept_cancel(L->tl, &q->tcp)) {   /* 取り下げる間に確立していた: 網のコアに閉じさせる */
-            q_go_live(q);
+            q->nw = NULL;
+            q_go_live(q, q->tcp.owner_core < smp_ncores() ? net_core_live(q->tcp.owner_core) : 0u);
             tcpq_close(q, 0);
         } else {
             q->st = TQ_FREE;
@@ -582,10 +583,10 @@ static tcpq_conn_t *q_take_free(void)
 
 tcpq_conn_t *tcpq_accept(int l)
 {
-    return tcpq_accept_n(l, NULL, 0u);
+    return tcpq_accept_n(l, NULL, 0u, 0u, NULL);
 }
 
-tcpq_conn_t *tcpq_accept_n(int l, volatile uint64_t *nw, uint64_t nb)
+tcpq_conn_t *tcpq_accept_n(int l, volatile uint64_t *nw, uint64_t nb, size_t stride, unsigned *core)
 {
     if (l < 0 || (unsigned)l >= TCPQ_LISTEN || !s_lis[l].in_use) return NULL;
     tcpq_listener_t *L = &s_lis[l];
@@ -609,9 +610,13 @@ tcpq_conn_t *tcpq_accept_n(int l, volatile uint64_t *nw, uint64_t nb)
     if (!tcp_accept_ready_poll(L->tl)) return NULL;
     tcpq_conn_t *q = L->armed;
     L->armed = NULL;
-    q->nw = nw;
+    /* 段階 12: 受けた網のコアが止まって引き継がれていれば、引き継いだコアに持たせる(TCP の接続は捨てられて CLOSED なので、
+     * そのコアの最初の step で切れた扱いになる)*/
+    const unsigned k = q->tcp.owner_core < smp_ncores() ? net_core_live(q->tcp.owner_core) : 0u;
+    q->nw = nw == NULL ? NULL : (volatile uint64_t *)(volatile void *)((volatile uint8_t *)nw + k * stride);
     q->nb = nb;
-    q_go_live(q);
+    if (core) *core = k;
+    q_go_live(q, k);
     return q;
 }
 
@@ -668,6 +673,7 @@ const uint8_t *tcpq_rx_ptr(const tcpq_conn_t *q) { return &q->rxb[q->rx_rd & (q-
 const uint8_t *tcpq_rx_base(const tcpq_conn_t *q) { return q->rxb; }
 uint32_t tcpq_rx_size(const tcpq_conn_t *q) { return q->rsize; }
 void tcpq_hold(tcpq_conn_t *q) { __atomic_add_fetch(&q->holds, 1u, __ATOMIC_RELAXED); }
+void tcpq_holds_drop(tcpq_conn_t *q) { st_rel(&q->holds, 0u); }
 void tcpq_unhold(tcpq_conn_t *q) { __atomic_sub_fetch(&q->holds, 1u, __ATOMIC_RELEASE); }
 
 int tcpq_rx_pending(const tcpq_conn_t *q)

@@ -268,7 +268,7 @@ static int mount3_dispatch(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r)
     }
 }
 
-const rpc_program_t g_mount3_program = { MOUNT_PROG, 1u, 3u, "mountd", mount3_dispatch, 0 };
+const rpc_program_t g_mount3_program = { MOUNT_PROG, 1u, 3u, "mountd", mount3_dispatch, 0, 0 };
 
 int mount3_init(void)
 {

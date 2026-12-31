@@ -39,6 +39,7 @@ int  smp_core_halted(unsigned core);
 int  smp_core_resume(unsigned core);
 
 unsigned smp_core_index(void);
+void smp_test_core_index(unsigned c);   /* 自己検査のスレッドが、コア c のふりをする */
 
 extern volatile uint32_t g_sim_delay_us[SMP_MAX_CORES];
 

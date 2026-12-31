@@ -345,6 +345,15 @@ int vfs_fwd_committed(vfs_fs_t id, uint64_t tag);
 /* 段階 29.5a: どのコアから呼んでもよい(FS のノードが 2 つ以上のとき)。done は呼んだコアで呼ぶ。ノードが 1 つのときと、相方の FS への
  * 転送は、プロトコルのコアだけ(ほかのコアからは -VFS_EINVAL)*/
 int vfs_submit(vfs_fs_t fs, vfs_op_t *op);
+/* 段階 29.5b: プロトコルの処理をコアごとに分ける運び手のための口。
+ *   vfs_any_core      fs への操作をどのコアからでも出せるか(0 = プロトコルのコアだけ: FS のノードが 1 つか、相方の FS)
+ *   vfs_core_lost     コア c(プロトコルのコアでない)が止まった。c が出していた操作を捨てる(done は呼ばない)
+ *   vfs_core_drained  c が出していた操作を、FS が全部終えたか(終えるまで、操作とデータの置き場を使い直さない)
+ *   vfs_gate_pass     プロトコルのコアが止まった: 門の答えを待っている操作を通す(delegation は立て直しで全部なくなる)*/
+int  vfs_any_core(vfs_fs_t fs);
+void vfs_core_lost(unsigned c);
+int  vfs_core_drained(unsigned c);
+void vfs_gate_pass(void);
 /* FS の根のハンドル(mount している間。根は作り直さないので世代はいつも 1)。0 = 成功 */
 int vfs_root(vfs_fs_t fs, vfs_fh_t *fh);
 /* 名前の大小文字(ASCII)を区別しない FS か。所有者でない FS は分からないので 0 */

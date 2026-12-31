@@ -24,7 +24,8 @@
  * ハンドルは通らない。防げないもの: 渡した後にエクスポートの外へ名前を変えて移したファイルは、そのハンドルで触れるまま(knfsd の
  * no_subtree_check と同じ)。
  *
- * 表に触るのはプロトコルのコア(コア 0)だけ。設定なので、コア 0 の停止で巻き戻す領域には置かない(Makefile)。
+ * 表を変えるのはプロトコルのコア(コア 0)だけ。読むのは、NFSv3 ではどのコアでも(段階 29.5b): 変える間は s_seq を奇数にし、ほかのコアは
+ * 読む前と後の番号が同じ偶数のときだけ読んだ値を使う(違えば、その呼び出しをプロトコルのコアへ渡してやり直す)。設定なので、コア 0 の停止で巻き戻す領域には置かない(Makefile)。
  *
  * freestanding(klib だけ)。
  * ===============================================================*/
@@ -72,6 +73,12 @@ typedef struct {
 int  nfs_export_add(const char *path, vfs_fs_t fs, const vfs_fh_t *root);
 int  nfs_export_add_at(uint32_t id, const char *path, vfs_fs_t fs, const vfs_fh_t *root);   /* 番号を決めて(0 = 空いた一番若いもの)*/
 int  nfs_export_del(uint32_t id);
+/* 段階 29.5b: 表を変える間を囲む(入れ子にできる。nfs_export_* の関数は中で囲む。nfs_export_mut で得た欄を直に変えるときは自分で)*/
+void nfs_export_edit_begin(void);
+void nfs_export_edit_end(void);
+void nfs_export_edit_reset(void);   /* 変えている途中でコア 0 が止まった後に */
+uint32_t nfs_export_rd_begin(void);       /* 読み始める。0 = 変えている途中 */
+int  nfs_export_rd_ok(uint32_t seq);      /* 読んでいる間に変わらなかったか */
 uint32_t nfs_export_del_fs(vfs_fs_t fs);         /* その FS のものを全部消す(unmount の前)。消した数 */
 int  nfs_export_set_root(uint32_t id, vfs_fs_t fs, const vfs_fh_t *root);
 const nfs_export_t *nfs_export_get_gen(uint32_t id, uint32_t gen);   /* 足した回も同じもの(NULL = もう無い)*/

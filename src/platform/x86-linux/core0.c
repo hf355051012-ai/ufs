@@ -2,14 +2,15 @@
  * 段階 12(2026-12-12): コア 0 の停止の引き継ぎ。
  *
  * コア 0 はプロトコル(RPC・NFSv3・NLM・NFSv4・SMB)と、FS の送り手(fs-sub)・FS のノード 0・殻を受け持つ。
- * プロトコルの層の状態は全部コア 0 だけが書くので、止まった途中の状態をほかのコアが続けて使うことはできない。
+ * プロトコルの層の状態はコア 0 が書くので(NFSv3 の接続の処理だけは受けたコア)、止まった途中の状態をほかのコアが続けて使うことはできない。
  * そこで、サーバが起動し直したのと同じに見せる(利用者の判断「ほかのコアで処理を立て直す」):
  *   - 設定を終えた後(`core0 arm`)に、プロトコルの層の領域(Makefile で ufs_pbss / ufs_pdata …にまとめた .bss / .data)の
  *     像を取る(0 でないページだけ)。
  *   - 見張り(このファイルのジョブ、立て直す役のコアに置く)がコア 0 の心拍(コア 0 のスケジューラの周回の数)を 10 ms ごとに見る。
  *     g_core0_dead_ms 止まったらコア 0 を止め(SIGUSR2。RTOS ではプロセッサ間割り込み)、
  *       1. 出力・ブロック側の模擬の完了の返し先・コア 0 の TCP の接続を切り離す
- *       2. 全部の接続を RST で打ち切らせる(客は繋ぎ直す。tcpq_abort_all)
+ *       2. ほかのコアで動いている接続の処理(段階 29.5b)を止めさせ、FS に出した操作が終わるのを待ってから、全部の接続を RST で
+ *          打ち切らせる(客は繋ぎ直す。rpc_svc_quiesce → tcpq_abort_all)
  *       3. FS の送り手をこのコアへ移して流し切りに入り、ノード 0 を DOWN にする(リーダのノードがほかのノードと同じ手順で
  *          自分のコアに mount し直す。fs_node_core0_lost)
  *       4. 打ち切りと、ほかのノードが受けていた古い操作が全部終わるのを待つ(どちらもプロトコルの領域を書く)
@@ -36,6 +37,8 @@
 #include "nfs4.h"
 #include "nlm.h"
 #include "smb2.h"
+#include "rpc_svc.h"
+#include "vfs_part.h"
 
 #include <stdint.h>
 #include <string.h>
@@ -75,6 +78,7 @@ static struct {
     uint64_t t_hb, t_check, t_detect, t_halt, t_drain, t_log;
     /* 戻す */
     uint32_t pos, k;
+    int aborted;                /* 全部の接続に打ち切りを頼んだ */
     uint32_t wrote, zeroed;
     uint64_t steps, max_us, over50;
     uint32_t max_st;             /* 一番長かった step の段階(C0_*)*/
@@ -179,7 +183,10 @@ static void c0_restart(void)
     if (s_c0.tail_n) memcpy(s_c0.pa + (size_t)s_c0.npg * C0_PG, s_c0.tail, s_c0.tail_n);
     for (unsigned i = 0; i < 3u; i++) if (s_c0.sec[i].n) memcpy(s_c0.sec[i].a, s_c0.sec[i].copy, s_c0.sec[i].n);
     const unsigned me = s_c0.core;
+    vsec_reboot();
+    vsec_set_watched(0);   /* 次に見張るのは、コア 0 が戻ってから */
     /* 起動し直したのと同じに見せる */
+    rpc_svc_reboot();
     nfs3_reboot();
     nfs4_reboot();
     nlm_reboot();
@@ -207,6 +214,14 @@ static job_result_t c0_step(job_t *self)
         if (s_c0.t_check != 0u && get_us_from(s_c0.t_check) < 10000u) break;
         s_c0.t_check = t0;
         const uint32_t hb = job_tick_count(0u);
+        if (vsec_broken()) {
+            /* 段階 29.5c: ほかのコアが、プロトコルの状態を書いている途中で止まった。続けて使えないので、コア 0 を止めて同じ道で立て直す */
+            uart_printf("[コア 0 の引き継ぎ] プロトコルの状態が書きかけ。core%u が core0 を止めて立て直す\n", me);
+            s_c0.t_detect = s_c0.t_halt = t0;
+            smp_core_halt(0u);
+            s_c0.st = C0_HALT;
+            break;
+        }
         if (hb != s_c0.hb_seen || s_c0.t_hb == 0u) { s_c0.hb_seen = hb; s_c0.t_hb = t0; break; }
         if (get_us_from(s_c0.t_hb) / 1000u < g_core0_dead_ms) break;
         s_c0.t_detect = s_c0.t_hb;
@@ -233,8 +248,9 @@ static job_result_t c0_step(job_t *self)
         blk_emul_set_done_core(me);
         (void)tcp_core_abandon(0u);
         if (g_net_core_lost_hook) g_net_core_lost_hook(0u, me, 0);
-        /* 2. 全部の接続を打ち切らせる 3. FS の送り手を移し、ノード 0 を引き継がせる */
-        (void)tcpq_abort_all();
+        /* 2. ほかのコアの接続の処理を止める(段階 29.5b)。止まってから、全部の接続を打ち切らせる(C0_DRAIN)3. FS の送り手を移し、ノード 0 を引き継がせる */
+        rpc_svc_quiesce();
+        s_c0.aborted = 0;
         if (fs_node_core0_lost(me) != 0) uart_printf("[!] core0: FS のノードが 1 つだけ(送り手を移せない)\n");
         {
             static const char *const n2[] = { "fs-sub" };
@@ -245,7 +261,9 @@ static job_result_t c0_step(job_t *self)
         break;
     case C0_DRAIN: {
         /* 4. 打ち切りと、古い操作が全部終わるのを待つ(どちらもプロトコルの領域を書く)*/
-        const int a = tcpq_abort_settled(), f = fs_node_core0_drained();
+        vfs_gate_pass();   /* delegation の門の答えを待つ操作を通す(答えるのは止まったコア。delegation は立て直しで全部なくなる)*/
+        if (!s_c0.aborted && rpc_svc_quiesced()) { (void)tcpq_abort_all(); s_c0.aborted = 1; }
+        const int a = s_c0.aborted && tcpq_abort_settled(), f = fs_node_core0_drained();
         if (a && f) {
             uart_printf("[コア 0 の引き継ぎ] 接続の打ち切りとノード 0 の引き継ぎが済んだ(%llu ms)。プロトコルの領域を戻す\n",
                         (unsigned long long)(get_us_from(s_c0.t_drain) / 1000u));
@@ -283,6 +301,7 @@ static job_result_t c0_step(job_t *self)
             s_c0.back_req = 0;
             s_c0.backs++;
             s_c0.t_hb = s_c0.t_check = 0;
+            vsec_set_watched(1);
             s_c0.st = C0_WATCH;   /* また見張る(像は設定を終えた時点のままで使える)*/
             uart_printf("[コアを戻す] core0 へプロトコルを戻した(ジョブ %u、UDP の受け口 %u、FS の送り手、ノード %d 個を戻す)。また見張る\n",
                         nj, nu, nn);
@@ -323,6 +342,7 @@ int core0_arm(unsigned core)
         if (s_c0.job == NULL) { s_c0.st = C0_OFF; uart_printf("core0: ジョブを作れない\n"); return -1; }
     }
     job_pin_to_core(s_c0.job, core);
+    vsec_set_watched(1);
     uart_printf("core0: core%u が core0 の心拍を見張る(%u ms 止まれば立て直す)\n", core, (unsigned)g_core0_dead_ms);
     return 0;
 }

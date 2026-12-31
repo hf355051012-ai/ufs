@@ -1,12 +1,14 @@
 /*=================================================================
- * 段階 29.4 の自己検査(`parttest <seed> <回数> <スレッド> [neg]`)。
+ * 段階 29.4・29.5c の自己検査(`parttest <seed> <回数> <スレッド> [neg]`)。
  *
- * プロトコルの処理はまだコア 0 だけが進めるので、本当に分かれているかは実際の要求では確かめられない。ここでは、区画(vfs_part.h)を
- * スレッドに割り当て、自分の区画の項目だけを、同時に乱数で触る。スレッドごとの模型と、毎回と最後に突き合わせる。
+ * 状態の表(vfs_part.h)を、それぞれ別のコアのふりをしたスレッドから、同時に乱数で触る。スレッドごとの模型と、毎回と最後に突き合わせる。
+ * スレッドはそれぞれ自分のファイルを使い、2 通りで行う:
+ *   分ける  : スレッドごとに区画を受け持つ
+ *   混ぜる  : 同じ区画を全部のスレッドが触る(区画のロックが守る)。スレッド 0 は独占に入って組を渡し続け、ほかは区間の中で触る
  *   lock  : 範囲ロック。持ち主は全部のスレッドで同じもの(持ち主の数え・空きの表・合計が、同時に変わっても合うこと)
  *   share : 共有モード(相方の客の予約)
  *   一杯  : 1 つの組に集めても、分けた数に関係なく同じ数まで置けること
- * 陰性対照(neg): 組を全部 1 つの区画に集め、それでも全部のスレッドで同時に触る。子のプロセスで行い、不合格・異常終了・時間切れの
+ * 陰性対照(neg): 混ぜる形で、区画のロックを取らない。子のプロセスで行い、不合格・異常終了・時間切れの
  * どれかになれば、試験が壊れを見つけられる。
  * ===============================================================*/
 #include "part_test.h"
@@ -41,6 +43,7 @@ typedef struct {
     double   sec;
 } thr_t;
 static thr_t s_t[PT_THR];
+static int s_mix;
 
 static uint32_t rn(thr_t *t) { t->rng ^= t->rng << 13; t->rng ^= t->rng >> 17; t->rng ^= t->rng << 5; return t->rng; }
 static uint64_t lown(uint32_t o) { return VFS_LOWN_NLM | ((uint64_t)(o + 1u) << 32) | 7u; }
@@ -64,7 +67,7 @@ static void one_lock(thr_t *t)
     uint32_t s = rn(t) % PT_BYTES, e = s + rn(t) % 8u;
     if (e >= PT_BYTES) e = PT_BYTES - 1u;
     const uint32_t ty = rn(t) % 2u ? VFS_LK_READ : VFS_LK_WRITE;
-    if (k == 0) {   /* 持ち主 1 人のロックを、自分の区画の分だけ外す */
+    if (k == 0 && !s_mix) {   /* 持ち主 1 人のロックを、自分の区画の分だけ外す */
         uint64_t ow = lown(o);
         for (uint32_t p = 0; p < vpart_n(); p++) if (p % t->nt == t->t) (void)vfs_lock_release_part(p, pred_own, &ow);
         for (uint32_t x = 0; x < PT_FILES; x++) memset(t->m[x][o], 0, PT_BYTES);
@@ -120,9 +123,20 @@ static void (*s_one)(thr_t *t);
 static void *worker(void *arg)
 {
     thr_t *t = (thr_t *)arg;
+    smp_test_core_index(t->t);
     while (!*t->go) { }
     const uint64_t t0 = timer_now();
-    for (uint32_t i = 0; i < t->ops && !t->bad; i++) s_one(t);
+    for (uint32_t i = 0; i < t->ops && !t->bad; i++) {
+        if (!s_mix) { s_one(t); continue; }
+        if (t->t == 0u) {   /* プロトコルのコアの役 */
+            if (rn(t) % 512u == 0u) (void)vpart_move(VPART_FILE, rn(t) % VPART_GROUPS, rn(t) % vpart_n());
+            s_one(t);
+            continue;
+        }
+        if (vsec_enter_wait() != 0) { NG("区間に入れない"); break; }
+        s_one(t);
+        vsec_leave();
+    }
     t->sec = (double)get_us_from(t0) / 1e6;
     return NULL;
 }
@@ -132,8 +146,8 @@ static void pick_files(thr_t *t)
 {
     uint32_t n = 0;
     for (uint64_t lane = t->t; n < PT_FILES; lane++) {
-        const vfs_lkey_t k = { 77u, (lane << VPART_INO_SHIFT) | (100u + n) };
-        if (vpart_file(&k) % t->nt == t->t || vpart_n() == 1u) t->f[n++] = k;
+        const vfs_lkey_t k = { 77u, (lane << VPART_INO_SHIFT) | (100u + n + 1000u * t->t) };
+        if (s_mix || vpart_file(&k) % t->nt == t->t || vpart_n() == 1u) t->f[n++] = k;
     }
 }
 
@@ -202,13 +216,17 @@ int part_test(uint32_t seed, uint32_t ops, uint32_t threads, int neg)
 {
     const uint32_t n0 = vpart_n();
     if (threads == 0 || threads > PT_THR) threads = 4u;
+    if (threads > smp_ncores()) threads = smp_ncores();
     int bad;
     if (!neg) {
         bad = 0;
         const uint32_t parts[3] = { 1u, threads, VPART_MAX };
         for (uint32_t i = 0; i < 3u; i++) {
             (void)vpart_set(parts[i]);
+            s_mix = 0;
             bad |= part_body(seed + i, ops, parts[i] == 1u ? 1u : threads);
+            s_mix = 1;
+            bad |= part_body(seed + i + 100u, ops, threads);
         }
         (void)vpart_set(n0);
         uart_printf("[parttest] %s(seed %u、区画 1 / %u / %u)\n", bad ? "不合格" : "合格", seed, threads, VPART_MAX);
@@ -221,12 +239,14 @@ int part_test(uint32_t seed, uint32_t ops, uint32_t threads, int neg)
         signal(SIGABRT, SIG_DFL);
         alarm(20);
         (void)vpart_set(1);
+        s_mix = 1;
+        g_vpart_nolock = 1;
         _exit(part_body(seed, ops, threads) ? 1 : 0);
     }
     int st = 0;
     if (pid < 0 || waitpid(pid, &st, 0) != pid) { uart_printf("[parttest] 陰性対照を始められない\n"); return -1; }
     const int caught = !(WIFEXITED(st) && WEXITSTATUS(st) == 0);
-    uart_printf("[parttest] %s: 区画を守らない同時の操作 → %s\n", caught ? "合格(陰性対照)" : "不合格(陰性対照)",
+    uart_printf("[parttest] %s: ロックを取らない同時の操作 → %s\n", caught ? "合格(陰性対照)" : "不合格(陰性対照)",
                 !caught ? "気づかなかった" : WIFSIGNALED(st) ? "異常終了・時間切れ" : "模型と食い違った");
     return caught ? 0 : -1;
 }

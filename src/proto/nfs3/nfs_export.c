@@ -2,6 +2,7 @@
  * NFS のエクスポートとファイルハンドル(段階 3)。説明は nfs_export.h。
  * ===============================================================*/
 #include "nfs_export.h"
+#include "vfs_part.h"
 #include "klib.h"
 #include "osal.h"
 
@@ -11,6 +12,25 @@ static uint64_t     s_used[NFS_EXPORTS / 64u];
 static uint32_t     s_cfg_gen;
 static uint32_t     s_secmask;        /* 使ったことのある sec= のビット(擬似の根の SECINFO。余分に答えても、入る所で断る)*/
 static const uint32_t s_flv[4] = { RPC_AUTH_SYS, RPC_PSEUDO_KRB5, RPC_PSEUDO_KRB5 + 1u, RPC_PSEUDO_KRB5 + 2u };
+static volatile uint32_t s_seq = 2;   /* 偶数 = 変えていない(0 は使わない)*/
+static uint32_t     s_edit;           /* 囲みの深さ(プロトコルのコアだけ)*/
+void nfs_export_edit_begin(void)
+{
+    if (s_edit++ != 0u) return;
+    vsec_excl_begin();   /* NFSv4 / NLM は区間の中で読む。NFSv3 は番号で確かめる(段階 29.5c)*/
+    __atomic_store_n(&s_seq, s_seq + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+void nfs_export_edit_end(void)
+{
+    if (--s_edit != 0u) return;
+    const uint32_t n = s_seq + 1u;
+    __atomic_store_n(&s_seq, n ? n : 2u, __ATOMIC_RELEASE);
+    vsec_excl_end();
+}
+void nfs_export_edit_reset(void) { if (s_edit) { s_edit = 0; nfs_export_edit_begin(); nfs_export_edit_end(); } }
+uint32_t nfs_export_rd_begin(void) { const uint32_t v = __atomic_load_n(&s_seq, __ATOMIC_ACQUIRE); return v & 1u ? 0u : v; }
+int nfs_export_rd_ok(uint32_t seq) { __atomic_thread_fence(__ATOMIC_ACQUIRE); return __atomic_load_n(&s_seq, __ATOMIC_RELAXED) == seq; }
 int g_nfs_test_fh_nomac;              /* 陰性対照: 検査値を見ない */
 uint32_t g_nfs_fh_bad_mac;
 
@@ -50,6 +70,7 @@ int nfs_export_add_at(uint32_t id, const char *path, vfs_fs_t fs, const vfs_fh_t
     if (id == 0) for (uint32_t w = 0; w < NFS_EXPORTS / 64u; w++) if (s_used[w] != ~0ull) { id = w * 64u + (uint32_t)__builtin_ctzll(~s_used[w]) + 1u; break; }
     if (id == 0 || s_exp[id - 1u].in_use) return -1;
     nfs_export_t *e = &s_exp[id - 1u];
+    nfs_export_edit_begin();
     unlink_path(id);
     kmemset(e, 0, sizeof(*e));
     e->id = (uint16_t)id;
@@ -70,6 +91,7 @@ int nfs_export_add_at(uint32_t id, const char *path, vfs_fs_t fs, const vfs_fh_t
     s_used[(id - 1u) / 64u] |= 1ull << ((id - 1u) & 63u);
     s_cfg_gen++;
     __atomic_store_n(&e->in_use, 1, __ATOMIC_RELEASE);
+    nfs_export_edit_end();
     return (int)id;
 }
 int nfs_export_add(const char *path, vfs_fs_t fs, const vfs_fh_t *root) { return nfs_export_add_at(0, path, fs, root); }
@@ -78,9 +100,11 @@ int nfs_export_del(uint32_t id)
 {
     nfs_export_t *e = nfs_export_mut(id);
     if (e == NULL) return -1;
+    nfs_export_edit_begin();
     __atomic_store_n(&e->in_use, 0, __ATOMIC_RELEASE);
     s_used[(id - 1u) / 64u] &= ~(1ull << ((id - 1u) & 63u));
     s_cfg_gen++;
+    nfs_export_edit_end();
     return 0;
 }
 
@@ -109,10 +133,14 @@ uint32_t nfs_export_del_fs(vfs_fs_t fs)
 int nfs_export_set_root(uint32_t id, vfs_fs_t fs, const vfs_fh_t *root)
 {
     nfs_export_t *e = nfs_export_mut(id);
-    if (e == NULL || vfs_fh_key(fs, e->fh_key) != 0) return -1;
+    uint8_t key[16];
+    if (e == NULL || vfs_fh_key(fs, key) != 0) return -1;
+    nfs_export_edit_begin();
+    kmemcpy(e->fh_key, key, 16);
     e->fs = fs;
     e->root = *root;
     s_cfg_gen++;
+    nfs_export_edit_end();
     return 0;
 }
 
@@ -136,21 +164,25 @@ int nfs_export_allow(int id, const netaddr_t *addr, uint8_t prefix)
 {
     nfs_export_t *e = nfs_export_mut((uint32_t)id);
     if (e == NULL || e->nclients >= NFS_EXPORT_CLIENTS) return -1;
+    nfs_export_edit_begin();
     nfs_client_rule_t *r = &e->clients[e->nclients++];
     kmemset(r, 0, sizeof(*r));
     if (addr) r->addr = *addr;
     r->prefix = prefix;
     if (addr == NULL) r->prefix = 0;
+    nfs_export_edit_end();
     return 0;
 }
 
 void nfs_export_clear(void)
 {
+    nfs_export_edit_begin();
     kmemset(s_exp, 0, sizeof(s_exp));
     kmemset(s_hash, 0, sizeof(s_hash));
     kmemset(s_used, 0, sizeof(s_used));
     s_secmask = 0;
     s_cfg_gen++;
+    nfs_export_edit_end();
 }
 
 /* 末尾の '/' は無視して比べる(MOUNT の "/ufs/" も "/ufs" と同じ)*/
@@ -176,7 +208,7 @@ uint32_t g_nfs_xprtsec_denied;
 int nfs_export_tls_ok(const nfs_export_t *e, int tls)
 {
     if (e == NULL || !e->xprtsec_tls || tls) return 1;
-    g_nfs_xprtsec_denied++;
+    __atomic_fetch_add(&g_nfs_xprtsec_denied, 1u, __ATOMIC_RELAXED);
     return 0;
 }
 
@@ -195,7 +227,7 @@ int nfs_export_sec_ok(const nfs_export_t *e, const rpc_ctx_t *ctx)
     uint32_t f = rpc_cred_pseudo(&ctx->cred);
     if (f == RPC_AUTH_NONE) f = RPC_AUTH_SYS;
     if (sec_has(e, f)) return 1;
-    g_nfs_wrongsec_denied++;
+    __atomic_fetch_add(&g_nfs_wrongsec_denied, 1u, __ATOMIC_RELAXED);
     return 0;
 }
 
@@ -218,11 +250,13 @@ int nfs_export_set_sec(nfs_export_t *e, const char *spec)
         p = *q ? q + 1 : q;
     }
     if (n == 0) return -1;
+    nfs_export_edit_begin();
     e->nsec = n;
     for (uint32_t i = 0; i < n; i++) {
         e->sec[i] = v[i];
         for (uint32_t k = 0; k < 4u; k++) if (s_flv[k] == v[i]) s_secmask |= 1u << k;
     }
+    nfs_export_edit_end();
     return 0;
 }
 
@@ -294,7 +328,7 @@ int nfs_fh_decode(const uint8_t *p, uint32_t len, const nfs_export_t **ep, vfs_f
     if (w >> 16 != NFS_FH_VERSION << 8) return -1;
     const nfs_export_t *e = nfs_export_get(w & 0xFFFFu);
     if (e == NULL) return -2;
-    if (ld64(p + 32) != fh_mac(e, p) && !g_nfs_test_fh_nomac) { g_nfs_fh_bad_mac++; return -2; }
+    if (ld64(p + 32) != fh_mac(e, p) && !g_nfs_test_fh_nomac) { __atomic_fetch_add(&g_nfs_fh_bad_mac, 1u, __ATOMIC_RELAXED); return -2; }
     fh->fsid = ld64(p + 8);
     fh->ino = ld64(p + 16);
     fh->gen = ld64(p + 24);

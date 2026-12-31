@@ -59,19 +59,22 @@ typedef struct {
     vfs_wcc_t     pre;
     vfs_fh_t      fh;          /* 前の操作の結果のハンドル */
     int           have_dattr;
+    uint32_t      cfg_seq;     /* エクスポートの表を読み始めたときの番号(段階 29.5b。0 = 確かめなくてよい)*/
     char          name[NFS3_NAME_MAX + 1u];
     char          name2[NFS3_NAME_MAX + 1u];
 } nfs_call_t;
 _Static_assert(sizeof(nfs_call_t) <= RPC_CALL_PROC_BYTES, "nfs_call_t は rpc_call_t の proc に入ること");
 
-/* 統計 */
-static struct {
+/* 統計(コアごと。段階 29.5b)*/
+typedef struct {
     uint64_t calls[NFSPROC3_NPROC], errs[NFSPROC3_NPROC];
     uint64_t max_us[NFSPROC3_NPROC];
     uint64_t sum_us[NFSPROC3_NPROC];
     uint64_t submit_fail, bytes_read, bytes_written, readdir_ops;
     uint64_t last_err[NFSPROC3_NPROC];
-} s_st;
+} __attribute__((aligned(64))) nfs3_st_t;
+static nfs3_st_t s_stc[SMP_MAX_CORES];
+#define s_st (s_stc[smp_core_index()])
 static uint64_t s_verf;
 
 /* ---- 変換 ---- */
@@ -307,6 +310,13 @@ static int submit(nfs_call_t *nc, int type)
     op->cred = &nc->cred;
     op->done = op_done;
     op->ctx = nc;
+    /* プロトコルのコアでないコア(段階 29.5b): 出す前に、表を読んでいる間に設定が変わらなかったことと、この FS の操作をここから
+     * 出せることを確かめる。だめなら、プロトコルのコアで初めからやり直す */
+    if (nc->cfg_seq != 0u) {
+        const int ok = nfs_export_rd_ok(nc->cfg_seq) && vfs_any_core(nc->exp->fs);
+        nc->cfg_seq = 0;
+        if (!ok) return RPC_HOME;
+    }
     if (vfs_submit(nc->exp->fs, op) != 0) {
         s_st.submit_fail++;
         reply_fail(nc, NFS3ERR_JUKEBOX);
@@ -772,6 +782,7 @@ static void op_done(vfs_op_t *op)
 
 static int nfs3_dispatch(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r)
 {
+    const int away = ctx->call != NULL && ctx->call->away == RPC_AWAY;   /* プロトコルのコアでないコア(段階 29.5b)*/
     if (ctx->vers == 4u) return nfs4_dispatch(ctx, a, r);   /* 段階 5: 同じプログラムの版 4 */
     (void)r;
     if (ctx->proc == NFSPROC3_NULL) { s_st.calls[0]++; return RPC_SUCCESS; }   /* 引数も結果も void */
@@ -782,16 +793,20 @@ static int nfs3_dispatch(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r)
     nc->call = ctx->call;
     nc->proc = ctx->proc;
     nc->start = ctx->call->enc.len;
+    if (away && (nc->cfg_seq = nfs_export_rd_begin()) == 0u) return RPC_HOME;   /* 設定を変えている途中 */
+    const uint32_t seq = nc->cfg_seq;
+    const int st = start(nc, a);
+    if (st == RPC_HOME || (away && st != RPC_ASYNC && !nfs_export_rd_ok(seq))) return RPC_HOME;   /* 失敗の答えも、変わりかけの表で決めない */
     s_st.calls[nc->proc]++;
-    return start(nc, a);
+    return st;
 }
 
-rpc_program_t g_nfs3_program = { NFS_PROG, 3u, 3u, "nfs", nfs3_dispatch, 0 };
+rpc_program_t g_nfs3_program = { NFS_PROG, 3u, 3u, "nfs", nfs3_dispatch, 0, 1 };
 
 
 
 /* 段階 12: コア 0 の停止の後の立て直し(書きの検証子を変え、確定していない書きを客に出し直させる)*/
-void nfs3_reboot(void) { s_verf = osal_wallclock_ns(); }
+void nfs3_reboot(void) { s_verf = osal_wallclock_ns(); nfs_export_edit_reset(); }
 
 int nfs3_init(void)
 {
@@ -803,15 +818,24 @@ int nfs3_init(void)
 
 void nfs3_show(void)
 {
+    nfs3_st_t t;
+    kmemset(&t, 0, sizeof(t));
+    for (unsigned c = 0; c < smp_ncores(); c++)
+        for (uint32_t k = 0; k < sizeof(t) / 8u; k++) {
+            const uint64_t v = ((const uint64_t *)(const void *)&s_stc[c])[k];
+            uint64_t *const d = &((uint64_t *)(void *)&t)[k];
+            if (k * 8u >= offsetof(nfs3_st_t, last_err) && k * 8u < offsetof(nfs3_st_t, last_err) + sizeof(t.last_err)) { if (v) *d = v; }
+            else *d += v;
+        }
     for (unsigned i = 0; i < NFSPROC3_NPROC; i++) {
-        if (!s_st.calls[i]) continue;
-        osal_log(OSAL_LOG_INFO, "nfs3: %-12s %8llu 回、失敗 %llu(最後 %llu)\n", s_pname[i], (unsigned long long)s_st.calls[i],
-                 (unsigned long long)s_st.errs[i], (unsigned long long)s_st.last_err[i]);
+        if (!t.calls[i]) continue;
+        osal_log(OSAL_LOG_INFO, "nfs3: %-12s %8llu 回、失敗 %llu(最後 %llu)\n", s_pname[i], (unsigned long long)t.calls[i],
+                 (unsigned long long)t.errs[i], (unsigned long long)t.last_err[i]);
     }
     osal_log(OSAL_LOG_INFO, "nfs3: 読んだ %llu バイト、書いた %llu バイト、READDIR の FS 操作 %llu、出せなかった操作 %llu、"
-             "write verifier %llx\n", (unsigned long long)s_st.bytes_read, (unsigned long long)s_st.bytes_written,
-             (unsigned long long)s_st.readdir_ops, (unsigned long long)s_st.submit_fail, (unsigned long long)s_verf);
+             "write verifier %llx\n", (unsigned long long)t.bytes_read, (unsigned long long)t.bytes_written,
+             (unsigned long long)t.readdir_ops, (unsigned long long)t.submit_fail, (unsigned long long)s_verf);
     nfs_export_show();
 }
 
-void nfs3_stat_clear(void) { kmemset(&s_st, 0, sizeof(s_st)); }
+void nfs3_stat_clear(void) { kmemset(s_stc, 0, sizeof(s_stc)); }

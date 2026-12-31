@@ -3,8 +3,8 @@
 /*=================================================================
  * ONC RPC のトランスポート(サーバ)。自製 TCP(レコードマーク)と UDP の上で rpc_process() を回す。
  *
- * TCP: rpc_svc_tcp_start(port) で待ち受け、協調ジョブ "rpc-tcp" が受け皿の用意・accept・受信・
- *      レコードの組み立て・処理・応答を回す(1 回の step は RPC_SVC_STEP_US を目安に区切る)。
+ * TCP: rpc_svc_tcp_start(port) で待ち受け、協調ジョブ(コアに 1 つ。段階 29.5b)が、受けたコアで受信・
+ *      レコードの組み立て・処理・応答を回す。受け皿の用意と accept はプロトコルのコアの "rpc-tcp"(1 回の step は RPC_SVC_STEP_US を目安に区切る)。
  *      応答は tcpq へ渡す(送信のリングへ写すか、大きいものは写さずに枠を指したまま)。網のコアが
  *      tcp_send_ref_nowait() で送る(tcp_send は ACK まで待つので使わない)。リングに空きが無ければ
  *      次の step で続ける(その間も受信は進める)。
@@ -29,6 +29,7 @@
 #define RPC_SVC_BIG_POOL    (64u * 1024u * 1024u)   /* 1 MiB の READ 約 60 個(32 MiB では fio の 1 MiB read で短い READ が 3 割出た)*/
 #define RPC_SVC_BIG_SHIFT   16u                        /* 64 KiB 単位 */
 #define RPC_SVC_SCRATCH     (32u * 1024u)   /* 手続きの作業の場所(READDIR の FS の結果)*/
+#define RPC_SVC_SLOTS_PER_CORE 16u    /* 枠の数はコアの数で増やす(段階 29.5b)。RPC_SVC_SLOTS より少なくはしない */
 #define RPC_SVC_SLOTS       128u      /* 同時に進む呼び出しの枠(全部の接続で。区切り J: 32 では 64 KiB x 32 = 2 MiB しか同時に進まず、書き込みが 2 GiB/s で頭打ち)*/
 #define RPC_SVC_SLOTS_PER_CONN 64u
 #define RPC_SVC_RX          (16u * 1024u)
@@ -38,11 +39,17 @@
 int  rpc_svc_tcp_start(uint16_t port);
 int  rpc_svc_udp_start(uint16_t port);
 void rpc_svc_show(void);
-/* そのポートの接続を全部閉じる(サーバの再起動の模擬: 客に繋ぎ直させる)。戻り値 = 閉じた数 */
+/* そのポートの接続を全部閉じさせる(サーバの再起動の模擬: 客に繋ぎ直させる。接続のコアが閉じる)。戻り値 = 頼んだ数 */
 uint32_t rpc_svc_tcp_drop(uint16_t port);
+/* コア 0 の停止(段階 29.5b、core0.c)。quiesce で全部の分け前に止まるよう頼み、quiesced が 1 になれば、もう誰もプロトコルの領域と
+ * 呼び出しの枠に触らない。領域を戻した後に reboot で初めに戻して動かす */
+void rpc_svc_quiesce(void);
+int  rpc_svc_quiesced(void);
+void rpc_svc_reboot(void);
 uint32_t rpc_svc_tcp_drop_ip(uint32_t ip);   /* 段階 13.4 */
 
 /* back channel(段階 5、NFSv4.1 の CB): 客の接続の上でサーバから呼ぶ。
+ *   どれもプロトコルのコアから呼ぶ。送るのと受けるのは接続のコアで、間は並びで渡す(段階 29.5b)
  *   rpc_svc_conn_call(): 記録(RPC の CALL。レコードマークは付けない)をその接続の送りの並びに積む。0 = 積んだ、
  *                        -1 = 接続がもう無い(閉じた / 使い回された)/ 枠が無い / 大きすぎる
  *   受けた記録が REPLY なら、手続きに回さず set_reply_handler() の関数へ渡す(接続の ID つき)*/

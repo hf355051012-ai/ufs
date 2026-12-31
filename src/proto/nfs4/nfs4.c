@@ -6,6 +6,12 @@
  * 操作が失敗したらそこで止め、それまでの結果と止めた操作の結果を返す(RFC 8881 16.2.3)。
  * 状態の約束(先頭の SEQUENCE、スロット、応答のキャッシュ)は SEQUENCE と finish() が見る。
  * 1 つの呼び出しの状態(n4c_t)は rpc_call_t の proc の中に置く。
+ *
+ * 動かすコア(段階 29.5c、vfs_part.h): 接続を受けたコアが最後まで進める。状態に触る間は区間の中で、state はファイルの区画のロックを
+ * 持って触る(with_file)。次のものはプロトコルのコアへ渡し、そこで最後まで進める(advance が見て、操作か続きを始めからやり直す):
+ *   - client とセッションを変える操作(op_excl)と、lease の切れた client を捨てる衝突: 独占の中で行う
+ *   - delegation の呼び戻し・取り消し・CB_GETATTR(back channel を使うので)
+ *   - どのコアからも操作を出せる FS でないもの(相手のコントローラが所有者の FS、ノードが 1 つの FS)
  * ===============================================================*/
 #include "nfs4_int.h"
 #include "vfs_part.h"
@@ -16,7 +22,8 @@
 #include "osal.h"
 #include "job.h"
 
-enum { N4_DONE = 0, N4_ASYNC = 1 };
+enum { N4_DONE = 0, N4_ASYNC = 1, N4_MOVE = 2 };   /* N4_MOVE = プロトコルのコアへ渡す(advance だけが返す)*/
+enum { AT_NEXT = 0, AT_OP, AT_CONT };             /* 進める所: 次の操作 / いまの操作の始め / FS の完了の続き */
 
 typedef struct {
     int      valid;
@@ -38,7 +45,11 @@ typedef struct n4c {
     nfs4_stateid_t cur_sid, saved_sid;
     int           cur_sid_valid, saved_sid_valid;
     int           sess, slot, cachethis, replayed;
-    int           in_dispatch, finished;
+    int           finished;
+    int           redo;            /* 渡した先で進める所(AT_*)*/
+    uint32_t      sess_gen;        /* sess の世代 */
+    uint32_t      o_ref;           /* OPEN: 所有者に聞いている間持っている open-owner + 1 */
+    xdr_dec_t     d0;              /* いまの操作の引数の頭 */
     uint32_t      seqid;
     uint32_t      maxresp, maxresp_cached, maxops;
     int         (*cont)(struct n4c *c);
@@ -69,15 +80,35 @@ typedef struct n4c {
 } n4c_t;
 _Static_assert(sizeof(n4c_t) <= RPC_CALL_PROC_BYTES, "n4c_t は rpc_call_t の proc に入ること");
 
-static struct {
+/* 統計(コアごと)*/
+typedef struct {
     uint64_t compounds, ops[OP_MAX_], errs[OP_MAX_], last_err[OP_MAX_];
-    uint64_t replays, uncached_replays, minor_mismatch, submit_fail, cache_too_big;
-} s_st;
+    uint64_t replays, uncached_replays, minor_mismatch, submit_fail, cache_too_big, moved, moved_excl, refused, excl, lost;
+} __attribute__((aligned(64))) n4_st_t;
+static n4_st_t s_stc[SMP_MAX_CORES];
+#define s_st (s_stc[smp_core_index()])
 #define A_GET(v) __atomic_load_n(&(v), __ATOMIC_RELAXED)
+#define A_INC(v) (void)__atomic_fetch_add(&(v), 1u, __ATOMIC_RELAXED)
 static job_t *s_job;
 
 /* ---- 小物 ---- */
 static xdr_enc_t *E(n4c_t *c) { return &c->call->enc; }
+/* プロトコルのコアでないコアで進めているか。c = NULL は相方・FS からの問い合わせで、いつもプロトコルのコア */
+static int away(const n4c_t *c) { return c != NULL && c->call->away == RPC_AWAY; }
+/* SEQUENCE で決まったセッション(無い・間に捨てられたなら NULL)*/
+static n4_session_t *cur_sess(const n4c_t *c)
+{
+    return c->sess >= 0 && g_n4_session[c->sess].in_use && g_n4_ses_gen[c->sess] == c->sess_gen ? &g_n4_session[c->sess] : NULL;
+}
+/* いまのファイルの区画のロックを持って行う */
+static int with_file(n4c_t *c, int (*fn)(n4c_t *c))
+{
+    const vfs_lkey_t k = { c->cur.fh.fsid, c->cur.fh.ino };
+    const uint32_t p = vpart_flock(&k);
+    const int r = fn(c);
+    vpart_funlock(p);
+    return r;
+}
 
 static uint32_t err4(int v)
 {
@@ -148,7 +179,7 @@ static void make_cred(n4c_t *c, const nfs_export_t *x)
 }
 
 static void op_done(vfs_op_t *op);
-static void run(n4c_t *c);
+static void resume(n4c_t *c, int at);
 
 /* FS へ出す。cont は完了の後の続き */
 static int submit(n4c_t *c, int type, int (*cont)(n4c_t *c))
@@ -162,18 +193,16 @@ static int submit(n4c_t *c, int type, int (*cont)(n4c_t *c))
     op->ctx = c;
     c->cont = cont;
     /* 変えた人(段階 10): 持ち主の客自身の変更では、そのディレクトリの delegation を呼び戻さない */
-    op->origin = (c->sess >= 0 && g_n4_session[c->sess].in_use) ? g_n4_session[c->sess].client + 1u : 0u;
-    if (vfs_submit(x->fs, op) != 0) { s_st.submit_fail++; return done_err(c, NFS4ERR_DELAY); }
+    const n4_session_t *const ss = cur_sess(c);
+    op->origin = ss ? ss->client + 1u : 0u;
+    /* any_core は操作の始めに見てある(at_any_core)。間に変わったら、客に出し直させる */
+    if ((away(c) && !vfs_any_core(x->fs)) || vfs_submit(x->fs, op) != 0) { s_st.submit_fail++; return done_err(c, NFS4ERR_DELAY); }
     return N4_ASYNC;
 }
 
 static void op_reset(n4c_t *c) { kmemset(&c->op, 0, sizeof(c->op)); }
 
-static void op_done(vfs_op_t *op)
-{
-    n4c_t *c = (n4c_t *)op->ctx;
-    if (c->cont(c) == N4_DONE) run(c);
-}
+static void op_done(vfs_op_t *op) { resume((n4c_t *)op->ctx, AT_CONT); }
 
 /* ---- ハンドル ---- */
 static void pseudo_fh_bytes(uint8_t out[NFS_FH_SIZE])
@@ -281,13 +310,12 @@ static void set_current(n4c_t *c, const nfs4_stateid_t *s) { c->cur_sid = *s; c-
 
 static n4_client_t *sess_client(n4c_t *c)
 {
-    if (c->sess < 0) return NULL;
-    n4_session_t *s = &g_n4_session[c->sess];
-    return s->in_use ? &g_n4_client[s->client] : NULL;
+    const n4_session_t *const s = cur_sess(c);
+    return s ? &g_n4_client[s->client] : NULL;
 }
 
 /* READ / WRITE / SETATTR(大きさ)の stateid を調べる。want = OPEN4_SHARE_ACCESS_READ / WRITE */
-static uint32_t check_stateid(n4c_t *c, nfs4_stateid_t *s, uint32_t want)
+static uint32_t check_sid(n4c_t *c, nfs4_stateid_t *s, uint32_t want)   /* ファイルの区画のロックの中 */
 {
     uint32_t st = use_current(c, s);
     if (st) return st;
@@ -313,6 +341,15 @@ static uint32_t check_stateid(n4c_t *c, nfs4_stateid_t *s, uint32_t want)
     if (want == OPEN4_SHARE_ACCESS_WRITE && !(open->access & OPEN4_SHARE_ACCESS_WRITE)) return NFS4ERR_OPENMODE;
     if (want == OPEN4_SHARE_ACCESS_READ && !(open->access & OPEN4_SHARE_ACCESS_BOTH)) return NFS4ERR_OPENMODE;
     return 0;
+}
+
+static uint32_t check_stateid(n4c_t *c, nfs4_stateid_t *s, uint32_t want)
+{
+    const vfs_lkey_t k = { c->cur.fh.fsid, c->cur.fh.ino };
+    const uint32_t p = vpart_flock(&k);
+    const uint32_t st = check_sid(c, s, want);
+    vpart_funlock(p);
+    return st;
 }
 
 /* ---- 属性を返す: GETATTR / READDIR / VERIFY が使う ---- */
@@ -615,24 +652,13 @@ static int op_reclaim_complete(n4c_t *c)
     return done(c, NFS4_OK);
 }
 
-static int op_sequence(n4c_t *c)
+/* SEQUENCE の続き: スロットを取ってある。新しい要求なら c->slot を入れる(finish が返す)*/
+static int seq_slot(n4c_t *c, n4_session_t *s, n4_slot_t *sl, uint32_t seq, uint32_t slot, int cachethis)
 {
     xdr_dec_t *d = &c->d;
-    const uint8_t *id = xdr_get_fixed(d, NFS4_SESSIONID);
-    const uint32_t seq = xdr_get_u32(d);
-    const uint32_t slot = xdr_get_u32(d);
-    (void)xdr_get_u32(d);   /* highest_slotid */
-    const int cachethis = xdr_get_bool(d);
-    if (d->err || id == NULL) return done_err(c, NFS4ERR_BADXDR);
-    if (c->opi != 1u) return done_err(c, NFS4ERR_SEQUENCE_POS);
-    n4_session_t *s = n4s_session_by_id(id);
-    if (s == NULL) return done_err(c, NFS4ERR_BADSESSION);
-    if (slot >= s->nslots) return done_err(c, NFS4ERR_BADSLOT);
-    n4_slot_t *sl = &s->slot[slot];
     n4_client_t *cl = &g_n4_client[s->client];
     xdr_enc_t *e = E(c);
     if (seq == sl->seqid && sl->seqid != 0) {   /* 再送 */
-        if (sl->busy) return done_err(c, NFS4ERR_DELAY);
         if (sl->cached == 2u && n4s_rc_data(sl) != NULL) {
             /* 前の応答をそのまま(COMPOUND の頭から)返す */
             s_st.replays++;
@@ -665,11 +691,11 @@ static int op_sequence(n4c_t *c)
     if (cachethis && s->maxresp_cached < (c->op_pos - c->st_pos) + 4u + 44u) return done_err(c, NFS4ERR_REP_TOO_BIG_TO_CACHE);
     if (c->nops > s->maxops) return done_err(c, NFS4ERR_TOO_MANY_OPS);
     if (c->reqlen > s->maxreq) return done_err(c, NFS4ERR_REQ_TOO_BIG);
-    sl->busy = 1;
     if (!cachethis) n4s_rc_put(sl);   /* 前の応答の塊を返す(cachethis なら同じ塊に書き直す。区切り E)*/
     sl->cached = 0;
     sl->seqid = seq;
     c->sess = (int)(s - g_n4_session);
+    c->sess_gen = g_n4_ses_gen[c->sess];
     c->slot = (int)slot;
     c->cachethis = cachethis;
     c->maxresp = s->maxresp;
@@ -684,6 +710,41 @@ static int op_sequence(n4c_t *c)
     return done(c, NFS4_OK);
 }
 
+static int op_sequence(n4c_t *c)
+{
+    xdr_dec_t *d = &c->d;
+    const uint8_t *id = xdr_get_fixed(d, NFS4_SESSIONID);
+    const uint32_t seq = xdr_get_u32(d);
+    const uint32_t slot = xdr_get_u32(d);
+    (void)xdr_get_u32(d);   /* highest_slotid */
+    const int cachethis = xdr_get_bool(d);
+    if (d->err || id == NULL) return done_err(c, NFS4ERR_BADXDR);
+    if (c->opi != 1u) return done_err(c, NFS4ERR_SEQUENCE_POS);
+    n4_session_t *s = n4s_session_by_id(id);
+    if (s == NULL) return done_err(c, NFS4ERR_BADSESSION);
+    if (slot >= s->nslots) return done_err(c, NFS4ERR_BADSLOT);
+    n4_slot_t *sl = &s->slot[slot];
+    /* スロットは busy を取った側だけが触る(同じスロットの要求が、別のコアの接続に来うる。段階 29.5c)。取れない = 処理中: 同じ通番の
+     * 再送は DELAY、ほかは SEQ_MISORDERED(knfsd の check_slot_seqid と同じ)*/
+    uint8_t zero = 0;
+    if (!__atomic_compare_exchange_n(&sl->busy, &zero, 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return done_err(c, __atomic_load_n(&sl->seqid, __ATOMIC_RELAXED) == seq ? NFS4ERR_DELAY : NFS4ERR_SEQ_MISORDERED);
+    const int r = seq_slot(c, s, sl, seq, slot, cachethis);
+    if (c->slot < 0) __atomic_store_n(&sl->busy, 0u, __ATOMIC_RELEASE);   /* 新しい要求でなかった: 返す */
+    return r;
+}
+
+static uint32_t free_state(n4_client_t *cl, n4_state_t *s)
+{
+    if (s->kind == N4S_OPEN) return NFS4ERR_LOCKS_HELD;
+    if (s->kind == N4S_DELEG) {
+        if (!s->revoked) return NFS4ERR_LOCKS_HELD;   /* 生きている delegation は DELEGRETURN で */
+        if (cl && A_GET(cl->revoked)) (void)__atomic_fetch_sub(&cl->revoked, 1u, __ATOMIC_RELAXED);
+    } else if (vfs_lock_owner_has(&s->key, n4s_lock_owner_id(s->owner))) return NFS4ERR_LOCKS_HELD;
+    n4s_state_free(s);
+    return 0;
+}
+
 static int op_free_stateid(n4c_t *c)
 {
     nfs4_stateid_t sid;
@@ -696,16 +757,14 @@ static int op_free_stateid(n4c_t *c)
     sid.seqid = 0;
     st = n4s_state_find(&sid, cl ? cl->clientid : 0, &s);
     if (st) return done_err(c, st);
-    if (s->kind == N4S_OPEN) return done_err(c, NFS4ERR_LOCKS_HELD);
-    if (s->kind == N4S_DELEG) {
-        if (!s->revoked) return done_err(c, NFS4ERR_LOCKS_HELD);   /* 生きている delegation は DELEGRETURN で */
-        if (cl && cl->revoked) (void)__atomic_fetch_sub(&cl->revoked, 1u, __ATOMIC_RELAXED);
-        n4s_state_free(s);
-        return done(c, NFS4_OK);
-    }
-    if (vfs_lock_owner_has(&s->key, n4s_lock_owner_id(s->owner))) return done_err(c, NFS4ERR_LOCKS_HELD);
-    n4s_state_free(s);
-    return done(c, NFS4_OK);
+    const vfs_lkey_t k = s->key;
+    if (away(c) && vfs_share_remote(&k)) { vsec_want(VSEC_HOME); return done_err(c, NFS4ERR_DELAY); }
+    const uint32_t p = vpart_flock(&k);
+    st = n4s_state_find(&sid, cl ? cl->clientid : 0, &s);   /* ロックを取ってから見直す */
+    if (st == 0 && (s->key.fsid != k.fsid || s->key.ino != k.ino)) st = NFS4ERR_BAD_STATEID;
+    if (st == 0) st = free_state(cl, s);
+    vpart_funlock(p);
+    return st ? done_err(c, st) : done(c, NFS4_OK);
 }
 
 static int op_test_stateid(n4c_t *c)
@@ -890,13 +949,12 @@ static int getattr_fsstat_done(n4c_t *c)
 static void cb_getattr_done(void *ctx, int ok, uint64_t change, uint64_t size)
 {
     n4c_t *c = (n4c_t *)ctx;
-    n4_state_t *d = c->u32d < N4_STATES ? &g_n4_state[c->u32d] : NULL;
     /* 持ち主が書き換えていれば(change が渡したときと違えば)、大きさは持ち主のもの、change は 1 進める(RFC 8881 10.4.3)*/
-    if (ok && d && d->in_use && change != d->d_change) {
+    if (ok && change != c->u64b) {
         c->attr.size = size;
         c->attr.change = c->attr.change + 1u;
     }
-    if (c->cont(c) == N4_DONE) run(c);
+    resume(c, AT_CONT);
 }
 
 /* 残りを引いて返す: ACL(持っていて求められたら。scratch に引く)→ 空き → 組み立て */
@@ -927,7 +985,7 @@ static int getattr_acl_done(n4c_t *c)
     return getattr_encode(c);
 }
 
-static int getattr_done(n4c_t *c)
+static int getattr_found(n4c_t *c)   /* ファイルの区画のロックの中 */
 {
     if (c->op.status != VFS_OK) return done_err(c, err4(c->op.status));
     c->attr = c->op.attr;
@@ -942,13 +1000,16 @@ static int getattr_done(n4c_t *c)
             if (d == NULL || t < d) d = t;
         }
         if (d) {
-            c->u32d = n4s_state_index(d);
+            if (away(c)) { vsec_want(VSEC_HOME); return done_err(c, NFS4ERR_DELAY); }
+            c->u64b = d->d_change;
             c->cont = getattr_encode;
             if (n4cb_getattr(d, cb_getattr_done, c) == 0) return N4_ASYNC;
         }
     }
     return getattr_encode(c);
 }
+
+static int getattr_done(n4c_t *c) { return with_file(c, getattr_found); }
 
 static int op_getattr(n4c_t *c)
 {
@@ -1673,7 +1734,6 @@ enum { CLAIM_NULL = 0, CLAIM_PREVIOUS = 1, CLAIM_DELEGATE_CUR = 2, CLAIM_DELEGAT
 /* peer = 1: 自分が所有者の FS なら、相方の客の delegation とも照らす(衝突すれば相方へ呼び戻しを頼んで DELAY。段階 13.3)*/
 static uint32_t deleg_conflict(n4c_t *c, const vfs_lkey_t *k, uint32_t access, uint32_t client, int peer)
 {
-    (void)c;
     uint32_t st = 0;
     if (peer && vfs_share_peer_deleg_conflict(k, access)) st = NFS4ERR_DELAY;
     /* そのファイルの鎖だけを見る(段階 10、PLAN.md 7.1 の区切り D)*/
@@ -1682,6 +1742,8 @@ static uint32_t deleg_conflict(n4c_t *c, const vfs_lkey_t *k, uint32_t access, u
         /* 自分の delegation と自分の OPEN は衝突しない(DELEG23)。読みの delegation には書きの OPEN、書きには何でも */
         const int conflict = d->client != client && (d->dtype == 2u || (access & OPEN4_SHARE_ACCESS_WRITE) != 0);
         if (!conflict) continue;
+        const int late = d->recall_t == 0 || get_us_from(d->recall_t) >= (uint64_t)NFS4_LEASE_S * 1000000ull;
+        if (away(c) && (!d->recalled || late)) { vsec_want(VSEC_HOME); return NFS4ERR_DELAY; }   /* 呼び戻しと取り消しはプロトコルのコアで */
         if (!d->recalled) {
             d->recalled = 1;
             d->recall_t = timer_now();
@@ -1733,20 +1795,23 @@ static n4_state_t *deleg_grant(n4c_t *c, const vfs_lkey_t *k, uint32_t client, u
 }
 
 /* 段階 13.3: 所有者が認めた後に、こちらで断ることになった(認めた後に自分の表が変わった): 所有者の表を前の値へ戻させる */
-static void open_share_undo(n4c_t *c, const vfs_lkey_t *k, const n4_state_t *s)
+static void open_share_undo(n4c_t *c, const vfs_lkey_t *k, const n4_state_t *s, uint32_t oi)
 {
     if (!c->o_share) return;
     c->o_share = 0;
-    const n4_client_t *cl = sess_client(c);
-    if (cl == NULL) return;
-    const uint32_t oi = n4s_owner_get(n4s_client_index(cl), N4O_OPEN, c->o_owner, c->o_ownerlen, 0);
-    if (oi == N4_OWNERS) return;
     vfs_share_send(k, n4s_share_owner(oi), s ? s->access : 0u, s ? s->deny : 0u);
 }
 
 static int open_finish(n4c_t *c);
+static void open_unref(n4c_t *c)
+{
+    const n4_client_t *const cl = sess_client(c);
+    if (c->o_ref && cl) n4s_owner_put(n4s_client_index(cl), c->o_ref - 1u);   /* セッションが無い = 持ち主ごと捨てられた */
+    c->o_ref = 0;
+}
 static int open_share_done(n4c_t *c)
 {
+    if (c->op.status != VFS_OK) open_unref(c);
     if (c->op.status == VFS_EAGAIN) return done_err(c, NFS4ERR_SHARE_DENIED);
     if (c->op.status != VFS_OK) return done_err(c, c->op.status == VFS_ENOLCK ? NFS4ERR_RESOURCE : NFS4ERR_DELAY);
     c->o_share = 1;
@@ -1754,7 +1819,7 @@ static int open_share_done(n4c_t *c)
     return open_finish(c);   /* もう一度、自分の表で照らしてから置く(聞いている間に変わったかもしれない)*/
 }
 
-static int open_finish(n4c_t *c)
+static int open_put_state(n4c_t *c, uint32_t *oip)   /* ファイルの区画のロックの中 */
 {
     n4_client_t *cl = sess_client(c);
     if (cl == NULL) return done_err(c, NFS4ERR_BADSESSION);
@@ -1762,13 +1827,17 @@ static int open_finish(n4c_t *c)
     const uint32_t ci = n4s_client_index(cl);
     const uint32_t oi = n4s_owner_get(ci, N4O_OPEN, c->o_owner, c->o_ownerlen, 1);
     if (oi == N4_OWNERS) return done_err(c, NFS4ERR_RESOURCE);
+    *oip = oi;
     /* 同じ持ち主の open があれば広げる((持ち主, ファイル) に 1 つ。ファイルの鎖で探す。段階 10)*/
     n4_state_t *s = NULL;
     for (n4_state_t *t = n4s_file_next(&k, NULL); t; t = n4s_file_next(&k, t))
         if (t->in_use && !t->closed && t->kind == N4S_OPEN && t->owner == oi && (s == NULL || t < s)) s = t;
     const uint32_t dst = deleg_conflict(c, &k, c->o_access, ci, 1);
-    if (dst) { open_share_undo(c, &k, s); return done_err(c, dst); }
-    if (n4s_share_conflict(&k, c->o_access, c->o_deny, s)) { open_share_undo(c, &k, s); return done_err(c, NFS4ERR_SHARE_DENIED); }
+    if (dst) { open_share_undo(c, &k, s, oi); return done_err(c, dst); }
+    if (n4s_share_conflict(&k, c->o_access, c->o_deny, s)) {
+        if (!vsec_pending()) open_share_undo(c, &k, s, oi);   /* 独占の中でやり直すなら、まだ戻さない */
+        return done_err(c, NFS4ERR_SHARE_DENIED);
+    }
     if (!c->o_share && vfs_share_remote(&k)) {   /* 段階 13.3: 所有者でない FS: 合わせた access / deny を所有者に照らしてもらう */
         op_reset(c);
         c->op.fh = c->cur.fh;
@@ -1795,7 +1864,7 @@ static int open_finish(n4c_t *c)
         if (++s->seqid == 0) s->seqid = 1;
     } else {
         s = n4s_state_new(N4S_OPEN, ci, oi, &k, N4_STATES);
-        if (s == NULL) { open_share_undo(c, &k, NULL); return done_err(c, NFS4ERR_RESOURCE); }
+        if (s == NULL) { open_share_undo(c, &k, NULL, oi); return done_err(c, NFS4ERR_RESOURCE); }
         s->fh = c->cur.fh;
         s->exp_id = c->cur.exp_id;
         s->exp_gen = c->cur.exp_gen;
@@ -1839,6 +1908,21 @@ static int open_finish(n4c_t *c)
         xdr_put_u32(e, 0);   /* OPEN_DELEGATE_NONE */
     }
     return done(c, NFS4_OK);
+}
+
+/* 開いたものを置く。open-owner は、所有者に聞いている間(o_ref)も持っておく: 所有者の表の持ち主はその番号なので */
+static int open_finish(n4c_t *c)
+{
+    const vfs_lkey_t k = { c->cur.fh.fsid, c->cur.fh.ino };
+    const uint32_t p = vpart_flock(&k);
+    uint32_t oi = N4_OWNERS;
+    const int r = open_put_state(c, &oi);
+    vpart_funlock(p);
+    if (r == N4_ASYNC) { c->o_ref = oi + 1u; return r; }
+    const n4_client_t *const cl = sess_client(c);
+    if (oi != N4_OWNERS && cl) n4s_owner_put(n4s_client_index(cl), oi);
+    if (!vsec_pending()) open_unref(c);
+    return r;
 }
 
 static int open_access_done(n4c_t *c)
@@ -2019,7 +2103,7 @@ static int op_open(n4c_t *c)
 
 static const nfs4_stateid_t s_invalid_sid = { 0xFFFFFFFFu, { 0 } };
 
-static int op_close(n4c_t *c)
+static int close_file(n4c_t *c)
 {
     (void)xdr_get_u32(&c->d);
     nfs4_stateid_t sid;
@@ -2042,7 +2126,7 @@ static int op_close(n4c_t *c)
     return done(c, NFS4_OK);
 }
 
-static int op_open_downgrade(n4c_t *c)
+static int open_downgrade_file(n4c_t *c)
 {
     nfs4_stateid_t sid;
     get_stateid(&c->d, &sid);
@@ -2057,7 +2141,7 @@ static int op_open_downgrade(n4c_t *c)
     n4_state_t *s;
     st = n4s_state_find(&sid, cl ? cl->clientid : 0, &s);
     if (st) return done_err(c, st);
-    if (s->kind != N4S_OPEN || s->key.ino != c->cur.fh.ino) return done_err(c, NFS4ERR_BAD_STATEID);
+    if (s->kind != N4S_OPEN || s->key.ino != c->cur.fh.ino || s->key.fsid != c->cur.fh.fsid) return done_err(c, NFS4ERR_BAD_STATEID);
     if (acc == 0 || acc > 3u || deny > 3u || (acc & ~s->access) || (deny & ~s->deny)) return done_err(c, NFS4ERR_INVAL);
     s->access = acc;
     s->deny = deny;
@@ -2264,10 +2348,11 @@ static int lock_remote_submit(n4c_t *c)
     c->op.len = c->u64b;
     return submit(c, VFS_OP_LOCK, lock_remote_cont);
 }
-static int lock_remote_cont(n4c_t *c)
+static int lock_remote_excl(n4c_t *c)
 {
     n4_state_t *ls = &g_n4_state[c->u32a];
     const int r = c->op.status == VFS_OK ? 0 : c->op.status == VFS_EAGAIN ? 1 : -1;
+    if (r == 0 && sess_client(c) == NULL) return done_err(c, NFS4ERR_BADSESSION);
     vfs_lconf_t k = { c->op.lkc_owner, c->op.lkc_type, c->op.lkc_start, c->op.lkc_end };
     /* courteous: 相手が自分の客で lease が切れていれば捨てて置き直す(捨てたロックの外しは、置き直しより先に所有者へ届く)*/
     if (r > 0 && c->u32c < N4_CLIENTS && (k.owner >> 56) == (VFS_LOWN_NFS4 >> 56) && (uint32_t)k.owner < N4_OWNERS) {
@@ -2277,18 +2362,29 @@ static int lock_remote_cont(n4c_t *c)
     return lock_tail(c, ls, r, &k);
 }
 
+/* 相手の持ち主を読み、lease が切れていれば捨てるので、独占の中で(プロトコルのコアでだけ来る)*/
+static int lock_remote_cont(n4c_t *c)
+{
+    vsec_excl_begin();
+    const int r = lock_remote_excl(c);
+    vsec_excl_end();
+    return r;
+}
+
 static int lockt_remote_cont(n4c_t *c)
 {
     if (c->op.status == VFS_EAGAIN) {
         const vfs_lconf_t k = { c->op.lkc_owner, c->op.lkc_type, c->op.lkc_start, c->op.lkc_end };
+        vsec_excl_begin();
         put_denied(c, &k);
+        vsec_excl_end();
         return done(c, NFS4ERR_DENIED);
     }
     if (c->op.status != VFS_OK) return done_err(c, NFS4ERR_RESOURCE);
     return done(c, NFS4_OK);
 }
 
-static int op_lock(n4c_t *c)
+static int lock_file(n4c_t *c)
 {
     xdr_dec_t *d = &c->d;
     const uint32_t lt = xdr_get_u32(d);
@@ -2329,7 +2425,7 @@ static int op_lock(n4c_t *c)
         if (st) return done_err(c, st);
         st = n4s_state_find(&osid, cl->clientid, &open);
         if (st) return done_err(c, st);
-        if (open->kind != N4S_OPEN) return done_err(c, NFS4ERR_BAD_STATEID);
+        if (open->kind != N4S_OPEN || open->key.ino != c->cur.fh.ino || open->key.fsid != c->cur.fh.fsid) return done_err(c, NFS4ERR_BAD_STATEID);
         const uint32_t oi = n4s_owner_get(n4s_client_index(cl), N4O_LOCK, own, olen, 1);
         if (oi == N4_OWNERS) return done_err(c, NFS4ERR_RESOURCE);
         /* (lock-owner, ファイル) の lock の state をファイルの鎖で探す(段階 10、PLAN.md 7.1 の区切り D)*/
@@ -2337,12 +2433,13 @@ static int op_lock(n4c_t *c)
             if (t->in_use && t->kind == N4S_LOCK && t->owner == oi && (ls == NULL || t < ls)) ls = t;
         if (ls == NULL) {
             ls = n4s_state_new(N4S_LOCK, n4s_client_index(cl), oi, &open->key, n4s_state_index(open));
-            if (ls == NULL) return done_err(c, NFS4ERR_RESOURCE);
+            if (ls == NULL) { n4s_owner_put(n4s_client_index(cl), oi); return done_err(c, NFS4ERR_RESOURCE); }
             ls->fh = open->fh;
             ls->exp_id = open->exp_id;
             ls->exp_gen = open->exp_gen;
             ls->seqid = 0;   /* 下で 1 にする */
         }
+        n4s_owner_put(n4s_client_index(cl), oi);   /* この後は ls が持つ */
     } else {
         st = use_current(c, &lsid);
         if (st) return done_err(c, st);
@@ -2375,7 +2472,7 @@ static int op_lock(n4c_t *c)
     return lock_tail(c, ls, r, &k);
 }
 
-static int op_lockt(n4c_t *c)
+static int lockt_file(n4c_t *c)
 {
     xdr_dec_t *d = &c->d;
     const uint32_t lt = xdr_get_u32(d);
@@ -2395,6 +2492,7 @@ static int op_lockt(n4c_t *c)
     const uint32_t oi = cl ? n4s_owner_get(n4s_client_index(cl), N4O_LOCK, own, olen, 0) : N4_OWNERS;
     const uint64_t ow = oi == N4_OWNERS ? (VFS_LOWN_NFS4 | 0xFFFFFFFFull) : n4s_lock_owner_id(oi);
     const vfs_lkey_t key = { c->cur.fh.fsid, c->cur.fh.ino };
+    if (cl) n4s_owner_put(n4s_client_index(cl), oi);   /* 無くなっても、同じ番号の持ち主はこのファイルにまだロックを持てない */
     vfs_lconf_t k;
     const int wr = lt == WRITE_LT || lt == WRITEW_LT;
     if (vfs_lock_remote(&key)) {   /* 段階 13.3: 所有者へ聞く */
@@ -2413,7 +2511,7 @@ static int op_lockt(n4c_t *c)
     return done(c, NFS4_OK);
 }
 
-static int op_locku(n4c_t *c)
+static int locku_file(n4c_t *c)
 {
     xdr_dec_t *d = &c->d;
     const uint32_t lt = xdr_get_u32(d);
@@ -2433,7 +2531,7 @@ static int op_locku(n4c_t *c)
     n4_state_t *ls;
     st = n4s_state_find(&sid, cl ? cl->clientid : 0, &ls);
     if (st) return done_err(c, st);
-    if (ls->kind != N4S_LOCK || ls->key.ino != c->cur.fh.ino) return done_err(c, NFS4ERR_BAD_STATEID);
+    if (ls->kind != N4S_LOCK || ls->key.ino != c->cur.fh.ino || ls->key.fsid != c->cur.fh.fsid) return done_err(c, NFS4ERR_BAD_STATEID);
     if (vfs_lock_unlock_any(&ls->key, n4s_lock_owner_id(ls->owner), s, e) < 0) return done_err(c, NFS4ERR_RESOURCE);
     if (++ls->seqid == 0) ls->seqid = 1;
     n4s_stateid_of(ls, &sid);
@@ -2450,8 +2548,8 @@ static int op_backchannel_ctl(n4c_t *c)
     const uint32_t prog = xdr_get_u32(&c->d);
     cbsec_t cbs;
     if (get_cb_sec(&c->d, &cbs) || c->d.err) return done_err(c, NFS4ERR_BADXDR);
-    if (c->sess >= 0) {
-        n4_session_t *s = &g_n4_session[c->sess];
+    n4_session_t *const s = cur_sess(c);
+    if (s) {
         s->cb_prog = prog;
         set_cb_sec(s, &cbs);
     }
@@ -2484,13 +2582,13 @@ typedef struct { uint32_t idx, gen; } dd_ent_t;
 static struct {   /* ディレクトリの区画ごと(段階 29.4)*/
     dd_ent_t send[DD_QUEUE], wait[DD_QUEUE];
     uint32_t nsend, nwait;
-} s_ddq[VPART_MAX];
+} s_ddq[VPART_MAX];   /* その区画のロックを持って触る */
 static struct { uint64_t asked, granted, unavail, recalls, revoked, inline_sent, hooks, gone, peer_asked, peer_denied, peer_recalls; } s_dd;
 
 static void dd_recall_now(n4_state_t *d)
 {
     d->recall_t = timer_now();
-    s_dd.recalls++;
+    A_INC(s_dd.recalls);
     if (n4cb_recall(d) != 0) d->recall_t = 0;   /* back channel が無い: 次の見回りで取り消す */
     const uint32_t p = vpart_file(&d->key);
     if (s_ddq[p].nwait < DD_QUEUE) s_ddq[p].wait[s_ddq[p].nwait++] = (dd_ent_t){ n4s_state_index(d), d->idx_gen };
@@ -2518,6 +2616,7 @@ static uint32_t dd_scan(uint64_t fsid, uint64_t ino, uint32_t origin)
 {
     uint32_t n = 0;
     const vfs_lkey_t k = { fsid, ino };
+    const uint32_t lp = vpart_flock(&k);
     for (n4_state_t *d = n4s_file_next(&k, NULL); d; d = n4s_file_next(&k, d)) {
         if (!d->in_use || d->kind != N4S_DELEG || d->dtype != N4_DT_DIR || d->revoked) continue;
         if (origin != 0 && d->client + 1u == origin) continue;
@@ -2528,41 +2627,51 @@ static uint32_t dd_scan(uint64_t fsid, uint64_t ino, uint32_t origin)
         if (s_ddq[p].nsend < DD_QUEUE) {
             s_ddq[p].send[s_ddq[p].nsend++] = (dd_ent_t){ n4s_state_index(d), d->idx_gen };
         } else {
-            s_dd.inline_sent++;
-            dd_recall_now(d);   /* 待ちが一杯: ここで送る */
+            d->recalled = 0;   /* 待ちが一杯: 次に聞かれたとき(門は繰り返し聞く)に並べる。送れるのはプロトコルのコアだけ(段階 29.5c)*/
+            A_INC(s_dd.inline_sent);
         }
     }
+    vpart_funlock(lp);
     return n;
 }
 
 /* FS の門: 変える前(FS のジョブの step の中、待っている間は繰り返し)。1 = 待て */
 static int dd_dir_gate(uint64_t fsid, uint64_t ino, uint32_t origin)
 {
-    if (g_n4_ndirdeleg == 0) return 0;
+    if (A_GET(g_n4_ndirdeleg) == 0) return 0;
     return dd_scan(fsid, ino, origin) != 0;
 }
 
 /* FS の口: 変わった後(門を通らない変更の分)*/
-static void dd_dir_changed(uint64_t fsid, uint64_t ino, uint32_t origin)
+static void dd_changed(uint64_t fsid, uint64_t ino, uint32_t origin)
 {
-    if (g_n4_ndirdeleg == 0) return;
     if (origin == VFS_ORIGIN_GONE) {
         /* ディレクトリが消えた: 客は PUTFH が STALE になって返せないので、持ち主のも含めて捨てる(残すと client が
          * DESTROY_CLIENTID で CLIENTID_BUSY になる)*/
         const vfs_lkey_t k = { fsid, ino };
+        const uint32_t lp = vpart_flock(&k);
         n4_state_t *d = n4s_file_next(&k, NULL);
         while (d) {
             n4_state_t *nx = n4s_file_next(&k, d);
             if (d->in_use && d->kind == N4S_DELEG && d->dtype == N4_DT_DIR) {
                 if (d->revoked && g_n4_client[d->client].revoked) (void)__atomic_fetch_sub(&g_n4_client[d->client].revoked, 1u, __ATOMIC_RELAXED);
                 n4s_state_free(d);
-                s_dd.gone++;
+                A_INC(s_dd.gone);
             }
             d = nx;
         }
+        vpart_funlock(lp);
         return;
     }
-    if (dd_scan(fsid, ino, origin)) s_dd.hooks++;   /* 門の後に変わった(呼び戻しが後になった)数 */
+    if (dd_scan(fsid, ino, origin)) A_INC(s_dd.hooks);   /* 門の後に変わった(呼び戻しが後になった)数 */
+}
+
+/* 操作を出したコアで呼ばれる: 区間の中で触る(段階 29.5c)*/
+static void dd_dir_changed(uint64_t fsid, uint64_t ino, uint32_t origin)
+{
+    if (A_GET(g_n4_ndirdeleg) == 0 || vsec_enter_wait() != 0) return;
+    dd_changed(fsid, ino, origin);
+    vsec_leave();
 }
 
 /* nfs4 のジョブから: 呼び戻しを送り、返らないものを取り消す */
@@ -2573,6 +2682,8 @@ static void dd_step(void)
     uint32_t n = 0;
     for (uint32_t k = 0; k < vpart_n(); k++) {
         const uint32_t p = part < vpart_n() ? part : 0u;
+        if (A_GET(s_ddq[p].nsend) == 0) { part = p + 1u; continue; }
+        vpart_lock(VPART_FILE, p);
         while (s_ddq[p].nsend > 0 && n < DD_SEND_STEP) {
             const dd_ent_t q = s_ddq[p].send[--s_ddq[p].nsend];   /* 後ろから(順は問わない)*/
             n4_state_t *d = &g_n4_state[q.idx];
@@ -2580,6 +2691,7 @@ static void dd_step(void)
             dd_recall_now(d);
             n++;
         }
+        vpart_unlock(VPART_FILE, p);
         if (n >= DD_SEND_STEP) return;
         part = p + 1u;
     }
@@ -2587,14 +2699,16 @@ static void dd_step(void)
 
 static void dd_tick(void)
 {
-    for (uint32_t p = 0; p < vpart_n(); p++)
+    for (uint32_t p = 0; p < vpart_n(); p++) {
+    if (A_GET(s_ddq[p].nwait) == 0) continue;
+    vpart_lock(VPART_FILE, p);
     for (uint32_t w = 0; w < s_ddq[p].nwait;) {
         n4_state_t *d = &g_n4_state[s_ddq[p].wait[w].idx];
         int drop = !d->in_use || d->idx_gen != s_ddq[p].wait[w].gen || d->revoked;
         if (!drop && (d->recall_t == 0 || get_us_from(d->recall_t) >= (uint64_t)NFS4_LEASE_S * 1000000ull)) {
             d->revoked = 1;
             (void)__atomic_fetch_add(&g_n4_client[d->client].revoked, 1u, __ATOMIC_RELAXED);
-            s_dd.revoked++;
+            A_INC(s_dd.revoked);
             if (vfs_share_remote(&d->key)) vfs_share_send(&d->key, VFS_SOWN_NFS4DD | d->client, 0, 0);   /* 段階 13.3: 所有者の門を開ける */
             osal_log(OSAL_LOG_INFO, "nfs4: 返らないディレクトリの delegation を取り消した(client %llx)\n",
                      (unsigned long long)g_n4_client[d->client].clientid);
@@ -2603,10 +2717,12 @@ static void dd_tick(void)
         if (drop) s_ddq[p].wait[w] = s_ddq[p].wait[--s_ddq[p].nwait];
         else w++;
     }
+    vpart_unlock(VPART_FILE, p);
+    }
 }
 
 static int gdd_share_done(n4c_t *c);
-static int gdd_done(n4c_t *c)
+static int gdd_grant(n4c_t *c)   /* ディレクトリの区画のロックの中 */
 {
     if (c->op.status != VFS_OK) return done_err(c, err4(c->op.status));
     if (c->op.attr.type != VFS_DIR) return done_err(c, NFS4ERR_NOTDIR);
@@ -2623,7 +2739,7 @@ static int gdd_done(n4c_t *c)
     }
     const int asked = c->o_share == 2u;
     c->o_share = 0;
-    if (dl == NULL && !busy && s_dd_on && g_n4_ndirdeleg < DD_MAX && c->cur.fh.ino != VFS_SNAPDIR_INO &&
+    if (dl == NULL && !busy && s_dd_on && A_GET(g_n4_ndirdeleg) < DD_MAX && c->cur.fh.ino != VFS_SNAPDIR_INO &&
         !vfs_dir_busy(c->cur.fh.fsid, c->cur.fh.ino) && n4cb_session_of(ci) != N4_SESSIONS) {
         if (!asked && vfs_share_remote(&k)) {   /* 段階 13.3: 所有者でない FS: 所有者の表に置いてもらってから渡す */
             op_reset(c);
@@ -2635,36 +2751,36 @@ static int gdd_done(n4c_t *c)
             c->op.done = op_done;
             c->op.ctx = c;
             c->cont = gdd_share_done;
-            s_dd.peer_asked++;
+            A_INC(s_dd.peer_asked);
             if (vfs_share_submit(&c->op) == 0) return N4_ASYNC;
             s_st.submit_fail++;
-            s_dd.unavail++;
+            A_INC(s_dd.unavail);
             xdr_put_u32(E(c), 1u);
             xdr_put_bool(E(c), 0);
             return done(c, NFS4_OK);
         }
         /* 数を足してから、変えている途中のものが無いのを見る(段階 29.5a。ほかのコアから出す操作は、数が 0 なら門に聞かない)*/
+        A_INC(g_n4_ndirdeleg);   /* 門(dd_dir_gate)はこの数が 0 なら見ないので、先に足す(段階 29.5c)*/
         vfs_dir_deleg(VFS_DD_NFS4, k.fsid, k.ino, 1);
         if (!vfs_dir_busy(k.fsid, k.ino)) dl = n4s_state_new(N4S_DELEG, ci, N4_OWNERS, &k, N4_STATES);
-        if (dl == NULL) vfs_dir_deleg(VFS_DD_NFS4, k.fsid, k.ino, -1);
+        if (dl == NULL) { vfs_dir_deleg(VFS_DD_NFS4, k.fsid, k.ino, -1); (void)__atomic_fetch_sub(&g_n4_ndirdeleg, 1u, __ATOMIC_RELAXED); }
         if (dl) {
             dl->fh = c->cur.fh;
             dl->exp_id = c->cur.exp_id;
             dl->exp_gen = c->cur.exp_gen;
             dl->dtype = N4_DT_DIR;
             dl->d_change = c->op.attr.change;
-            (void)__atomic_fetch_add(&g_n4_ndirdeleg, 1u, __ATOMIC_RELAXED);
         }
     }
     if (asked && dl == NULL) vfs_share_send(&k, VFS_SOWN_NFS4DD | ci, 0, 0);   /* 所有者は認めたがこちらで渡さなかった */
     xdr_enc_t *e = E(c);
     if (dl == NULL) {
-        s_dd.unavail++;
+        A_INC(s_dd.unavail);
         xdr_put_u32(e, 1u);        /* GDD4_UNAVAIL */
         xdr_put_bool(e, 0);        /* gddrnf_will_signal_deleg_avail */
         return done(c, NFS4_OK);
     }
-    s_dd.granted++;
+    A_INC(s_dd.granted);
     nfs4_stateid_t sid;
     n4s_stateid_of(dl, &sid);
     xdr_put_u32(e, 0);             /* GDD4_OK */
@@ -2676,12 +2792,14 @@ static int gdd_done(n4c_t *c)
     return done(c, NFS4_OK);
 }
 
+static int gdd_done(n4c_t *c) { return with_file(c, gdd_grant); }
+
 /* 段階 13.3: 所有者の答え。認めたら属性を読み直してもう一度(op を使ったので)*/
 static int gdd_share_done(n4c_t *c)
 {
     if (c->op.status != VFS_OK) {
-        s_dd.peer_denied++;
-        s_dd.unavail++;
+        A_INC(s_dd.peer_denied);
+        A_INC(s_dd.unavail);
         xdr_put_u32(E(c), 1u);
         xdr_put_bool(E(c), 0);
         return done(c, NFS4_OK);
@@ -2694,8 +2812,8 @@ static int gdd_share_done(n4c_t *c)
 
 static void dd_peer_recall(const vfs_lkey_t *k)
 {
-    s_dd.peer_recalls++;
-    if (g_n4_ndirdeleg) (void)dd_scan(k->fsid, k->ino, 0);
+    A_INC(s_dd.peer_recalls);
+    if (A_GET(g_n4_ndirdeleg)) (void)dd_scan(k->fsid, k->ino, 0);
 }
 
 static int op_get_dir_delegation(n4c_t *c)
@@ -2710,10 +2828,10 @@ static int op_get_dir_delegation(n4c_t *c)
     n4a_get_bitmap(d, bm);         /* gdda_dir_attributes */
     if (d->err) return done_err(c, NFS4ERR_BADXDR);
     if (!c->cur.valid) return done_err(c, NFS4ERR_NOFILEHANDLE);
-    s_dd.asked++;
+    A_INC(s_dd.asked);
     c->o_share = 0;
     if (c->cur.pseudo) {
-        s_dd.unavail++;
+        A_INC(s_dd.unavail);
         xdr_put_u32(E(c), 1u);
         xdr_put_bool(E(c), 0);
         return done(c, NFS4_OK);
@@ -2726,7 +2844,7 @@ static int op_get_dir_delegation(n4c_t *c)
 
 void nfs4_set_dirdeleg(uint32_t on) { s_dd_on = on ? 1u : 0u; }
 
-static int op_delegreturn(n4c_t *c)
+static int delegreturn_file(n4c_t *c)
 {
     nfs4_stateid_t sid;
     get_stateid(&c->d, &sid);
@@ -2758,24 +2876,24 @@ static int do_op(n4c_t *c, uint32_t op)
 {
     switch (op) {
     case OP_ACCESS: return op_access(c);
-    case OP_CLOSE: return op_close(c);
+    case OP_CLOSE: return with_file(c, close_file);
     case OP_COMMIT: return op_commit(c);
     case OP_CREATE: return op_create(c);
     case OP_DELEGPURGE: return done_err(c, NFS4ERR_NOTSUPP);
-    case OP_DELEGRETURN: return op_delegreturn(c);
+    case OP_DELEGRETURN: return with_file(c, delegreturn_file);
     case OP_GET_DIR_DELEGATION: return op_get_dir_delegation(c);
     case OP_GETATTR: return op_getattr(c);
     case OP_GETFH: return op_getfh(c);
     case OP_LINK: return op_link(c);
-    case OP_LOCK: return op_lock(c);
-    case OP_LOCKT: return op_lockt(c);
-    case OP_LOCKU: return op_locku(c);
+    case OP_LOCK: return with_file(c, lock_file);
+    case OP_LOCKT: return with_file(c, lockt_file);
+    case OP_LOCKU: return with_file(c, locku_file);
     case OP_LOOKUP: return op_lookup(c);
     case OP_LOOKUPP: return op_lookupp(c);
     case OP_NVERIFY: case OP_VERIFY: return op_verify(c);
     case OP_OPEN: return op_open(c);
     case OP_OPENATTR: return done_err(c, NFS4ERR_NOTSUPP);
-    case OP_OPEN_DOWNGRADE: return op_open_downgrade(c);
+    case OP_OPEN_DOWNGRADE: return with_file(c, open_downgrade_file);
     case OP_PUTFH: return op_putfh(c);
     case OP_PUTPUBFH: case OP_PUTROOTFH: return op_putrootfh(c);
     case OP_READ: return op_read(c);
@@ -2810,6 +2928,7 @@ static int do_op(n4c_t *c, uint32_t op)
     }
 }
 
+/* 全部終わった: 応答の頭を直し、スロットに覚えて返す */
 static void finish(n4c_t *c)
 {
     xdr_enc_t *e = E(c);
@@ -2818,8 +2937,8 @@ static void finish(n4c_t *c)
         xdr_patch_u32(e, c->cnt_pos, c->opi);
     }
     if (c->sess >= 0 && c->slot >= 0) {
-        n4_session_t *s = &g_n4_session[c->sess];
-        if (s->in_use && (uint32_t)c->slot < s->nslots) {
+        n4_session_t *const s = cur_sess(c);
+        if (s && (uint32_t)c->slot < s->nslots) {
             n4_slot_t *sl = &s->slot[c->slot];
             const uint32_t n = e->len - c->st_pos;
             uint8_t *buf = NULL;
@@ -2833,11 +2952,10 @@ static void finish(n4c_t *c)
                 n4s_rc_put(sl);
                 sl->cached = 1;
             }
-            sl->busy = 0;
+            __atomic_store_n(&sl->busy, 0u, __ATOMIC_RELEASE);
         }
     }
-    c->finished = 1;
-    if (!c->in_dispatch) rpc_call_finish(c->call, RPC_SUCCESS);
+    c->finished = 1;   /* 答えるのは区間を出てから(resume / nfs4_dispatch)*/
 }
 
 /* 応答の大きさの見積もり(cachethis なら maxresponsesize_cached、なければ maxresponsesize を超えないか)*/
@@ -2850,42 +2968,127 @@ static uint32_t estimate(uint32_t op)
     }
 }
 
-static void run(n4c_t *c)
+/* 次の操作を読み、応答の頭を書く。1 = 行う操作がある、0 = 終わり */
+static int next_op(n4c_t *c)
 {
     xdr_enc_t *e = E(c);
-    while (c->opst == NFS4_OK && !c->replayed && c->opi < c->nops) {
-        const uint32_t opn = xdr_get_u32(&c->d);
-        if (c->d.err) { c->opst = NFS4ERR_BADXDR; break; }
-        c->opi++;
-        const int legal = (opn >= OP_ACCESS && opn < OP_MAX_ && !(c->minor < 2u && opn >= OP_ALLOCATE));
-        c->opnum = legal ? opn : OP_ILLEGAL;
-        xdr_put_u32(e, c->opnum);
-        c->op_pos = xdr_reserve_u32(e);
-        c->phase = 0;
-        c->have_fsst = 0;
-        c->have_acl = 0;
-        if (!legal) { done_err(c, NFS4ERR_OP_ILLEGAL); break; }
-        s_st.ops[opn]++;
-        if (c->opi == 1u && opn != OP_SEQUENCE) {
-            if (!first_ok(opn)) { done_err(c, NFS4ERR_OP_NOT_IN_SESSION); break; }
-            if (c->nops > 1u) { done_err(c, NFS4ERR_NOT_ONLY_OP); break; }
-        }
-        if (c->opi > 1u && opn == OP_SEQUENCE) { done_err(c, NFS4ERR_SEQUENCE_POS); break; }
-        if (c->sess >= 0) {
-            const uint32_t lim = c->cachethis ? c->maxresp_cached : c->maxresp;
-            if (e->len - c->st_pos + estimate(opn) > lim) {
-                done_err(c, c->cachethis ? NFS4ERR_REP_TOO_BIG_TO_CACHE : NFS4ERR_REP_TOO_BIG);
-                break;
-            }
-        }
-        /* ハンドルを変える操作(OPEN のほか)は、いまの stateid を無効にする(RFC 8881 16.2.3.1.2)*/
-        if (opn == OP_PUTFH || opn == OP_PUTROOTFH || opn == OP_PUTPUBFH || opn == OP_LOOKUP || opn == OP_LOOKUPP ||
-            opn == OP_CREATE)
-            c->cur_sid_valid = 0;
-        if (do_op(c, opn) == N4_ASYNC) return;
-        if (c->opst != NFS4_OK) { s_st.errs[opn]++; s_st.last_err[opn] = c->opst; }
+    if (c->opst != NFS4_OK || c->replayed || c->opi >= c->nops) return 0;
+    const uint32_t opn = xdr_get_u32(&c->d);
+    if (c->d.err) { c->opst = NFS4ERR_BADXDR; return 0; }
+    c->opi++;
+    const int legal = (opn >= OP_ACCESS && opn < OP_MAX_ && !(c->minor < 2u && opn >= OP_ALLOCATE));
+    c->opnum = legal ? opn : OP_ILLEGAL;
+    xdr_put_u32(e, c->opnum);
+    c->op_pos = xdr_reserve_u32(e);
+    c->phase = 0;
+    c->have_fsst = 0;
+    c->have_acl = 0;
+    if (!legal) { done_err(c, NFS4ERR_OP_ILLEGAL); return 0; }
+    s_st.ops[opn]++;
+    if (c->opi == 1u && opn != OP_SEQUENCE) {
+        if (!first_ok(opn)) { done_err(c, NFS4ERR_OP_NOT_IN_SESSION); return 0; }
+        if (c->nops > 1u) { done_err(c, NFS4ERR_NOT_ONLY_OP); return 0; }
     }
-    finish(c);
+    if (c->opi > 1u && opn == OP_SEQUENCE) { done_err(c, NFS4ERR_SEQUENCE_POS); return 0; }
+    if (c->sess >= 0) {
+        const uint32_t lim = c->cachethis ? c->maxresp_cached : c->maxresp;
+        if (e->len - c->st_pos + estimate(opn) > lim) {
+            done_err(c, c->cachethis ? NFS4ERR_REP_TOO_BIG_TO_CACHE : NFS4ERR_REP_TOO_BIG);
+            return 0;
+        }
+    }
+    /* ハンドルを変える操作(OPEN のほか)は、いまの stateid を無効にする(RFC 8881 16.2.3.1.2)*/
+    if (opn == OP_PUTFH || opn == OP_PUTROOTFH || opn == OP_PUTPUBFH || opn == OP_LOOKUP || opn == OP_LOOKUPP ||
+        opn == OP_CREATE)
+        c->cur_sid_valid = 0;
+    c->d0 = c->d;
+    return 1;
+}
+
+/* 段階 29.5c: client とセッションを変える操作。独占の中で行う(プロトコルのコア)*/
+static int op_excl(uint32_t op)
+{
+    return op == OP_EXCHANGE_ID || op == OP_CREATE_SESSION || op == OP_DESTROY_SESSION || op == OP_DESTROY_CLIENTID ||
+           op == OP_BIND_CONN_TO_SESSION || op == OP_BACKCHANNEL_CTL || op == OP_RECLAIM_COMPLETE;
+}
+/* 接続のコアで行えるか: いまのハンドルの FS がどのコアからも使えること。擬似の根の READDIR は、エクスポートごとに FS が違うので渡す */
+static int at_any_core(n4c_t *c, uint32_t op)
+{
+    if (!c->cur.valid || op == OP_SEQUENCE || op == OP_PUTFH || op == OP_PUTROOTFH || op == OP_PUTPUBFH || op == OP_GETFH ||
+        op == OP_SAVEFH || op == OP_RESTOREFH) return 1;
+    if (c->cur.pseudo) return op != OP_READDIR;
+    const nfs_export_t *const x = exp_of(&c->cur);
+    return x == NULL || vfs_any_core(x->fs);
+}
+
+static int one(n4c_t *c, int at)
+{
+    if (at == AT_CONT) return c->cont(c);
+    if (op_excl(c->opnum) && !vsec_excl()) { vsec_want(VSEC_EXCL); return N4_DONE; }
+    if (away(c) && !at_any_core(c, c->opnum)) { vsec_want(VSEC_HOME); return N4_DONE; }
+    return do_op(c, c->opnum);
+}
+
+/* at から進める。N4_DONE = 終わった(呼び出し側が答える)、N4_ASYNC = FS か客の答えを待つ(この後 c に触らない)、N4_MOVE = 渡す。
+ * 操作の途中で vsec_want が立っていたら、その結果は捨て、応答と引数を戻してやり直す(立てる側は、それまでに外から見える変更をしない)*/
+static int advance(n4c_t *c, int at)
+{
+    (void)vsec_wanted();
+    for (;;) {
+        if (at == AT_NEXT) {
+            if (!next_op(c)) { finish(c); return N4_DONE; }
+            at = AT_OP;
+        }
+        int r = one(c, at);
+        const uint32_t w = vsec_wanted();
+        if (r == N4_ASYNC) return r;
+        if (w != VSEC_NONE) {
+            E(c)->len = c->op_pos + 4u;
+            c->opst = NFS4_OK;
+            if (at == AT_OP) c->d = c->d0;
+            if (away(c)) { c->redo = at; if (w == VSEC_EXCL) s_st.moved_excl++; else s_st.moved++; return N4_MOVE; }
+            s_st.excl++;
+            vsec_excl_begin();
+            r = one(c, at);
+            vsec_excl_end();
+            (void)vsec_wanted();
+            if (r == N4_ASYNC) return r;
+        }
+        if (c->opst != NFS4_OK) { s_st.errs[c->opnum]++; s_st.last_err[c->opnum] = c->opst; }
+        at = AT_NEXT;
+    }
+}
+
+static void n4_home(rpc_call_t *call) { n4c_t *const c = (n4c_t *)(void *)call->proc; resume(c, c->redo); }
+
+/* 後で答える COMPOUND を進める(FS の完了・CB_GETATTR の答え・渡された先)*/
+static void resume(n4c_t *c, int at)
+{
+    int r = N4_MOVE;
+    if (!away(c)) r = advance(c, at);
+    else if (vsec_enter() == 0) { r = advance(c, at); vsec_leave(); }
+    else { c->redo = at; s_st.refused++; }
+    if (r == N4_MOVE) rpc_call_move(c->call, n4_home);
+    else if (r == N4_DONE) rpc_call_finish(c->call, RPC_SUCCESS);
+}
+
+/* 接続のコアが止まり、進めていた COMPOUND を捨てる(引き継いだコアで)。答えていないので、スロットを受ける前へ戻す: 客が繋ぎ直して同じ
+ * 通番で送り直せば、もう一度行う(戻さないと、処理中のままで DELAY を返し続ける)*/
+static void n4_lost(rpc_call_t *call)
+{
+    n4c_t *const c = (n4c_t *)(void *)call->proc;
+    if (c->finished || c->sess < 0 || c->slot < 0) return;
+    if (vsec_enter_wait() != 0) return;
+    n4_session_t *const s = cur_sess(c);
+    if (s) {
+        n4_slot_t *const sl = &s->slot[c->slot];
+        n4s_rc_put(sl);
+        sl->cached = 0;
+        sl->seqid--;
+        __atomic_store_n(&sl->busy, 0u, __ATOMIC_RELEASE);
+        s_st.lost++;
+    }
+    vsec_leave();
 }
 
 int nfs4_dispatch(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r)
@@ -2904,6 +3107,8 @@ int nfs4_dispatch(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r)
     c->minor = xdr_get_u32(a);
     c->nops = xdr_get_u32(a);
     if (a->err) return RPC_GARBAGE_ARGS;
+    const int aw = away(c);
+    if (aw && vsec_enter() != 0) { s_st.refused++; return RPC_HOME; }
     s_st.compounds++;
     xdr_enc_t *e = &ctx->call->enc;
     c->st_pos = xdr_reserve_u32(e);
@@ -2915,13 +3120,15 @@ int nfs4_dispatch(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r)
         s_st.minor_mismatch++;
         xdr_patch_u32(e, c->st_pos, NFS4ERR_MINOR_VERS_MISMATCH);
         xdr_patch_u32(e, c->cnt_pos, 0);
+        if (aw) vsec_leave();
         return RPC_SUCCESS;
     }
     c->opst = NFS4_OK;
-    c->in_dispatch = 1;
-    run(c);
-    c->in_dispatch = 0;
-    return c->finished ? RPC_SUCCESS : RPC_ASYNC;
+    ctx->call->lost = n4_lost;
+    const int rs = advance(c, AT_NEXT);
+    if (aw) vsec_leave();
+    if (rs == N4_MOVE) { ctx->call->home_fn = n4_home; return RPC_MOVE; }
+    return rs == N4_DONE ? RPC_SUCCESS : RPC_ASYNC;
 }
 
 /* ---- ジョブ: lease ---- */
@@ -2945,24 +3152,34 @@ static job_result_t nfs4_step(job_t *self)
 /* 相方の客の OPEN: 自分の客の delegation と衝突すれば呼び戻して待たせる(2)、自分の客の open と共有の予約が衝突すれば断る(1)*/
 static int peer_open_check(const vfs_lkey_t *k, uint32_t access, uint32_t deny)
 {
-    if (deleg_conflict(NULL, k, access, N4_CLIENTS, 0)) return 2;
-    return n4s_share_conflict_local(k, access, deny, NULL) ? 1 : 0;
+    const uint32_t p = vpart_flock(k);
+    const int r = deleg_conflict(NULL, k, access, N4_CLIENTS, 0) ? 2 : n4s_share_conflict_local(k, access, deny, NULL) ? 1 : 0;
+    vpart_funlock(p);
+    return r;
 }
 
 /* 相方の客へ dtype の delegation を渡してよいか: 自分の客の open と delegation と照らす(deleg_grant と同じ決まり)*/
 static int peer_deleg_allow(const vfs_lkey_t *k, uint32_t dtype)
 {
     if (n4s_in_grace()) return 0;
-    for (const n4_state_t *t = n4s_file_next(k, NULL); t; t = n4s_file_next(k, t)) {
+    const uint32_t p = vpart_flock(k);
+    int ok = 1;
+    for (const n4_state_t *t = n4s_file_next(k, NULL); t && ok; t = n4s_file_next(k, t)) {
         if (!t->in_use || t->closed) continue;
-        if (t->kind == N4S_DELEG && !t->revoked && (dtype == 2u || t->dtype == 2u)) return 0;
-        if (t->kind == N4S_OPEN && (dtype == 2u || (t->access & OPEN4_SHARE_ACCESS_WRITE))) return 0;
+        if (t->kind == N4S_DELEG && !t->revoked && (dtype == 2u || t->dtype == 2u)) ok = 0;
+        if (t->kind == N4S_OPEN && (dtype == 2u || (t->access & OPEN4_SHARE_ACCESS_WRITE))) ok = 0;
     }
-    return 1;
+    vpart_funlock(p);
+    return ok;
 }
 
 /* 所有者から呼び戻しを頼まれた: 自分の客の delegation のうち access の open と衝突するものを呼び戻す(返らなければ lease で取り消す)*/
-static void peer_recall(const vfs_lkey_t *k, uint32_t access) { (void)deleg_conflict(NULL, k, access, N4_CLIENTS, 0); }
+static void peer_recall(const vfs_lkey_t *k, uint32_t access)
+{
+    const uint32_t p = vpart_flock(k);
+    (void)deleg_conflict(NULL, k, access, N4_CLIENTS, 0);
+    vpart_funlock(p);
+}
 
 int nfs4_init(void)
 {
@@ -3008,6 +3225,12 @@ static const char *op_name(uint32_t op)
 
 void nfs4_show(void)
 {
+    n4_st_t st;
+    kmemset(&st, 0, sizeof(st));
+    for (uint32_t i = 0; i < smp_ncores(); i++) {
+        for (uint32_t k = 0; k < sizeof(st) / 8u; k++) ((uint64_t *)(void *)&st)[k] += ((const uint64_t *)(const void *)&s_stc[i])[k];
+        for (uint32_t k = 0; k < OP_MAX_; k++) if (s_stc[i].last_err[k]) st.last_err[k] = s_stc[i].last_err[k];
+    }
     n4s_show();
     n4cb_show();
     uint32_t nsend = 0, nwait = 0;
@@ -3018,18 +3241,21 @@ void nfs4_show(void)
              (unsigned long long)vfs_dir_gate_waits(), (unsigned long long)s_dd.hooks, (unsigned long long)s_dd.recalls, (unsigned long long)s_dd.inline_sent,
              (unsigned long long)s_dd.revoked, (unsigned long long)s_dd.gone, nsend, nwait);
     osal_log(OSAL_LOG_INFO, "nfs4: COMPOUND %llu、再送に前の応答 %llu(キャッシュ無し %llu)、版違い %llu、FS に出せない %llu、"
-             "キャッシュに入らない %llu\n", (unsigned long long)s_st.compounds, (unsigned long long)s_st.replays,
-             (unsigned long long)s_st.uncached_replays, (unsigned long long)s_st.minor_mismatch,
-             (unsigned long long)s_st.submit_fail, (unsigned long long)s_st.cache_too_big);
+             "キャッシュに入らない %llu\n", (unsigned long long)st.compounds, (unsigned long long)st.replays,
+             (unsigned long long)st.uncached_replays, (unsigned long long)st.minor_mismatch,
+             (unsigned long long)st.submit_fail, (unsigned long long)st.cache_too_big);
+    osal_log(OSAL_LOG_INFO, "nfs4: 接続のコアからプロトコルのコアへ渡した %llu(独占が要る %llu、独占の間に来た %llu)、独占でやり直した %llu、止まったコアから戻したスロット %llu\n",
+             (unsigned long long)(st.moved + st.moved_excl), (unsigned long long)st.moved_excl, (unsigned long long)st.refused,
+             (unsigned long long)st.excl, (unsigned long long)st.lost);
     char line[1024];
     uint32_t o = 0;
     for (uint32_t i = 0; i < OP_MAX_ && o + 64u < sizeof(line); i++) {
-        if (!s_st.ops[i]) continue;
-        o += (uint32_t)ksnprintf(line + o, sizeof(line) - o, " %s(%u) %llu", op_name(i), i, (unsigned long long)s_st.ops[i]);
-        if (s_st.errs[i]) o += (uint32_t)ksnprintf(line + o, sizeof(line) - o, "(誤り %llu、最後 %llu)", (unsigned long long)s_st.errs[i],
-                                                   (unsigned long long)s_st.last_err[i]);
+        if (!st.ops[i]) continue;
+        o += (uint32_t)ksnprintf(line + o, sizeof(line) - o, " %s(%u) %llu", op_name(i), i, (unsigned long long)st.ops[i]);
+        if (st.errs[i]) o += (uint32_t)ksnprintf(line + o, sizeof(line) - o, "(誤り %llu、最後 %llu)", (unsigned long long)st.errs[i],
+                                                   (unsigned long long)st.last_err[i]);
     }
     osal_log(OSAL_LOG_INFO, "nfs4: 操作%s\n", line);
 }
 
-void nfs4_stat_clear(void) { kmemset(&s_st, 0, sizeof(s_st)); kmemset(&s_dd, 0, sizeof(s_dd)); }
+void nfs4_stat_clear(void) { kmemset(s_stc, 0, sizeof(s_stc)); kmemset(&s_dd, 0, sizeof(s_dd)); }
