@@ -276,6 +276,8 @@ static job_result_t c0_step(job_t *self)
         if (get_us_from(s_c0.t_log) >= 1000000u) {
             s_c0.t_log = t0;
             uart_printf("[コア 0 の引き継ぎ] 待っている: 接続の打ち切り %s、FS %s\n", a ? "済み" : "まだ", f ? "済み" : "まだ");
+            uart_printf("  RPC %d SMB %d 打ち切り %d\n", rpc_svc_quiesced(), smb_svc_quiesced(), s_c0.aborted);
+            if (!f) fs_node_core0_why();
         }
         if (get_us_from(s_c0.t_drain) / 1000u >= 60000u) {
             uart_printf("[コントローラの障害] core0 の引き継ぎが 60 秒で終わらない(接続 %d、FS %d)\n", a, f);

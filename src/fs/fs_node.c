@@ -1858,6 +1858,7 @@ static job_result_t sub_step(job_t *self)
  *   fs_node_core0_resume() で流し切りを終える(プロトコルを立て直した後)。*/
 uint64_t fs_node_heartbeat(uint32_t k) { return k < FS_NODES_MAX ? __atomic_load_n(&s_hb[k].v, __ATOMIC_ACQUIRE) : 0u; }
 
+extern uint32_t g_fs_lead_any;
 static uint32_t s_c0_pos;   /* 流し切ったのを確かめた FS の数 */
 int fs_node_core0_lost(unsigned core)
 {
@@ -1870,7 +1871,7 @@ int fs_node_core0_lost(unsigned core)
      * 2026-12-13)*/
     const uint64_t now = timer_now();
     for (uint32_t k = 0; k < s_nn; k++) {
-        if (!fs_core_active(&g_fs_core[k]) || g_fs_core[k].core != 0u || s_nd[k].st != ND_OK) continue;
+        if ((!fs_core_active(&g_fs_core[k]) && (!g_fs_lead_any || g_fs_core[k].job == NULL)) || g_fs_core[k].core != 0u || s_nd[k].st != ND_OK) continue;
         s_nd[k].detect_t = now;
         __atomic_store_n(&s_nd[k].st, ND_DOWN, __ATOMIC_RELEASE);
     }
@@ -1898,6 +1899,23 @@ int fs_node_core0_drained(void)
     return s_c0_pos >= FS_SHS;
 }
 
+/* 流し切りが進まないときに、何を待っているかを出す(core0.c が 1 秒ごとに呼ぶ)*/
+static uint32_t leader(void);
+void fs_node_core0_why(void)
+{
+    const uint32_t l = leader();
+    osal_log(OSAL_LOG_WARN, "fs: 流し切りの待ち: 見張る役 %d(前 %d、引き継ぎ中 %d 段 %d 位置 %u)、スナップショット %d、FS の位置 %u\n",
+             (int)l, (int)s_rec.watch_by, (int)s_rec.node, s_rec.st, s_rec.pos, fs_snaps_pending(), s_c0_pos);
+    for (uint32_t k = 0; k < s_nn; k++) {
+        const fs_core_t *const cr = &g_fs_core[k];
+        osal_log(OSAL_LOG_WARN, "fs:  ノード %u コア %u 状態 %d(引き継ぐ者 %u、残り %u)載っている %d 心拍 %llu 待ちの知らせ %u bq %llx 途中の I/O %u 移す先 %u\n", k, cr->core, s_nd[k].st,
+                 s_nd[k].by, s_nd[k].left, fs_core_active(cr), (unsigned long long)s_hb[k].v, cr->nsubq, (unsigned long long)cr->bq_w, cr->fly, cr->move_core1);
+    }
+    SND_EACH(d) osal_log(OSAL_LOG_WARN, "fs:  送り手 %u コア %u 流し切り %d(中 %d)出している %llx\n", snd_id(d), d->core, snd_drained(d), d->drain, (unsigned long long)d->live);
+    FS_SH_EACH(sh) for (uint32_t k = 0; k < sh->nn; k++)
+        if (sh->state[k] != NS_UP && sh->state[k] != NS_OFF) osal_log(OSAL_LOG_WARN, "fs:  FS %u のノード %u の状態 %d\n", sh->id, k, (int)sh->state[k]);
+}
+
 void fs_node_core0_resume(void)
 {
     snd_resume(&s_snd[0]);
@@ -1910,10 +1928,17 @@ void fs_node_core0_resume(void)
  * (止めて mount し直すのではないので、操作は出し直さない)。移す先が送り手のコアなら、送り手への知らせ(輪と待ち)が空になってから
  * (送り手のコアの上では知らせを輪に通さず直に呼ぶので、残った知らせより先に届く)。待っている間はノードは操作を進めない。 */
 
+int fs_node_home_ok(uint32_t k, unsigned *core)
+{
+    *core = node_home(k);
+    return __atomic_load_n(&s_nd[k].st, __ATOMIC_ACQUIRE) == ND_OK && !(__atomic_load_n(&s_dead_cores, __ATOMIC_ACQUIRE) >> (*core & 63u) & 1u);
+}
+
 int fs_node_core_back(unsigned core)
 {
     int n = 0;
     __atomic_fetch_and(&s_dead_cores, ~(1ull << (core & 63u)), __ATOMIC_ACQ_REL);
+    fs_nodes_ready();
     for (uint32_t k = 0; k < s_nn; k++) {
         fs_core_t *cr = &g_fs_core[k];
         if (node_home(k) != core || cr->core == core) continue;
@@ -2027,10 +2052,34 @@ static void rec_mount_cb(void *arg, int status)
         osal_log(OSAL_LOG_INFO, "fs: コア %u の FS %u 個を引き継いだ(最後の FS は心拍が止まってから %llu ms)\n", cn, s_nd[cn].n, (unsigned long long)(u / 1000u));
 }
 
+/* 見張って引き継ぎを進めるノード: FS の載っている、動いている一番若いもの。引き継ぎの途中では入れ替えない。載っているノードが 1 つも
+ * 無ければ、動いている一番若いノード(U27: 仕事が少なくて FS が 1 つのノードだけに載っているとき、それが止まると進める者がいなかった)*/
+uint32_t g_fs_lead_any = 1u;   /* 0 = 前の形(`fs leadany 0`。陰性対照)*/
 static uint32_t leader(void)
 {
+    const uint32_t w = __atomic_load_n(&s_rec.watch_by, __ATOMIC_ACQUIRE);
+    if (g_fs_lead_any && w != REC_NONE && __atomic_load_n(&s_rec.node, __ATOMIC_ACQUIRE) != REC_NONE && s_nd[w].st == ND_OK) return w;
     for (uint32_t k = 0; k < s_nn; k++) if (s_nd[k].st == ND_OK && fs_core_active(&g_fs_core[k])) return k;
+    for (uint32_t k = 0; g_fs_lead_any && k < s_nn; k++) if (s_nd[k].st == ND_OK && g_fs_core[k].job != NULL) return k;
     return REC_NONE;
+}
+
+/* 見張る役のノード l の心拍を、ほかのノード me が見る(役が止まると、誰も見つけられなかった。U27)。コア 0 は core0.c が見張る */
+static struct { uint64_t seen, t0, last; uint32_t l, div; } __attribute__((aligned(64))) s_lw[FS_NODES_MAX];
+static void leader_check(uint32_t me, uint32_t l)
+{
+    if ((++s_lw[me].div & 63u) != 0u) return;
+    const uint64_t now = timer_now(), hb = __atomic_load_n(&s_hb[l].v, __ATOMIC_ACQUIRE);
+    const int fresh = s_lw[me].l != l || s_lw[me].seen != hb || ticks_to_us(now - s_lw[me].last) / 100u >= g_fs_dead_ms;   /* 自分が止まっていた間は数えない */
+    s_lw[me].last = now;
+    s_lw[me].l = l;
+    s_lw[me].seen = hb;
+    if (fresh || g_fs_core[l].core == 0u) { s_lw[me].t0 = now; return; }
+    if (ticks_to_us(now - s_lw[me].t0) / 1000u < g_fs_dead_ms) return;
+    uint32_t ok = ND_OK;
+    if (!__atomic_compare_exchange_n(&s_nd[l].st, &ok, ND_DOWN, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    s_nd[l].detect_t = s_lw[me].t0;
+    osal_log(OSAL_LOG_WARN, "fs: 見張る役のノード %u(コア %u)の心拍が %u ms 止まった(ノード %u が見つけた)。引き継ぐ\n", l, g_fs_core[l].core, g_fs_dead_ms, me);
 }
 
 #define SET_HAS(set, i) ((set)[(i) / 64u] >> ((i) & 63u) & 1u)
@@ -2158,7 +2207,11 @@ static int cn_pending(uint32_t cn)
 }
 void fs_node_watch(uint32_t me)
 {
-    if (leader() != me) return;
+    const uint32_t l = leader();
+    if (l != me) {
+        if (l != REC_NONE && g_fs_lead_any) leader_check(me, l);
+        return;
+    }
     const uint64_t now = timer_now();
     if (s_rec.watch_by == me && s_rec.node == REC_NONE && ticks_to_us(now - s_rec.t_watch) < WATCH_US) return;
     if (s_rec.watch_by != me || ticks_to_us(now - s_rec.t_watch) / 500u >= g_fs_dead_ms) {

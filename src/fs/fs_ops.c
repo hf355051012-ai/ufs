@@ -3596,6 +3596,16 @@ static int node_job_ready(fs_core_t *cr, unsigned core)
     return 0;
 }
 
+/* まだ FS を載せたことのないノードのジョブも用意する(U27: ジョブが無いと、FS の載ったただ 1 つのノードが止まったときに引き継ぐ者がいない)。
+ * 引き継ぎの途中のノードと、止まっているコアの分は作らない。s_job_lock の中で呼ぶ */
+static void nodes_ready(void)
+{
+    extern uint32_t g_fs_lead_any;
+    unsigned c;
+    for (uint32_t k = 0; g_fs_lead_any && fs_node_count() > 1u && k < fs_node_count(); k++)
+        if (g_fs_core[k].job == NULL && !fs_core_active(&g_fs_core[k]) && fs_node_home_ok(k, &c)) (void)node_job_ready(&g_fs_core[k], c);
+}
+
 /* ---- 公開の入口 ---- */
 int vfs_fsid_ok(vfs_fs_t id, uint64_t fsid)
 {
@@ -3829,6 +3839,7 @@ static int ctl_request(uint32_t id, int type, blk_done_fn cb, void *arg, uint64_
 #define FS_KEEP __builtin_offsetof(fs_t, in_use)
 
 static smp_spinlock_t s_job_lock;   /* コアの置き場とジョブを用意する間(別のコアが同時に参加を始める。段階 29.3c)*/
+void fs_nodes_ready(void) { smp_spin_lock(&s_job_lock); nodes_ready(); smp_spin_unlock(&s_job_lock); }
 
 /* ---- スナップショットの載せ直し(段階 17.1d)----
  * スナップショットの FS はノード 0 の組を使うので、ノード 0 のコアが止まると一緒に止まる。引き継ぎの前に外して覚えておき、親の FS の
@@ -3959,6 +3970,7 @@ static int boot_start(fs_sh_t *sh, fs_t *fs, fs_boot_t *b, uint32_t node, unsign
     smp_spin_lock(&s_job_lock);
     const int r = fs_core_init(cn, ncb) != 0 || node_job_ready(cr, core) != 0 ? -VFS_ENOSPC : 0;
     if (r == 0) {
+        nodes_ready();
         b->core = cr->core;
         b->busy = 1;
         const uint32_t x = (uint32_t)(fs->use - fs->cr->use);

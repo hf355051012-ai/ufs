@@ -1694,6 +1694,7 @@ static void dispatch(char *line)
         unsigned nf = 256, nl = 8;
         (void)sscanf(arg, "%u %u", &nf, &nl);
         if (!strncmp(arg, "stop", 4)) (void)fs_part_stop_test();
+        else if (!strncmp(arg, "lead", 4)) (void)fs_part_lead_test(strtoul(arg + 4, NULL, 0) == 2u);
         else (void)fs_part_test(nf, nl);
     } else if (!strcmp(line, "fsmax")) {
         unsigned nf = 256, ms = 4000;

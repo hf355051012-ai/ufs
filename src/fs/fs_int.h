@@ -1008,6 +1008,9 @@ unsigned fs_node_cfg_core(uint32_t k);
 uint64_t fs_node_heartbeat(uint32_t k);
 int      fs_node_core0_lost(unsigned core);
 int      fs_node_core0_drained(void);
+void fs_node_core0_why(void);
+int      fs_node_home_ok(uint32_t k, unsigned *core);
+void     fs_nodes_ready(void);
 void     fs_node_core0_resume(void);
 int      fs_node_core_back(unsigned core);         /* 止まったコアが戻った: そのコアのノードを戻させる(数を返す)*/
 void     fs_snaps_lost(uint32_t node);              /* fs_ops.c: 引き継ぎの前に、組を分け合っていたスナップショットを外す */

@@ -3509,6 +3509,46 @@ int fs_part_test(uint32_t nfs, uint32_t nld)
     return fails ? -1 : 0;
 }
 
+/* fspart lead <1 | 2>: 見張る役のノードが止まる(U27。3 ノード)。1 = FS の載ったノードがほかにもある、2 = 止まるノードにだけ FS が載っている。
+ * どちらも、止めた後にその FS が使えること。`fs leadany 0` は直す前の形(陰性対照)*/
+int fs_part_lead_test(int sole)
+{
+    enum { N = 3 };
+    int fails = 0;
+    extern uint32_t g_fs_lead_any;
+    if (fs_node_cfg_count() != 3u) { uart_printf("[fspart lead] 3 ノードで流す\n"); return -1; }
+    memset(s_mf, 0, sizeof(s_mf));
+    s_mf_nq = 4;
+    mf_bad = 0;
+    fs_test_init();
+    for (uint32_t i = 0; i < N; i++) {
+        s_mf[i].vol = 3u + i;
+        blk_emul_vol_delete(s_mf[i].vol);
+        if (blk_emul_vol_create(s_mf[i].vol, 64) != 0 || fs_mkfs(blk_emul_ops(), s_mf[i].vol, &s_mkopt) != 0 || ufs_mount_ex(s_mf[i].vol, &s_mf[i].id, mf_cb, &s_mf[i]) != 0) { uart_printf("[fspart lead] 不合格(用意)\n"); return -1; }
+    }
+    if (mf_wait_all(N, 30000, 0)) { uart_printf("[fspart lead] 不合格(mount)\n"); return -1; }
+    for (uint32_t i = 0; i < N; i++) fails += mf_fs_ready(&s_mf[i]);
+    for (uint32_t i = 0; i < N; i += sole ? 2u : N) {   /* 起点は 0,1,2。ノード 0 の(sole なら 2 も)FS を下ろす */
+        s_mf[i].md = 0;
+        if (ufs_unmount_ex(s_mf[i].id, mf_cb, &s_mf[i]) != 0 || mf_wait(&s_mf[i], 30000) != 0) fails++;
+    }
+    tick_us(20000);
+    const uint32_t c0 = fs_node_cn(&g_fs_sh[s_mf[1].id], 0);
+    fails += c0 != 1u || fs_node_stop(&g_fs_sh[s_mf[1].id], 0, FS_SP_STEP) != 0;
+    const uint64_t t = timer_now();
+    while (!timeout_ms(t, 100)) { (void)mf_run(&s_mf[1], 0); job_scheduler_tick(); }
+    while (mf_run(&s_mf[1], 1) && !timeout_ms(t, 4000)) job_scheduler_tick();
+    const int hung = mf_run(&s_mf[1], 1);
+    uart_printf("  止めたノード %u、操作 %s(%llu ms)\n", c0, hung ? "が終わらない" : "は全部終わった", (unsigned long long)(get_us_from(t) / 1000u));
+    if (hung) { uart_printf("[fspart lead] %s\n", g_fs_lead_any ? "不合格" : "陰性対照どおり(止まる)"); return g_fs_lead_any ? -1 : 0; }
+    fails += mf_check(&s_mf[1], "引き継いだ後の") + mf_bad;
+    for (uint32_t i = 1; i < N; i += sole ? N : 1u) { s_mf[i].md = 0; if (ufs_unmount_ex(s_mf[i].id, mf_cb, &s_mf[i]) != 0 || mf_wait(&s_mf[i], 30000) != 0) fails++; }
+    for (uint32_t i = 0; i < N; i++) fails += fsck_vol(s_mf[i].vol, 1, NULL) != 0;
+    s_mf_nq = MF_NQ;
+    uart_printf("[fspart lead] %s\n", fails || !g_fs_lead_any ? "不合格" : "合格");
+    return fails ? -1 : 0;
+}
+
 /* fspart stop: mount の途中で、それを行っているコアを止める。ほかのコアで初めからやり直して成功すること(3 ノード以上。段階 29.3c)*/
 int fs_part_stop_test(void)
 {
@@ -4668,6 +4708,11 @@ void fs_cmd(const char *args)
         extern uint32_t g_fs_wr_yield;
         if (n > 1) g_fs_wr_yield = (uint32_t)atoi(tok[1]);
         uart_printf("fs: wryield %u\n", g_fs_wr_yield);
+    }
+    else if (!strcmp(tok[0], "leadany")) {   /* U27: 0 = 見張る役を、FS の載ったノードからだけ選ぶ(前の形)*/
+        extern uint32_t g_fs_lead_any;
+        if (n > 1) g_fs_lead_any = (uint32_t)atoi(tok[1]);
+        uart_printf("fs: leadany %u\n", g_fs_lead_any);
     }
     else if (!strcmp(tok[0], "wrslice")) {   /* 区切り Q: 区間の詰めを区切る時間(us、0 = 区切らない)*/
         extern uint32_t g_fs_wr_slice_us;
