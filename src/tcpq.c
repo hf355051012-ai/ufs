@@ -430,7 +430,16 @@ static job_result_t tcpq_step(job_t *self)
  * (ファイル側は dead を見て閉じる)、閉じた後は me が FREE に戻す。again = 1 は 10 ms ごとの掃き直し(止める前に受け付けを
  * 始めていて、後から d を持ち主にして LIVE になった枠を拾う)。
  * ===============================================================*/
-void (*g_tcpq_core_lost_hook)(unsigned d);
+#define LOST_FNS 4u
+static void (*s_lost_fn[LOST_FNS])(unsigned d);
+void tcpq_on_core_lost(void (*fn)(unsigned d))
+{
+    for (unsigned i = 0; i < LOST_FNS; i++) {
+        if (s_lost_fn[i] == fn) return;
+        if (s_lost_fn[i] == NULL) { s_lost_fn[i] = fn; return; }
+    }
+    uart_printf("[!] tcpq: 停止を知らせる先が一杯\n");
+}
 static void tcpq_core_lost(unsigned d, unsigned me, int again)
 {
     if (d >= smp_ncores() || me >= smp_ncores() || d == me) return;
@@ -449,7 +458,7 @@ static void tcpq_core_lost(unsigned d, unsigned me, int again)
     if (!again) {
         for (unsigned wi = 0; wi < TCPQ_W; wi++) s_own[d].w[wi] = s_kick[d].w[wi] = s_pend[d].w[wi] = 0;
         st_rel(&s_core_n[d], 0u);
-        if (g_tcpq_core_lost_hook) g_tcpq_core_lost_hook(d);
+        for (unsigned i = 0; i < LOST_FNS && s_lost_fn[i]; i++) s_lost_fn[i](d);
     }
     if (moved != 0u || !again)
         uart_printf("[tcpq] core%u の枠 %u 個を core%u へ付け替えた(切れた扱い%s)\n", d, moved, me, again ? "、掃き直し" : "");

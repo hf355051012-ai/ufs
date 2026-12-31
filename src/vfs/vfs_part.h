@@ -86,6 +86,8 @@ uint32_t vsec_pending(void);  /* 読むだけ */
 /* コア d が止まった(引き継いだコアで)。区間の中で止まっていれば、状態が書きかけかもしれないので、vsec_broken が 1 になる */
 void vsec_core_lost(unsigned d);
 int  vsec_broken(void);
+/* 網のコア d の停止を引き継いだコアで、運び手の片付けより先に 1 度だけ(tcpq_on_core_lost): vfs_core_lost と vsec_core_lost */
+void vpart_net_core_lost(unsigned d);
 /* 立て直す役がいるか(core0.c)。いないときに区間の中で止まったら、続けられないのでコントローラの障害にする */
 void vsec_set_watched(int on);
 /* プロトコルの領域を像へ戻した後に: ロック・区間・独占を初めの状態にする */

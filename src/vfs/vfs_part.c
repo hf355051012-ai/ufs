@@ -2,6 +2,7 @@
 #include "vfs_part.h"
 #include "klock.h"
 #include "osal.h"
+#include "vfs.h"
 
 vpart_t g_vpart;
 #define VPART_MOVES 8u
@@ -105,6 +106,7 @@ void vsec_core_lost(unsigned d)
     osal_log(OSAL_LOG_WARN, "vpart: コア %u がプロトコルの状態を書いている途中で止まった。プロトコルを立て直す\n", d);
     __atomic_store_n(&s_broken, 1u, __ATOMIC_RELEASE);
 }
+void vpart_net_core_lost(unsigned d) { vfs_core_lost(d); vsec_core_lost(d); }
 int vsec_broken(void) { return (int)__atomic_load_n(&s_broken, __ATOMIC_ACQUIRE); }
 void vsec_set_watched(int on) { s_watched = on ? 1u : 0u; }
 void vsec_reboot(void)

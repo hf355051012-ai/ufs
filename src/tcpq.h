@@ -90,8 +90,9 @@ void tcpq_addr(const tcpq_conn_t *q, netaddr_t *local, uint16_t *lport, netaddr_
 unsigned tcpq_live(void);
 /* 段階 12: コア 0 の停止(platform の core0.c)。全部の接続を RST で打ち切らせる / 打ち切り終えたか */
 unsigned tcpq_abort_all(void);
-/* 段階 29.5b: 網のコア d の停止を引き継いだとき(枠を付け替えた後)に、引き継いだコアから呼ぶ口。ファイル側もそのコアで動く運び手のため */
-extern void (*g_tcpq_core_lost_hook)(unsigned d);
+/* 段階 29.5b: 網のコア d の停止を引き継いだとき(枠を付け替えた後)に、引き継いだコアから呼ぶ関数を加える(加えた順に呼ぶ。同じ関数は
+ * 1 度だけ)。ファイル側もそのコアで動く運び手(RPC・SMB)のため */
+void tcpq_on_core_lost(void (*fn)(unsigned d));
 /* 止まったコアのファイル側が留めたままにした数を捨てる(閉じてと頼んだ後、残った要求を全部片付けてから)*/
 void     tcpq_holds_drop(tcpq_conn_t *q);
 int      tcpq_abort_settled(void);

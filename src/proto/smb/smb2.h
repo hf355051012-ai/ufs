@@ -42,7 +42,15 @@ uint32_t smb_svc_drop(void);
  * (引き取った IP を相手側へ返すとき。客は相手側へ繋ぎ直して開き直す)。閉じた接続の数を返す */
 uint32_t smb_svc_drop_ip(uint32_t ip);
 
+/* 段階 12 / 29.5d: コア 0 の停止(core0.c)。rpc_svc.h の同じ名前の関数と同じ */
+void smb_svc_quiesce(void);
+int  smb_svc_quiesced(void);
+void smb_svc_reboot(void);
+
 int  smb2_init(void);
+/* 1 = 全部の要求をプロトコルのコアの独占の中で動かす(調べと比べのため。段階 29.5d)*/
+void smb2_set_all_home(int on);
+int  smb2_all_home(void);
 void smb2_show(void);
 void smb2_reboot(void);   /* 段階 12: コア 0 の停止の後の立て直し */
 

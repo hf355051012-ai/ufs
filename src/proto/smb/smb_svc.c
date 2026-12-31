@@ -5,6 +5,14 @@
  * TCP には直接触らず、tcpq(網のコアとの間の受信 / 送信のリング)を通す(SMP、段階 10)。網のコアが tcp_send_ref_nowait() で送る。
  * Direct TCP(MS-SMB2 2.1): 4 バイトの頭 = 0x00 + 24 ビット(big endian)の長さ。頭の 1 バイト目が 0 でない
  * (NetBIOS のセッションの要求など)か、長さが上限を超えれば閉じる。
+ *
+ * 段階 29.5d: 接続の仕事(受信・組み立て・署名・暗号・要求の処理・応答)は、接続を受けた網のコアで行う(rpc_svc.c の 29.5b と同じ形)。
+ *   - 接続を受けるのはプロトコルのコア(分け前 0)だけで、受けた接続をそのコアの分け前(smb_part_t)に渡す。渡した後は、その分け前だけが触る。
+ *   - セッション・ツリーなどを変えるまれな要求は、プロトコルのコアの独占の中で行う: 枠を s_home の並びへ渡し、答えができたら元の分け前の
+ *     ret の並びへ返す(smb2.c の SMB_MOVE)。渡した要求が始まるまで、その接続の次の要求は始めない(fence。受けた順を守る)。
+ *   - 閉じた接続の番号は s_closed の印で分け前 0 へ返す。分け前 0 が独占の中でセッションを片付け(smb2_conn_gone)、番号を使い回す。
+ *   - 分け前のコアが止まったら、受信を引き継いだコアが片付ける(lost_step)。コア 0 が止まったら、全部の分け前を止めてから立て直す
+ *     (smb_svc_quiesce → smb_svc_quiesced → smb_svc_reboot。core0.c)。
  * ===============================================================*/
 #include "smb2.h"
 #include "vfs_stable.h"
@@ -13,15 +21,27 @@
 #include "klib.h"
 #include "krb5.h"
 #include "tcpq.h"
-#include "vfs_stable.h"
+#include "vfs_part.h"
+#include "kpool.h"
+#include "klock.h"
+#include "kcmem.h"
 
 enum { SC_FREE = 0, SC_ACTIVE = 2 };
-enum { SL_FREE = 0, SL_RECV = 1, SL_PROC = 2, SL_READY = 3, SL_WORK = 4, SL_ACK = 5 };   /* ACK = 写さずに送った応答の ACK を待つ(段階 10)*/   /* WORK = 準備 / 仕上げの暗号の仕事の並び */
+enum { SL_FREE = 0, SL_RECV = 1, SL_PROC = 2, SL_READY = 3, SL_WORK = 4, SL_ACK = 5, SL_LATER = 6 };   /* LATER = FS の完了の続きを、次の step で行う(独占の間だった)*/   /* ACK = 写さずに送った応答の ACK を待つ(段階 10)*/   /* WORK = 準備 / 仕上げの暗号の仕事の並び */
 
+#define P_NONE 0xFFu
+/* 枠がどちらの側にあるか(rpc_svc.c と同じ): MINE = 分け前、SENT = プロトコルのコアへ渡した(まだ取られていない)、HOME = 取った、BACK = 返した */
+enum { AT_MINE = 0, AT_SENT, AT_HOME, AT_BACK };
+typedef struct smb_part smb_part_t;
 typedef struct {
     tcpq_conn_t *q;            /* 網のコアとの受け渡し(ACTIVE の間だけ)*/
-    int         st;
-    uint32_t    gen;
+    volatile int st;           /* 分け前 0 が ACTIVE に、持っている分け前が FREE にする */
+    volatile uint32_t gen;
+    smb_part_t *p;             /* 持っている分け前(段階 29.5d)*/
+    volatile uint32_t kill;    /* この世代の接続を閉じてほしい(smb_svc_drop。どのコアからでも)*/
+    volatile uint32_t fence;   /* プロトコルのコアへ渡した要求のうち、まだ始まっていない数。0 になるまで次の要求を始めない */
+    uint32_t    lip, rip;      /* 自分と相手の IPv4 アドレス */
+    smb_slot_t *slots;         /* 持っている枠の並び */
     smb_slot_t *rx_slot;       /* 組み立て中の要求の枠 */
     uint8_t     hdr[4];
     uint32_t    hdr_got;
@@ -57,52 +77,121 @@ static inline void rx_done(smb_conn_t *c)
 }
 
 enum { PT_RECV, PT_PROC, PT_SEND, PT_WORK, PT_HEAD, PT_COPY, PT_PREP, PT_ACC, PT_TICK, PT_REAP, PT_CLOSE, PT_N };
-static struct {
-    int        in_use;
-    uint16_t   port;
-    int        listener;
-    job_t     *job;
-    uint32_t   accepted, closed_fin, closed_rst, closed_bad, closed_proto, closed_err;
-    uint32_t   tx_wait, slot_wait, conn_slot_wait, orphaned;
-    uint64_t   all_steps, all_over50, all_max_us;
-    uint64_t   max_recv_us, max_proc_us, max_send_us, max_work_us, work_calls, async_runs;
-    /* 50 us を超えた step の内訳: その step で一番長かった部分(受信 / 処理 / 送信 / 暗号の仕事)、
-     * どの部分も step の半分に届かなければ「外」(測っている部分の外で時間が消えた: 追い出しなど)*/
-    uint32_t   cur_us[PT_N];
-    uint64_t   ov_part[PT_N + 1];
-    /* 処理が 30 us 以上かかった回数と最大を、最初のコマンドごとに(19 = 待ちのやり直し)。どの処理が step を延ばすかの切り分け */
-    uint32_t   pslow[20], pmax[20];
-    uint32_t   stuck, idle_runs;   /* 止まった接続(受信が溜まって 5 秒進まない)、送るものがあると数えたのに何も作れなかった回数 */
-    uint32_t   slot_old;           /* 10 秒を超えて返らない枠(区切り F の見張り。1 回の使いにつき 1 回だけ数える)*/
-    uint32_t   slw;                /* その見張りが次に見る枠 */
-} s;
-static void part_add(unsigned k, uint64_t us) { s.cur_us[k] += (uint32_t)us; }
-static void proc_note(unsigned cmd, uint64_t us)
-{
-    if (cmd > 19u) cmd = 19u;
-    if (us >= 30u) s.pslow[cmd]++;
-    if (us > s.pmax[cmd]) s.pmax[cmd] = (uint32_t)us;
-}
+/* 分け前ごとの統計。どれも uint64_t(初めの SST_SUMS 個は合計、残りは最大)*/
+typedef struct {
+    uint64_t accepted, closed_fin, closed_rst, closed_bad, closed_proto, closed_err;
+    uint64_t tx_wait, slot_wait, conn_slot_wait, orphaned;
+    uint64_t all_steps, all_over50, work_calls, async_runs, msgs;
+    /* 50 us を超えた step の内訳: その step で一番長かった部分、どの部分も step の半分に届かなければ「外」(測っている部分の外)*/
+    uint64_t ov_part[PT_N + 1];
+    /* 処理が 30 us 以上かかった回数と最大を、最初のコマンドごとに(19 = 待ちのやり直し)*/
+    uint64_t pslow[20];
+    uint64_t stuck, idle_runs;     /* 止まった接続(受信が溜まって 5 秒進まない)、送るものがあると数えたのに何も作れなかった回数 */
+    uint64_t slot_old;             /* 10 秒を超えて返らない枠(1 回の使いにつき 1 回だけ数える)*/
+    uint64_t held, held_enc, hold_wait, held_wrap;
+    uint64_t ref_sent, ref_bytes, ref_full;
+    uint64_t big_rx, big_rx_wait, big_rep_n, big_rep_wait;
+    uint64_t homed, home_run, refused, later;   /* 渡した・渡されて動かした・独占の間で始めなかった・続きを後に回した */
+    uint64_t used_max;             /* コアごとの最大の合計になる */
+    uint64_t all_max_us, max_recv_us, max_proc_us, max_send_us, max_work_us, home_max_us, pmax[20];
+} smb_st_t;
+#define SST_SUMS (offsetof(smb_st_t, all_max_us) / 8u)
+
+static struct { int in_use; uint16_t port; int listener; } s_lis;
 static smb_conn_t s_conns[SMB_CONNS];
 /* 1,024 本(段階 10、PLAN.md 7.1): 毎 step 全部の接続を見ない。見るのは次の印の立った接続だけ(1 ビット = 1 本):
- *   s_rd   網のコアが立てる(受信のリングに書いた・FIN・切断。tcpq_accept_n)。ここで取る
- *   s_act  ここで立てる(送る応答がある・暗号の仕事・読み残し・知らせ / 待つ要求のやり直しがある。FS の完了からも)
- *   s_cfree 空いている接続の枠
+ *   rd     網のコア(受信のリングに書いた・FIN・切断。tcpq_accept_n)と、仕事を作ったコア(smb_svc_kick)が立てる
+ *   act    分け前が自分で立てる(送る応答がある・暗号の仕事・読み残し)
+ *   s_cfree 空いている接続の番号(分け前 0)
  * 加えて毎 step SMB_SWEEP 本ずつ順に見る(印の漏れの保険)。 */
 #define SMB_W     ((SMB_CONNS + 63u) / 64u)
 #define SMB_SWEEP 16u
-typedef struct { volatile uint64_t w[SMB_W]; } __attribute__((aligned(64))) smb_bits_t;
-static smb_bits_t s_rd;
-static uint64_t   s_act[SMB_W];
+#define PART_HINTS 16u
+struct smb_part {
+    struct { volatile uint64_t w[SMB_W]; } __attribute__((aligned(64))) rd;
+    smb_slot_t *volatile ret __attribute__((aligned(64)));   /* プロトコルのコアから返ってきた枠 */
+    volatile uint32_t nlive;         /* 持っている接続の数 */
+    volatile uint32_t stopped;       /* 止めてほしい(s_stop)に応えた */
+    volatile uint32_t lost;          /* コアが止まっている / 片付けが済んでいない */
+    /* ここから下は、持ち主のコアだけ(片付けの間は、片付けるコアだけ)*/
+    uint8_t     id;
+    uint8_t     rec;
+    uint32_t    rec_round;
+    uint64_t    act[SMB_W] __attribute__((aligned(64)));
+    uint64_t    mine[SMB_W];
+    uint32_t    sweep, rr, slw;      /* slw = 返らない枠の見張りが次に見る枠 */
+    smb_slot_t *retl;                /* ret から取った分(古い順)*/
+    smb_slot_t *ackq;                /* ACK を待つ枠 */
+    smb_slot_t *lat_h, *lat_t;       /* FS の完了の続きを後で行う枠 */
+    uint32_t    used;
+    uint16_t    hint[PART_HINTS];
+    uint32_t    hint_h, hint_n;
+    job_t      *job;
+    uint32_t    cur_us[PT_N];
+    smb_st_t    s;
+} __attribute__((aligned(64)));
+static smb_part_t *s_part;                 /* コアの数だけ(smb_svc_cmem)*/
+static uint32_t   s_nparts, s_nslots;
+static smb_slot_t *s_slots;
+static uint64_t   s_slot_bm[SMB_SLOTS_PER_CORE * SMP_MAX_CORES / 64u];
 static uint64_t   s_cfree[SMB_W];
-static uint32_t   s_sweep;
-static inline void act_set(uint32_t ci) { s_act[ci >> 6] |= 1ull << (ci & 63u); }
-void smb_svc_kick(uint32_t ci) { if (ci < SMB_CONNS) act_set(ci); }
-static smb_slot_t s_slots[SMB_SLOTS];
-static uint32_t   s_slots_used, s_slots_max;
+static smb_slot_t *volatile s_home __attribute__((aligned(64)));
+static smb_slot_t *s_homel;
+static volatile uint64_t s_closed[SMB_W] __attribute__((aligned(64)));
+static volatile uint32_t s_closed_any;
+typedef struct {
+    volatile uint32_t stop, nadopt;
+    volatile uint8_t  adopt[SMP_MAX_CORES];
+} __attribute__((aligned(64))) smb_ctl_t;
+static smb_ctl_t *s_ctl;                   /* 巻き戻す領域の外に置く(rpc_svc.c と同じ)*/
+#define s_stop   (s_ctl->stop)
+#define s_nadopt (s_ctl->nadopt)
+#define s_adopt  (s_ctl->adopt)
+static volatile uint32_t s_round;          /* 分け前 0 が並びを見終えた回数 */
+
+void smb_svc_cmem(cmem_t *m)
+{
+    uint32_t n = SMB_SLOTS_PER_CORE * m->ncores;
+    if (n < SMB_SLOTS) n = SMB_SLOTS;
+    n = (n + 63u) & ~63u;
+    if (m->base) { s_nparts = m->ncores; s_nslots = n; }
+    CMEM(m, s_ctl, 1u, "SMB の分け前の止め方");
+    CMEM(m, s_part, m->ncores, "SMB の接続の分け前");
+    CMEM(m, s_slots, n, "SMB の要求の枠");
+    smb2_cmem(m, n);
+}
+static void sst_sum(smb_st_t *t)
+{
+    uint64_t *const d = (uint64_t *)(void *)t;
+    kmemset(t, 0, sizeof(*t));
+    for (uint32_t i = 0; i < s_nparts; i++) {
+        const uint64_t *const v = (const uint64_t *)(const void *)&s_part[i].s;
+        for (uint32_t k = 0; k < sizeof(*t) / 8u; k++) if (k < SST_SUMS) d[k] += v[k]; else if (v[k] > d[k]) d[k] = v[k];
+    }
+}
+
+static void part_add(smb_part_t *p, unsigned k, uint64_t us) { p->cur_us[k] += (uint32_t)us; }
+static void proc_note(smb_part_t *p, unsigned cmd, uint64_t us)
+{
+    if (cmd > 19u) cmd = 19u;
+    if (us >= 30u) p->s.pslow[cmd]++;
+    if (us > p->s.pmax[cmd]) p->s.pmax[cmd] = us;
+}
+static inline uint32_t conn_ci(const smb_conn_t *c) { return (uint32_t)(c - s_conns); }
+static inline void act_set(smb_part_t *p, uint32_t ci) { p->act[ci >> 6] |= 1ull << (ci & 63u); }
+static inline int conn_dead(const smb_conn_t *c) { return __atomic_load_n(&c->kill, __ATOMIC_ACQUIRE) == c->gen; }
+/* どのコアからも: この接続を持っている分け前に、次の step で見させる */
+void smb_svc_kick(uint32_t ci)
+{
+    if (ci >= SMB_CONNS) return;
+    smb_part_t *const p = s_conns[ci].p;
+    if (p) __atomic_fetch_or(&p->rd.w[ci >> 6], 1ull << (ci & 63u), __ATOMIC_RELEASE);
+}
+/* 枠を動かしている分け前(渡した枠はプロトコルのコア = 分け前 0)*/
+static inline smb_part_t *part_at(const smb_slot_t *sl) { return &s_part[sl->hm ? 0u : sl->pid]; }
+
 /* 受信のリングに留める WRITE の最小の長さ(区切り I。0 = 留めない = 前の形で写す。`smb hold <バイト>`)*/
 static uint32_t   s_hold_min = 8192u;
-static uint64_t   s_held, s_held_enc, s_hold_wait, s_held_wrap;
 /* 端で折り返す WRITE も留めるか(区切り O。0 = 前の形で置き場へ写す。`smb holdwrap 0|1`)*/
 static uint32_t   s_hold_wrap = 1u;
 void smb_svc_set_hold_wrap(uint32_t on) { s_hold_wrap = on; }
@@ -110,8 +199,6 @@ uint32_t smb_svc_hold_wrap(void) { return s_hold_wrap; }
 /* 写さずに(送信のリングを通さずに)参照で送る応答の最小の長さ(段階 10。0 = いつも写す = 前の形。`smb ref <バイト>`)。
  * 枠は相手が ACK するまで使い回さない */
 static uint32_t   s_ref_min = 16384u;
-static uint32_t   s_ack_n;
-static uint64_t   s_ref_sent, s_ref_bytes, s_ref_full;
 void smb_svc_set_ref_min(uint32_t bytes) { s_ref_min = bytes; }
 uint32_t smb_svc_ref_min(void) { return s_ref_min; }
 void smb_svc_set_hold_min(uint32_t bytes) { s_hold_min = bytes; }
@@ -130,8 +217,10 @@ static uint8_t  s_big_mem[SMB_BIG_POOL] __attribute__((aligned(4096)));
 static uint64_t s_big_map[(SMB_BIG_POOL >> SMB_BIG_UNIT_SHIFT) / 64u + 1u];
 static kbig_t   s_big;
 static uint32_t s_iomax = SMB_BIG_IO;
-static smb_slot_t *s_bigw_head, *s_bigw_tail;
-static uint64_t s_big_rx, s_big_rx_wait, s_big_rep_n, s_big_rep_wait;
+/* 応答の置き場を待つ枠の並び(全部のコアで 1 つ。古い順。s_bigw_lock で守る)。やり直すのは、枠を動かしている分け前 */
+static smb_slot_t *volatile s_bigw_head;
+static smb_slot_t *s_bigw_tail;
+static volatile uint32_t s_bigw_lock;
 
 uint32_t smb_svc_iomax(void) { return s_iomax; }
 int smb_svc_big_limit(uint32_t mib) { return kbig_limit(&s_big, mib << (20u - SMB_BIG_UNIT_SHIFT)); }
@@ -142,18 +231,25 @@ void smb_svc_set_iomax(uint32_t bytes)
     s_iomax = bytes;
 }
 
+/* 欄を空けてから返す(途中でコアが止まっても、片付けが 2 回返さないように)*/
+static void big_put(uint8_t **pp, uint32_t len)
+{
+    uint8_t *const b = *pp;
+    if (b == NULL) return;
+    *(uint8_t *volatile *)pp = NULL;
+    kbig_free(&s_big, b, len);
+}
 static void big_req_done(smb_slot_t *sl)
 {
     if (sl->big_req == NULL) return;
-    kbig_free(&s_big, sl->big_req, sl->big_req_len);
-    sl->big_req = NULL;
     sl->rqp = sl->req;
+    big_put(&sl->big_req, sl->big_req_len);
 }
 
 static void big_all_done(smb_slot_t *sl)
 {
     big_req_done(sl);
-    if (sl->big_rep) { kbig_free(&s_big, sl->big_rep, sl->big_rep_len); sl->big_rep = NULL; }
+    big_put(&sl->big_rep, sl->big_rep_len);
     sl->rp = sl->rep;
     sl->rep_cap = SMB_REP_MAX;
     kbig_forget(&s_big, sl);
@@ -170,70 +266,130 @@ int smb_svc_big_rep(smb_slot_t *sl, uint32_t body_need)
     used += SMB_REP_BODY + sl->tail_len;
     if (used > SMB_REP_BODY + sl->rep_cap) used = SMB_REP_BODY + sl->rep_cap;
     kmemcpy(p, sl->rp, used);
-    if (sl->big_rep) kbig_free(&s_big, sl->big_rep, sl->big_rep_len);
+    big_put(&sl->big_rep, sl->big_rep_len);
     sl->big_rep = p;
     sl->big_rep_len = len;
     sl->rp = p;
     sl->rep_cap = body_need;
-    s_big_rep_n++;
+    part_at(sl)->s.big_rep_n++;
     return 0;
 }
 
 void smb_svc_big_wait(smb_slot_t *sl, uint32_t body_need)
 {
+    smb_part_t *const p = part_at(sl);
     sl->big_need = body_need;
     sl->big_next = NULL;
+    sl->bigw = (uint8_t)(p->id + 1u);
+    (void)klock_take(&s_bigw_lock);
     if (s_bigw_tail) s_bigw_tail->big_next = sl; else s_bigw_head = sl;
     s_bigw_tail = sl;
-    s_big_rep_wait++;
     /* 借りてよいのは並びの頭だけ(kbig が覚える「待つ者」を頭にする)。kbig に任せると、並びの後ろの者が待つ者になったとき、
      * 頭はその者に譲り続け、その者は頭の後ろで待ち続けて止まる(置き場を使い切らせる試験で踏んだ)*/
-    s_big.waiter = s_bigw_head;
+    __atomic_store_n(&s_big.waiter, s_bigw_head, __ATOMIC_RELEASE);
+    klock_give(&s_bigw_lock);
+    p->s.big_rep_wait++;
 }
 
-/* 置き場を待っている READ を、並んだ順にやり直す(smb_step の頭)*/
-static void big_wait_step(void)
+/* 置き場を待っている READ を、並んだ順にやり直す(smb_step の頭)。頭がほかの分け前の枠なら、その分け前がする */
+static void big_wait_step(const smb_part_t *p)
 {
-    while (s_bigw_head) {
-        smb_slot_t *sl = s_bigw_head;
-        s_big.waiter = sl;
-        if (!kbig_can(&s_big, SMB_REP_BODY + sl->big_need, sl)) return;
+    for (;;) {
+        if (__atomic_load_n(&s_bigw_head, __ATOMIC_ACQUIRE) == NULL) return;
+        (void)klock_take(&s_bigw_lock);
+        smb_slot_t *const sl = s_bigw_head;
+        if (sl == NULL || sl->bigw != p->id + 1u) { klock_give(&s_bigw_lock); return; }
+        __atomic_store_n(&s_big.waiter, sl, __ATOMIC_RELEASE);
+        if (!kbig_can(&s_big, SMB_REP_BODY + sl->big_need, sl)) { klock_give(&s_bigw_lock); return; }
         s_bigw_head = sl->big_next;
         if (s_bigw_head == NULL) s_bigw_tail = NULL;
         sl->big_next = NULL;
+        sl->bigw = 0;
+        klock_give(&s_bigw_lock);
         smb2_resume(sl);
-        if (s_big.waiter == sl) s_big.waiter = NULL;   /* 借りずに終えた(閉じた・誤り)*/
+        if (sl->st != SL_LATER) kbig_forget(&s_big, sl);   /* 借りずに終えた(閉じた・誤り)*/
     }
 }
 
+/* ---- 並び(多くのコアが積み、1 つのコアが全部取る)。取ると古い順に直す ---- */
+static void stack_push(smb_slot_t *volatile *h, smb_slot_t *s)
+{
+    smb_slot_t *o = __atomic_load_n(h, __ATOMIC_RELAXED);
+    do { s->hnext = o; } while (!__atomic_compare_exchange_n(h, &o, s, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+}
+static smb_slot_t *stack_take(smb_slot_t *volatile *h)
+{
+    if (__atomic_load_n(h, __ATOMIC_RELAXED) == NULL) return NULL;
+    smb_slot_t *s = __atomic_exchange_n(h, NULL, __ATOMIC_ACQUIRE), *r = NULL;
+    while (s) { smb_slot_t *const n = s->hnext; s->hnext = r; r = s; s = n; }
+    return r;
+}
+static void list_join(smb_slot_t **l, smb_slot_t *n)
+{
+    if (n == NULL) return;
+    if (*l == NULL) { *l = n; return; }
+    smb_slot_t *t = *l;
+    while (t->hnext) t = t->hnext;
+    t->hnext = n;
+}
+
+/* ---- 枠 ---- */
 static smb_slot_t *slot_get(smb_conn_t *c)
 {
-    for (unsigned i = 0; i < SMB_SLOTS; i++) {
-        smb_slot_t *sl = &s_slots[i];
-        if (sl->st != SL_FREE) continue;
-        sl->st = SL_RECV;
-        sl->ci = (uint32_t)(c - s_conns);
-        sl->gen = c->gen;
-        sl->orphan = 0;
-        sl->old_logged = 0;
-        sl->cmd = 0xFFFFu;
-        sl->mid = 0;
-        sl->t_get = timer_now();
-        sl->qnext = NULL;
-        sl->rep_len = 0;
-        sl->tail_len = 0;
-        sl->rqp = sl->req;
-        sl->hq = NULL;
-        sl->rq2 = NULL;
-        sl->rp = sl->rep;
-        sl->rep_cap = SMB_REP_MAX;
-        sl->big_req = sl->big_rep = NULL;
-        sl->big_next = NULL;
-        c->nslots++;
-        if (++s_slots_used > s_slots_max) s_slots_max = s_slots_used;
-        return sl;
+    smb_part_t *const p = c->p;
+    uint32_t i = s_nslots;
+    while (p->hint_n) {
+        p->hint_n--;
+        const uint32_t h = p->hint[--p->hint_h % PART_HINTS];
+        if (kpool_claim(s_slot_bm, h)) { i = h; break; }
     }
-    return NULL;
+    if (i == s_nslots) i = kpool_take(s_slot_bm, s_nslots, p->id % (s_nslots / 64u));
+    if (i == s_nslots) return NULL;
+    smb_slot_t *const sl = &s_slots[i];
+    sl->at = AT_MINE;
+    sl->mark = 0;
+    sl->hm = 0;
+    sl->mv = 0;
+    sl->bigw = 0;
+    sl->st = SL_RECV;
+    sl->ci = conn_ci(c);
+    sl->gen = c->gen;
+    sl->orphan = 0;
+    sl->old_logged = 0;
+    sl->cmd = 0xFFFFu;
+    sl->mid = 0;
+    sl->t_get = timer_now();
+    sl->qnext = NULL;
+    sl->rep_len = 0;
+    sl->tail_len = 0;
+    sl->rqp = sl->req;
+    sl->hq = NULL;
+    sl->aq = NULL;
+    sl->rq2 = NULL;
+    sl->rp = sl->rep;
+    sl->rep_cap = SMB_REP_MAX;
+    sl->big_req = sl->big_rep = NULL;
+    sl->big_next = NULL;
+    sl->r.ai = 0;
+    __atomic_store_n(&sl->pid, p->id, __ATOMIC_RELEASE);
+    sl->cp = NULL;
+    sl->cn = c->slots;
+    if (c->slots) c->slots->cp = sl;
+    c->slots = sl;
+    c->nslots++;
+    if (++p->used > p->s.used_max) p->s.used_max = p->used;
+    return sl;
+}
+/* 接続の並びから外す(持ち主なしにする)*/
+static void slot_unlink(smb_slot_t *sl)
+{
+    if (sl->orphan) return;
+    smb_conn_t *const c = &s_conns[sl->ci];
+    if (sl->cp) sl->cp->cn = sl->cn; else c->slots = sl->cn;
+    if (sl->cn) sl->cn->cp = sl->cp;
+    sl->cn = sl->cp = NULL;
+    c->nslots--;
+    sl->orphan = 1;
 }
 
 /* 要求を使い終えた: 留めを外し、古い方から使い終えた分のリングを返す。接続が閉じた後(持ち主の無い枠)は数を減らすだけ。
@@ -246,7 +402,7 @@ static void hold_done(smb_slot_t *sl)
     sl->rqp = sl->req;
     sl->rq2 = NULL;
     smb_conn_t *c = &s_conns[sl->ci];
-    if (!sl->orphan && c->st == SC_ACTIVE && c->gen == sl->gen && c->q == q) {
+    if (!sl->orphan && c->st == SC_ACTIVE && c->gen == sl->gen && c->q == q) {   /* 持ち主のある枠は、接続と同じコア */
         c->hold[sl->hidx].done = 1;
         while (c->hold_n && c->hold[c->hold_h].done) {
             c->hold_h = (c->hold_h + 1u) % SMB_SLOTS_PER_CONN;
@@ -257,16 +413,26 @@ static void hold_done(smb_slot_t *sl)
     tcpq_unhold(q);   /* この後 q に触らない */
 }
 
-static void slot_put(smb_slot_t *sl)
+/* 枠の持っているものを返して、枠を空きにする(分け前の数え・手がかりは触らない。片付けからも呼ぶ)*/
+static void slot_free(smb_slot_t *sl)
 {
     if (sl->w.krb) { krb5_ap_end(sl->w.krb - 1); sl->w.krb = 0; }   /* 段階 14.2: 使わずに終わった Kerberos の検証の文脈 */
-    hold_done(sl);
     big_all_done(sl);
-    if (!sl->orphan) s_conns[sl->ci].nslots--;
+    smb2_slot_end(sl);
     sl->st = SL_FREE;
-    s_slots_used--;
+    __atomic_store_n(&sl->pid, P_NONE, __ATOMIC_RELEASE);
+    kpool_put(s_slot_bm, sl->idx);
 }
-
+static void slot_put(smb_slot_t *sl)
+{
+    smb_part_t *const p = &s_part[sl->pid];
+    hold_done(sl);
+    slot_unlink(sl);
+    slot_free(sl);
+    p->used--;
+    p->hint[p->hint_h++ % PART_HINTS] = (uint16_t)sl->idx;
+    if (p->hint_n < PART_HINTS) p->hint_n++;
+}
 
 /* 段階 13.4: 接続を安定記憶に記録する(相方が IP を引き取ったときの tickle ACK 用。IPv4 だけ)*/
 static void conn_rec(uint32_t slot, const tcpq_conn_t *q)
@@ -278,58 +444,71 @@ static void conn_rec(uint32_t slot, const tcpq_conn_t *q)
     vfs_conn_set(slot, ((uint32_t)l.a[0] << 24) | ((uint32_t)l.a[1] << 16) | ((uint32_t)l.a[2] << 8) | l.a[3], lp,
                  ((uint32_t)r.a[0] << 24) | ((uint32_t)r.a[1] << 16) | ((uint32_t)r.a[2] << 8) | r.a[3], rp);
 }
-static void conn_close(smb_conn_t *c, uint32_t *why)
+/* 接続の番号を分け前 0 へ返す(セッションの片付けと、安定記憶の接続の記録を消すのは、分け前 0 がする)*/
+static void conn_return(smb_conn_t *c)
+{
+    smb_part_t *const p = c->p;
+    const uint32_t ci = conn_ci(c);
+    __atomic_store_n(&c->st, SC_FREE, __ATOMIC_RELEASE);
+    __atomic_fetch_and(&p->mine[ci >> 6], ~(1ull << (ci & 63u)), __ATOMIC_ACQ_REL);
+    p->act[ci >> 6] &= ~(1ull << (ci & 63u));
+    __atomic_sub_fetch(&p->nlive, 1u, __ATOMIC_ACQ_REL);
+    __atomic_fetch_or(&s_closed[ci >> 6], 1ull << (ci & 63u), __ATOMIC_ACQ_REL);   /* この後 c に触らない */
+    __atomic_store_n(&s_closed_any, 1u, __ATOMIC_RELEASE);
+}
+static void conn_close(smb_conn_t *c, uint64_t *why)
 {
     const uint64_t tq = timer_now();
-    vfs_conn_clear(VFS_CONN_SMB0 + (uint32_t)(c - s_conns));
+    smb_part_t *const p = c->p;
     (*why)++;
     tcpq_close(c->q, 0);   /* 閉じ終えるのは網のコア。この接続の枠はすぐ使い回せる */
     c->q = NULL;
     c->st = SC_FREE;
-    const uint32_t ci = (uint32_t)(c - s_conns);
-    s_cfree[ci >> 6] |= 1ull << (ci & 63u);
-    for (unsigned i = 0; i < SMB_SLOTS; i++) {
-        smb_slot_t *sl = &s_slots[i];
-        if (sl->st == SL_FREE || sl->orphan || sl->ci != ci) continue;
-        if (sl->st == SL_PROC || sl->st == SL_ACK) { sl->orphan = 1; c->nslots--; if (sl->st == SL_PROC) s.orphaned++; }
-        else slot_put(sl);   /* SL_ACK は TCP が読み終えるまで残す(ack_poll で返す)*/
+    for (smb_slot_t *sl = c->slots, *n; sl; sl = n) {
+        n = sl->cn;
+        if (sl->st == SL_PROC || sl->st == SL_LATER) { slot_unlink(sl); p->s.orphaned++; }
+        else if (sl->st == SL_ACK) slot_unlink(sl);   /* TCP が読み終えるまで残す(ack_poll で返す)*/
+        else slot_put(sl);
     }
     c->rx_slot = NULL;
     c->hold_h = c->hold_n = 0;   /* 留めている持ち主の無い枠は、完了で数(tcpq の holds)だけを減らす */
     c->txq_head = c->txq_tail = NULL;
     c->wq_head = c->wq_tail = NULL;
     c->tx_off = 0;
-    smb2_conn_gone(ci, c->gen);
-    part_add(PT_CLOSE, get_us_from(tq));
+    conn_return(c);
+    part_add(p, PT_CLOSE, get_us_from(tq));
 }
 
 int smb_svc_conn_alive(uint32_t ci, uint32_t gen)
 {
-    return ci < SMB_CONNS && s_conns[ci].st == SC_ACTIVE && s_conns[ci].gen == gen;
+    return ci < SMB_CONNS && __atomic_load_n(&s_conns[ci].st, __ATOMIC_ACQUIRE) == SC_ACTIVE && s_conns[ci].gen == gen && !conn_dead(&s_conns[ci]);
 }
 
-static uint32_t conn_ip(uint32_t ci, int remote)
+void smb_svc_local(uint32_t ci, uint32_t *ip) { *ip = ci < SMB_CONNS ? s_conns[ci].lip : 0u; }
+
+void smb_svc_remote(uint32_t ci, uint32_t *ip) { *ip = ci < SMB_CONNS ? s_conns[ci].rip : 0u; }
+
+/* 接続のコア → プロトコルのコア。渡した後は、返ってくるまで枠の中身に触らない(接続の側の欄 cn・cp・orphan のほかは)*/
+static void slot_send_home(smb_slot_t *sl)
 {
-    if (ci >= SMB_CONNS || s_conns[ci].st != SC_ACTIVE || s_conns[ci].q == NULL) return 0;
-    netaddr_t l, r;
-    tcpq_addr(s_conns[ci].q, &l, NULL, &r, NULL);
-    const uint8_t *a = remote ? r.a : l.a;
-    return ((uint32_t)a[0] << 24) | ((uint32_t)a[1] << 16) | ((uint32_t)a[2] << 8) | a[3];
+    s_part[sl->pid].s.homed++;
+    __atomic_add_fetch(&s_conns[sl->ci].fence, 1u, __ATOMIC_ACQ_REL);
+    sl->fenced = 1;
+    __atomic_store_n(&sl->at, AT_SENT, __ATOMIC_RELEASE);
+    stack_push(&s_home, sl);
 }
-
-void smb_svc_local(uint32_t ci, uint32_t *ip) { *ip = conn_ip(ci, 0); }
-
-void smb_svc_remote(uint32_t ci, uint32_t *ip) { *ip = conn_ip(ci, 1); }
-
 /* 応答を並べる(FS の完了の中からも呼ばれる: TCP には触らない)*/
 static void slot_reply(smb_slot_t *sl, uint32_t ret)
 {
+    if (ret == SMB_MOVE) { slot_send_home(sl); return; }
+    smb_part_t *const p = &s_part[sl->pid];
+    sl->hm = 0;
     hold_done(sl);   /* 処理が済んだ = 要求(リングの中かもしれない)はもう読まない(仕上げは応答だけを使う)*/
     big_req_done(sl);
     smb_conn_t *c = &s_conns[sl->ci];
     if (ret == SMB_CLOSE && !sl->orphan && c->st == SC_ACTIVE && c->gen == sl->gen) {
         slot_put(sl);
-        conn_close(c, &s.closed_proto);
+        conn_close(c, &p->s.closed_proto);
         return;
     }
     if (ret == SMB_FIN && !sl->orphan && c->st == SC_ACTIVE && c->gen == sl->gen) {
@@ -338,11 +517,12 @@ static void slot_reply(smb_slot_t *sl, uint32_t ret)
         sl->wnext = NULL;
         if (c->wq_tail) c->wq_tail->wnext = sl; else c->wq_head = sl;
         c->wq_tail = sl;
-        act_set(sl->ci);
+        act_set(p, sl->ci);
         return;
     }
-    if (sl->orphan || ret != 1u || sl->rep_len == 0 || c->st != SC_ACTIVE || c->gen != sl->gen) { slot_put(sl); return; }
-    vfs_stable_fence();   /* 安定記憶の写しを、客に応答が届く前に確定する(段階 6)*/
+    if (sl->orphan || ret != 1u || sl->rep_len == 0 || c->st != SC_ACTIVE || c->gen != sl->gen || conn_dead(c)) { slot_put(sl); return; }
+    /* 安定記憶の写しを、客に応答が届く前に確定する(段階 6)。ほかの分け前の答えは、書いたプロトコルのコアが返す前に確定している */
+    if (p->id == 0u) vfs_stable_fence();
     /* Direct TCP の頭 */
     uint8_t *h = sl->rp + sl->rep_off - 4u;
     h[0] = 0;
@@ -358,23 +538,99 @@ static void slot_reply(smb_slot_t *sl, uint32_t ret)
     c->txq_tail = sl;
     c->replies++;
     c->prog_t = timer_now();
-    act_set(sl->ci);
+    act_set(p, sl->ci);
 }
 
-void smb_svc_done(smb_slot_t *sl, uint32_t ret) { slot_reply(sl, ret); }
+/* 後で答える要求が済んだ(FS の完了の続きから)。プロトコルのコアで動いていた枠は、接続のコアへ返す */
+void smb_svc_done(smb_slot_t *sl, uint32_t ret)
+{
+    if (sl->pid == 0u || sl->at == AT_MINE) {
+        if (ret == SMB_MOVE && sl->pid == 0u) ret = SMB_CLOSE;   /* 来ない(プロトコルのコアは、その場で独占に入る)*/
+        slot_reply(sl, ret);
+        return;
+    }
+    smb_part_t *const p = &s_part[sl->pid];
+    sl->ret = ret;
+    vfs_stable_fence();   /* 安定記憶に書いたのはこのコア */
+    __atomic_store_n(&sl->at, AT_BACK, __ATOMIC_RELEASE);
+    stack_push(&p->ret, sl);
+}
+/* FS の完了の続きが、独占の間で始められなかった: 次の step で行う */
+void smb_svc_later(smb_slot_t *sl)
+{
+    smb_part_t *const p = &s_part[sl->pid];
+    sl->st = SL_LATER;
+    sl->wnext = NULL;
+    if (p->lat_t) p->lat_t->wnext = sl; else p->lat_h = sl;
+    p->lat_t = sl;
+    p->s.later++;
+}
 
+/* プロトコルのコアで: 渡された要求を動かす。戻り値 = 動かした数 */
+static uint32_t home_step(smb_part_t *p0, uint64_t t0)
+{
+    smb_slot_t *const n = stack_take(&s_home);
+    for (smb_slot_t *x = n; x; x = x->hnext) __atomic_store_n(&x->at, AT_HOME, __ATOMIC_RELEASE);
+    list_join(&s_homel, n);
+    uint32_t done = 0;
+    while (s_homel != NULL && !smb2_file_reaping() && (done == 0u || get_us_from(t0) < SMB_STEP_US)) {
+        smb_slot_t *const sl = s_homel;
+        s_homel = sl->hnext;
+        smb_conn_t *const c = &s_conns[sl->ci];   /* 番号は、閉じても分け前 0 が片付けるまで使い回されない */
+        const uint32_t ci = sl->ci, gen = sl->gen;
+        const int fenced = sl->fenced;
+        sl->fenced = 0;
+        const uint64_t t = timer_now();
+        const uint32_t ret = smb2_home(sl);
+        const uint64_t u = get_us_from(t);
+        if (ret != SMB_PENDING) smb_svc_done(sl, ret);   /* この後 sl に触らない */
+        if (fenced && c->gen == gen) { __atomic_sub_fetch(&c->fence, 1u, __ATOMIC_ACQ_REL); smb_svc_kick(ci); }
+        if (u > p0->s.home_max_us) p0->s.home_max_us = u;
+        p0->s.home_run++;
+        done++;
+    }
+    __atomic_store_n(&s_round, s_round + 1u, __ATOMIC_RELEASE);
+    return done;
+}
+/* 接続のコアで: 返ってきた枠を受け取る */
+static uint32_t ret_step(smb_part_t *p, uint64_t t0)
+{
+    list_join(&p->retl, stack_take(&p->ret));
+    uint32_t done = 0;
+    while (p->retl != NULL && (done == 0u || get_us_from(t0) < SMB_STEP_US)) {
+        smb_slot_t *const sl = p->retl;
+        p->retl = sl->hnext;
+        sl->hnext = NULL;
+        __atomic_store_n(&sl->at, AT_MINE, __ATOMIC_RELEASE);
+        slot_reply(sl, sl->ret);
+        done++;
+    }
+    return done;
+}
+
+/* 閉じてほしい、と印を付ける(待たない)*/
+static void conn_kill(smb_conn_t *c)
+{
+    __atomic_store_n(&c->kill, c->gen, __ATOMIC_RELEASE);
+    smb_svc_kick(conn_ci(c));
+}
 extern int g_smb2_nodurable;
+/* 分け前 0 のコアで。相方へ「返した」と知らせる前に、そのセッションの開いたものを閉じ終える。TCP を閉じるのは接続のコアが後でする */
 uint32_t smb_svc_drop_ip(uint32_t ip)
 {
     uint32_t n = 0;
+    vsec_excl_begin();
     g_smb2_nodurable = 1;
     for (unsigned k = 0; k < SMB_CONNS; k++) {
-        if (s_conns[k].st != SC_ACTIVE || conn_ip(k, 0) != ip) continue;
-        conn_close(&s_conns[k], &s.closed_err);
+        smb_conn_t *const c = &s_conns[k];
+        if (__atomic_load_n(&c->st, __ATOMIC_ACQUIRE) != SC_ACTIVE || c->lip != ip) continue;
+        conn_kill(c);
+        smb2_conn_gone(k, c->gen);
         n++;
     }
     g_smb2_nodurable = 0;
-    smb2_file_reap_all();   /* 相方へ「返した」と知らせる前に閉じ終える */
+    smb2_file_reap_all();
+    vsec_excl_end();
     return n;
 }
 
@@ -382,8 +638,8 @@ uint32_t smb_svc_drop(void)
 {
     uint32_t n = 0;
     for (unsigned k = 0; k < SMB_CONNS; k++) {
-        if (s_conns[k].st != SC_ACTIVE) continue;
-        conn_close(&s_conns[k], &s.closed_err);
+        if (__atomic_load_n(&s_conns[k].st, __ATOMIC_ACQUIRE) != SC_ACTIVE) continue;
+        conn_kill(&s_conns[k]);
         n++;
     }
     return n;
@@ -397,7 +653,7 @@ static int send_bytes(smb_conn_t *c, const uint8_t *p, uint32_t len, uint32_t *o
         if (get_us_from(t0) >= SMB_STEP_US - 10u) return 1;
         uint32_t chunk = len - *off;
         const uint32_t room = tcpq_send_room(c->q);
-        if (room == 0u) { s.tx_wait++; return 1; }
+        if (room == 0u) { c->p->s.tx_wait++; return 1; }
         if (chunk > room) chunk = room;
         if (chunk > SMB_TX_CHUNK) chunk = SMB_TX_CHUNK;   /* 1 回の写しを短く(step の時間の区切り)*/
         if (tcpq_send(c->q, p + *off, chunk) < 0) return -1;
@@ -408,20 +664,22 @@ static int send_bytes(smb_conn_t *c, const uint8_t *p, uint32_t len, uint32_t *o
 
 static int conn_flush(smb_conn_t *c, uint64_t t0)
 {
+    smb_part_t *const p = c->p;
     while (c->txq_head) {
         smb_slot_t *sl = c->txq_head;
         if (c->tx_off == 0u && s_ref_min != 0u && sl->rep_len >= s_ref_min) {
             /* 写さずに参照で送る(段階 10): 枠は ACK まで残す(ack_poll で返す)*/
             uint32_t t;
-            if (tcpq_send_ref(c->q, sl->rp + sl->rep_off, sl->rep_len, &t) != 0) { s_ref_full++; return 1; }
+            if (tcpq_send_ref(c->q, sl->rp + sl->rep_off, sl->rep_len, &t) != 0) { p->s.ref_full++; return 1; }
             c->txq_head = sl->qnext;
             if (c->txq_head == NULL) c->txq_tail = NULL;
             sl->st = SL_ACK;
             sl->aq = c->q;
             sl->aticket = t;
-            s_ack_n++;
-            s_ref_sent++;
-            s_ref_bytes += sl->rep_len;
+            sl->qnext = p->ackq;
+            p->ackq = sl;
+            p->s.ref_sent++;
+            p->s.ref_bytes += sl->rep_len;
             continue;
         }
         const int r = send_bytes(c, sl->rp + sl->rep_off, sl->rep_len, &c->tx_off, t0);
@@ -445,6 +703,7 @@ static void wq_push(smb_conn_t *c, smb_slot_t *sl)
 /* 要求を処理する(準備が済んだもの)*/
 static void process(smb_conn_t *c, smb_slot_t *sl)
 {
+    smb_part_t *const p = c->p;
     sl->st = SL_PROC;
     const unsigned cmd = sl->plain_len >= 64u ? (unsigned)(sl->msg[12] | (sl->msg[13] << 8)) : 18u;
     sl->cmd = (uint16_t)cmd;
@@ -452,35 +711,36 @@ static void process(smb_conn_t *c, smb_slot_t *sl)
     const uint64_t tp = timer_now();
     const uint32_t ret = smb2_process(sl);
     const uint64_t up = get_us_from(tp);
-    if (up > s.max_proc_us) s.max_proc_us = up;
-    part_add(PT_PROC, up);
-    proc_note(cmd < 19u ? cmd : 18u, up);
-    (void)c;
+    if (up > p->s.max_proc_us) p->s.max_proc_us = up;
+    part_add(p, PT_PROC, up);
+    proc_note(p, cmd < 19u ? cmd : 18u, up);
     if (ret != SMB_PENDING) slot_reply(sl, ret);
 }
 
 /* 準備 / 仕上げの仕事を時間の許す限り進める。-1 = 接続を閉じた */
 static int work_step(smb_conn_t *c, uint64_t t0)
 {
+    smb_part_t *const p = c->p;
     while (c->wq_head && get_us_from(t0) < SMB_STEP_US) {
         smb_slot_t *sl = c->wq_head;
         const int prep = sl->w.kind == 1 || sl->w.kind == 3;
+        if (prep && c->fence != 0u) break;   /* 前の要求がプロトコルのコアで始まるのを待つ(始まれば印が立つ)*/
         const uint64_t tw = timer_now();
         const int r = sl->w.kind == 3 ? 0 : prep ? smb2_prep_step(sl, t0, SMB_STEP_US - 10u) : smb2_fin_step(sl, t0, SMB_STEP_US - 10u);
         const uint64_t uw = get_us_from(tw);
-        if (uw > s.max_work_us) s.max_work_us = uw;
-        part_add(PT_WORK, uw);
-        s.work_calls++;
+        if (uw > p->s.max_work_us) p->s.max_work_us = uw;
+        part_add(p, PT_WORK, uw);
+        p->s.work_calls++;
         if (r == 1) break;
         c->wq_head = sl->wnext;
         if (c->wq_head == NULL) c->wq_tail = NULL;
         if (prep) {
-            if (r < 0) { slot_put(sl); conn_close(c, &s.closed_proto); return -1; }
+            if (r < 0) { slot_put(sl); conn_close(c, &p->s.closed_proto); return -1; }
             if (sl->w.enc) hold_done(sl);   /* 暗号は解き終えた(msg は plain か借りた置き場): リングの留めを外す(区切り M)*/
             process(c, sl);
             if (c->st != SC_ACTIVE) return -1;
             /* 処理で知らせ(ブレーク)が生まれた: 次の要求より先に送る(呼び手の async_step が作る)*/
-            if (smb2_async_ready((uint32_t)(c - s_conns), c->gen)) break;
+            if (smb2_async_ready(conn_ci(c), c->gen)) break;
         } else {
             if (r < 0) slot_put(sl);
             else { sl->st = SL_PROC; slot_reply(sl, 1); }
@@ -492,23 +752,24 @@ static int work_step(smb_conn_t *c, uint64_t t0)
 /* 待っていた要求のやり直しとブレークの知らせ(空いた枠で作る)*/
 static int async_step(smb_conn_t *c, uint64_t t0)
 {
-    const uint32_t ci = (uint32_t)(c - s_conns);
+    const uint32_t ci = conn_ci(c);
+    smb_part_t *const p = c->p;
     int n = 0;
     while (get_us_from(t0) < SMB_STEP_US && !smb2_file_reaping() && smb2_async_ready(ci, c->gen)) {
-        if (c->nslots + 1u >= SMB_SLOTS_PER_CONN) { s.conn_slot_wait++; break; }   /* 受ける枠を 1 つ残す */
+        if (c->nslots + 1u >= SMB_SLOTS_PER_CONN) { p->s.conn_slot_wait++; break; }   /* 受ける枠を 1 つ残す */
         smb_slot_t *sl = slot_get(c);
-        if (sl == NULL) { s.slot_wait++; break; }
+        if (sl == NULL) { p->s.slot_wait++; break; }
         sl->st = SL_PROC;
         sl->cmd = 0xFFFEu;
         const uint64_t tp = timer_now();
         const uint32_t ret = smb2_async_run(sl);
         const uint64_t up = get_us_from(tp);
-        if (up > s.max_proc_us) s.max_proc_us = up;
-        proc_note(19u, up);
-    part_add(PT_PROC, up);
-        s.async_runs++;
+        if (up > p->s.max_proc_us) p->s.max_proc_us = up;
+        proc_note(p, 19u, up);
+        part_add(p, PT_PROC, up);
+        p->s.async_runs++;
         n++;
-        if (ret == 0u) s.idle_runs++;   /* 何も作らなかった(数えと鎖が合っていない疑い)*/
+        if (ret == 0u) p->s.idle_runs++;   /* 何も作らなかった(数えと鎖が合っていない疑い)*/
         if (ret != SMB_PENDING) slot_reply(sl, ret);
         if (c->st != SC_ACTIVE) return -1;
     }
@@ -518,6 +779,8 @@ static int async_step(smb_conn_t *c, uint64_t t0)
 /* 1 つの接続を進める。戻り値 = 仕事をした(-1 = 閉じた)*/
 static int conn_step(smb_conn_t *c, uint64_t t0)
 {
+    smb_part_t *const p = c->p;
+    if (conn_dead(c)) { conn_close(c, &p->s.closed_err); return -1; }   /* 閉じてほしい(smb_svc_drop)*/
     int worked = c->txq_head != NULL || c->wq_head != NULL;
     if (c->wq_head && work_step(c, t0) < 0) return -1;
     {
@@ -529,27 +792,27 @@ static int conn_step(smb_conn_t *c, uint64_t t0)
         const uint64_t ts = timer_now();
         const int f = conn_flush(c, t0);
         const uint64_t us = get_us_from(ts);
-        if (us > s.max_send_us) s.max_send_us = us;
-        part_add(PT_SEND, us);
-        if (f < 0) { conn_close(c, &s.closed_err); return -1; }
+        if (us > p->s.max_send_us) p->s.max_send_us = us;
+        part_add(p, PT_SEND, us);
+        if (f < 0) { conn_close(c, &p->s.closed_err); return -1; }
     }
-    if (tcpq_dead(c->q)) { conn_close(c, &s.closed_rst); return -1; }
+    if (tcpq_dead(c->q)) { conn_close(c, &p->s.closed_rst); return -1; }
     int done = 0;
-    while (done < 4 && get_us_from(t0) < SMB_STEP_US && !smb2_file_reaping()) {
+    while (done < 4 && get_us_from(t0) < SMB_STEP_US && !smb2_file_reaping() && c->fence == 0u) {
         /* 前の要求の処理で生まれた知らせ(ブレーク)とやり直しを、次の要求の応答より先に送る。ブレークを起こした
          * 要求の後ろの要求の応答が知らせを追い越すと、客は知らせを受ける前に次へ進む(smb2.lease.rename_wait。
          * 網を複数のコアにすると RENAME と次の CREATE が 1 回の受信で揃って届く)。作れなければ(枠が無い)受けるのを止める */
-        if (smb2_async_ready((uint32_t)(c - s_conns), c->gen)) {
+        if (smb2_async_ready(conn_ci(c), c->gen)) {
             const int a = async_step(c, t0);
             if (a < 0) return -1;
             worked += a;
-            if (smb2_async_ready((uint32_t)(c - s_conns), c->gen)) break;
+            if (smb2_async_ready(conn_ci(c), c->gen)) break;
         }
         /* 枠はデータが届いてから取る(何もしていない接続が大きな枠を握らないように。接続が多いとき枠が足りなくなる)*/
         if (c->rx_slot == NULL && c->rx_off < c->rx_len) {
-            if (c->nslots >= SMB_SLOTS_PER_CONN) { s.conn_slot_wait++; break; }
+            if (c->nslots >= SMB_SLOTS_PER_CONN) { p->s.conn_slot_wait++; break; }
             c->rx_slot = slot_get(c);
-            if (c->rx_slot == NULL) { s.slot_wait++; break; }
+            if (c->rx_slot == NULL) { p->s.slot_wait++; break; }
             c->hdr_got = 0;
             c->need = c->got = 0;
         }
@@ -558,11 +821,11 @@ static int conn_step(smb_conn_t *c, uint64_t t0)
             /* 大きい要求を受けている間は 1 回に 32 KiB まで見る(写す回数を減らす)*/
             const uint32_t pk = (c->rx_slot && c->need - c->got > SMB_RX) ? 32768u : SMB_RX;
             const int n = tcpq_peek(c->q, &c->rx, pk);
-            if (n == 0) { conn_close(c, &s.closed_fin); return -1; }
+            if (n == 0) { conn_close(c, &p->s.closed_fin); return -1; }
             if (n < 0) break;
             const uint64_t ur = get_us_from(tr);
-            if (ur > s.max_recv_us) s.max_recv_us = ur;
-            part_add(PT_RECV, ur);
+            if (ur > p->s.max_recv_us) p->s.max_recv_us = ur;
+            part_add(p, PT_RECV, ur);
             c->rx_len = (uint32_t)n;
             c->rx_off = 0;
             c->prog_t = timer_now();
@@ -581,7 +844,7 @@ static int conn_step(smb_conn_t *c, uint64_t t0)
             const uint32_t len = ((uint32_t)c->hdr[1] << 16) | ((uint32_t)c->hdr[2] << 8) | c->hdr[3];
             if (c->hdr[0] != 0 || len == 0 || len > SMB_BIG_REQ) {
                 osal_log(OSAL_LOG_WARN, "smb: 頭が違う(%02x、長さ %u)。接続を閉じる\n", c->hdr[0], len);
-                conn_close(c, &s.closed_bad);
+                conn_close(c, &p->s.closed_bad);
                 return -1;
             }
             c->need = len;
@@ -597,22 +860,22 @@ static int conn_step(smb_conn_t *c, uint64_t t0)
         if (c->got == 0 && s_hold_min != 0u && c->need >= s_hold_min && c->hold_n < SMB_SLOTS_PER_CONN &&
             (!wrap || (s_hold_wrap && contig >= 256u && c->need <= tcpq_rx_size(c->q)))) {
             const uint32_t avail = tcpq_rx_avail(c->q);
-            if (avail < 16u) { s_hold_wait++; break; }   /* コマンドを見るまで待つ */
-            const uint8_t *p = tcpq_rx_ptr(c->q);
-            const int enc = s_hold_enc != 0u && kmemcmp(p, "\xFDSMB", 4) == 0 && !wrap;
+            if (avail < 16u) { p->s.hold_wait++; break; }   /* コマンドを見るまで待つ */
+            const uint8_t *m = tcpq_rx_ptr(c->q);
+            const int enc = s_hold_enc != 0u && kmemcmp(m, "\xFDSMB", 4) == 0 && !wrap;
             /* 折り返すのは、署名の無い 1 つだけの WRITE で、端がデータの中にあるときだけ(頭は 1 片で読める。データは FS が 2 片で受ける)*/
-            const int wr = kmemcmp(p, "\xFESMB", 4) == 0 && (p[12] | (p[13] << 8)) == 0x0009 &&
-                (!wrap || ((kld_le32(p + 16) & 0x8u) == 0u && kld_le32(p + 20) == 0u && kld_le16(p + 64) == 49u &&
-                           kld_le16(p + 66) <= contig && kld_le16(p + 66) + (uint64_t)kld_le32(p + 68) >= contig &&
-                           kld_le16(p + 66) + (uint64_t)kld_le32(p + 68) <= c->need));
+            const int wr = kmemcmp(m, "\xFESMB", 4) == 0 && (m[12] | (m[13] << 8)) == 0x0009 &&
+                (!wrap || ((kld_le32(m + 16) & 0x8u) == 0u && kld_le32(m + 20) == 0u && kld_le16(m + 64) == 49u &&
+                           kld_le16(m + 66) <= contig && kld_le16(m + 66) + (uint64_t)kld_le32(m + 68) >= contig &&
+                           kld_le16(m + 66) + (uint64_t)kld_le32(m + 68) <= c->need));
             if (enc || wr) {   /* SMB2 WRITE か暗号の頭 */
-                if (avail < c->need) { s_hold_wait++; break; }   /* 届き切るのを待つ(届けば網のコアが印を立てる)*/
+                if (avail < c->need) { p->s.hold_wait++; break; }   /* 届き切るのを待つ(届けば網のコアが印を立てる)*/
                 if (enc && c->need > SMB_REQ_MAX) {   /* 解いた先(plain に入らない): 共有の置き場から借りる。無ければ待つ */
                     uint8_t *bp = kbig_alloc(&s_big, c->need, sl);
-                    if (bp == NULL) { s_big_rx_wait++; break; }
+                    if (bp == NULL) { p->s.big_rx_wait++; break; }
                     sl->big_req = bp;   /* rqp はリングを指したまま(smb2_prep_step が big_req へ解く)*/
                     sl->big_req_len = c->need;
-                    s_big_rx++;
+                    p->s.big_rx++;
                 }
                 const uint32_t idx = (c->hold_h + c->hold_n) % SMB_SLOTS_PER_CONN;
                 c->hold[idx].start = tcpq_rd_pos(c->q);
@@ -620,34 +883,34 @@ static int conn_step(smb_conn_t *c, uint64_t t0)
                 c->hold_n++;
                 tcpq_skip(c->q, c->need);
                 tcpq_hold(c->q);
-                sl->rqp = (uint8_t *)(uintptr_t)p;
+                sl->rqp = (uint8_t *)(uintptr_t)m;
                 sl->hq = c->q;
                 sl->hidx = idx;
                 c->got = c->need;
                 c->rx_len = c->rx_off = 0;   /* 見ていた区間は読んだ位置より前になった: 次は見直す */
-                if (enc) s_held_enc++;
-                else s_held++;
+                if (enc) p->s.held_enc++;
+                else p->s.held++;
                 if (wrap) {
                     sl->rq2 = tcpq_rx_base(c->q);
                     sl->rsplit = contig;
-                    s_held_wrap++;
+                    p->s.held_wrap++;
                 }
             }
         }
         /* 枠の置き場に入らない要求(大きい WRITE): 共有の置き場から借りる。無ければ受けるのを止めて待つ */
         if (c->need > SMB_REQ_MAX && sl->rqp == sl->req) {
             uint8_t *bp = kbig_alloc(&s_big, c->need, sl);
-            if (bp == NULL) { s_big_rx_wait++; break; }
+            if (bp == NULL) { p->s.big_rx_wait++; break; }
             sl->big_req = bp;
             sl->big_req_len = c->need;
             sl->rqp = bp;
-            s_big_rx++;
+            p->s.big_rx++;
         }
         uint32_t k = c->rx_len - c->rx_off;
         if (k > c->need - c->got) k = c->need - c->got;
         const uint64_t tc = timer_now();
         kmemcpy(sl->rqp + c->got, c->rx + c->rx_off, k);
-        part_add(PT_COPY, get_us_from(tc));
+        part_add(p, PT_COPY, get_us_from(tc));
         c->got += k;
         c->rx_off += k;
         tcpq_skip(c->q, k);
@@ -656,12 +919,13 @@ static int conn_step(smb_conn_t *c, uint64_t t0)
         /* 要求が揃った */
         c->rx_slot = NULL;
         c->msgs++;
+        p->s.msgs++;
         done++;
         sl->msg_len = c->need;
         const uint64_t tb = timer_now();
         const int pr = smb2_prep_begin(sl);
-        part_add(PT_PREP, get_us_from(tb));
-        if (pr < 0) { slot_put(sl); conn_close(c, &s.closed_proto); return -1; }
+        part_add(p, PT_PREP, get_us_from(tb));
+        if (pr < 0) { slot_put(sl); conn_close(c, &p->s.closed_proto); return -1; }
         if (pr > 0 || c->wq_head) {
             /* 暗号を解く / 署名を確かめる仕事を並べ、時間が残っていれば進める。準備の要らない要求も、前に並んだ仕事が
              * あれば後ろに並べる(受けた順に処理する: 署名つきの要求の後の署名なしの CANCEL が追い越さないように)*/
@@ -680,8 +944,8 @@ static int conn_step(smb_conn_t *c, uint64_t t0)
 static int conn_busy(smb_conn_t *c)
 {
     if (c->txq_head || c->wq_head || c->rx_off < c->rx_len) return 1;
-    if (tcpq_rx_pending(c->q)) return 1;
-    return smb2_async_ready((uint32_t)(c - s_conns), c->gen);
+    if (tcpq_rx_pending(c->q) || conn_dead(c)) return 1;
+    return smb2_async_ready(conn_ci(c), c->gen);
 }
 
 /* ---- 断り口(段階 10、PLAN.md 7.1 の区切り E)----
@@ -699,7 +963,7 @@ static void rej_accept(void)
 {
     for (unsigned i = 0; i < SMB_REJ; i++) {
         if (s_rej[i].q != NULL) continue;
-        tcpq_conn_t *q = tcpq_accept_n(s.listener, NULL, 0u, 0u, NULL);   /* 印は立てない(断り口は毎 step 見る。高々 4 本)*/
+        tcpq_conn_t *q = tcpq_accept_n(s_lis.listener, NULL, 0u, 0u, NULL);   /* 印は立てない(断り口は毎 step 見る。高々 4 本)*/
         if (q == NULL) return;
         s_rej[i].q = q;
         s_rej[i].t0 = timer_now();
@@ -752,128 +1016,361 @@ static void rej_step(void)
 }
 
 /* 写さずに送った応答の ACK を見て、TCP が読み終えた枠を返す(段階 10。接続が閉じた後も)*/
-static void ack_poll(void)
+static void ack_poll(smb_part_t *p)
 {
-    uint32_t left = s_ack_n;
-    for (unsigned i = 0; i < SMB_SLOTS && left != 0u; i++) {
-        smb_slot_t *sl = &s_slots[i];
-        if (sl->st != SL_ACK) continue;
-        left--;
-        if (!tcpq_ref_done(sl->aq, sl->aticket)) continue;
-        tcpq_unhold(sl->aq);   /* この後 aq に触らない */
+    smb_slot_t **pp = &p->ackq;
+    while (*pp != NULL) {
+        smb_slot_t *const sl = *pp;
+        if (!tcpq_ref_done(sl->aq, sl->aticket)) { pp = &sl->qnext; continue; }
+        *pp = sl->qnext;
+        tcpq_conn_t *const q = sl->aq;
         sl->aq = NULL;
-        s_ack_n--;
+        tcpq_unhold(q);   /* この後 q に触らない */
         slot_put(sl);
+    }
+}
+
+/* 分け前 0 で: 閉じた接続のセッションを片付け、番号を空きに戻す */
+static void closed_collect(uint64_t t0)
+{
+    if (__atomic_load_n(&s_closed_any, __ATOMIC_RELAXED) == 0u) return;
+    (void)__atomic_exchange_n(&s_closed_any, 0u, __ATOMIC_ACQ_REL);
+    for (unsigned w = 0; w < SMB_W; w++) {
+        if (__atomic_load_n(&s_closed[w], __ATOMIC_RELAXED) == 0u) continue;
+        for (uint64_t m = __atomic_exchange_n(&s_closed[w], 0u, __ATOMIC_ACQ_REL); m; m &= m - 1u) {
+            if (get_us_from(t0) >= SMB_STEP_US - 10u) {   /* 残りは次の step */
+                __atomic_fetch_or(&s_closed[w], m, __ATOMIC_ACQ_REL);
+                __atomic_store_n(&s_closed_any, 1u, __ATOMIC_RELEASE);
+                return;
+            }
+            const uint32_t ci = w * 64u + (uint32_t)__builtin_ctzll(m);
+            vsec_excl_begin();
+            smb2_conn_gone(ci, s_conns[ci].gen);
+            vsec_excl_end();
+            vfs_conn_clear(VFS_CONN_SMB0 + ci);
+            s_cfree[ci >> 6] |= 1ull << (ci & 63u);
+        }
+    }
+}
+
+/* 分け前 0 で: 1 つ受けて、受けた網のコアの分け前へ渡す */
+static void accept_one(smb_part_t *p0)
+{
+    uint32_t ci = SMB_CONNS;
+    for (unsigned wi = 0; wi < SMB_W && ci == SMB_CONNS; wi++)
+        if (s_cfree[wi] != 0u) ci = wi * 64u + (uint32_t)__builtin_ctzll(s_cfree[wi]);
+    if (ci == SMB_CONNS) { rej_accept(); return; }   /* 接続の表が一杯: 断り口で受けて答えて閉じる(区切り E)*/
+    const uint64_t bit = 1ull << (ci & 63u);
+    unsigned k = 0;
+    tcpq_conn_t *const q = tcpq_accept_n(s_lis.listener, &p0->rd.w[ci >> 6], bit, sizeof(smb_part_t), &k);
+    if (q == NULL) return;
+    smb_part_t *const p = &s_part[k < s_nparts ? k : 0u];
+    smb_conn_t *const c = &s_conns[ci];
+    netaddr_t l, r;
+    s_cfree[ci >> 6] &= ~bit;
+    conn_rec(VFS_CONN_SMB0 + ci, q);
+    tcpq_addr(q, &l, NULL, &r, NULL);
+    c->q = q;
+    c->lip = ((uint32_t)l.a[0] << 24) | ((uint32_t)l.a[1] << 16) | ((uint32_t)l.a[2] << 8) | l.a[3];
+    c->rip = ((uint32_t)r.a[0] << 24) | ((uint32_t)r.a[1] << 16) | ((uint32_t)r.a[2] << 8) | r.a[3];
+    c->kill = 0;
+    c->fence = 0;
+    c->gen = ++s_gen;
+    if (c->gen == 0) c->gen = ++s_gen;
+    c->p = p;
+    c->slots = NULL;
+    c->rx_len = c->rx_off = 0;
+    c->rx_slot = NULL;
+    c->txq_head = c->txq_tail = NULL;
+    c->wq_head = c->wq_tail = NULL;
+    c->tx_off = 0;
+    c->nslots = 0;
+    c->msgs = c->replies = 0;
+    c->hold_h = c->hold_n = 0;
+    c->prog_t = timer_now();
+    c->stuck_logged = 0;
+    c->pend_t = 0;
+    p0->s.accepted++;
+    smb2_conn_open(ci, c->gen);
+    /* 渡す: 中身を書き終えてから ACTIVE にし、印を立てる */
+    __atomic_store_n(&c->st, SC_ACTIVE, __ATOMIC_RELEASE);
+    __atomic_fetch_or(&p->mine[ci >> 6], bit, __ATOMIC_ACQ_REL);
+    __atomic_add_fetch(&p->nlive, 1u, __ATOMIC_ACQ_REL);
+    __atomic_fetch_or(&p->rd.w[ci >> 6], bit, __ATOMIC_ACQ_REL);
+}
+
+/* ---- 止まったコアの分け前の片付け(段階 29.5d。段の説明は rpc_svc.c の lost_step。受信を引き継いだコアで)---- */
+static int rec_waited(const smb_part_t *p) { return __atomic_load_n(&s_round, __ATOMIC_ACQUIRE) - p->rec_round >= 2u; }
+static void lost_slot(smb_slot_t *sl)
+{
+    if (sl->r.ai != 0u && vsec_enter_wait() == 0) { smb2_slot_lost(sl); vsec_leave(); }
+    sl->hq = NULL;
+    sl->aq = NULL;
+    slot_free(sl);
+}
+static void lost_ret(smb_part_t *p)
+{
+    for (int k = 0; k < 2; k++) {
+        smb_slot_t *n = k == 0 ? p->retl : stack_take(&p->ret);
+        if (k == 0) p->retl = NULL;
+        while (n) {
+            smb_slot_t *const sl = n;
+            n = sl->hnext;
+            tcpq_conn_t *const q = sl->hq;
+            sl->at = AT_MINE;
+            lost_slot(sl);
+            if (q) tcpq_unhold(q);
+        }
+    }
+}
+static void lost_step(smb_part_t *p)
+{
+    const unsigned d = p->id;
+    switch (p->rec) {
+    case 0:
+        if (!vfs_core_drained(d) || !rec_waited(p)) return;
+        for (uint32_t i = 0; i < s_nslots; i++) if (s_slots[i].pid == d) s_slots[i].mark = __atomic_load_n(&s_slots[i].at, __ATOMIC_ACQUIRE) == AT_BACK;
+        p->rec_round = s_round;
+        p->rec = 2;
+        return;
+    case 2:
+        if (!rec_waited(p)) return;
+        lost_ret(p);
+        p->rec = 3;
+        return;
+    case 3: {
+        uint32_t nf = 0, nk = 0, nc = 0;
+        (void)klock_take(&s_bigw_lock);   /* 応答の置き場を待っていた枠を並びから外す */
+        smb_slot_t *h = s_bigw_head, *nh = NULL, *nt = NULL;
+        for (smb_slot_t *x = h, *n; x; x = n) {
+            n = x->big_next;
+            x->big_next = NULL;
+            if (x->bigw == d + 1u) { x->bigw = 0; kbig_forget(&s_big, x); continue; }
+            if (nt) nt->big_next = x; else nh = x;
+            nt = x;
+        }
+        s_bigw_head = nh;
+        s_bigw_tail = nt;
+        klock_give(&s_bigw_lock);
+        for (uint32_t i = 0; i < s_nslots; i++) {   /* 留めの数を 0 から数え直す */
+            const smb_slot_t *const sl = &s_slots[i];
+            if (sl->pid != d) continue;
+            if (sl->hq) tcpq_holds_drop(sl->hq);
+            if (sl->aq) tcpq_holds_drop(sl->aq);
+        }
+        for (unsigned w = 0; w < SMB_W; w++) for (uint64_t b = p->mine[w]; b; b &= b - 1u) {
+            const smb_conn_t *const c = &s_conns[w * 64u + (uint32_t)__builtin_ctzll(b)];
+            if (c->q) tcpq_holds_drop(c->q);
+        }
+        p->used = 0;
+        for (uint32_t i = 0; i < s_nslots; i++) {
+            smb_slot_t *const sl = &s_slots[i];
+            if (sl->pid != d) continue;
+            const uint32_t at = __atomic_load_n(&sl->at, __ATOMIC_ACQUIRE);
+            if (at == AT_HOME || (at == AT_BACK && !sl->mark)) {
+                sl->orphan = 1;
+                if (sl->hq) tcpq_hold(sl->hq);
+                p->used++;
+                nk++;
+            } else { lost_slot(sl); nf++; }
+        }
+        for (unsigned w = 0; w < SMB_W; w++) for (uint64_t b = __atomic_load_n(&p->mine[w], __ATOMIC_ACQUIRE); b; b &= b - 1u) {
+            smb_conn_t *const c = &s_conns[w * 64u + (uint32_t)__builtin_ctzll(b)];
+            if (c->q) tcpq_close(c->q, 0);
+            c->q = NULL;
+            c->slots = NULL;
+            conn_return(c);
+            nc++;
+        }
+        for (unsigned w = 0; w < SMB_W; w++) p->act[w] = 0;
+        p->ackq = NULL;
+        p->lat_h = p->lat_t = NULL;
+        p->sweep = p->rr = 0;
+        p->hint_h = p->hint_n = 0;
+        p->rec = 4;
+        osal_log(OSAL_LOG_WARN, "smb: 止まったコア %u の接続 %u 本と要求の枠 %u 個を片付けた(プロトコルのコアで動いている %u 個は終わるのを待つ)\n",
+                 d, nc, nf, nk);
+        return;
+    }
+    default:
+        lost_ret(p);
+        if (__atomic_load_n(&p->nlive, __ATOMIC_ACQUIRE) != 0u) { p->rec_round = s_round; p->rec = 0; return; }   /* 行き違いで渡された接続 */
+        if (smp_core_halted(d)) return;
+        p->used = 0;   /* コアが戻った: 引き渡す */
+        for (uint32_t i = 0; i < s_nslots; i++) p->used += s_slots[i].pid == d;
+        __atomic_store_n(&s_adopt[d], 0u, __ATOMIC_RELEASE);
+        __atomic_sub_fetch(&s_nadopt, 1u, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&p->lost, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+}
+/* 網のコア d の停止を引き継いだコアで(tcpq から)*/
+static void part_core_lost(unsigned d)
+{
+    const uint8_t me = (uint8_t)(smp_core_index() + 1u);
+    if (d == 0u || d >= s_nparts) return;   /* コア 0 は core0.c が全部を立て直す */
+    for (unsigned x = 1; x < s_nparts; x++) if (s_adopt[x] == d + 1u) { s_adopt[x] = me; s_part[x].rec = 0; s_part[x].rec_round = s_round; }
+    if (s_adopt[d] == 0u) __atomic_add_fetch(&s_nadopt, 1u, __ATOMIC_ACQ_REL);
+    s_part[d].rec = 0;
+    s_part[d].rec_round = s_round;
+    __atomic_store_n(&s_part[d].lost, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_adopt[d], me, __ATOMIC_RELEASE);
+}
+
+/* ---- コア 0 の停止(core0.c)。rpc_svc.c の同じ名前の関数と同じ ---- */
+void smb_svc_quiesce(void)
+{
+    for (uint32_t i = 0; i < s_nparts; i++) __atomic_store_n(&s_part[i].stopped, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_stop, 1u, __ATOMIC_RELEASE);
+}
+int smb_svc_quiesced(void)
+{
+    if (s_nparts == 0u || s_part[0].job == NULL) return 1;   /* SMB を使っていない */
+    for (uint32_t i = 1; i < s_nparts; i++) {
+        const smb_part_t *const p = &s_part[i];
+        if (__atomic_load_n(&p->lost, __ATOMIC_ACQUIRE) || smp_core_halted(i)) { if (!vfs_core_drained(i)) return 0; }
+        else if (!__atomic_load_n(&p->stopped, __ATOMIC_ACQUIRE)) return 0;
+    }
+    return 1;
+}
+void smb_svc_reboot(void)
+{
+    kmemset(s_slot_bm, 0, sizeof(s_slot_bm));
+    for (uint32_t i = 0; i < s_nparts; i++) {
+        smb_part_t *const p = &s_part[i];
+        p->ret = p->retl = p->ackq = p->lat_h = p->lat_t = NULL;
+        p->nlive = p->used = p->sweep = p->rr = p->hint_h = p->hint_n = 0;
+        for (unsigned w = 0; w < SMB_W; w++) p->rd.w[w] = p->act[w] = p->mine[w] = 0;
+        if (p->rec) p->rec = 4;
+        p->rec_round = s_round;
+    }
+    for (uint32_t i = 0; i < s_nslots; i++) { s_slots[i].pid = P_NONE; s_slots[i].st = SL_FREE; s_slots[i].w.krb = 0; }
+    __atomic_store_n(&s_stop, 0u, __ATOMIC_RELEASE);
+}
+/* 自分の分け前の、FS に出したままの要求が無くなれば、止まったと知らせる */
+static void part_stop(smb_part_t *p)
+{
+    if (p->stopped) return;
+    for (uint32_t i = 0; i < s_nslots; i++)
+        if (s_slots[i].pid == p->id && s_slots[i].at == AT_MINE && s_slots[i].st == SL_PROC && s_slots[i].bigw == 0u) return;
+    __atomic_store_n(&p->stopped, 1u, __ATOMIC_RELEASE);
+}
+
+/* 後に回した FS の完了の続き */
+static void later_step(smb_part_t *p, uint64_t t0)
+{
+    while (p->lat_h != NULL && get_us_from(t0) < SMB_STEP_US) {
+        if (p->id != 0u && vsec_enter() != 0) return;
+        smb_slot_t *const sl = p->lat_h;
+        p->lat_h = sl->wnext;
+        if (p->lat_h == NULL) p->lat_t = NULL;
+        sl->st = SL_PROC;
+        smb2_resume(sl);
+        if (p->id != 0u) vsec_leave();
     }
 }
 
 static job_result_t smb_step(job_t *self)
 {
-    (void)self;
+    smb_part_t *const p = (smb_part_t *)self->ctx;
+    if (__atomic_load_n(&s_nadopt, __ATOMIC_RELAXED) != 0u && s_stop == 0u) {
+        const uint8_t me = (uint8_t)(smp_core_index() + 1u);
+        for (uint32_t d = 1; d < s_nparts; d++) if (__atomic_load_n(&s_adopt[d], __ATOMIC_ACQUIRE) == me && d != p->id) lost_step(&s_part[d]);
+    }
+    if (p->id != 0u) {
+        if (__atomic_load_n(&p->lost, __ATOMIC_ACQUIRE)) return JOB_WAITING;
+        if (__atomic_load_n(&s_stop, __ATOMIC_ACQUIRE)) { part_stop(p); return JOB_WAITING; }
+        if (__atomic_load_n(&p->nlive, __ATOMIC_ACQUIRE) == 0u && p->ackq == NULL && p->ret == NULL && p->retl == NULL &&
+            p->lat_h == NULL && p->used == 0u) return JOB_WAITING;
+    } else if (s_stop) return JOB_WAITING;
     const uint64_t t0 = timer_now();
-    if (s_ack_n != 0u) ack_poll();
-    kmemset(s.cur_us, 0, sizeof(s.cur_us));
-    part_add(PT_HEAD, get_us_from(t0));
-    {
+    kmemset(p->cur_us, 0, sizeof(p->cur_us));
+    if (p->ackq != NULL) ack_poll(p);
+    if (p->ret != NULL || p->retl != NULL) (void)ret_step(p, t0);
+    part_add(p, PT_HEAD, get_us_from(t0));
+    if (p->id == 0u) {
         const uint64_t tz = timer_now();
         smb2_file_reap(t0);
-        part_add(PT_REAP, get_us_from(tz));
+        part_add(p, PT_REAP, get_us_from(tz));
+        const uint64_t tc = timer_now();
+        closed_collect(t0);
+        part_add(p, PT_CLOSE, get_us_from(tc));
+        const uint64_t ta = timer_now();
+        accept_one(p);
+        rej_step();
+        part_add(p, PT_ACC, get_us_from(ta));
+        const uint64_t th = timer_now();
+        (void)home_step(p, t0);
+        part_add(p, PT_PROC, get_us_from(th));
     }
-    const uint64_t ta = timer_now();
-    smb_conn_t *c = NULL;
-    for (unsigned wi = 0; wi < SMB_W && c == NULL; wi++)
-        if (s_cfree[wi] != 0u) c = &s_conns[wi * 64u + (unsigned)__builtin_ctzll(s_cfree[wi])];
-    const uint32_t nci = c != NULL ? (uint32_t)(c - s_conns) : 0u;
-    tcpq_conn_t *nq = c != NULL ? tcpq_accept_n(s.listener, &s_rd.w[nci >> 6], 1ull << (nci & 63u), 0u, NULL) : NULL;   /* 空いた接続の枠があるときだけ受ける */
-    if (nq != NULL) {
-        s_cfree[nci >> 6] &= ~(1ull << (nci & 63u));
-        act_set(nci);
-        c->q = nq;
-        conn_rec(VFS_CONN_SMB0 + nci, nq);
-        c->st = SC_ACTIVE;
-        c->gen = ++s_gen;
-        if (c->gen == 0) c->gen = ++s_gen;
-        c->rx_len = c->rx_off = 0;
-        c->rx_slot = NULL;
-        c->txq_head = c->txq_tail = NULL;
-    c->wq_head = c->wq_tail = NULL;
-        c->tx_off = 0;
-        c->nslots = 0;
-        c->msgs = c->replies = 0;
-        c->prog_t = timer_now();
-        c->stuck_logged = 0;
-        c->pend_t = 0;
-        s.accepted++;
-        smb2_conn_open((uint32_t)(c - s_conns), c->gen);
-    } else if (c == NULL) {
-        rej_accept();   /* 接続の表が一杯: 断り口で受けて答えて閉じる(区切り E)*/
-    }
-    rej_step();
-    part_add(PT_ACC, get_us_from(ta));
     const uint64_t tk = timer_now();
-    if (s_bigw_head && !smb2_file_reaping()) big_wait_step();
-    smb2_async_tick();
-    part_add(PT_TICK, get_us_from(tk));
+    if (p->lat_h != NULL) later_step(p, t0);
+    if (s_bigw_head != NULL && !smb2_file_reaping()) big_wait_step(p);
+    if (p->id == 0u) smb2_async_tick();
+    part_add(p, PT_TICK, get_us_from(tk));
     /* 印の立った接続だけを回る。時間切れで打ち切ったら、次の step はその続きの接続から始める
      * (語の中も。段階 15.2、rpc_svc.c と同じ)。始めの語は 2 回に分けて見る */
-    static uint32_t s_rr;
-    const unsigned w0 = s_rr >> 6;
-    const uint64_t from = ~0ull << (s_rr & 63u);
+    const unsigned w0 = p->rr >> 6;
+    const uint64_t from = ~0ull << (p->rr & 63u);
     int over = smb2_file_reaping() != 0u;   /* 片付けの途中: 終わるまで要求を進めない(段階 15.3)*/
     for (unsigned k = 0; k <= SMB_W && !over; k++) {
         const unsigned wi = (w0 + k) % SMB_W;
         const uint64_t part = k == 0 ? from : k == SMB_W ? ~from : ~0ull;
-        uint64_t m = s_act[wi];
-        if (__atomic_load_n(&s_rd.w[wi], __ATOMIC_RELAXED) != 0u) m |= __atomic_exchange_n(&s_rd.w[wi], 0u, __ATOMIC_ACQUIRE);
-        s_act[wi] = m & ~part;
+        uint64_t m = p->act[wi];
+        if (__atomic_load_n(&p->rd.w[wi], __ATOMIC_RELAXED) != 0u) m |= __atomic_exchange_n(&p->rd.w[wi], 0u, __ATOMIC_ACQUIRE);
+        p->act[wi] = m & ~part;
         m &= part;
         while (m != 0u) {
             const unsigned b = (unsigned)__builtin_ctzll(m);
             m &= m - 1u;
             smb_conn_t *cc = &s_conns[wi * 64u + b];
-            if (cc->st != SC_ACTIVE) continue;
-            if (conn_step(cc, t0) >= 0 && cc->st == SC_ACTIVE && conn_busy(cc)) s_act[wi] |= 1ull << b;
-            if (get_us_from(t0) >= SMB_STEP_US || smb2_file_reaping()) { s_act[wi] |= m; s_rr = (wi * 64u + b + 1u) % (SMB_W * 64u); over = 1; break; }
+            if (__atomic_load_n(&cc->st, __ATOMIC_ACQUIRE) != SC_ACTIVE || cc->p != p) continue;   /* 前の一生の印 */
+            /* 接続 1 本を進める間は、状態に触る区間に居る。独占の間なら、次の step で同じ接続から */
+            if (p->id != 0u && vsec_enter() != 0) { p->act[wi] |= m | 1ull << b; p->rr = wi * 64u + b; p->s.refused++; over = 1; break; }
+            const int cr = conn_step(cc, t0);
+            if (p->id != 0u) vsec_leave();
+            if (cr >= 0 && cc->st == SC_ACTIVE && conn_busy(cc)) p->act[wi] |= 1ull << b;
+            if (get_us_from(t0) >= SMB_STEP_US || smb2_file_reaping()) { p->act[wi] |= m; p->rr = (wi * 64u + b + 1u) % (SMB_W * 64u); over = 1; break; }
         }
     }
-    /* 印の漏れの保険: 生きている接続を少しずつ順に見る。**空きの印の表で生きている接続だけを辿る**(接続の構造体を
+    /* 印の漏れの保険: 生きている接続を少しずつ順に見る。**持っている印の表で生きている接続だけを辿る**(接続の構造体を
      * 順に読むと、1 本 16 KiB 超の 1,088 本を毎 step 触り、接続が少ないときほど全部を舐めて遅くなった)*/
     for (unsigned n = 0, k = 0; !over && n < SMB_SWEEP && k <= SMB_W; k++) {
-        const unsigned wi = (s_sweep >> 6) % SMB_W;
-        uint64_t m = ~s_cfree[wi] & (~0ull << (s_sweep & 63u));
-        if (wi == SMB_W - 1u && (SMB_CONNS & 63u) != 0u) m &= (1ull << (SMB_CONNS & 63u)) - 1u;
+        const unsigned wi = (p->sweep >> 6) % SMB_W;
+        uint64_t m = __atomic_load_n(&p->mine[wi], __ATOMIC_ACQUIRE) & (~0ull << (p->sweep & 63u));
         while (m != 0u && n < SMB_SWEEP) {
             const unsigned b = (unsigned)__builtin_ctzll(m);
             m &= m - 1u;
             const uint32_t ci = wi * 64u + b;
             n++;
-            s_sweep = ci + 1u;
-            if (s_conns[ci].st == SC_ACTIVE && conn_busy(&s_conns[ci])) act_set(ci);
+            p->sweep = ci + 1u;
             smb_conn_t *sc = &s_conns[ci];
+            if (sc->st != SC_ACTIVE) continue;
+            if (conn_busy(sc)) act_set(p, ci);
             /* 止まった接続の見張り: 受信が溜まっている(FIN を含む)状態が、見回りで 5 秒続けて見えた。1 本につき 1 回だけ記録する */
             /* 区切り F: 自分の受信の置き場(rx)に読み残しがあるのも溜まっているとみなす(枠が取れずに止まった形も拾う)*/
-            const int pend = sc->st == SC_ACTIVE && (tcpq_rx_pending(sc->q) || sc->rx_off < sc->rx_len);
+            const int pend = tcpq_rx_pending(sc->q) || sc->rx_off < sc->rx_len;
             if (!pend) sc->pend_t = 0;
             else if (sc->pend_t == 0u) sc->pend_t = timer_now() | 1u;
             if (pend && !sc->stuck_logged && get_us_from(sc->pend_t) > 5000000u && get_us_from(sc->prog_t) > 5000000u) {
                 sc->stuck_logged = 1;
-                s.stuck++;
+                p->s.stuck++;
                 osal_log(OSAL_LOG_WARN, "smb: 接続 %u 世代 %u が止まっている: 枠 %u、受信 %u/%u(組み立て中 %u)、送る %u、仕事 %u、"
-                         "要求 %u、応答 %u、送信の空き %u\n", ci, sc->gen, sc->nslots, sc->rx_off, sc->rx_len, sc->rx_slot != NULL,
-                         sc->txq_head != NULL, sc->wq_head != NULL, sc->msgs, sc->replies, tcpq_send_room(sc->q));
+                         "要求 %u、応答 %u、送信の空き %u、渡して始まっていない要求 %u\n", ci, sc->gen, sc->nslots, sc->rx_off, sc->rx_len, sc->rx_slot != NULL,
+                         sc->txq_head != NULL, sc->wq_head != NULL, sc->msgs, sc->replies, tcpq_send_room(sc->q), sc->fence);
                 smb2_conn_debug(ci, sc->gen);
             }
         }
-        if (m == 0u) s_sweep = ((wi + 1u) % SMB_W) * 64u;
+        if (m == 0u) p->sweep = ((wi + 1u) % SMB_W) * 64u;
     }
-    s_sweep %= SMB_W * 64u;
+    p->sweep %= SMB_W * 64u;
     /* 長く返らない枠の見張り(区切り F): 毎 step 枠を 1 つずつ見る。枠は要求 1 つの間だけ持つもので、
      * 待つ要求は枠を放して(park)待つので、10 秒を超えて持たれている枠は FS の完了が来ていないか、漏れている */
     if (!over) {
-        smb_slot_t *x = &s_slots[s.slw++ % SMB_SLOTS];
-        if (x->st != SL_FREE && !x->old_logged && get_us_from(x->t_get) > 10000000u) {
+        smb_slot_t *x = &s_slots[p->slw++ % s_nslots];
+        if (x->pid == p->id && x->st != SL_FREE && !x->old_logged && get_us_from(x->t_get) > 10000000u) {
             x->old_logged = 1;
-            s.slot_old++;
+            p->s.slot_old++;
             osal_log(OSAL_LOG_WARN, "smb: 枠 %u が %llu 秒返らない: 状態 %d、接続 %u 世代 %u(いまの世代 %u、持ち主なし %u)、"
                      "コマンド 0x%x、MessageId %llu、仕事 %u\n", x->idx, (unsigned long long)(get_us_from(x->t_get) / 1000000u),
                      x->st, x->ci, x->gen, s_conns[x->ci].gen, x->orphan, x->cmd, (unsigned long long)x->mid, x->w.kind);
@@ -882,62 +1379,75 @@ static job_result_t smb_step(job_t *self)
         }
     }
     const uint64_t us = get_us_from(t0);
-    s.all_steps++;
-    if (us > s.all_max_us) s.all_max_us = us;
+    smb_st_t *const s = &p->s;
+    s->all_steps++;
+    if (us > s->all_max_us) s->all_max_us = us;
     if (us > 50u) {
-        s.all_over50++;
+        s->all_over50++;
         unsigned k = 0;
-        for (unsigned i = 1; i < PT_N; i++) if (s.cur_us[i] > s.cur_us[k]) k = i;
-        s.ov_part[(uint64_t)s.cur_us[k] * 2u >= us ? k : PT_N]++;
+        for (unsigned i = 1; i < PT_N; i++) if (p->cur_us[i] > p->cur_us[k]) k = i;
+        s->ov_part[(uint64_t)p->cur_us[k] * 2u >= us ? k : PT_N]++;
     }
     return JOB_WAITING;
 }
 
 int smb_svc_start(uint16_t port)
 {
-    if (s.in_use) return 0;
+    if (s_lis.in_use) return 0;
+    if (s_nparts == 0u) return -1;
     const int l = tcpq_listen(port);
     if (l < 0) return -1;
-    kmemset(&s, 0, sizeof(s));
-    for (unsigned i = 0; i < SMB_CONNS; i++) s_conns[i].st = SC_FREE;
-    for (unsigned i = 0; i < SMB_W; i++) { s_act[i] = 0; s_rd.w[i] = 0; s_cfree[i] = 0; }
     for (unsigned i = 0; i < SMB_CONNS; i++) s_cfree[i >> 6] |= 1ull << (i & 63u);
-    for (unsigned i = 0; i < SMB_SLOTS; i++) s_slots[i].idx = i;
+    for (uint32_t i = 0; i < s_nslots; i++) { s_slots[i].idx = i; s_slots[i].pid = P_NONE; }
     kbig_init(&s_big, s_big_mem, SMB_BIG_POOL, SMB_BIG_UNIT_SHIFT, s_big_map, sizeof(s_big_map) / 8u);
-    s_bigw_head = s_bigw_tail = NULL;
-    s.port = port;
-    s.listener = l;
-    s.job = job_spawn(smb_step, NULL, "smb-tcp");
-    if (s.job == NULL) { tcpq_unlisten(l); return -1; }
-    s.in_use = 1;
-    osal_log(OSAL_LOG_INFO, "smb: TCP %u で待ち受け(要求の上限 %u バイト、枠 %u)\n", port, SMB_REQ_MAX, SMB_SLOTS);
+    s_lis.port = port;
+    s_lis.listener = l;
+    tcpq_on_core_lost(vpart_net_core_lost);
+    tcpq_on_core_lost(part_core_lost);
+    for (uint32_t i = s_nparts; i-- > 0u;) {
+        smb_part_t *const p = &s_part[i];
+        p->id = (uint8_t)i;
+        if (p->job != NULL) continue;
+        /* 名前を分ける: コア 0 が止まって戻るとき、smb-tcp だけをほかのコアとの間で移す(core0.c)*/
+        p->job = job_spawn(smb_step, p, i == 0u ? "smb-tcp" : "smb-tcp-n");
+        if (p->job == NULL) { tcpq_unlisten(l); return -1; }
+        job_pin_to_core(p->job, i);
+    }
+    s_lis.in_use = 1;
+    osal_log(OSAL_LOG_INFO, "smb: TCP %u で待ち受け(要求の上限 %u バイト、枠 %u)\n", port, SMB_REQ_MAX, s_nslots);
     return 0;
 }
 
 void smb_svc_show(void)
 {
-    unsigned act = 0;
+    unsigned act = 0, used = 0, ack = 0;
+    smb_st_t s;
+    sst_sum(&s);
+    for (uint32_t w = 0; w < s_nslots / 64u; w++) used += kpopc64(s_slot_bm[w]);
+    for (uint32_t i = 0; i < s_nslots; i++) ack += s_slots[i].pid != P_NONE && s_slots[i].st == SL_ACK;
     for (unsigned k = 0; k < SMB_CONNS; k++) act += s_conns[k].st == SC_ACTIVE;
-    osal_log(OSAL_LOG_INFO, "smb: TCP %u: 接続 %u(いま %u)、閉じた: FIN %u / RST %u / 頭が違う %u / プロトコル %u / 送れない %u、"
-             "送信の待ち %u、枠の待ち %u(接続ごと %u)、持ち主の無い枠 %u、枠 %u 個(いま %u、最大 %u)、"
+    osal_log(OSAL_LOG_INFO, "smb: TCP %u: 接続 %llu(いま %u)、閉じた: FIN %llu / RST %llu / 頭が違う %llu / プロトコル %llu / 送れない %llu、"
+             "送信の待ち %llu、枠の待ち %llu(接続ごと %llu)、持ち主の無い枠 %llu、枠 %u 個(いま %u、最大 %llu)、"
              "step %llu 回 最大 %llu us 50 us 超 %llu(部分ごとの最大: 受信 %llu / 処理 %llu / 送信 %llu / 暗号の仕事 %llu us、仕事 %llu 回)、待ちのやり直し / 知らせ %llu 回\n",
-             s.port, s.accepted, act, s.closed_fin, s.closed_rst, s.closed_bad, s.closed_proto, s.closed_err,
-             s.tx_wait, s.slot_wait, s.conn_slot_wait, s.orphaned, SMB_SLOTS, s_slots_used, s_slots_max,
+             s_lis.port, (unsigned long long)s.accepted, act, (unsigned long long)s.closed_fin, (unsigned long long)s.closed_rst,
+             (unsigned long long)s.closed_bad, (unsigned long long)s.closed_proto, (unsigned long long)s.closed_err,
+             (unsigned long long)s.tx_wait, (unsigned long long)s.slot_wait, (unsigned long long)s.conn_slot_wait, (unsigned long long)s.orphaned,
+             s_nslots, used, (unsigned long long)s.used_max,
              (unsigned long long)s.all_steps, (unsigned long long)s.all_max_us, (unsigned long long)s.all_over50,
              (unsigned long long)s.max_recv_us, (unsigned long long)s.max_proc_us, (unsigned long long)s.max_send_us,
              (unsigned long long)s.max_work_us, (unsigned long long)s.work_calls, (unsigned long long)s.async_runs);
     osal_log(OSAL_LOG_INFO, "smb: 受信のリングに留める WRITE と暗号の要求: %u バイト以上(0 = 留めない)、留めた WRITE %llu(うち端で折り返す %llu、"
-             "折り返しも留める %u)・暗号 %llu、待った %llu\n", s_hold_min, (unsigned long long)s_held, (unsigned long long)s_held_wrap,
-             s_hold_wrap, (unsigned long long)s_held_enc, (unsigned long long)s_hold_wait);
+             "折り返しも留める %u)・暗号 %llu、待った %llu\n", s_hold_min, (unsigned long long)s.held, (unsigned long long)s.held_wrap,
+             s_hold_wrap, (unsigned long long)s.held_enc, (unsigned long long)s.hold_wait);
     osal_log(OSAL_LOG_INFO, "smb: 大きい READ / WRITE: 上限 %u バイト、共有の置き場 %u MiB(いま %u / 最大 %u 単位、最大 %u バイト、"
              "借りた %llu・断った %llu・譲った %llu)、大きい要求 %llu(置き場を待った %llu)、大きい応答 %llu(待った %llu、いま待つ %u)\n",
              s_iomax, SMB_BIG_POOL >> 20, s_big.used, s_big.max_used, s_big.max_bytes, (unsigned long long)s_big.allocs,
-             (unsigned long long)s_big.fails, (unsigned long long)s_big.yielded, (unsigned long long)s_big_rx,
-             (unsigned long long)s_big_rx_wait, (unsigned long long)s_big_rep_n, (unsigned long long)s_big_rep_wait,
+             (unsigned long long)s_big.fails, (unsigned long long)s_big.yielded, (unsigned long long)s.big_rx,
+             (unsigned long long)s.big_rx_wait, (unsigned long long)s.big_rep_n, (unsigned long long)s.big_rep_wait,
              s_bigw_head != NULL);
     osal_log(OSAL_LOG_INFO, "smb: 写さずに参照で送る応答: %u バイト以上(0 = いつも写す)、送った %llu(%llu バイト)、表が一杯で待った %llu、"
-             "いま ACK を待つ枠 %u\n", s_ref_min, (unsigned long long)s_ref_sent, (unsigned long long)s_ref_bytes,
-             (unsigned long long)s_ref_full, s_ack_n);
+             "いま ACK を待つ枠 %u\n", s_ref_min, (unsigned long long)s.ref_sent, (unsigned long long)s.ref_bytes,
+             (unsigned long long)s.ref_full, ack);
     osal_log(OSAL_LOG_INFO, "smb: 50 us 超えの step で一番長かった部分: 受信 %llu / 処理 %llu / 送信 %llu / 暗号の仕事 %llu / "
              "閉じる確認 %llu / 要求の写し %llu / 準備の始め %llu / 受け付け %llu / 待ちの見回り %llu / 片付け %llu / 接続を閉じる %llu / 部分の外 %llu\n",
              (unsigned long long)s.ov_part[0], (unsigned long long)s.ov_part[1], (unsigned long long)s.ov_part[2],
@@ -949,17 +1459,27 @@ void smb_svc_show(void)
     line[0] = 0;
     for (unsigned k = 0; k < 20u; k++) {
         if (s.pslow[k] == 0) continue;
-        const int w = ksnprintf(line + n, sizeof(line) - n, " %u:%u回/最大%uus", k, s.pslow[k], s.pmax[k]);
+        const int w = ksnprintf(line + n, sizeof(line) - n, " %u:%llu回/最大%lluus", k, (unsigned long long)s.pslow[k], (unsigned long long)s.pmax[k]);
         if (w <= 0 || (uint32_t)w >= sizeof(line) - n) break;
         n += (uint32_t)w;
     }
     osal_log(OSAL_LOG_INFO, "smb: 処理が 30 us 以上(最初のコマンド: 回数 / 最大。19 = 待ちのやり直し):%s\n", n ? line : " なし");
-    osal_log(OSAL_LOG_INFO, "smb: 止まった接続 %u(受信が溜まって 5 秒進まない)、送るものを作れなかった 待ちのやり直し %u 回、"
-             "10 秒を超えて返らない枠 %u\n", s.stuck, s.idle_runs, s.slot_old);
+    osal_log(OSAL_LOG_INFO, "smb: 止まった接続 %llu(受信が溜まって 5 秒進まない)、送るものを作れなかった 待ちのやり直し %llu 回、"
+             "10 秒を超えて返らない枠 %llu\n", (unsigned long long)s.stuck, (unsigned long long)s.idle_runs, (unsigned long long)s.slot_old);
+    for (uint32_t k = 0; k < s_nparts; k++) {   /* 段階 29.5d: 仕事がコアに散っているか */
+        const smb_part_t *const p = &s_part[k];
+        if (p->s.msgs == 0u && p->s.home_run == 0u && p->nlive == 0u && !p->lost) continue;
+        osal_log(OSAL_LOG_INFO, "smb: コア %u の分け前%s: 接続 %u、要求 %llu(プロトコルのコアへ渡した %llu、独占で待った step %llu、続きを後に回した %llu)、"
+                 "渡されて動かした %llu(1 件の最大 %llu us)、枠 %u(最大 %llu)、step の最大 %llu us(50 us 超 %llu)\n", k, p->lost ? "(止まっている)" : "", p->nlive,
+                 (unsigned long long)p->s.msgs, (unsigned long long)p->s.homed, (unsigned long long)p->s.refused, (unsigned long long)p->s.later,
+                 (unsigned long long)p->s.home_run, (unsigned long long)p->s.home_max_us, p->used, (unsigned long long)p->s.used_max,
+                 (unsigned long long)p->s.all_max_us, (unsigned long long)p->s.all_over50);
+    }
     /* 使っている枠の全部(32 個): 枠が尽きて受けられない形を見分ける */
-    for (unsigned i = 0; i < SMB_SLOTS; i++) {
+    for (unsigned i = 0, sn = 0; i < s_nslots && sn < 32u; i++) {
         const smb_slot_t *x = &s_slots[i];
-        if (x->st == SL_FREE) continue;
+        if (x->pid == P_NONE) continue;
+        sn++;
         osal_log(OSAL_LOG_INFO, "smb:   枠 %u: 状態 %d、接続 %u 世代 %u(いまの世代 %u)、持ち主なし %u、コマンド 0x%x、MessageId %llu、"
                  "%llu ms、仕事 %u\n", i, x->st, x->ci, x->gen, s_conns[x->ci].gen, x->orphan, x->cmd,
                  (unsigned long long)x->mid, (unsigned long long)(get_us_from(x->t_get) / 1000u), x->w.kind);
@@ -984,12 +1504,5 @@ void smb_svc_show(void)
 
 void smb_svc_stat_clear(void)
 {
-    s.accepted = s.closed_fin = s.closed_rst = s.closed_bad = s.closed_proto = s.closed_err = 0;
-    s.tx_wait = s.slot_wait = s.conn_slot_wait = s.orphaned = 0;
-    s.all_steps = s.all_over50 = s.all_max_us = 0;
-    s.max_recv_us = s.max_proc_us = s.max_send_us = s.max_work_us = s.work_calls = s.async_runs = 0;
-    kmemset(s.ov_part, 0, sizeof(s.ov_part));
-    kmemset(s.pslow, 0, sizeof(s.pslow));
-    kmemset(s.pmax, 0, sizeof(s.pmax));
-    s_slots_max = s_slots_used;
+    for (uint32_t i = 0; i < s_nparts; i++) kmemset(&s_part[i].s, 0, sizeof(s_part[i].s));
 }

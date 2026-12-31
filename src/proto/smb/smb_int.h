@@ -11,6 +11,7 @@
 /* ---- 大きさ ---- */
 #define SMB_CONNS            1088u /* 1,024 本 + 余り(段階 10、PLAN.md 7.1。セッション・ツリーの表はまだ小さい)*/
 #define SMB_SLOTS            128u   /* 区切り J: 32 では 64 KiB x 32 = 2 MiB しか同時に進まない */
+#define SMB_SLOTS_PER_CORE   32u    /* 段階 29.5d: 枠の数 = max(SMB_SLOTS, コアの数 x これ)*/
 #define SMB_SLOTS_PER_CONN   32u
 /* MaxReadSize / MaxWriteSize / MaxTransactSize。区切り J で 256 KiB(LARGE_MTU)も試したが、1 MiB の write は変わらず
  * (上限は網のコアの 1 本あたりの受信)、1 MiB の read は 3.4 → 3.1 GB/s に下がったので 64 KiB のまま */
@@ -68,6 +69,7 @@ typedef struct {
     uint8_t  park_kind;        /* AW_* */
     uint8_t  park_quiet;       /* 中間応答を送らずに待つ(前の答えも抱えて、済んでからまとめて送る。名前の変更)*/
     uint32_t ai;
+    uint32_t final;            /* やり直し: 0 でなければ、やり直さずにこの状態で答える */
     uint32_t park_oi, park_ogen;
     uint64_t park_key;
     uint64_t park_deadline;    /* 0 = 期限なし(osal_wallclock_ns の値)*/
@@ -144,6 +146,17 @@ typedef struct {
 
 struct smb_slot {
     int       st;
+    /* 段階 29.5d: どのコアで動かすか(説明は smb_svc.c の頭)*/
+    volatile uint32_t at;      /* どちらの側にあるか(smb_svc.c の AT_*)*/
+    uint8_t   pid;             /* 持っている分け前(0xFF = 空き)*/
+    uint8_t   hm;              /* 0 = 接続のコアで動かす、VSEC_HOME = プロトコルのコアで、VSEC_EXCL = そこの独占で(答えができるまで)*/
+    uint8_t   want;            /* SMB2_MOVE のとき: 求める hm */
+    uint8_t   mv;              /* SMB2_MOVE のとき: どこからやり直すか(smb2.c の MV_*)*/
+    uint8_t   mark, fenced;
+    uint8_t   bigw;            /* 応答の置き場を待っている(動かしている分け前 + 1)*/
+    uint32_t  ret;             /* プロトコルのコアから返す結果(smb2_process の戻り値)*/
+    smb_slot_t *hnext;         /* s_home / ret の並び */
+    smb_slot_t *cn, *cp;       /* 接続の持つ枠の並び */
     uint32_t  idx;             /* 枠の表の中の番号(smb_svc_start で決める)*/
     smb_work_t w;
     smb_slot_t *wnext;         /* 仕事の並び */
@@ -190,6 +203,7 @@ struct smb_slot {
 #define SMB_PENDING 0xFFFFFFFFu    /* smb2_process の戻り値: 後で(smb_svc_done)*/
 #define SMB_CLOSE   0xFFFFFFFEu    /* 接続を閉じる */
 #define SMB_FIN     0xFFFFFFFDu    /* 応答はできた。署名 / 暗号の仕上げ(smb2_fin_step)が要る */
+#define SMB_MOVE    0xFFFFFFFCu    /* プロトコルのコアで続ける(段階 29.5d。枠の hm と mv に、どう続けるかが入っている)*/
 /* 受けた要求の準備: 0 = 要らない(すぐ smb2_process)、1 = 要る(smb2_prep_step を 0 が返るまで)、-1 = 閉じる */
 int smb2_prep_begin(smb_slot_t *sl);
 /* 準備 / 仕上げを進める(t0 から budget_us を過ぎたら戻る)。0 = 済み、1 = まだ、-1 = 閉じる(PREP)/ 捨てる(FIN)*/
@@ -205,10 +219,17 @@ void smb_svc_kick(uint32_t ci);                      /* この接続に仕事が
 int  smb_svc_big_rep(smb_slot_t *sl, uint32_t body_need);
 void smb_svc_big_wait(smb_slot_t *sl, uint32_t body_need);
 uint32_t smb_svc_iomax(void);                        /* MaxReadSize / MaxWriteSize */
+void smb_svc_later(smb_slot_t *sl);                  /* 独占の間で続きを始められなかった: 次の step で smb2_resume(sl) する */
+/* 枠の要求を、プロトコルのコアでない所で動かしているか */
+static inline int smb_away(const smb_slot_t *sl) { return sl->pid != 0u && sl->hm == 0u; }
 
 /* smb_svc.c → smb2.c */
 /* 要求を処理する。戻り値 = SMB_PENDING / SMB_CLOSE / 0(答えない)/ 1(rep_off / rep_len に応答を作った)*/
 uint32_t smb2_process(smb_slot_t *sl);
+uint32_t smb2_home(smb_slot_t *sl);          /* 渡された要求(SMB_MOVE)を、プロトコルのコアで続ける。戻り値は smb2_process と同じ */
+void smb2_slot_end(smb_slot_t *sl);          /* 枠を空ける前に */
+void smb2_slot_lost(smb_slot_t *sl);         /* 止まったコアの枠: やり直しの途中だった待つ要求を捨てる */
+void smb2_cmem(void *cmem, uint32_t nslots); /* 枠ごとの表(kcmem.h の cmem_t *)*/
 void smb2_conn_open(uint32_t ci, uint32_t gen);
 void smb2_conn_gone(uint32_t ci, uint32_t gen);
 
@@ -216,6 +237,11 @@ void smb2_conn_gone(uint32_t ci, uint32_t gen);
  * FS へ出し、完了で smb2_resume(sl) を呼ぶ */
 #define SMB2_DONE  0
 #define SMB2_ASYNC 1
+#define SMB2_MOVE  3   /* ここでは進められない: プロトコルのコアで、いまの要求(か続き)を始めからやり直す。外から見える変更をする前に返すこと */
+static inline int smb_want(smb_slot_t *sl, uint32_t w) { sl->want = (uint8_t)w; return SMB2_MOVE; }
+void smb_st_sum(void *out, const void *in, size_t one);   /* コアごとの統計(uint64_t の並び)の合計 */
+void smb2_file_notify_parked(uint32_t oi, uint32_t ogen);
+void smb2_file_leave(void);   /* このコアが持っているファイルの区画のロックを放す(要求 1 つを進め終えたとき)*/
 #define SMB2_PARK  2   /* 待ちに回す(sl->r.park_* を置いてから返す。中間応答 STATUS_PENDING を送り、枠を放す)*/
 int  smb2_file_dispatch(smb_slot_t *sl, uint16_t cmd);
 /* 待ちの表からのやり直し(sl->r.ai != 0)。戻り値は smb2_file_dispatch と同じ(SMB2_PARK = まだ待つ)*/

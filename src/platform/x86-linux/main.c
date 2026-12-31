@@ -914,6 +914,11 @@ static void smb_cmd(const char *arg)
         uart_printf("smb: 受信のリングに留める WRITE = %u バイト以上(0 = 留めない、写す)\n", smb_svc_hold_min());
         return;
     }
+    if (!strcmp(a1, "home")) {   /* 段階 29.5d: 全部の要求をプロトコルのコアの独占の中で動かす(調べと比べのため)*/
+        if (a2[0]) smb2_set_all_home(!strcmp(a2, "on"));
+        uart_printf("smb: 全部の要求をプロトコルのコアで = %s\n", smb2_all_home() ? "on" : "off");
+        return;
+    }
     if (!strcmp(a1, "holdwrap")) {   /* 区切り O: 受信のリングの端で折り返す WRITE も留める(0 = 写す)*/
         if (a2[0]) smb_svc_set_hold_wrap((uint32_t)strtoul(a2, NULL, 0));
         uart_printf("smb: 端で折り返す WRITE も留める = %u\n", smb_svc_hold_wrap());
@@ -976,7 +981,7 @@ static void smb_cmd(const char *arg)
         smb2_set_signing_required(!strcmp(a2, "on"));
         uart_printf("smb: 署名の必須 %s\n", !strcmp(a2, "on") ? "on" : "off");
     } else if (!strcmp(a1, "drop")) {
-        uart_printf("smb: 接続を %u 本閉じた\n", smb_svc_drop());
+        uart_printf("smb: 接続 %u 本を閉じる\n", smb_svc_drop());
     } else if (!strcmp(a1, "clear")) {
         smb_svc_stat_clear();
     } else {
@@ -1770,10 +1775,11 @@ static void dispatch(char *line)
         else if (!strncmp(arg, "stat clear", 10)) nlm_stat_clear();
         else { nlm_show(); rpc_clnt_show(); }
     } else if (!strcmp(line, "vpart")) {
-        /* vpart [show] | set <区画の数 1〜64> | shake <1 秒に渡す組の数。0 = 止める>(段階 29.4)*/
+        /* vpart [show] | set <区画の数 1〜64> | shake <1 秒に渡す組の数。0 = 止める> | nolock <0|1>(段階 29.4。nolock は陰性対照)*/
         if (!strncmp(arg, "set", 3)) {
             if (vpart_set((uint32_t)strtoul(arg + 3, NULL, 0)) < 0) uart_printf("vpart: 1〜%u\n", VPART_MAX);
         } else if (!strncmp(arg, "shake", 5)) part_shake((uint32_t)strtoul(arg + 5, NULL, 0));
+        else if (!strncmp(arg, "nolock", 6)) { extern int g_vpart_nolock; g_vpart_nolock = atoi(arg + 6); uart_printf("vpart: ロックを取らない = %d(陰性対照)\n", g_vpart_nolock); }
         vpart_show();
     } else if (!strcmp(line, "parttest")) {
         /* parttest <seed> <回数> <スレッド> [neg]: 状態の表を区画ごとに別のスレッドから同時に触る(段階 29.4)*/
@@ -1937,6 +1943,7 @@ static void cmem_walk(cmem_t *m, size_t *net)
     kpar_cmem(m);
     krb5_ap_cmem(m);
     rpc_svc_cmem(m);
+    smb_svc_cmem(m);
     ts_cmem(m);
     net_buf_cmem(m);
     icmp_cmem(m);

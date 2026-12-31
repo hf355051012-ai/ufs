@@ -187,6 +187,7 @@ static void c0_restart(void)
     vsec_set_watched(0);   /* 次に見張るのは、コア 0 が戻ってから */
     /* 起動し直したのと同じに見せる */
     rpc_svc_reboot();
+    smb_svc_reboot();
     nfs3_reboot();
     nfs4_reboot();
     nlm_reboot();
@@ -250,6 +251,7 @@ static job_result_t c0_step(job_t *self)
         if (g_net_core_lost_hook) g_net_core_lost_hook(0u, me, 0);
         /* 2. ほかのコアの接続の処理を止める(段階 29.5b)。止まってから、全部の接続を打ち切らせる(C0_DRAIN)3. FS の送り手を移し、ノード 0 を引き継がせる */
         rpc_svc_quiesce();
+        smb_svc_quiesce();
         s_c0.aborted = 0;
         if (fs_node_core0_lost(me) != 0) uart_printf("[!] core0: FS のノードが 1 つだけ(送り手を移せない)\n");
         {
@@ -262,7 +264,7 @@ static job_result_t c0_step(job_t *self)
     case C0_DRAIN: {
         /* 4. 打ち切りと、古い操作が全部終わるのを待つ(どちらもプロトコルの領域を書く)*/
         vfs_gate_pass();   /* delegation の門の答えを待つ操作を通す(答えるのは止まったコア。delegation は立て直しで全部なくなる)*/
-        if (!s_c0.aborted && rpc_svc_quiesced()) { (void)tcpq_abort_all(); s_c0.aborted = 1; }
+        if (!s_c0.aborted && rpc_svc_quiesced() && smb_svc_quiesced()) { (void)tcpq_abort_all(); s_c0.aborted = 1; }
         const int a = s_c0.aborted && tcpq_abort_settled(), f = fs_node_core0_drained();
         if (a && f) {
             uart_printf("[コア 0 の引き継ぎ] 接続の打ち切りとノード 0 の引き継ぎが済んだ(%llu ms)。プロトコルの領域を戻す\n",

@@ -1405,8 +1405,6 @@ static void part_core_lost(unsigned d)
     if (d == 0u || d >= s_nparts) return;   /* コア 0 は core0.c が全部を立て直す */
     for (unsigned x = 1; x < s_nparts; x++) if (s_adopt[x] == d + 1u) { s_adopt[x] = me; s_part[x].rec = 0; s_part[x].rec_round = s_round; }
     if (s_adopt[d] == 0u) __atomic_add_fetch(&s_nadopt, 1u, __ATOMIC_ACQ_REL);
-    vfs_core_lost(d);
-    vsec_core_lost(d);   /* 状態を書いている途中で止まっていれば、core0.c が全部を立て直す(段階 29.5c)*/
     s_part[d].rec = 0;
     s_part[d].rec_round = s_round;
     __atomic_store_n(&s_part[d].lost, 1u, __ATOMIC_RELEASE);
@@ -1542,7 +1540,8 @@ static int parts_start(void)
     for (uint32_t i = 0; i < s_nslots; i++) s_slots[i].pid = P_NONE;
     kbig_init(&s_big, s_big_mem, RPC_SVC_BIG_POOL, RPC_SVC_BIG_SHIFT, s_big_map, sizeof(s_big_map) / 8u);
     s_big_init = 1;
-    g_tcpq_core_lost_hook = part_core_lost;
+    tcpq_on_core_lost(vpart_net_core_lost);
+    tcpq_on_core_lost(part_core_lost);
     for (uint32_t i = s_nparts; i-- > 0u;) {
         svc_part_t *const p = &s_part[i];
         p->id = (uint8_t)i;
