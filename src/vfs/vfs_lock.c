@@ -449,3 +449,31 @@ void vfs_lock_foreach(int (*fn)(const vfs_lkey_t *k, const vfs_lconf_t *l, void 
         if (fn(&l->key, &c, arg)) return;
     }
 }
+
+/* ---- コア 0 の停止の間、相方の客のロックをよけておく(段階 29.6b)---- */
+static struct { vfs_lkey_t key; uint64_t owner, start, end; uint32_t type; } s_keep[VFS_LOCKS] VFS_KEEP;
+static uint32_t s_nkeep VFS_KEEP, s_nkeep_own VFS_KEEP;
+uint32_t vfs_lock_keep_own(void) { return s_nkeep_own; }
+int vfs_lock_keep_save(uint32_t *pos)
+{
+    if (*pos == 0u) s_nkeep = s_nkeep_own = 0;
+    for (uint32_t n = 0; n < 8u && *pos < VFS_LOCKS / 64u; n++, (*pos)++)
+        for (uint64_t m = s_used[*pos]; m; m &= m - 1u) {
+            const uint32_t i = *pos * 64u + (uint32_t)__builtin_ctzll(m);
+            const lk_t *const l = &s_lk[i];
+            if (!l->in_use) continue;
+            if (!(l->owner & VFS_LOWN_PEER)) { s_nkeep_own++; continue; }
+            s_keep[s_nkeep].key = l->key;
+            s_keep[s_nkeep].owner = l->owner;
+            s_keep[s_nkeep].start = l->start;
+            s_keep[s_nkeep].end = l->end;
+            s_keep[s_nkeep++].type = l->type;
+        }
+    return *pos >= VFS_LOCKS / 64u;
+}
+int vfs_lock_keep_back(uint32_t *pos)
+{
+    for (uint32_t n = 0; n < 32u && *pos < s_nkeep; n++, (*pos)++)
+        (void)vfs_lock_set(&s_keep[*pos].key, s_keep[*pos].owner, s_keep[*pos].type, s_keep[*pos].start, s_keep[*pos].end, NULL);
+    return *pos >= s_nkeep;
+}

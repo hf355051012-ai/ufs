@@ -2983,6 +2983,12 @@ int fs_node_sub_ready(unsigned sub_core)
     }
     return 0;
 }
+/* FS を 1 つも載せていないコントローラ(2 台構成の、所有者でない側)でも、送り手を立ててコア 0 の停止に備える(段階 29.6b)。0 = できた */
+int fs_node_idle_ready(void)
+{
+    if (s_nn <= 1u && s_cfg_n > 1u && !fs_node_others(NULL)) s_nn = s_cfg_n;
+    return s_nn > 1u ? fs_node_sub_ready(0u) : -VFS_EINVAL;
+}
 /* ノード 0 の mount が終わった */
 void fs_node_start(fs_t *fs0)
 {

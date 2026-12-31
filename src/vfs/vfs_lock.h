@@ -49,6 +49,11 @@ uint32_t vfs_lock_release_if(int (*pred)(uint64_t owner, void *arg), void *arg);
 /* 区画 part の分だけ(段階 29.4。その区画を受け持つコアが呼ぶ)*/
 uint32_t vfs_lock_release_part(uint32_t part, int (*pred)(uint64_t owner, void *arg), void *arg);
 void vfs_lock_clear(void);
+/* 段階 29.6b: コア 0 の停止の立て直しの間、相方の客のロックをよけておく。save = 像へ戻す前、back = 戻した後。区切って進む(1 = 終わった)。
+ * 初めに pos = 0 で呼ぶ */
+int  vfs_lock_keep_save(uint32_t *pos);
+int  vfs_lock_keep_back(uint32_t *pos);
+uint32_t vfs_lock_keep_own(void);   /* よけた時に、自分の客が持っていたロックの数 */
 uint32_t vfs_lock_count(void);
 /* 持ち主がこのファイルに持っているか(試験・表示用)*/
 int  vfs_lock_held(const vfs_lkey_t *k, uint64_t owner, uint64_t start, uint64_t end, uint32_t type);

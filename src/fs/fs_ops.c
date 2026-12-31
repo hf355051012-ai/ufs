@@ -3673,9 +3673,12 @@ int vfs_submit(vfs_fs_t id, vfs_op_t *op)
 int vfs_fwd_committed(vfs_fs_t id, uint64_t tag)
 {
     if (id >= FS_MAX_MOUNTS || tag == 0) return 0;
-    const fs_t *fs = &g_fs[id];
-    const uint32_t n = fs->fwd_done_n < FS_FWD_DONE ? fs->fwd_done_n : FS_FWD_DONE;
-    for (uint32_t i = 0; i < n; i++) if (fs->fwd_done[i] == tag) return 1;
+    for (uint32_t k = 0; k < (id < FS_SHS ? g_fs_sz.nodes : 1u); k++) {   /* 段階 29.6b: 止まったノードのジャーナルは、載せ直したノードが再生する */
+        const fs_t *fs = k == 0u ? &g_fs[id] : g_fs_sh[id].fsn[k];
+        if (fs == NULL) continue;
+        const uint32_t n = fs->fwd_done_n < FS_FWD_DONE ? fs->fwd_done_n : FS_FWD_DONE;
+        for (uint32_t i = 0; i < n; i++) if (fs->fwd_done[i] == tag) return 1;
+    }
     return 0;
 }
 

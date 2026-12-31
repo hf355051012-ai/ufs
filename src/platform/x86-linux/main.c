@@ -527,6 +527,13 @@ static void dc_takeover(void)
                 (unsigned long long)((timer_now() - t0) * 1000ull / timer_freq()));
 }
 
+/* 殻と同じコアで回す(初めは main のループ、コア 0 が止まった後は殻のジョブ。段階 29.6b)*/
+static void dc_tick(void)
+{
+    if (vfs_fwd_takeover_wanted() || s_ctl_req || (s_dc_peer_ip && !s_dc_ip_taken && vfs_fwd_peer_dead())) dc_takeover();
+    dc_garp_tick();
+}
+
 /* 段階 17.1c: 2 つ目からの FS。nfs vol <名前> <ボリューム 2..> [MiB] [fresh] で mount して /<名前> にエクスポートし(接続元と sec= は
  * /ufs と同じ)、smb share <名前> で共有に足す。nfs unvol <名前> で外して下ろす */
 static struct { char name[32]; int exp, share; ufs_fs_t fs; } s_xvol[3];
@@ -1528,6 +1535,7 @@ static void dispatch1(char *line)
             uart_printf("[試験] core%u を、状態を書いている途中の %lu 個目の点で止める(0 = やめる)\n", c, n);
             vundo_stop_at(c, (uint32_t)n, NULL);
         }
+        else if (strstr(arg, "ntb")) { uart_printf("[試験] core%u を、NTB の錠を持ったところで止める\n", c); dc_ntb_test_die(c); }
         else if (strstr(arg, "sec")) { uart_printf("[試験] core%u を、状態を書いている途中で止める\n", c); g_vsec_stop = c; }
         else { uart_printf("[試験] core%u を止める\n", c); smp_core_halt(c); }
     }
@@ -1545,6 +1553,7 @@ static void dispatch1(char *line)
         if (!*arg || c >= smp_ncores() || !smp_core_halted(c)) uart_printf("coreback: core%u は止まっていない\n", c);
         else if (smp_core_resume(c) != 0) uart_printf("coreback: core%u が動き出さない\n", c);
         else {
+            dc_ntb_test_die(~0u);   /* 起きなかった試験の停止を取り消す */
             const blk_ops_t *bo = blk_emul_ops();
             if (bo && bo->core_unfence) bo->core_unfence(c);   /* ブロック側の締め出しを外す(FS のノードが戻ってくる前に)*/
             const int net = (g_net_mt_cores > 1u && net_core_in(c)) ? net_core_back(c) : -1;
@@ -1558,6 +1567,7 @@ static void dispatch1(char *line)
     else if (!strcmp(line, "core0stop")) {   /* 段階 12: コア 0 を止める試験。core0stop [lock](lock = 網のコアと分け合うロックを持ったまま)*/
         if (smp_core_index() != 0u) uart_printf("core0stop: core0 はもう止まっている(殻は core%u)\n", smp_core_index());
         else if (strstr(arg, "lock")) tcp_test_stop_holding_lock();
+        else if (strstr(arg, "ntb")) { uart_printf("[試験] core0 を、NTB の錠を持ったところで止める\n"); uart_flush(); dc_ntb_test_die(0u); }
         else { uart_printf("[試験] core0 を止める\n"); uart_flush(); smp_core_halt(0u); }
     }
     else if (!strcmp(line, "netcore")) {   /* 段階 12: 見張りの状態。netcore deadms <ms> / lockms <ms> で変える */
@@ -1643,6 +1653,11 @@ static void dispatch1(char *line)
             nofix = atoi(arg + 5);
             vfs_fwd_set_test(hold, nofix);
             uart_printf("fwd: nofix %d(1 = 陰性対照: 確定済みの出し直しを直さない)\n", nofix);
+            return;
+        }
+        else if (!strncmp(arg, "noresync", 8)) {
+            vfs_fwd_set_noresync(atoi(arg + 8));
+            uart_printf("fwd: コア 0 を立て直した後に相方と合わせ直%s\n", atoi(arg + 8) ? "さない(陰性対照)" : "す");
             return;
         }
         vfs_fwd_show();
@@ -1940,8 +1955,7 @@ static void run_shell(void)
         if (s_stop_sig) app_shutdown(s_stop_sig == SIGINT ? "SIGINT" : s_stop_sig == SIGTERM ? "SIGTERM" : "SIGHUP", 0);
         if (r == 0 && !in_tty) app_shutdown("標準入力が閉じた", 0);
         job_scheduler_tick();
-        if (vfs_fwd_takeover_wanted() || s_ctl_req || (s_dc_peer_ip && !s_dc_ip_taken && vfs_fwd_peer_dead())) dc_takeover();   /* 段階 13.4 */
-        dc_garp_tick();
+        dc_tick();
         /* tcp_poll(): 受信に加えて、時間で進む TCP の処理(待たずに閉じた接続の FIN の再送・FIN_WAIT_2 の
          * 時間切れ、TIME_WAIT の掃除など)も回す。net_poll_all_and_dispatch() だけでは進まない。 */
         if (s_nic) {
@@ -1964,6 +1978,9 @@ static job_result_t shell_job_step(job_t *self)
     char *const line = s_sh_line;
     size_t len = s_sh_len;
     static uint64_t t_in;
+    job_tick_reenter_begin();   /* 引き継ぎの mount はスケジューラを回して待つ */
+    dc_tick();
+    job_tick_reenter_end();
     if (t_in != 0u && get_us_from(t_in) < 1000u) return JOB_WAITING;
     t_in = timer_now();
     unsigned char ch;

@@ -39,6 +39,10 @@
 #include "smb2.h"
 #include "rpc_svc.h"
 #include "vfs_part.h"
+#include "vfs_fwd.h"
+#include "vfs_lock.h"
+#include "vfs_share.h"
+#include "dc_ntb.h"
 #define VUNDO_SELF
 #include "vfs_undo.h"
 
@@ -60,7 +64,31 @@ void shell_start_on(unsigned core);   /* main.c */
 
 volatile uint32_t g_core0_dead_ms = 500u;
 
-enum { C0_OFF, C0_WATCH, C0_HALT, C0_DRAIN, C0_RESTORE, C0_DONE, C0_FAIL };
+enum { C0_OFF, C0_WATCH, C0_HALT, C0_DRAIN, C0_SAVE, C0_RESTORE, C0_BACK, C0_DONE, C0_FAIL };
+
+/* 1 つだけの仕事(装置に 1 つ、または 1 つのコアだけが持つ状態を触るジョブ)の表(段階 29.6b)。コア 0 が止まれば立て直すコアへ、
+ * コア 0 が戻ればコア 0 へ、全部を同じコアへ移す。**コア 0 に固定するジョブを足したら、ここにも足す**(足し忘れると、コア 0 が止まった後に
+ * 動かないままになる。起動の時に数えて照らす = core0_arm)。when = いつ移すか */
+enum { ON_HALT, ON_FS_MOVED, ON_RESTART };
+static const struct { const char *name; uint8_t when; } s_single[] = {
+    { "uart-drain", ON_HALT },        /* 出力 */
+    { "dc-ntb",     ON_HALT },        /* 相方との繋がり(NTB の模擬)。受けたものは立て直すまで渡さない(dc_ntb_hold)*/
+    { "dc-mirtest", ON_HALT },        /* 試験 */
+    { "fs-sub",     ON_FS_MOVED },    /* FS への送り手 0(fs_node_core0_lost の後)*/
+    { "rpc-tcp",    ON_RESTART }, { "rpc-clnt", ON_RESTART }, { "nlm",     ON_RESTART },
+    { "nfs4",       ON_RESTART }, { "smb-tcp",  ON_RESTART }, { "vfs-fwd", ON_RESTART },
+    { "shell",      ON_RESTART },     /* 初めの殻は main のループ(shell_start_on が作る)*/
+};
+#define N_SINGLE (sizeof(s_single) / sizeof(s_single[0]))
+/* when < 0 = コア 0 へ戻すとき: 送り手のほか全部。送り手は同じ名前のものがコアごとにあるので、0 番だけを fs_node_sub_move が移す(名前で
+ * 移すと、役のコア自身の送り手までコア 0 へ移り、そのコアの接続の操作が返らなくなった)*/
+static unsigned single_move(unsigned from, unsigned to, int when)
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < N_SINGLE; i++)
+        if (when < 0 ? s_single[i].when != ON_FS_MOVED : s_single[i].when == when) n += job_repin_halted(from, to, &s_single[i].name, 1u);
+    return n;
+}
 
 static struct {
     int st;
@@ -80,6 +108,8 @@ static struct {
     uint64_t t_hb, t_check, t_detect, t_halt, t_drain, t_log;
     /* 戻す */
     uint32_t pos, k;
+    uint32_t kpos;              /* 相方の客のロック・予約をよける / 戻す位置(段階 29.6b)*/
+    int kst;
     int aborted;                /* 全部の接続に打ち切りを頼んだ */
     uint32_t wrote, zeroed;
     uint64_t steps, max_us, over50;
@@ -186,14 +216,29 @@ static int c0_restore_step(void)
     return s_c0.pos >= s_c0.npg;
 }
 
-static void c0_restart(void)
+/* 戻し終えた: 残りの端を戻し、区画を初めの形に。まだ誰もプロトコルの領域を触らない(サービスは止めてある)*/
+static void c0_restored(void)
 {
     if (s_c0.head_n) memcpy(__start_ufs_pbss, s_c0.head, s_c0.head_n);
     if (s_c0.tail_n) memcpy(s_c0.pa + (size_t)s_c0.npg * C0_PG, s_c0.tail, s_c0.tail_n);
     for (unsigned i = 0; i < 3u; i++) if (s_c0.sec[i].n) memcpy(s_c0.sec[i].a, s_c0.sec[i].copy, s_c0.sec[i].n);
-    const unsigned me = s_c0.core;
     vsec_reboot();
     vsec_set_watched(0);   /* 次に見張るのは、コア 0 が戻ってから */
+}
+
+/* 相方の客のロック・予約をよける(save)/ 戻す。1 step に少しずつ。1 = 終わった */
+static int c0_keep_step(int save)
+{
+    const int done = s_c0.kst == 0 ? (save ? vfs_lock_keep_save(&s_c0.kpos) : vfs_lock_keep_back(&s_c0.kpos))
+                                   : (save ? vfs_share_keep_save(&s_c0.kpos) : vfs_share_keep_back(&s_c0.kpos));
+    if (!done) return 0;
+    s_c0.kpos = 0;
+    return ++s_c0.kst == 2;
+}
+
+static void c0_restart(void)
+{
+    const unsigned me = s_c0.core;
     /* 起動し直したのと同じに見せる */
     rpc_svc_reboot();
     smb_svc_reboot();
@@ -202,9 +247,10 @@ static void c0_restart(void)
     nlm_reboot();
     smb2_reboot();
     const unsigned nu = udp_rebind_core(0u, me);
-    static const char *const names[] = { "rpc-tcp", "rpc-clnt", "nlm", "nfs4", "smb-tcp" };
-    const unsigned nj = job_repin_halted(0u, me, names, sizeof(names) / sizeof(names[0]));
     fs_node_core0_resume();
+    vfs_fwd_reboot(vfs_lock_keep_own());   /* 相方と合わせ直してから転送を始める(段階 29.6b)*/
+    const unsigned nj = single_move(0u, me, ON_RESTART);
+    dc_ntb_hold(0);
     shell_start_on(me);
     const uint64_t ms = get_us_from(s_c0.t_detect) / 1000u;
     uart_printf("[コア 0 の引き継ぎ] core%u でプロトコルを立て直した(心拍が止まってから %llu ms。戻したページ %u・0 にしたページ %u、"
@@ -251,10 +297,8 @@ static job_result_t c0_step(job_t *self)
         }
         /* 1. 切り離す(出力・ブロック側の完了の返し先・コア 0 の TCP)*/
         uart_core_lost(0u);
-        {
-            static const char *const n1[] = { "uart-drain" };
-            (void)job_repin_halted(0u, me, n1, 1u);
-        }
+        dc_ntb_hold(1);
+        (void)single_move(0u, me, ON_HALT);
         blk_emul_exec_lost(0u, me);
         blk_emul_set_done_core(me);
         if (net_core0_take(me) != 0) {   /* コア 0 も受信を見ていれば(段階 29.5e)、受信キューごと引き継ぐ */
@@ -266,10 +310,7 @@ static job_result_t c0_step(job_t *self)
         smb_svc_quiesce();
         s_c0.aborted = 0;
         if (fs_node_core0_lost(me) != 0) uart_printf("[!] core0: FS のノードが 1 つだけ(送り手を移せない)\n");
-        {
-            static const char *const n2[] = { "fs-sub" };
-            (void)job_repin_halted(0u, me, n2, 1u);
-        }
+        (void)single_move(0u, me, ON_FS_MOVED);
         s_c0.t_drain = s_c0.t_log = t0;
         s_c0.st = C0_DRAIN;
         break;
@@ -281,8 +322,10 @@ static job_result_t c0_step(job_t *self)
         if (a && f) {
             uart_printf("[コア 0 の引き継ぎ] 接続の打ち切りとノード 0 の引き継ぎが済んだ(%llu ms)。プロトコルの領域を戻す\n",
                         (unsigned long long)(get_us_from(s_c0.t_drain) / 1000u));
-            s_c0.pos = s_c0.k = s_c0.wrote = s_c0.zeroed = 0;
-            s_c0.st = C0_RESTORE;
+            s_c0.pos = s_c0.k = s_c0.wrote = s_c0.zeroed = s_c0.kpos = 0;
+            s_c0.kst = 0;
+            vfs_fwd_lost();   /* 相方から頼まれて終わっていた操作の結果を残す(段階 29.6b)*/
+            s_c0.st = C0_SAVE;
             break;
         }
         if (get_us_from(s_c0.t_log) >= 1000000u) {
@@ -297,8 +340,17 @@ static job_result_t c0_step(job_t *self)
         }
         break;
     }
+    case C0_SAVE:
+        if (c0_keep_step(1)) s_c0.st = C0_RESTORE;
+        break;
     case C0_RESTORE:
-        if (c0_restore_step()) {   /* この step だけは 50 us を超える(75 us 前後。止まったときだけなので例外とする)*/
+        if (!c0_restore_step()) break;
+        c0_restored();
+        s_c0.kst = 0;
+        s_c0.st = C0_BACK;
+        break;
+    case C0_BACK:
+        if (c0_keep_step(0)) {   /* この step だけは 50 us を超える(75 us 前後。止まったときだけなので例外とする)*/
             c0_restart();
             s_c0.st = C0_DONE;
         }
@@ -308,8 +360,7 @@ static job_result_t c0_step(job_t *self)
         {
             /* コア 0 が戻った(段階 12、2026-12-13)。プロトコルの状態はそのまま使えるので、立て直さずにジョブごとコア 0 へ戻す。
              * 移すものは全部このコアのジョブなので、この step の間はどれも走っていない(step の途中のものは無い)*/
-            static const char *const names[] = { "rpc-tcp", "rpc-clnt", "nlm", "nfs4", "smb-tcp", "shell", "uart-drain" };
-            const unsigned nj = job_repin_halted(me, 0u, names, sizeof(names) / sizeof(names[0]));
+            const unsigned nj = single_move(me, 0u, -1);
             fs_node_sub_move(0u);
             const unsigned nu = udp_rebind_core(me, 0u);
             blk_emul_set_done_core(0u);
@@ -362,16 +413,28 @@ static void c0_role_lost(unsigned d)
     uart_printf("[コア 0 の引き継ぎ] 見張る役を移せるコアがない(コア 0 が止まれば相手のコントローラへ切り替える)\n");
 }
 
+/* コア 0 に固定したジョブで、表にも、コアごとにあって別に引き継ぐものにも無い名前を知らせる(表への足し忘れ。dc-ntb と vfs-fwd がそうだった)*/
+static void c0_name_check(const char *name, void *arg)
+{
+    static const char *const percore[] = { "fs-node", "kpar", "blk-emul", "blk-emul-self", "blk-emul-done", "tcpq", "core0-watch", "fs-sub" };
+    (void)arg;
+    for (unsigned i = 0; i < N_SINGLE; i++) if (!strcmp(name, s_single[i].name)) return;
+    for (unsigned i = 0; i < sizeof(percore) / sizeof(percore[0]); i++) if (!strcmp(name, percore[i])) return;
+    uart_printf("[!] core0: コア 0 のジョブ %s は、コア 0 が止まると動かない(1 つだけの仕事の表に無い)\n", name);
+}
+
 /* `core0 arm [コア]`: 像を取り、見張りを置く */
 int core0_arm(unsigned core)
 {
     if (s_c0.st != C0_OFF) { uart_printf("core0: もう見張っている(core%u)\n", s_c0.core); return -1; }
+    if (fs_node_count() < 2u) (void)fs_node_idle_ready();   /* FS を載せていない(2 台構成の、所有者でない側)*/
     if (fs_node_count() < 2u) { uart_printf("core0: FS のノードが 2 つ以上のときだけ(fs nodes)\n"); return -1; }
     if (core == 0u) core = fs_node_cfg_core(1);
     if (core == 0u || core >= smp_ncores()) { uart_printf("core0: 立て直す役のコア %u が使えない\n", core); return -1; }
     if (net_core_in(0u) && !net_core_in(core)) { uart_printf("core0: 役のコア %u が受信を見ていない(コア 0 の受信キューを引き継げない)\n", core); return -1; }
     if (tcpq_live() != 0u) { uart_printf("core0: 接続が %u 本ある。客が繋ぐ前(設定を終えた直後)に取ること\n", tcpq_live()); return -1; }
     if (c0_snapshot() != 0) return -1;
+    job_pinned_each(0u, c0_name_check, NULL);
     s_c0.core = core;
     s_c0.t_hb = s_c0.t_check = 0;
     s_c0.st = C0_WATCH;
@@ -388,7 +451,7 @@ int core0_arm(unsigned core)
 
 void core0_show(void)
 {
-    static const char *const st[] = { "見張っていない", "見張っている", "止めている", "流し切りを待つ", "戻している", "立て直した", "失敗" };
+    static const char *const st[] = { "見張っていない", "見張っている", "止めている", "流し切りを待つ", "相方の客の状態をよけている", "戻している", "相方の客の状態を戻している", "立て直した", "失敗" };
     uart_printf("core0: %s(役 core%u、止まりの判定 %u ms)、像 %u ページ、step %llu 回(最大 %llu us(段階 %u → %u)、50 us 超え %llu)\n",
                 st[s_c0.st], s_c0.core, (unsigned)g_core0_dead_ms, s_c0.nsnap, (unsigned long long)s_c0.steps,
                 (unsigned long long)s_c0.max_us, s_c0.max_st / 10u, s_c0.max_st % 10u, (unsigned long long)s_c0.over50);

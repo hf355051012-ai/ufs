@@ -222,6 +222,15 @@ unsigned job_repin_halted(unsigned from, unsigned to, const char *const *names, 
     return moved;
 }
 
+/* core に固定した名前のあるジョブを順に渡す(段階 29.6b。core0.c の表の照らし)*/
+void job_pinned_each(unsigned core, void (*fn)(const char *name, void *arg), void *arg)
+{
+    for (uint32_t i = 0; i < s_job_n; i++) {
+        const job_t *j = &s_jobs[i];
+        if (j->in_use && j->pinned_core == (int)core && j->name != NULL) fn(j->name, arg);
+    }
+}
+
 void job_discard_halted(job_t *job)
 {
     if (!job) return;

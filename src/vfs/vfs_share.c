@@ -396,3 +396,32 @@ void vfs_share_exec(vfs_op_t *op)
     vsec_excl_end();
     (void)vsec_wanted();
 }
+
+/* ---- コア 0 の停止の間、相方の客の予約をよけておく(段階 29.6b。この表の項目は全部、相方の客のもの)---- */
+static struct { vfs_lkey_t key; uint64_t owner; uint32_t access, deny; } s_keep[VFS_SHARES] VFS_KEEP;
+static uint32_t s_nkeep VFS_KEEP;
+int vfs_share_keep_save(uint32_t *pos)
+{
+    if (*pos == 0u) s_nkeep = 0;
+    for (uint32_t n = 0; n < 8u && *pos < VFS_SHARES / 64u; n++, (*pos)++)
+        for (uint64_t m = s_used[*pos]; m; m &= m - 1u) {
+            const sh_t *const s = &s_sh[*pos * 64u + (uint32_t)__builtin_ctzll(m)];
+            if (s->grp == 0u) continue;
+            s_keep[s_nkeep].key = s->key;
+            s_keep[s_nkeep].owner = s->owner;
+            s_keep[s_nkeep].access = s->access;
+            s_keep[s_nkeep++].deny = s->deny;
+        }
+    return *pos >= VFS_SHARES / 64u;
+}
+int vfs_share_keep_back(uint32_t *pos)
+{
+    if (*pos == 0u) { init(); vfs_dir_deleg_clear(VFS_DD_PEER); }   /* FS の側の数えは add がもう一度足す */
+    for (uint32_t n = 0; n < 32u && *pos < s_nkeep; n++, (*pos)++) {
+        const vfs_lkey_t k = s_keep[*pos].key;
+        const uint32_t lp = vpart_flock(&k), i = add(&k, s_keep[*pos].owner);
+        if (i != NONE) { s_sh[i].access = s_keep[*pos].access; s_sh[i].deny = s_keep[*pos].deny; }
+        vpart_funlock(lp);
+    }
+    return *pos >= s_nkeep;
+}

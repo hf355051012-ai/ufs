@@ -5,6 +5,16 @@
  * 受ける側で枠が足りないことが起きない)。メッセージの頭の gen で、前の使い方の残りを見分ける。
  * 送るのはジョブ(pump)だけで、送れなければ(BLK_EBUSY / 相方が居ない)次の step で続ける。1 step に送るのは数個まで
  * (64 KiB を 2 回写すので、50 us の内に収める)。
+ *
+ * 合わせ直し(段階 29.6b): コア 0 が止まると、プロトコルの層は設定を終えた時点の像へ戻る。頼む側の状態(枠・待ちの列)は客の要求と一緒に
+ * 消えるが、相方は消えたことを知らない。そこで、立て直した側は M_RESET(番号は立て直しごとに新しい)を送り、M_RESETA が返るまで操作の
+ * メッセージを捨て、新しい操作を始めない。受けた相方は、
+ *   - 頼まれて実行中の操作を答えない印にし、頼んだ側の客のロック・共有の予約を外す(客は grace の間に取り戻す)。実行中が無くなってから
+ *     M_RESETA を返す(古い書きが新しい操作の後に入らないように)。
+ *   - 自分が頼んでいた操作を、同じ枠・同じ番号(tag)のまま頼んだ順に頭から送り直す(again)。受ける側の枠(VFS_KEEP = 像へ戻さない)に
+ *     その番号の結果が残っていれば、実行せずに答えだけを返す。結果は無いが FS が確定していたもの(vfs_fwd_committed)は、もう一度
+ *     行って「もう済んでいた」誤りを成功に直す(段階 13.4 の出し直しと同じ)。
+ * 立て直した側の客がロックを持っていた間は、その客が取り戻すまで相方も grace に入る(M_RESET の ino = 1。終わりは M_GREND)。
  */
 #include "vfs_fwd.h"
 #include "vfs_lock.h"
@@ -35,7 +45,7 @@ int  fs_ops_gate_take(vfs_op_t *op);
 void fs_ops_gate_release(vfs_op_t *op);
 void fs_ops_proto_hook(uint64_t fsid, uint64_t ino, uint32_t origin);   /* プロトコルの口へだけ渡す */
 
-enum { M_OP = 0x46570001u, M_DATA, M_REPLY, M_RDATA, M_ROOTQ, M_ROOTA, M_HOOK, M_LKNOTE, M_RECALL, M_CTL };
+enum { M_OP = 0x46570001u, M_DATA, M_REPLY, M_RDATA, M_ROOTQ, M_ROOTA, M_HOOK, M_LKNOTE, M_RECALL, M_CTL, M_RESET, M_RESETA, M_GREND };
 
 typedef struct { uint32_t type, len, slot, gen; } mhdr_t;
 typedef struct {
@@ -47,7 +57,7 @@ typedef struct {
     uint64_t verf, off, len;
     uint64_t in_bytes, in_off, out_cap, out_off;
     uint64_t lk_owner;
-    uint32_t lk_type, pad2;
+    uint32_t lk_type, again;   /* again: 合わせ直しの送り直し */
     uint64_t tag;            /* 段階 13.4: 頼む側が振る操作の番号(所有者は確定した txn に残す)*/
     uint64_t only_ino, only_gen;   /* U16: REMOVE / RMDIR / RENAME の条件 */
 } m_op_t;   /* 続けて name、name2(0 で終える。無ければ長さ 0xFFFFFFFF)、データの頭 */
@@ -78,6 +88,7 @@ typedef struct {
     uint32_t  area_bytes;
     uint64_t  in_bytes, out_cap, sent, out_bytes, got;
     uint8_t   hdr_sent;
+    uint8_t   again;            /* 合わせ直しで送り直す(段階 29.6b)*/
     uint64_t  t0;
     uint64_t  tag;              /* 段階 13.4: 操作の番号(起動ごとの乱数 + 通し番号)*/
 } rq_t;
@@ -86,11 +97,16 @@ typedef struct {
     vfs_op_t   op;
     vfs_cred_t cred;
     char       name[256], name2[FWD_NAME2];
-    uint32_t   gen, state;      /* 0 = 空き、1 = データを受けている、2 = 実行中、3 = 答えを送っている */
+    uint32_t   gen, state;      /* 0 = 空き、1 = データを受けている、2 = 実行中、3 = 答えを送っている、4 = grace の終わりを待つロック */
     uint32_t   fs;
     uint64_t   in_bytes, got, in_off, out_off, out_cap, out_bytes, sent;
     uint8_t    hdr_sent;
     uint8_t    orphan;          /* 段階 13.4: 頼んだ相方が死んだ(終わっても答えない)*/
+    uint8_t    replay;          /* 段階 29.6b: データを受け終えたら、実行せずに残っている答えを返す */
+    uint8_t    again, sub;      /* 送り直された操作 / FS へ出した */
+    uint8_t    fix;             /* 1 = 確定済みのものをもう一度行っている、2 = その属性を引き直している */
+    int        type;            /* 引き直しの間の元の種類 */
+    uint64_t   tag, dtag;       /* 操作の番号 / 結果が残っている操作の番号(0 = 無い)*/
 } sv_t;
 typedef struct {
     uint32_t    used, open, owner_fs, opening;
@@ -106,14 +122,15 @@ static const blk_ops_t *s_ops;
 static int      s_on, s_loop;
 static job_t   *s_job;
 static rq_t     s_rq[FWD_SLOTS];
-static sv_t     s_sv[FWD_SLOTS];
-static rfs_t    s_rfs[VFS_FWD_NFS];
-static uint8_t  s_arena[FWD_ARENA] __attribute__((aligned(4096)));   /* 相方から頼まれた操作のデータ */
+static sv_t     s_sv[FWD_SLOTS] VFS_KEEP;
+static rfs_t    s_rfs[VFS_FWD_NFS] VFS_KEEP;
+static uint8_t  s_arena[FWD_ARENA] __attribute__((aligned(4096))) VFS_KEEP;   /* 相方から頼まれた操作のデータ */
 static kbig_t   s_peer_area;                                          /* 相方の s_arena の割り当て(頼む側で数える)*/
 static uint64_t s_peer_map[(FWD_ARENA >> FWD_UNIT_SH) / 64u];
 #define PEER_BASE ((uint8_t *)(uintptr_t)(1u << FWD_UNIT_SH))   /* kbig の上の位置の始まり(引けば s_arena の中の位置)*/
 static uint8_t  s_msg[VFS_FWD_MSG] __attribute__((aligned(64)));
-static uint32_t s_next_slot, s_gen;
+static uint32_t s_next_slot;
+static uint32_t s_gen VFS_KEEP;
 /* 送る順(枠の番号。上位ビット = 受ける側)*/
 static uint32_t s_sq[2u * FWD_SLOTS + 1u];
 static uint32_t s_sq_h, s_sq_t;
@@ -134,7 +151,7 @@ static vfs_op_t *wq_pop(wq_t *q)
     op->p.fnext = NULL;
     return op;
 }
-static struct { uint64_t fsid, ino; uint32_t origin, kind; } s_hq[FWD_HOOKQ];   /* kind: M_HOOK / M_LKNOTE / M_RECALL(origin = access)*/
+static struct { uint64_t fsid, ino; uint32_t origin, kind; } s_hq[FWD_HOOKQ] VFS_KEEP;   /* kind: M_HOOK / M_LKNOTE / M_RECALL(origin = access)*/
 static vfs_op_t s_iop[FWD_IOPS];
 static uint32_t s_iop_free[FWD_IOPS], s_iop_nfree;
 /* 外し(CLOSE・UNLOCK・状態の変化)を捨てると、所有者の表に閉じたものの共有モードやロックが残り続ける。何千も一度に閉じる
@@ -143,9 +160,9 @@ typedef struct { uint64_t seq, fsid, ino, owner, off, len; uint32_t lk_type; uin
 static post_t   s_post[FWD_POSTS];
 static uint32_t s_post_h, s_post_n, s_post_max;
 static uint64_t s_fseq;
-static uint32_t s_hq_h, s_hq_t;
-static volatile uint32_t s_hq_l;   /* 入れる側の klock(段階 29.5c)*/
-static uint32_t s_rootq, s_roota_fs[VFS_FWD_NFS], s_roota_n;   /* s_rootq = 聞く FS のビット */
+static uint32_t s_hq_h VFS_KEEP, s_hq_t VFS_KEEP;
+static volatile uint32_t s_hq_l VFS_KEEP;   /* 入れる側の klock(段階 29.5c)*/
+static uint32_t s_rootq VFS_KEEP, s_roota_fs[VFS_FWD_NFS] VFS_KEEP, s_roota_n VFS_KEEP;   /* s_rootq = 聞く FS のビット */
 /* 折り返しの形: [長さ 4 バイト][メッセージ] の環 */
 static uint8_t  s_loopbuf[FWD_LOOP] __attribute__((aligned(64)));
 static uint64_t s_loop_h, s_loop_t;
@@ -157,17 +174,23 @@ static struct {
              downs, tk_reissued, tk_locks, tk_shares, tk_peer_locks, tk_dropped, tk_committed, tk_fixed, held, rootq_again;
     uint64_t lat_sum_ns, lat_max_ns;
     uint32_t inflight, inflight_max;
-} s_st;
+    uint64_t rs_sent, rs_got, rs_again, rs_replay, rs_drop, rs_saved, rs_committed, rs_fixed;   /* 段階 29.6b */
+} s_st VFS_KEEP;
 
 /* ---- 送る ---- */
-static int s_hold_type, s_nofix;   /* 試験(vfs_fwd_set_test)*/
-static uint64_t s_tag_base;   /* 段階 13.4: 操作の番号の上位(起動ごとの乱数)*/
-static uint32_t s_tag_seq;
-static volatile uint32_t s_ev_down, s_ev_up;   /* ufs_event が立てる(ブロック側の模擬のコア)*/
+static int s_hold_type VFS_KEEP, s_nofix VFS_KEEP, s_noresync VFS_KEEP;   /* 試験(vfs_fwd_set_test)*/
+static uint64_t s_tag_base VFS_KEEP;   /* 段階 13.4: 操作の番号の上位(起動ごとの乱数)*/
+static uint32_t s_tag_seq VFS_KEEP;
+static volatile uint32_t s_ev_down VFS_KEEP, s_ev_up VFS_KEEP;   /* ufs_event が立てる(ブロック側の模擬のコア)*/
 static void (*s_ctl_fn)(uint32_t kind, uint32_t arg);
-static uint32_t s_dead;               /* 相方を死んだと見た(以後の送りは捨てる)*/
-static uint32_t s_take_req;           /* mount を待つ所有者でない FS の印 */
-static uint64_t s_t_down;
+static uint32_t s_dead VFS_KEEP;      /* 相方を死んだと見た(以後の送りは捨てる)*/
+static uint32_t s_take_req VFS_KEEP;  /* mount を待つ所有者でない FS の印 */
+static uint64_t s_t_down VFS_KEEP;
+/* 合わせ直し(段階 29.6b)。s_rs_wait: 立て直した側が M_RESETA を待つ番号、s_rs_ack: 相方が返す番号(実行中が無くなってから)、s_rs_done: 返し終えた番号 */
+static uint64_t s_rs_wait VFS_KEEP, s_rs_ack VFS_KEEP, s_rs_done VFS_KEEP, s_rs_t VFS_KEEP;
+static uint32_t s_gr_own VFS_KEEP, s_gr_peer VFS_KEEP;   /* 自分の客の取り戻しを相方にも待たせている / 相方の客の取り戻しを待つ grace */
+#define FWD_GRACE_S 90u         /* 相方の知らせ(M_GREND)が来なくても終える */
+static uint64_t now_us(void) { return ticks_to_us(timer_now()); }
 
 static int tx(const void *m, uint32_t len)
 {
@@ -284,6 +307,7 @@ static int rq_send(uint32_t i)
         m->lk_owner = op->lk_owner | VFS_LOWN_PEER;   /* 所有者の表では相方の客の持ち主 */
         m->lk_type = op->lk_type;
         m->tag = r->tag;
+        m->again = r->again;
         m->only_ino = op->p.only_ino;
         m->only_gen = op->p.only_gen;
         m->out_off = m->in_off + r->in_bytes;
@@ -377,7 +401,23 @@ static int sv_send(uint32_t i)
 static void sv_done(vfs_op_t *op)
 {
     sv_t *s = (sv_t *)op->ctx;
-    if (s->orphan) { s->orphan = 0; s->state = 0; return; }
+    if (s->orphan) { s->orphan = 0; s->state = 0; if (s->fix == 2u) op->type = s->type; s->fix = 0; return; }
+    if (s->fix != 0u) {   /* 確定済みの操作のやり直し(段階 29.6b。fix_done と同じ直し方)*/
+        const int t = s->fix == 2u ? s->type : op->type, st = op->status;
+        if (s->fix == 1u) {
+            if ((t == VFS_OP_REMOVE || t == VFS_OP_RMDIR || t == VFS_OP_RENAME) && st == VFS_ENOENT) { op->status = VFS_OK; s_st.rs_fixed++; }
+            else if (t == VFS_OP_LINK && st == VFS_EEXIST) { op->status = VFS_OK; s_st.rs_fixed++; }
+            else if ((t == VFS_OP_CREATE || t == VFS_OP_MKDIR || t == VFS_OP_SYMLINK || t == VFS_OP_MKNOD) && st == VFS_EEXIST) {
+                s->type = t;
+                s->fix = 2;
+                op->type = VFS_OP_LOOKUP;
+                if (vfs_submit(s->fs, op) == 0) return;
+                op->status = VFS_EIO;
+            }
+        } else if (st == VFS_OK) s_st.rs_fixed++;
+        op->type = t;
+        s->fix = 0;
+    }
     if (s_hold_type && op->type == s_hold_type) {   /* 試験: 確定させたが答えない(この枠はそのまま)*/
         s->state = 3;
         s_st.held++;
@@ -385,9 +425,26 @@ static void sv_done(vfs_op_t *op)
         return;
     }
     s->out_bytes = op_out_bytes(op, s->out_cap);
+    __atomic_store_n(&s->dtag, s->tag, __ATOMIC_RELEASE);   /* 結果が残った(段階 29.6b)*/
     s->state = 3;
     s->hdr_sent = 0;
     s->sent = 0;
+    sq_push(0x80000000u | (uint32_t)(s - s_sv));
+}
+/* データを受け終えた: 実行する。送り直された操作で結果が残っていれば、答えだけを返す(段階 29.6b)*/
+static void sv_exec(sv_t *s);
+static void sv_ready(sv_t *s)
+{
+    if (!s->replay) {
+        if (s->again && s_gr_own && s->op.type == VFS_OP_LOCK) { s->state = 4; return; }   /* 前に頼まれた時の衝突の相手は、まだ取り戻していない */
+        sv_exec(s);
+        return;
+    }
+    s->replay = 0;
+    s->state = 3;
+    s->hdr_sent = 0;
+    s->sent = 0;
+    s_st.rs_replay++;
     sq_push(0x80000000u | (uint32_t)(s - s_sv));
 }
 
@@ -417,6 +474,9 @@ static void sv_exec(sv_t *s)
         const vfs_lkey_t k = { op->fh.fsid, op->fh.ino };
         vfs_share_peer_wrote(&k);
     }
+    s->fix = s->again && !s_nofix && vfs_fwd_committed(s->fs, s->tag);
+    if (s->fix) s_st.rs_committed++;
+    s->sub = 1;
     const int rc = vfs_submit(s->fs, op);
     if (rc < 0) { op->status = -rc; sv_done(op); }
 }
@@ -428,6 +488,21 @@ static void on_op(const m_op_t *m, uint32_t len)
     if (s->state != 0) { s_st.bad++; return; }
     if (m->in_off + m->in_bytes + m->out_cap > FWD_ARENA || (m->name_len > 255u && m->name_len != NAME_NONE) ||
         (m->name2_len >= FWD_NAME2 && m->name2_len != NAME_NONE)) { s_st.bad++; return; }
+    if (m->again && m->tag != 0u && s->dtag == m->tag) {   /* 答える前に、こちらのコア 0 が止まった操作 */
+        uint32_t p = (uint32_t)sizeof(*m) + (m->name_len != NAME_NONE ? m->name_len + 1u : 0u) + (m->name2_len != NAME_NONE ? m->name2_len + 1u : 0u);
+        p = (p + 7u) & ~7u;
+        s->gen = m->h.gen;
+        s->replay = 1;
+        s->got = len > p ? len - p : 0u;
+        s->state = 1;
+        if (s->got >= s->in_bytes) sv_ready(s);
+        return;
+    }
+    __atomic_store_n(&s->dtag, 0ull, __ATOMIC_RELEASE);   /* 前の結果を上書きする前に */
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    s->tag = m->tag;
+    s->replay = s->sub = s->fix = 0;
+    s->again = m->again != 0u;
     kmemset(&s->op, 0, sizeof(s->op));
     s->gen = m->h.gen;
     s->fs = m->fs;
@@ -471,7 +546,7 @@ static void on_op(const m_op_t *m, uint32_t len)
         s->got = d;
     }
     s->state = 1;
-    if (s->got >= s->in_bytes) sv_exec(s);
+    if (s->got >= s->in_bytes) sv_ready(s);
 }
 
 static void on_data(const m_data_t *m, uint32_t len)
@@ -482,7 +557,7 @@ static void on_data(const m_data_t *m, uint32_t len)
     if (s->state != 1 || s->gen != m->h.gen || m->off != s->got || m->off + d > s->in_bytes) { s_st.bad++; return; }
     kmemcpy(s_arena + s->in_off + m->off, (const uint8_t *)m + sizeof(*m), d);
     s->got += d;
-    if (s->got >= s->in_bytes) sv_exec(s);
+    if (s->got >= s->in_bytes) sv_ready(s);
 }
 
 /* ---- 頼む側: 答え ---- */
@@ -553,6 +628,7 @@ static void on_rdata(const m_data_t *m, uint32_t len)
 }
 
 
+static void resync_peer(uint64_t no, int grace);
 void vfs_fwd_recv(const void *msg, uint32_t len)
 {
     if (!s_on || len < sizeof(mhdr_t)) return;
@@ -560,7 +636,18 @@ void vfs_fwd_recv(const void *msg, uint32_t len)
     if (h->len != len) { s_st.bad++; return; }
     s_st.msgs_rx++;
     s_st.bytes_rx += len;
+    if (s_rs_wait != 0u && h->type >= M_OP && h->type <= M_RDATA) { s_st.rs_drop++; return; }   /* 相方が合わせ直す前に送ったもの(送り直してくる)*/
     switch (h->type) {
+    case M_RESET: resync_peer(((const m_hook_t *)msg)->fsid, ((const m_hook_t *)msg)->ino != 0u); break;
+    case M_GREND:
+        if (s_gr_peer) { s_gr_peer = 0; vfs_lock_grace_end(); osal_log(OSAL_LOG_INFO, "vfs-fwd: 相方の客の取り戻しが終わった。grace を終える\n"); }
+        break;
+    case M_RESETA:
+        if (((const m_hook_t *)msg)->fsid != s_rs_wait || s_rs_wait == 0u) break;
+        osal_log(OSAL_LOG_WARN, "vfs-fwd: 相方と合わせ直した(番号 %llx、捨てたメッセージ %llu)。転送を再び始める\n", (unsigned long long)s_rs_wait,
+                 (unsigned long long)s_st.rs_drop);
+        s_rs_wait = 0;
+        break;
     case M_OP: on_op((const m_op_t *)msg, len); break;
     case M_DATA: on_data((const m_data_t *)msg, len); break;
     case M_REPLY: on_reply((const m_rep_t *)msg, len); break;
@@ -905,6 +992,16 @@ static void loop_deliver(unsigned max)
 }
 
 static void peer_lost(void);
+static int tx_note(uint32_t type, uint64_t v, uint64_t v2)
+{
+    m_hook_t m;
+    kmemset(&m, 0, sizeof(m));
+    m.h.type = type;
+    m.h.len = sizeof(m);
+    m.fsid = v;
+    m.ino = v2;
+    return tx(&m, sizeof(m));
+}
 static job_result_t fwd_step(job_t *self)
 {
     (void)self;
@@ -917,6 +1014,18 @@ static job_result_t fwd_step(job_t *self)
             s_dead = 0;
             osal_log(OSAL_LOG_WARN, "vfs-fwd: 相方が戻った。送りを再び通す\n");
         }
+    }
+    if (s_rs_wait != 0u && (s_rs_t == 0u || get_us_from(s_rs_t) >= FWD_ROOTQ_US)) {
+        if (tx_note(M_RESET, s_rs_wait, s_gr_own && vfs_lock_in_grace(now_us())) == 0) { s_rs_t = timer_now(); s_st.rs_sent++; }
+    }
+    if (s_rs_ack != 0u) {
+        uint32_t busy = 0;
+        for (uint32_t i = 0; i < FWD_SLOTS; i++) busy += s_sv[i].state != 0u;
+        if (busy == 0u && tx_note(M_RESETA, s_rs_ack, 0) == 0) { s_rs_done = s_rs_ack; s_rs_ack = 0; }
+    }
+    if (s_gr_own && s_rs_wait == 0u && !vfs_lock_in_grace(now_us()) && tx_note(M_GREND, 0, 0) == 0) {   /* 自分の客の取り戻しが終わった */
+        s_gr_own = 0;
+        for (uint32_t i = 0; i < FWD_SLOTS; i++) if (s_sv[i].state == 4u) sv_exec(&s_sv[i]);
     }
     /* 知らせ(軽い)を先に */
     while (s_hq_h != __atomic_load_n(&s_hq_t, __ATOMIC_ACQUIRE)) {
@@ -954,6 +1063,7 @@ static job_result_t fwd_step(job_t *self)
         if (tx(&m, sizeof(m)) != 0) break;
         s_roota_n--;
     }
+    if (s_rs_wait != 0u || s_rs_ack != 0u) return JOB_WAITING;   /* 合わせ直しが済むまで操作は送らない */
     start_ops();
     while (budget && s_sq_h != s_sq_t) {
         const uint32_t v = s_sq[s_sq_h];
@@ -1018,10 +1128,86 @@ void vfs_fwd_event(uint32_t type, uint64_t arg)
 
 static int peer_owner(uint64_t owner, void *arg) { (void)arg; return (owner & VFS_LOWN_PEER) != 0; }
 
+/* 相方が転送の状態を失った(相方のコア 0 が止まって立て直した。段階 29.6b、頭の説明)。送り手のコア、受けたメッセージの中で */
+static void resync_peer(uint64_t no, int grace)
+{
+    if (no == 0u || s_loop || s_dead || no == s_rs_ack) return;
+    if (no == s_rs_done) { s_rs_ack = no; return; }   /* 答えが届いていない: 返し直すだけ */
+    s_st.rs_got++;
+    if (grace && !s_gr_peer && !vfs_lock_in_grace(now_us())) { s_gr_peer = 1; vfs_lock_grace_begin(now_us(), FWD_GRACE_S); }   /* 外すロックを自分の客に取らせない */
+    const uint32_t nl = vfs_lock_release_if(peer_owner, NULL), ns = vfs_share_count();
+    vfs_share_clear();
+    uint32_t nrun = 0, nre = 0;
+    for (uint32_t i = 0; i < FWD_SLOTS; i++) {
+        s_sv[i].dtag = 0;
+        if (s_sv[i].state == 2) { s_sv[i].orphan = 1; nrun++; }
+        else s_sv[i].state = 0;
+    }
+    /* 頼んでいた操作を、頼んだ順(tag の順)に頭から送り直す */
+    s_sq_h = s_sq_t = 0;
+    uint64_t last = 0;
+    for (;;) {
+        uint32_t b = FWD_SLOTS;
+        for (uint32_t i = 0; i < FWD_SLOTS; i++)
+            if (s_rq[i].state != 0u && s_rq[i].tag > last && (b == FWD_SLOTS || s_rq[i].tag < s_rq[b].tag)) b = i;
+        if (b == FWD_SLOTS) break;
+        rq_t *const r = &s_rq[b];
+        last = r->tag;
+        r->state = 1;
+        r->hdr_sent = 0;
+        r->again = 1;
+        r->sent = r->got = r->out_bytes = 0;
+        sq_push(b);
+        nre++;
+    }
+    s_st.rs_again += nre;
+    s_rs_ack = no;
+    osal_log(OSAL_LOG_WARN, "vfs-fwd: 相方が転送の状態を失った。合わせ直す(送り直す操作 %u、答えない実行中 %u、外した相方の客のロック %u・予約 %u%s)\n", nre, nrun, nl, ns, s_gr_peer ? "、相方の客が取り戻すまで grace" : "");
+}
+
+/* 段階 29.6b: コア 0 が止まって、FS の古い操作の流し切りが済んだ(プロトコルの領域を像へ戻す前)。流し切りの間の完了は送り手が
+ * 読み捨てるので、頼まれて FS へ出した操作のうち終わっていたものの結果を、ここで残す。頼んだ側の操作はもうすぐ消える(門の数えは
+ * FS の側が 0 に戻した)*/
+void vfs_fwd_lost(void)
+{
+    if (!s_on) return;
+    for (uint32_t i = 0; i < FWD_SLOTS; i++) {
+        sv_t *const s = &s_sv[i];
+        if (s->state != 2u || s->orphan || s->fix || !s->sub || !s->op.p.routed || s->op.p.in_list) continue;
+        s->out_bytes = op_out_bytes(&s->op, s->out_cap);
+        s->dtag = s->tag;
+        s->state = 3;
+        s_st.rs_saved++;
+    }
+}
+/* 戻した後(新しいコアで、ジョブを動かす前)。own_locks = 自分の客が持っていた範囲ロックの数 */
+void vfs_fwd_reboot(uint32_t own_locks)
+{
+    if (!s_on) return;
+    s_gr_own = own_locks != 0u && !s_loop && !s_dead;
+    s_st.inflight = 0;
+    for (uint32_t i = 0; i < FWD_SLOTS; i++) {   /* 実行を終えたものは結果を残す。途中のものは、送り直されたら初めから行う */
+        sv_t *const s = &s_sv[i];
+        if ((s->state == 1u && !s->replay) || s->state == 2u || s->state == 4u || s->orphan) s->dtag = 0;
+        s->state = 0;
+        s->orphan = s->replay = s->fix = 0;
+    }
+    if (s_loop || s_dead || s_noresync) return;
+    uint64_t r = 0;
+    (void)osal_random(&r, sizeof(r));
+    s_rs_wait = r | 1u;
+    s_rs_t = 0;
+    s_st.rs_drop = 0;
+}
+void vfs_fwd_set_noresync(int on) { s_noresync = on; }
+
 /* 段階 13.4: 相方の死を見た(送り手のコア)*/
 static void peer_lost(void)
 {
     s_dead = 1;
+    s_rs_wait = s_rs_ack = s_rs_done = 0;
+    s_gr_own = 0;
+    if (s_gr_peer) { s_gr_peer = 0; vfs_lock_grace_end(); }   /* 引き継ぎが自分の grace を始める */
     s_st.downs++;
     s_t_down = timer_now();
     /* 所有者として持っていた相方の客の状態を外す(相方の客は繋ぎ直して、引き取った IP で取り戻す)*/
@@ -1036,7 +1222,7 @@ static void peer_lost(void)
     s_roota_n = 0;
     /* 相方から受けていた操作: データを待っている枠は空け、実行中のものは終わっても答えない(戻った相方の新しい操作に枠を空ける)*/
     for (uint32_t i = 0; i < FWD_SLOTS; i++) {
-        if (s_sv[i].state == 1 || s_sv[i].state == 3) s_sv[i].state = 0;
+        if (s_sv[i].state == 1 || s_sv[i].state >= 3) s_sv[i].state = 0;
         else if (s_sv[i].state == 2) s_sv[i].orphan = 1;
     }
     osal_log(OSAL_LOG_WARN, "vfs-fwd: 相方を死んだと見た。相方の客のロック %u・共有の予約と delegation %u を外した。引き継ぐ FS の印 %x\n",
@@ -1224,6 +1410,10 @@ void vfs_fwd_show(void)
              (unsigned long long)s_st.tk_reissued, (unsigned long long)s_st.tk_committed, (unsigned long long)s_st.tk_fixed,
              (unsigned long long)s_st.tk_locks, (unsigned long long)s_st.tk_shares, (unsigned long long)s_st.tk_peer_locks,
              (unsigned long long)s_st.tk_dropped, (unsigned long long)s_st.held, s_dead ? "、相方は死んでいる" : "");
+    osal_log(OSAL_LOG_INFO, "vfs-fwd: 合わせ直し(29.6b): 頼んだ %llu・頼まれた %llu、送り直した操作 %llu、実行せずに答えた %llu(流し切りの間に終わったもの %llu)、確定済みのやり直し %llu(成功に直した %llu)、捨てたメッセージ %llu%s\n",
+             (unsigned long long)s_st.rs_sent, (unsigned long long)s_st.rs_got, (unsigned long long)s_st.rs_again, (unsigned long long)s_st.rs_replay,
+             (unsigned long long)s_st.rs_saved, (unsigned long long)s_st.rs_committed, (unsigned long long)s_st.rs_fixed,
+             (unsigned long long)s_st.rs_drop, s_rs_wait ? "、相方の答えを待っている" : s_rs_ack ? "、実行中の操作を待っている" : "");
     vfs_share_show();
     osal_log(OSAL_LOG_INFO, "vfs-fwd: 待ち 枠 %llu・領域 %llu・門 %llu(いま %u、最大 %u)。知らせ 送り %llu・受け %llu・捨てた %llu。古い答え %llu、壊れた %llu。根を聞き直した %llu\n",
              (unsigned long long)s_st.waits_slot, (unsigned long long)s_st.waits_area, (unsigned long long)s_st.waits_gate, s_ngate, s_ngate_max,

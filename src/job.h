@@ -62,6 +62,7 @@ void job_pin_to_core(job_t *job, unsigned core);
 /* 段階 12: 止まったコア from に pin されていて名前が names の 1 つのジョブを to へ移す(止まったときに step の途中だった
  * ジョブの claimed も下ろす)。戻り値 = 移した数 */
 unsigned job_repin_halted(unsigned from, unsigned to, const char *const *names, unsigned n);
+void     job_pinned_each(unsigned core, void (*fn)(const char *name, void *arg), void *arg);
 uint32_t job_tick_count(unsigned core);
 /* 段階 12: 止まったコアが戻った(そのコアの中で、ループの頭へ跳ぶ前に呼ぶ)。止まったときに tick の途中だった印を下ろす */
 void job_core_rejoin(unsigned core);

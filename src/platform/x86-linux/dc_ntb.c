@@ -27,6 +27,7 @@
 #include "net.h"
 #include "blk_emul.h"
 #include "vfs_stable.h"
+#include "klock.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -61,7 +62,11 @@ enum { NS_BAD = 0, NS_FRESH, NS_COMMIT, NS_PROBE, NS_OPEN };
 
 static mlx5_dev_t   *s_dev;
 static mlx5_qp_t     s_qp;
-static smp_spinlock_t s_lk;
+static volatile uint32_t s_lk;             /* klock。持ったままコアが止まれば取り上げて、QP を作り直す(段階 29.6b)*/
+static volatile int  s_torn;               /* 取り上げた: QP の状態は書きかけかもしれない */
+static volatile int  s_in_step;            /* ntb_step の途中(ここで止まったら QP を作り直す)*/
+static volatile int  s_hold;               /* コア 0 の引き継ぎの途中: 受けたものを渡さない */
+static volatile int  s_die;                /* 試験(core0stop ntb / netstop N ntb): 次にこのコア + 1 が錠を取ったら、持ったまま止まる */
 static volatile int  s_conn;
 static volatile int  s_cut;   /* 段階 13.4 の陰性対照(`dc cut on`): 相方の死を知らせずに通信だけ切る(送らない・受けたものを渡さない。繋がりは保つ)*/
 static int           s_started, s_state;
@@ -105,6 +110,18 @@ static uint64_t      s_mt_seq, s_mt_iter_max;
 static ntb_info_t *info(unsigned k) { return (ntb_info_t *)blk_emul_dc_area(k); }
 
 static uint64_t ns_from(uint64_t t0) { return (timer_now() - t0) * 1000000000ull / timer_freq(); }
+
+static void ntb_lock(void)
+{
+    if (klock_take(&s_lk)) {
+        s_torn = 1;
+        s_err = 1;
+        s_conn = 0;
+        uart_printf("[ntb] 錠を持ったまま止まったコアから取り上げた。QP を作り直す\n");
+    }
+    if (s_die != 0 && (unsigned)s_die == smp_core_index() + 1u) { s_die = 0; smp_core_halt(smp_core_index()); for (;;) { } }
+}
+static void ntb_unlock(void) { klock_give(&s_lk); }
 
 /* CQ を読む(錠の中で)。戻り値 = 読んだ数、誤りは s_conn = 0 */
 static unsigned ntb_poll_locked(unsigned max)
@@ -162,8 +179,8 @@ int dc_ntb_send(const void *msg, uint32_t len)
 {
     if (s_cut) { s_st_busy++; return -2; }   /* 切れている: 送り手は出し直しを待つ */
     if (!s_conn || len == 0 || len > NTB_MSG_MAX) return -1;
-    smp_spin_lock(&s_lk);
-    if (s_conn && s_sent - peer_credit() >= NTB_NRECV) { s_st_busy++; smp_spin_unlock(&s_lk); return -2; }
+    ntb_lock();
+    if (s_conn && s_sent - peer_credit() >= NTB_NRECV) { s_st_busy++; ntb_unlock(); return -2; }
     int rc = -1;
     if (stage_take(0) != NULL) {   /* SQ の空きを待つ(中身は s_tx に置く)*/
         const uint32_t k = (uint32_t)(s_sent % NTB_NRECV);
@@ -171,10 +188,12 @@ int dc_ntb_send(const void *msg, uint32_t len)
         memcpy(b, msg, len);
         s_tx_len[k] = len;
         s_wqe_end[s_qp.sq_pc & 511u] = s_head;
+        /* 先に数える: 積んだ後・数える前にコアが止まると、相方の「処理した数」より少なくなり、受け枠の数えがずっと合わない(段階 29.6b)*/
+        __atomic_store_n(&s_sent, s_sent + 1u, __ATOMIC_SEQ_CST);
         rc = mlx5_qp_post_send(s_dev, &s_qp, b, len);
-        if (rc == 0) { s_st_send++; s_sent++; }
+        if (rc == 0) s_st_send++; else s_sent--;
     }
-    smp_spin_unlock(&s_lk);
+    ntb_unlock();
     return rc;
 }
 
@@ -192,7 +211,7 @@ static int ntb_write(uint32_t off, const void *src, uint32_t len)
 {
     if (!s_conn || off > NTB_RX_BYTES || len > NTB_RX_BYTES - off) return -1;
     if (len == 0) return 0;
-    smp_spin_lock(&s_lk);
+    ntb_lock();
     uint8_t *b = stage_take(len);
     int rc = -1;
     if (b != NULL) {
@@ -201,7 +220,7 @@ static int ntb_write(uint32_t off, const void *src, uint32_t len)
         rc = mlx5_qp_post_rdma_write(s_dev, &s_qp, b, len, s_peer_rx + off, s_peer_mkey);
         if (rc == 0) { s_st_wr++; s_st_wr_bytes += len; }
     }
-    smp_spin_unlock(&s_lk);
+    ntb_unlock();
     return rc;
 }
 
@@ -217,19 +236,19 @@ int dc_ntb_fence(void)
     if (s_cut) { s_st_fence_fail++; return -1; }   /* 切れている(繋がりを切ったとは見ない)*/
     if (!s_conn) return -1;
     const uint64_t t0 = timer_now();
-    smp_spin_lock(&s_lk);
+    ntb_lock();
     const uint32_t link = s_link;
     uint8_t *b = stage_take(0);
-    if (b == NULL) { smp_spin_unlock(&s_lk); s_st_fence_fail++; return -1; }
+    if (b == NULL) { ntb_unlock(); s_st_fence_fail++; return -1; }
     s_wqe_end[s_qp.sq_pc & 511u] = s_head;
     const uint32_t target = s_qp.sq_pc + 1u;
     const int rc = mlx5_qp_post_rdma_read(s_dev, &s_qp, s_scratch, 8u, s_peer_rx, s_peer_mkey);
-    smp_spin_unlock(&s_lk);
+    ntb_unlock();
     if (rc != 0) { s_st_fence_fail++; return -1; }
     /* READ の完了まで(SQ は順に完了する)。待つ間に張り直されたら、数えは新しい QP のものなので失敗とする */
     for (;;) {
         int st = 0;   /* 1 = 届いた、-1 = 失った */
-        smp_spin_lock(&s_lk);
+        ntb_lock();
         if (s_link != link) st = -1;
         else {
             if (s_conn) ntb_poll_locked(64u);
@@ -241,7 +260,7 @@ int dc_ntb_fence(void)
                 st = -1;
             }
         }
-        smp_spin_unlock(&s_lk);
+        ntb_unlock();
         if (st > 0) break;
         if (st < 0) { s_st_fence_fail++; return -1; }
     }
@@ -317,13 +336,14 @@ static int qp_make(void)
 
 static void ntb_remake(const char *why)
 {
-    smp_spin_lock(&s_lk);
+    ntb_lock();
     if (s_state == NS_OPEN && s_t_down == 0) s_t_down = timer_now();
     s_conn = 0;
-    if (s_state != NS_BAD) while (ntb_poll_locked(64u)) { }
+    if (s_state != NS_BAD && !s_torn) while (ntb_poll_locked(64u)) { }
+    s_torn = 0;
     (void)mlx5_qp_destroy(s_dev, &s_qp);
     const int ok = qp_make() == 0;
-    smp_spin_unlock(&s_lk);
+    ntb_unlock();
     s_st_reconn++;
     publish();
     uart_printf("[ntb] %sので QP を作り直した(張りの番号 %u、QP %u%s)\n", why, s_link, s_qp.qpn, ok ? "" : "、失敗");
@@ -332,7 +352,7 @@ static void ntb_remake(const char *why)
 /* 相方の QP へ繋ぐ(RTS まで)。相方が同じ世代なら SEND の数えを続け、違えば 0 から */
 static void ntb_commit(const ntb_info_t *p)
 {
-    smp_spin_lock(&s_lk);
+    ntb_lock();
     if (p->epoch != s_sess_epoch) {
         s_sess_epoch = p->epoch;
         s_sent = s_rx_total = 0;
@@ -348,7 +368,7 @@ static void ntb_commit(const ntb_info_t *p)
     if (mlx5_qp_modify_init2rtr(s_dev, &s_qp, p->qpn, p->gid, p->mac, p->psn) != 0 || mlx5_qp_modify_rtr2rts(s_dev, &s_qp) != 0) s_err = 1;
     s_state = NS_COMMIT;
     s_t_link = timer_now();
-    smp_spin_unlock(&s_lk);
+    ntb_unlock();
     publish();   /* 繋いだ先を書く(相方はこれを見て送り始める)*/
 }
 
@@ -356,7 +376,7 @@ static void ntb_commit(const ntb_info_t *p)
  * (段階 13.4 の復帰。使い始める = 写しを上書きする前に読む)*/
 static void ntb_probe(void)
 {
-    smp_spin_lock(&s_lk);
+    ntb_lock();
     const uint32_t step = s_rb_done ? 8u : 262144u, end = s_rb_done ? 8u : NTB_MIR_BYTES;
     for (uint32_t off = 0; off < end; off += step) {
         s_wqe_end[s_qp.sq_pc & 511u] = s_head;
@@ -365,7 +385,7 @@ static void ntb_probe(void)
     s_probe_target = s_qp.sq_pc;
     s_state = NS_PROBE;
     s_t_link = timer_now();
-    smp_spin_unlock(&s_lk);
+    ntb_unlock();
 }
 
 /* 読み戻した 1 MiB の安定記憶の見出しが正しければ、自分の写しの領域へ写す(自分の写しはプロセスの中にあり、落ちると消える)。
@@ -388,7 +408,7 @@ static void ntb_open(void)
 {
     const uint64_t probe_us = ns_from(s_t_link) / 1000u;
     if (!s_rb_done) readback_apply();
-    smp_spin_lock(&s_lk);
+    ntb_lock();
     unsigned n = 0;
     for (uint64_t i = peer_credit(); i < s_sent && !s_nokeep; i++, n++) {
         const uint32_t k = (uint32_t)(i % NTB_NRECV);
@@ -399,7 +419,7 @@ static void ntb_open(void)
     s_state = NS_OPEN;
     s_t_link = timer_now();
     if (!s_err) s_conn = 1;
-    smp_spin_unlock(&s_lk);
+    ntb_unlock();
     const uint64_t down = s_t_down ? ns_from(s_t_down) : 0;
     if (down > s_down_max_ns) s_down_max_ns = down;
     s_t_down = 0;
@@ -438,9 +458,9 @@ static void ntb_link_step(void)
     if (s_state == NS_FRESH && (blk_emul_dc_id() == 1u ? p.tgt_epoch == 0u : to_me)) ntb_commit(&p);
     if (s_state == NS_COMMIT && !s_err && to_me && p.epoch == s_conn_epoch && p.link == s_conn_link) ntb_probe();
     if (s_state == NS_PROBE) {
-        smp_spin_lock(&s_lk);
+        ntb_lock();
         ntb_poll_locked(64u);
-        smp_spin_unlock(&s_lk);
+        ntb_unlock();
         if (!s_err && (int32_t)(s_sq_done - s_probe_target) >= 0) ntb_open();
     }
 }
@@ -468,19 +488,18 @@ static void ntb_deliver(const uint8_t *m, uint32_t len)
     ufs_ic_recv(m, len);
 }
 
-static job_result_t ntb_step(job_t *self)
+static job_result_t ntb_step1(void)
 {
-    (void)self;
     ntb_link_step();
     if (s_brk_n && s_conn && ns_from(s_brk_t) > (uint64_t)s_brk_ms * 1000000ull) {   /* 試験: 使っている QP を誤りにする */
         s_brk_n--;
         s_brk_t = timer_now();
         if (mlx5_qp_force_err(s_dev, s_qp.qpn) != 0) uart_printf("dc break: 2ERR_QP に失敗\n");
     }
-    if (!s_conn || s_cut) return JOB_WAITING;
-    smp_spin_lock(&s_lk);
+    if (!s_conn || s_cut || s_hold) return JOB_WAITING;
+    ntb_lock();
     ntb_poll_locked(32u);
-    smp_spin_unlock(&s_lk);
+    ntb_unlock();
     /* 受けたものを順に渡し、枠を積み直す(RC の RECV は積んだ順に完了する)*/
     for (unsigned n = 0; n < NTB_PER_STEP && s_rq_handled != __atomic_load_n(&s_rq_done, __ATOMIC_ACQUIRE); n++) {
         const unsigned slot = s_rq_handled % NTB_NRECV;
@@ -488,19 +507,38 @@ static job_result_t ntb_step(job_t *self)
         s_rx_total++;
         ntb_deliver(m, s_rlen[slot]);
         s_rq_handled++;
-        smp_spin_lock(&s_lk);
+        ntb_lock();
         (void)mlx5_qp_post_recv(s_dev, &s_qp, m, NTB_MSG_MAX);
-        smp_spin_unlock(&s_lk);
+        ntb_unlock();
     }
     /* 処理した数を相方へ知らせる(相方の送り手の空きの数えと、残した SEND を捨てる印)。RECV を積んだ後に書くので、相方が見た時には枠がある */
     if (s_conn && s_credit_tx != s_rx_total) {
-        smp_spin_lock(&s_lk);
+        ntb_lock();
         const uint64_t v = s_rx_total;
         if (write_locked(NTB_CREDIT_OFF, &v, 8u) == 0) s_credit_tx = v;
-        smp_spin_unlock(&s_lk);
+        ntb_unlock();
     }
     return JOB_WAITING;
 }
+
+static job_result_t ntb_step(job_t *self)
+{
+    (void)self;
+    __atomic_store_n(&s_in_step, 1, __ATOMIC_SEQ_CST);
+    const job_result_t r = ntb_step1();
+    __atomic_store_n(&s_in_step, 0, __ATOMIC_SEQ_CST);
+    return r;
+}
+
+/* 段階 29.6b: コア 0 が止まった(ジョブは core0.c が移す)。転送の層を立て直すまで、受けたものは渡さない(繋がりは保つ。写しと fence は
+ * ほかのコアが続ける)。step の途中で止まっていれば、受けた数や張り直しの段が中途半端なので QP を作り直す */
+void dc_ntb_hold(int on)
+{
+    if (!s_started) return;
+    if (on && s_in_step) { ntb_lock(); s_err = 1; s_conn = 0; ntb_unlock(); }
+    s_hold = on;
+}
+void dc_ntb_test_die(unsigned core) { s_die = (int)core + 1; }
 
 int dc_ntb_start(mlx5_dev_t *dev, uint32_t own_ip, const uint8_t own_mac[6])
 {

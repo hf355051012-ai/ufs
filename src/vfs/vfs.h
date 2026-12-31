@@ -341,6 +341,8 @@ uint64_t vfs_dir_gate_waits(void);   /* 門で待たせた操作の数(表示)*/
 
 /* 受けたら 0(完了は done で)。受けられなければ負(done は呼ばない)。 */
 /* 段階 13.4: FS id を mount したときに再生した txn に、転送された操作の番号 tag があったか(= 前の所有者で確定済み)*/
+/* コア 0 が止まってプロトコルの領域を像へ戻すとき、戻さずに残す変数(段階 29.6b。Makefile の proto_cc は .bss だけを名前を付け替える)*/
+#define VFS_KEEP __attribute__((section(".bss.keep")))
 int vfs_fwd_committed(vfs_fs_t id, uint64_t tag);
 /* 段階 29.5a: どのコアから呼んでもよい(FS のノードが 2 つ以上のとき)。done は呼んだコアで呼ぶ。ノードが 1 つのときと、相方の FS への
  * 転送は、プロトコルのコアだけ(ほかのコアからは -VFS_EINVAL)*/

@@ -967,6 +967,7 @@ int      fs_snap_held(uint32_t i);                 /* fs_ops.c: 載せ直して�
 void     fs_ext_poll(void);                        /* fs_ops.c: 送り手のコアで、終わった運用の操作の cb を呼ぶ */
 int      fs_part_settled(fs_sh_t *sh);             /* fs_part_ready で、レーンも分け終えた */
 int      fs_node_sub_ready(unsigned sub_core);
+int      fs_node_idle_ready(void);
 unsigned fs_node_sub_core(void);                   /* プロトコルのコア(送り手 0 の載っているコア)*/
 int      fs_ctl_resize(fs_t *fs, uint64_t nblk, blk_done_fn cb, void *arg);
 int      fs_alloc_release_bulk(fs_t *fs);          /* gv_nt で渡す AG の全部。0 = 渡してよい */

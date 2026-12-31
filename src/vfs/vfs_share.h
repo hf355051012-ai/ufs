@@ -96,6 +96,8 @@ void vfs_share_clear_send(uint64_t tag);
 /* 所有者: 相方から来た VFS_OP_SHARE を行う */
 void vfs_share_exec(struct vfs_op *op);
 void vfs_share_clear(void);
+int  vfs_share_keep_save(uint32_t *pos);   /* 段階 29.6b(vfs_lock_keep_save と同じ)*/
+int  vfs_share_keep_back(uint32_t *pos);
 uint32_t vfs_share_count(void);
 void vfs_share_show(void);   /* 表の頭の 16 個を出す(試験)*/
 
