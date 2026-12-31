@@ -8610,7 +8610,9 @@ void tcp_input(const uint8_t *pkt, uint16_t len, uint32_t src_ip, uint32_t dst_i
 
 /*=================================================================
  * 段階 12: 止まった網のコア d の TCP の表を全部捨てる(d は止めてあり、二度と動かない)。引き継いだコアが呼ぶ。
- * 相手へ RST は送らない(相手の次のセグメントは、引き継いだコアが自分の表に無い接続として RST を返す → 客が張り直す)。
+ * 相手の次のセグメントには、引き継いだコアが自分の表に無い接続として RST を返す → 客が張り直す。相手が答えを待っているだけだと
+ * 次のセグメントが来ない(cifs は 60 秒の echo まで待った。段階 29.5e)ので、こちらから番号 0 の ACK を送って言わせる
+ * (tcp_send_tickle。引き継いだ後に tcp_tickle_service() が少しずつ送る)。
  * 接続の私的な状態と受信の塊は置き場へ返す。受け付けの待ち行列の d の分は回収し、d が受け皿へ直接受けていた握手の途中や
  * 引き取り前の接続は、受け皿を未使用に戻す(そのままだと、そのリスナの受け付けが全部止まる)。
  * 戻り値:
@@ -8618,6 +8620,27 @@ void tcp_input(const uint8_t *pkt, uint16_t len, uint32_t src_ip, uint32_t dst_i
  * コール元:
  *   net_core_take()(netif.c)
  * ===============================================================*/
+typedef struct { netaddr_t l, r; uint16_t lp, rp; } tcp_tickle_t;
+static tcp_tickle_t    s_tickle[TCP_MAX_CONNS];
+static smp_spinlock_t  s_tickle_lock;
+volatile uint32_t      g_tcp_tickle_n;       /* まだ送っていない数 */
+volatile uint32_t      g_tcp_no_tickle;      /* 1 = 送らない(陰性対照)*/
+
+void tcp_tickle_service(void)
+{
+    for (unsigned k = 0; k < 4u; k++) {
+        tcp_tickle_t t;
+        smp_spin_lock(&s_tickle_lock);
+        const uint32_t n = g_tcp_tickle_n;
+        if (n != 0u) { t = s_tickle[n - 1u]; g_tcp_tickle_n = n - 1u; }
+        smp_spin_unlock(&s_tickle_lock);
+        if (n == 0u) return;
+        netif_t *prev = g_active_ctx;
+        tcp_send_tickle(&t.l, t.lp, &t.r, t.rp);
+        if (prev) netif_activate(prev);
+    }
+}
+
 unsigned tcp_core_abandon(unsigned d)
 {
     if (d >= smp_ncores()) return 0;   /* 0 も(段階 12: コア 0 の停止。クライアントとして張った接続)*/
@@ -8638,7 +8661,16 @@ unsigned tcp_core_abandon(unsigned d)
     for (unsigned i = 0; i < TCP_MAX_CONNS; i++) {
         tcp_conn_t *c = s_conns[d][i];
         if (c == NULL && s_privp[d][i] == NULL) continue;
-        if (c != NULL) { c->state = TCP_CLOSED; n++; }
+        if (c != NULL) {
+            if (c->state != TCP_CLOSED && c->state != TCP_TIME_WAIT && !g_tcp_no_tickle) {
+                smp_spin_lock(&s_tickle_lock);
+                if (g_tcp_tickle_n < TCP_MAX_CONNS)
+                    s_tickle[g_tcp_tickle_n++] = (tcp_tickle_t){ .l = *(const netaddr_t *)&c->local_ip, .r = *(const netaddr_t *)&c->remote_ip, .lp = c->local_port, .rp = c->remote_port };
+                smp_spin_unlock(&s_tickle_lock);
+            }
+            c->state = TCP_CLOSED;
+            n++;
+        }
         tcp_slot_clear(d, i);
     }
     s_high[d] = 0;

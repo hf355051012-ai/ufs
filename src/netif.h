@@ -445,6 +445,8 @@ int  net_rss_queue_of(unsigned b);                 /* いまのマスの向き�
 /* tcp.c: 預かった SYN(数と、このコアが受けるべきものを受ける処理)*/
 extern volatile uint32_t g_tcp_syn_deferred;
 void tcp_syn_defer_service(void);
+extern volatile uint32_t g_tcp_tickle_n, g_tcp_no_tickle;   /* 止まったコアの接続の相手に言わせる ACK(tcp_core_abandon)*/
+void tcp_tickle_service(void);
 
 /* フレームを担当コアへ渡した回数と、リング満杯で捨てた数(`netmt` で表示)。 */
 extern volatile uint64_t g_net_mt_handoff;

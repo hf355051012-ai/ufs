@@ -1529,6 +1529,7 @@ int net_poll_all_and_dispatch(void)
     if (n > 1u) {
         if (__builtin_expect((s_rss_dirty | s_rss_busy_core) != 0u, 0)) net_rss_place_poll(core, n);
         if (__builtin_expect(g_tcp_syn_deferred != 0u, 0)) tcp_syn_defer_service();
+        if (__builtin_expect(g_tcp_tickle_n != 0u, 0)) tcp_tickle_service();
     }
     uint64_t adopt = (n > 1u) ? __atomic_load_n(&g_net_adopt[core], __ATOMIC_ACQUIRE) : 0u;
     for (;;) {   /* 自分のキュー、続けて引き継いだキュー(段階 12)*/

@@ -1508,6 +1508,7 @@ static void dispatch(char *line)
     }
     else if (!strcmp(line, "netcore")) {   /* 段階 12: 見張りの状態。netcore deadms <ms> / lockms <ms> で変える */
         if (!strncmp(arg, "deadms", 6)) g_net_dead_ms = (uint32_t)strtoul(arg + 6, NULL, 0);
+        else if (!strncmp(arg, "tickle", 6)) g_tcp_no_tickle = strtoul(arg + 6, NULL, 0) == 0u;   /* tickle 0 = 止まったコアの接続の相手に言わせない(陰性対照)*/
         else if (!strncmp(arg, "lockms", 6)) g_smp_lock_dead_ms = (uint32_t)strtoul(arg + 6, NULL, 0);
         net_core_watch_dump();
         uart_printf("ロックを待つ上限 %u ms(過ぎたらコントローラの障害)\n", (unsigned)g_smp_lock_dead_ms);
