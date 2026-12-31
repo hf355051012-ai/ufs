@@ -49,7 +49,7 @@ const char *vfs_op_name(int t) { return (t > 0 && t < VFS_OP_MAX_ && s_opname[t]
                             if (_r < 0) { (op)->status = -_r; return 1; } } while (0)
 #define FAIL(op, e) do { (op)->status = (e); if ((e) != VFS_OK) (op)->p.why = __LINE__; return 1; } while (0)
 /* 空き: 複数コアで自分の AG が足りなければ譲り受けを待つ(段階 12)*/
-#define SPACE(fs, op, n) do { const int _s = fs_space(fs, (n)); if (_s > 0) POLL(op); if (_s < 0) FAIL(op, VFS_ENOSPC); } while (0)
+#define SPACE(fs, op, n) do { const int _s = fs_space(fs, (n), 0u); if (_s > 0) POLL(op); if (_s < 0) FAIL(op, VFS_ENOSPC); } while (0)
 
 /* ---- 錠とトークン ---- */
 static vfs_op_t *lock_owner(fs_t *fs, uint64_t ino)
@@ -3913,7 +3913,7 @@ static int mount_on_node(fs_sh_t *sh, fs_t *fs, blk_vol_t v, int rdonly, uint64_
     fs->core = fs->cr->core;
     fs->multi = node != 0 || recover;      /* ノード 0 は mount の終わりに(それまでは 1 つで全部の AG を持つ)*/
     fs->giving = -1;
-    fs->space_t0 = 0;
+    fs->space_t0 = fs->space_ng_t = fs->ag_hold_t = 0;
     fs->tok_ready = 0;   /* 再生が済むまではトークンを返さない(引き継ぎ: 止まったノードの印が残っていた)*/
     fs->recover = recover;
     fs->tok_intent = TK_R;

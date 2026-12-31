@@ -3701,6 +3701,150 @@ int fs_give_test(int node, int point)
     return bad ? 1 : 0;
 }
 
+/* fsfull [MiB] [neg]: 一杯に近い FS(U25)。32 個のファイルへ同時に、全部が空き無しになるまで書く。
+ *  (1) root でない人: 書きが止まらないこと。答えが来ない時間、AG を譲った回数、残った空き(予約の 5% + ノードごとに AG 1 個まで)
+ *  (2) root: 残りも使えること   (3) 一杯のまま消す・作る・書くができること   (4) 中身と fsck
+ * neg = 直す前の形(fs agfair 0)で流し、不合格になること。 */
+enum { FU_NF = 32, FU_IO = 65536 };
+static struct { vfs_op_t op; vfs_fh_t fh; uint32_t n, busy, end; int st; uint8_t buf[FU_IO] __attribute__((aligned(64))); } s_fu[FU_NF];
+static const vfs_cred_t s_fu_cred = { 1000u, 1000u, 0u, { 0 } };
+static uint64_t s_fu_last;
+static void fu_cb(vfs_op_t *op)
+{
+    const uint32_t i = (uint32_t)(uintptr_t)op->ctx;
+    s_fu[i].busy = 0;
+    s_fu[i].st = op->status;
+    if (op->status == VFS_OK && op->count == FU_IO) s_fu[i].n++; else s_fu[i].end = 1;
+    s_fu_last = timer_now();
+}
+static uint64_t fu_given(void)
+{
+    uint64_t g = 0;
+    for (uint32_t k = 0; k < fs_node_count(); k++) g += fs_node_fs(FS_SH0, k)->ns.ag_given;
+    return g;
+}
+/* 全部のファイルが終わるまで書く。0 = 終わった、-1 = 止まった(操作は出したまま)*/
+static int fu_fill(const vfs_cred_t *cred, const char *what, uint64_t *left)
+{
+    uint64_t lo = ~0ull, dip = 0;   /* 全体の空きの最小と、そこから増えて見えた最大(書くだけなので増えないはず)*/
+    const uint64_t t0 = timer_now(), g0 = fu_given();
+    uint64_t gap = 0;
+    uint32_t n0 = 0, n1 = 0, live = FU_NF, bad = 0;
+    for (uint32_t i = 0; i < FU_NF; i++) { s_fu[i].end = 0; n0 += s_fu[i].n; }
+    s_fu_last = t0;
+    while (live) {
+        live = 0;
+        for (uint32_t i = 0; i < FU_NF; i++) {
+            if (!s_fu[i].busy && !s_fu[i].end) {
+                vfs_op_t *const op = &s_fu[i].op;
+                memset(op, 0, sizeof(*op));
+                op->type = VFS_OP_WRITE;
+                op->fh = s_fu[i].fh;
+                op->off = (uint64_t)s_fu[i].n * FU_IO;
+                op->len = FU_IO;
+                op->buf = s_fu[i].buf;
+                op->cred = cred;
+                op->ctx = (void *)(uintptr_t)i;
+                op->done = fu_cb;
+                for (uint32_t k = 0; k < FU_IO; k += 4) { const uint32_t v = (i << 20 | s_fu[i].n) * 2654435761u + k; memcpy(s_fu[i].buf + k, &v, 4); }
+                s_fu[i].busy = 1;
+                if (vfs_submit(0, op) != 0) { s_fu[i].busy = 0; s_fu[i].end = 1; s_fu[i].st = -1; }
+            }
+            live += s_fu[i].busy || !s_fu[i].end;
+        }
+        job_scheduler_tick();
+        for (int k = 0; k < 16; k++) { const uint64_t f = fs_free_blocks_total(&g_fs[0]); if (f < lo) lo = f; else if (f - lo > dip) dip = f - lo; }
+        const uint64_t g = ticks_to_us(timer_now() - s_fu_last);
+        if (g > gap) gap = g;
+        if (g > 10000000u || timeout_ms(t0, 60000u) || fu_given() - g0 > 100000u) break;   /* 譲り合いが続くだけなら早く切り上げる */
+    }
+    for (uint32_t i = 0; i < FU_NF; i++) { n1 += s_fu[i].n; if (!live && s_fu[i].st != VFS_ENOSPC) bad++; }
+    *left = fs_free_blocks_total(&g_fs[0]);
+    const uint64_t gv = fu_given() - g0;
+    uart_printf("  %s: 書き %u MiB、%llu ms、答えの無い時間の最大 %llu ms、AG を譲った %llu 回、残った空き %llu ブロック(%llu.%llu%%)\n", what, (n1 - n0) / 16u,
+                (unsigned long long)(get_us_from(t0) / 1000u), (unsigned long long)(gap / 1000u), (unsigned long long)gv, (unsigned long long)*left,
+                (unsigned long long)(*left * 100u / g_fs[0].sbc.nblocks), (unsigned long long)(*left * 1000u / g_fs[0].sbc.nblocks % 10u));
+    if (live) { uart_printf("  NG 書きが終わらない(残り %u 本)\n", live); return -1; }
+    if (dip > 1024u) { uart_printf("  NG 全体の空きが一時 %llu ブロック少なく見えた(渡す途中の AG を数えていない)\n", (unsigned long long)dip); return 1; }
+    if (bad) { uart_printf("  NG 空き無し以外で終わったファイル %u 個\n", bad); return 1; }
+    if (gv > 200u + (uint64_t)g_fs[0].sbc.ag_count * 4u) { uart_printf("  NG AG を譲る回数が多い\n"); return 1; }
+    return 0;
+}
+extern uint32_t g_fs_ag_fair;
+int fs_full_test(uint32_t mib, int neg)
+{
+    static const fs_mkfs_opts_t o0;
+    vfs_fh_t root;
+    fs_fsck_t fr;
+    uint64_t left = 0;
+    char nm[24];
+    vfs_op_t op;
+    int bad = 0, r;
+    memset(s_fu, 0, sizeof(s_fu));
+    uart_printf("[fsfull] ノード %u 個、%u MiB%s\n", fs_node_cfg_count(), mib, neg ? "(陰性対照: 直す前の形)" : "");
+    fs_test_init();
+    blk_emul_vol_delete(s_T);
+    if (blk_emul_vol_create_sparse(s_T, mib) != 0 || fs_mkfs(blk_emul_ops(), s_T, &o0) != 0 || do_mount(s_T) != 0) { uart_printf("[fsfull] 不合格(用意)\n"); return -1; }
+    g_fs_ag_fair = !neg;
+    (void)vfs_root(0, &root);
+    for (uint32_t i = 0; i < FU_NF && !bad; i++) {
+        snprintf(nm, sizeof(nm), "f%u", i);
+        memset(&op, 0, sizeof(op));
+        op.type = VFS_OP_CREATE;
+        op.fh = root;
+        op.name = nm;
+        op.flags = VFS_CF_EXCL;
+        op.sattr.mask = VFS_SA_MODE;
+        op.sattr.mode = 0666;
+        if (run_op(&op) != VFS_OK) { uart_printf("  NG 作成 %d\n", op.status); bad++; }
+        s_fu[i].fh = op.out_fh;
+    }
+    const uint64_t agb = g_fs[0].sbc.ag_blocks, nn = fs_node_count(), rsv = g_fs[0].sbc.nblocks / 20u;
+    r = bad ? 1 : fu_fill(&s_fu_cred, "root でない人", &left);
+    if (r == 0 && left > rsv + (nn - 1u) * agb + 2048u) { uart_printf("  NG 予約より多く残った\n"); r = 1; }
+    if (r == 0 && left + 1024u + 64u * nn < rsv * 9u / 10u) { uart_printf("  NG 予約に食い込んだ\n"); r = 1; }
+    if (r) bad++;
+    if (r >= 0) {
+        r = fu_fill(NULL, "root", &left);
+        if (r == 0 && left > (nn - 1u) * agb + 2048u) { uart_printf("  NG root が使い切れない\n"); r = 1; }
+        if (r) bad++;
+    }
+    if (r < 0) {   /* 操作が出たまま: 直した形に戻せば進む */
+        g_fs_ag_fair = 1;
+        const uint64_t t0 = timer_now();
+        uint32_t live = 1;
+        while (live && !timeout_ms(t0, 20000u)) { job_scheduler_tick(); live = 0; for (uint32_t i = 0; i < FU_NF; i++) live += s_fu[i].busy; }
+        if (live) { uart_printf("[fsfull] 不合格(片付かない)\n"); return -1; }
+        uart_printf("  直した形に戻すと %llu ms で全部終わった\n", (unsigned long long)(get_us_from(t0) / 1000u));
+    } else {
+        for (uint32_t i = 0; i < FU_NF; i++) for (uint32_t k = 0; k < s_fu[i].n; k += 7u)
+            if (big_io(&s_fu[i].fh, (uint64_t)k * FU_IO, i << 20 | k, 0) != 0) { uart_printf("  NG 中身 f%u の %u\n", i, k); bad++; break; }
+        for (uint32_t i = 0; i < FU_NF; i += 2) {
+            snprintf(nm, sizeof(nm), "f%u", i);
+            memset(&op, 0, sizeof(op));
+            op.type = VFS_OP_REMOVE;
+            op.fh = root;
+            op.name = nm;
+            if (run_op(&op) != VFS_OK) { uart_printf("  NG 削除 %d\n", op.status); bad++; }
+        }
+        vfs_fh_t fh;
+        const uint64_t t0 = timer_now();
+        for (uint32_t i = 0; i < 8u; i++) {
+            snprintf(nm, sizeof(nm), "g%u", i);
+            if (lane_create(&root, nm, 0, &fh) != VFS_OK || big_io(&fh, 0, 7000u + i, 1) != 0) { uart_printf("  NG 消した後の作成と書き %u\n", i); bad++; break; }
+        }
+        uart_printf("  半分を消した直後の作成と書き 8 個: %llu ms\n", (unsigned long long)(get_us_from(t0) / 1000u));
+    }
+    g_fs_ag_fair = 1;
+    for (uint32_t k = 0; k < nn; k++) if (fs_node_fs(FS_SH0, k)->ro || fs_node_fs(FS_SH0, k)->failed) { uart_printf("  NG ノード %u が読み出し専用になった\n", k); bad++; }
+    if (do_unmount() != 0) { uart_printf("  NG unmount\n"); bad++; }
+    if (fsck_vol(s_T, 0, &fr) != 0) { uart_printf("  NG fsck\n"); bad++; }
+    blk_emul_vol_delete(s_T);
+    if (neg) uart_printf("[fsfull] %s\n", bad ? "直す前の形は不合格 -- 陰性対照どおり" : "!! 陰性対照で落ちない");
+    else uart_printf("[fsfull] %s\n", bad ? "不合格" : "合格");
+    return bad ? 1 : 0;
+}
+
 /* fsfrag: ボリュームを一杯にし、1 ブロックおきに穴を空け、もう一度一杯になるまで書く。空きの残りが 1 度目と同じ程度まで
  * 使えること(割り当て中の組より多いビットマップに、細かい空きが散っているとき。`fs hot 2` と合わせて使う)*/
 int fs_frag_test(void)
@@ -4486,6 +4630,7 @@ void fs_cmd(const char *args)
     else if (!strcmp(tok[0], "lanestale")) { g_fs_lane_stale = n > 1 ? (uint32_t)atoi(tok[1]) : 0u; uart_printf("fs lanestale %u\n", g_fs_lane_stale); }
     else if (!strcmp(tok[0], "lanebal")) { g_fs_lane_nobal = n > 1 && atoi(tok[1]) == 0; uart_printf("fs lanebal %u\n", !g_fs_lane_nobal); }
     else if (!strcmp(tok[0], "toknoreg")) { extern uint32_t g_fs_tok_noreg; g_fs_tok_noreg = n > 1 ? (uint32_t)atoi(tok[1]) : 0u; uart_printf("fs toknoreg %u\n", g_fs_tok_noreg); }   /* 段階 29.3: 陰性対照 */
+    else if (!strcmp(tok[0], "agfair")) { g_fs_ag_fair = n > 1 ? (uint32_t)atoi(tok[1]) : 1u; uart_printf("fs agfair %u\n", g_fs_ag_fair); }   /* U25: 陰性対照 */
     else if (!strcmp(tok[0], "agsettle")) {   /* 段階 12: 知らせる前に止まった譲り渡しを代わりに知らせるか */
         extern uint32_t g_fs_ag_settle;
         if (n > 1) g_fs_ag_settle = (uint32_t)atoi(tok[1]);

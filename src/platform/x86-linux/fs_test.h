@@ -13,6 +13,7 @@ int  fs_name_test(uint32_t seed, int rounds);
 int  fs_ext_test(uint32_t seed, int rounds);
 int  fs_big_test(uint32_t gib, uint32_t ag);     /* 大きいボリューム(版 4)*/
 int  fs_give_test(int node, int point);           /* AG の譲り渡し(版 4)*/
+int  fs_full_test(uint32_t mib, int neg);         /* 一杯に近い FS(U25)*/
 int  fs_frag_test(void);                         /* 断片化した空きを使い切れるか(版 4)*/
 int  fs_feat_test(void);   /* 版と機能の旗(段階 16.2)*/
 int  fs_crash_reuse_test(uint32_t seed, int nops, int stride);   /* 前の FS が残ったボリュームで(U11)*/

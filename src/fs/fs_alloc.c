@@ -206,13 +206,32 @@ static inline int ag_mine(const fs_t *fs, uint32_t ag)
 /* 渡す途中(1 個ずつの譲り渡しか、まとめて渡す分。段階 29.3c)*/
 static inline int gv_hit(const fs_t *fs, uint32_t ag) { return (int32_t)ag == fs->giving || (fs->gv_nt != 0u && ag % fs->gv_nt != (uint32_t)fs->node); }
 static inline int ag_alloc_ok(const fs_t *fs, uint32_t ag) { return ag_mine(fs, ag) && !gv_hit(fs, ag); }
+uint32_t g_fs_ag_fair = 1u;   /* 説明は space_wait */
 static inline uint64_t own_get(const fs_t *fs, uint32_t k) { return __atomic_load_n(&fs->sh->own[k].v, __ATOMIC_RELAXED); }
 
+/* 1 個ずつ譲る途中の AG: 所有者の表は受け手になったが、受け手がまだ自分の空きに数えていない分(U25)。
+ * 譲り手は 表 → ag_gen → 自分の空きから引く → 知らせ、受け手は 自分の空きに足す → cnt の順に書く */
+static uint64_t gift_transit(const fs_t *fs)
+{
+    fs_sh_t *const sh = fs->sh;
+    uint64_t n = 0;
+    for (uint32_t k = 0; k < sh->nn; k++) {
+        const uint32_t ag = __atomic_load_n(&sh->ag_claim_ag[k], __ATOMIC_ACQUIRE);
+        if (ag < fs->sbc.ag_count && fs_node_ag_own(sh, ag) == k && __atomic_load_n(&fs_agt(sh, ag)->cnt, __ATOMIC_ACQUIRE) != k + 1u) n += fs_agt(sh, ag)->free;
+    }
+    return n;
+}
 uint64_t fs_free_blocks_total(fs_t *fs)
 {
     if (fs->rdonly) return fs->ro_free;
     uint64_t n = 0;
-    for (uint32_t k = 0; k < fs->sh->nn; k++) n += own_get(fs, k);
+    for (int t = 0; t < 4; t++) {   /* 数えている間に渡し始めた・受け終えたら数え直す */
+        const uint32_t g = __atomic_load_n(&fs->sh->ag_gen, __ATOMIC_ACQUIRE);
+        const uint64_t tr = fs->multi && g_fs_ag_fair ? gift_transit(fs) : 0u;
+        n = tr;
+        for (uint32_t k = 0; k < fs->sh->nn; k++) n += __atomic_load_n(&fs->sh->own[k].v, __ATOMIC_ACQUIRE);
+        if (!fs->multi || !g_fs_ag_fair || (__atomic_load_n(&fs->sh->ag_gen, __ATOMIC_ACQUIRE) == g && gift_transit(fs) == tr)) break;
+    }
     const int64_t tr = __atomic_load_n(&fs->sh->own_tr, __ATOMIC_ACQUIRE);   /* まとめて渡す途中の分(段階 29.3c)*/
     return tr > 0 ? n + (uint64_t)tr : n;
 }
@@ -500,7 +519,7 @@ static int take_in(fs_t *fs, fs_hot_t *h, uint32_t from, uint32_t to, uint32_t w
     ag_apply(fs, h->g, h->bcb, h->scb, h->dcb, -(int32_t)len, h->lrun);
     *pblk = g_base(fs, h->g) + i;
     *got = len;
-    fs->space_t0 = 0;
+    fs->space_t0 = fs->space_ng_t = fs->ag_hold_t = 0;
     return 0;
 }
 
@@ -1121,31 +1140,50 @@ void fs_alloc_own_only(fs_t *fs)
  * 0 = 足りる、1 = 待つ、-1 = 無い */
 /* 自分の AG が足りないときの待ち(複数コア)。busy = 解放待ちが空くのを待つ(AG は求めない)。1 = 待つ、-1 = 空き無し。
  * 3 秒で諦めるが、生きている譲り手が譲る途中の間は延ばす(譲り手は AG を確定させてから渡すので、書きが続くと時間がかかる)*/
+/* U25(2026-12-31): 0 = 直す前の形(`fs agfair 0`、陰性対照)。前は (1) root でない書きの予約(全体の 5%)を自分のノードの空きだけで
+ * 満たそうとし、ほかのノードに空きがあっても空き無しにした。(2) 譲り受けた AG を、使う前にまた譲れた(足りない 2 つのノードが同じ AG を
+ * 1 秒に 1 万回譲り合い、書きが進まない)。(3) 空き無しと答えるのに操作ごとに 3 秒待った */
+#define SPACE_META   64u         /* 予約まで残っているときに、自分の空きに足して残すメタデータの分 */
+#define GIFT_KEEP    256u        /* 譲った後に自分に残す空き(1 つの操作が要る数より十分多い)*/
+#define STRONG_US    10000u      /* これだけ待って誰も譲らなければ、1/4 を残す決まりを外してもらう */
+#define HOLD_US      1000000u    /* 譲り受けた AG を使わないまま持っていてよい時間 */
 static int space_wait(fs_t *fs, uint64_t need, int busy)
 {
-    if (fs_free_blocks_total(fs) < need) { fs_node_ag_dump(fs, "全体でも空きが足りない", need); return -1; }
+    const uint64_t all = fs_free_blocks_total(fs);
+    if (all < need) { fs_node_ag_dump(fs, "全体でも空きが足りない", need); return -1; }
     if (fs->sh->nn == 1u && fs->sh->nt == 1u && fs->gv_nt == 0u) return busy || fs->nfiq_out || fs->nfiq_in ? 1 : -1;   /* 譲ってくれるノードは居ない(段階 29.3c)*/
     const uint64_t now = timer_now();
     /* 時計は割り当てが取れたとき(take_in)に戻す。空きの数が足りたときに戻すと、数は足りるのに取れない(ほかの操作の予備や
      * 解放待ちを数えている)間、待ち始めが毎回新しくなって終わらない */
+    /* 少し前に 3 秒待って駄目だった後、どこの空きも増えていない: 待たずに空き無し(出ている操作が 1 つずつ 3 秒待たないように)*/
+    if (fs->space_ng_t) {
+        if (!busy && !fs->nfiq_in && !fs->nfiq_out && all <= fs->space_ng_free && ticks_to_us(now - fs->space_ng_t) < 1000000u) return -1;
+        if (all > fs->space_ng_free || ticks_to_us(now - fs->space_ng_t) >= 1000000u) fs->space_ng_t = 0;
+    }
     if (fs->space_t0 && ticks_to_us(now - fs->space_tl) > 500000u) fs->space_t0 = 0;
     fs->space_tl = now;
     if (fs->space_t0 == 0) { fs->space_t0 = now; if (!busy) fs->ns.ag_wants++; }
     else if (fs_node_ag_claimed(fs)) fs->space_t0 = now;
     else if (ticks_to_us(now - fs->space_t0) > 3000000u) {
         fs->space_t0 = 0; fs->ns.ag_enospc++; fs_node_ag_want(fs, 0);
+        if (g_fs_ag_fair && !busy) { fs->space_ng_t = now; fs->space_ng_free = all; }
         fs_node_ag_dump(fs, busy ? "3 秒待っても解放待ちが空かない。空き無しで返す" : "3 秒待っても AG を譲り受けられない。空き無しで返す", need);
         return -1;
     }
-    if (!busy) fs_node_ag_want(fs, 1);
+    if (!busy) fs_node_ag_want(fs, g_fs_ag_fair && ticks_to_us(now - fs->space_t0) > STRONG_US ? 2 : 1);
     return 1;
 }
 
-int fs_space(fs_t *fs, uint64_t need)
+/* need = この操作が自分の AG から取る数、rsv = 全体に残す予約(root なら 0)。予約は全部のノードの空きの合計で見る */
+int fs_space(fs_t *fs, uint64_t need, uint64_t rsv)
 {
+    const uint64_t one = need + SPACE_META;
+    need += rsv;
     const uint64_t hid = fs_size_hidden(fs);
     if (hid && fs_free_blocks_total(fs) < hid + need) return !fs->multi && (fs->nfiq_out || fs->nfiq_in) ? 1 : -1;   /* 容量の上限(段階 16.4)*/
-    if (fs_free_blocks(fs) >= need) return 0;
+    const uint64_t mine = fs_free_blocks(fs);
+    if (mine >= need) return 0;
+    if (g_fs_ag_fair && rsv && fs->multi && mine >= one && fs_free_blocks_total(fs) >= need) return 0;
     /* 自分宛ての解放の記録がまだ当たっていない: 当たれば空きが増える */
     if (!fs->multi) return fs->nfiq_out || fs->nfiq_in ? 1 : -1;
     return space_wait(fs, need, 0);
@@ -1165,9 +1203,10 @@ int fs_space_short(fs_t *fs, uint64_t need)
     return space_wait(fs, need, fs->nbusy > 0);
 }
 
-/* 譲る AG を選ぶ: 空きの一番多いもの。譲った後も自分に空きが残る(自分の分の 1/4 以上)ときだけ。-1 = 無い / まだ見終わって
+/* 譲る AG を選ぶ: 空きの一番多いもの。譲った後も自分に空きが残る(自分の分の 1/4 以上。strong = 求める側が待っても誰も譲らなかった
+ * ときは GIFT_KEEP 以上)ときだけ。-1 = 無い / まだ見終わって
  * いない(1 回に 4,096 個ずつ見る)*/
-int fs_alloc_pick_gift(fs_t *fs)
+int fs_alloc_pick_gift(fs_t *fs, int strong)
 {
     const uint32_t nag = fs->sbc.ag_count;
     if (fs->gp_pos == 0) { fs->gp_best = -1; fs->gp_free = 0; }
@@ -1180,7 +1219,8 @@ int fs_alloc_pick_gift(fs_t *fs)
     fs->gp_pos = 0;
     if (fs->gp_best < 0 || !ag_alloc_ok(fs, (uint32_t)fs->gp_best)) return -1;
     const uint64_t mine = fs_free_blocks(fs), bf = fs_agt(fs->sh, (uint32_t)fs->gp_best)->free;
-    if (mine < bf || mine - bf < mine / 4u) return -1;
+    if (mine < bf || (!strong && mine - bf < mine / 4u)) return -1;
+    if (g_fs_ag_fair && mine - bf < GIFT_KEEP) return -1;
     return fs->gp_best;
 }
 
@@ -1393,7 +1433,7 @@ int fs_alloc_adopt_scan(fs_t *fs)
 /* 所有者の表を書き換えた後(譲った側)*/
 void fs_alloc_given(fs_t *fs, uint32_t ag)
 {
-    __atomic_fetch_sub(&fs->sh->own[fs->node].v, fs_agt(fs->sh, ag)->free, __ATOMIC_RELAXED);
+    __atomic_fetch_sub(&fs->sh->own[fs->node].v, fs_agt(fs->sh, ag)->free, __ATOMIC_RELEASE);
     fs->rf_dry = 0;
 }
 /* 受ける: 自分の空きに数える(引き継ぎの mount が先に数えていれば何もしない)*/
@@ -1401,8 +1441,17 @@ void fs_alloc_adopt_ag(fs_t *fs, uint32_t ag)
 {
     if (fs_agt(fs->sh, ag)->cnt == (uint32_t)fs->node + 1u) return;
     const uint32_t f = fs_agt(fs->sh, ag)->free;
-    __atomic_store_n(&fs_agt(fs->sh, ag)->cnt, (uint32_t)fs->node + 1u, __ATOMIC_RELEASE);
     __atomic_fetch_add(&fs->sh->own[fs->node].v, f, __ATOMIC_RELAXED);
+    __atomic_store_n(&fs_agt(fs->sh, ag)->cnt, (uint32_t)fs->node + 1u, __ATOMIC_RELEASE);   /* 足した後(gift_transit)*/
     fs->rf_dry = 0;
     fs->rf_nowin = 0;
+    fs->space_ng_t = 0;
+}
+/* 譲り受けた AG をまだ使っていない: 譲らない(U25。待っていた操作が使う前に渡すと、足りないノードどうしで譲り合い続ける)*/
+int fs_alloc_hold(fs_t *fs)
+{
+    if (!g_fs_ag_fair || !fs->ag_hold_t) return 0;
+    if (ticks_to_us(timer_now() - fs->ag_hold_t) < HOLD_US) return 1;
+    fs->ag_hold_t = 0;
+    return 0;
 }

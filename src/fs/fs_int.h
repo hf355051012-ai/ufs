@@ -665,6 +665,9 @@ typedef struct fs {
     uint64_t        give_t0;
     uint64_t        space_t0;        /* 自分の AG が足りずに待ち始めた時刻(0 = 待っていない)*/
     uint64_t        space_tl;        /* 最後に待つと答えた時刻(間が空いたら待ち始めから数え直す)*/
+    uint64_t        space_ng_t;      /* 譲ってくれるノードが無いと分かった時刻と、そのときの全体の空き(U25。0 = 無し)*/
+    uint64_t        space_ng_free;
+    uint64_t        ag_hold_t;       /* AG を譲り受けた時刻。そこから割り当てるまでは譲らない(U25。0 = 無し)*/
     uint32_t        fi_cb[FS_FI_BLOCKS];
     uint64_t        fi_slot_bits[16];   /* 記録の枠のうち出したもの(fiq_out にある)。前は枠ごとに一覧を全部見ていた */   /* このノードの解放の記録のブロック */
     int             fi_loaded;
@@ -1088,7 +1091,7 @@ int      fs_node_quiet(fs_sh_t *sh);
 void     fs_node_set_off(fs_sh_t *sh, uint32_t k);
 void     fs_node_ag_want(fs_t *fs, int v);
 void     fs_node_ag_dump(fs_t *fs, const char *why, uint64_t need);   /* 空き無しを返すときの記録(段階 12)*/
-int      fs_space(fs_t *fs, uint64_t need);
+int      fs_space(fs_t *fs, uint64_t need, uint64_t rsv);
 int      fs_write_backoff(fs_t *fs, vfs_op_t *op);   /* 書きかけの WRITE の錠を外して始めへ戻す(fs_file.c)*/
 int      fs_space_short(fs_t *fs, uint64_t need);   /* 割り当てが空き無しだったとき(複数コア)。1 = 待つ */
 int      fs_node_ag_claimed(fs_t *fs);              /* 生きている譲り手が自分へ譲る途中 */
@@ -1096,7 +1099,8 @@ void     fs_node_ag_drop_claims(fs_sh_t *sh, uint32_t dead);      /* 止まっ�
 int      fs_alloc_release_ag(fs_t *fs, uint32_t ag);
 void     fs_alloc_given(fs_t *fs, uint32_t ag);
 void     fs_alloc_adopt_ag(fs_t *fs, uint32_t ag);
-int      fs_alloc_pick_gift(fs_t *fs);
+int      fs_alloc_pick_gift(fs_t *fs, int strong);
+int      fs_alloc_hold(fs_t *fs);
 void     fs_node_dump(fs_sh_t *sh, void (*pr)(const char *fmt, ...));
 void     fs_node_dump_wait(fs_sh_t *sh, void (*pr)(const char *fmt, ...));
 uint64_t fs_node_violations(fs_sh_t *sh);

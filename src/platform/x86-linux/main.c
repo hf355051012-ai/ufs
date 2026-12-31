@@ -1640,6 +1640,10 @@ static void dispatch(char *line)
         (void)fs_many_test(arg[0] ? (uint32_t)strtoul(arg, NULL, 0) : 20000u);
     } else if (!strcmp(line, "fsfrag")) {
         (void)fs_frag_test();
+    } else if (!strcmp(line, "fsfull")) {   /* fsfull [MiB] [neg](U25: 一杯に近い FS で書きが止まらず、予約まで使い切れる)*/
+        char *e1;
+        const unsigned long mb = strtoul(arg, &e1, 0);
+        (void)fs_full_test(mb ? (uint32_t)mb : 1024u, strstr(e1, "neg") != NULL);
     } else if (!strcmp(line, "fsgive")) {
         char *e1;
         const long nd = strtol(arg, &e1, 0);
@@ -1928,11 +1932,11 @@ static void cmem_walk(cmem_t *m, size_t *net)
     job_cmem(m);
     kpar_cmem(m);
     krb5_ap_cmem(m);
+    rpc_svc_cmem(m);
     ts_cmem(m);
     net_buf_cmem(m);
     icmp_cmem(m);
     ipfrag_cmem(m);
-    rpc_svc_cmem(m);
     ipv6_cmem(m);
     udp_cmem(m);
     tcp_cmem(m);

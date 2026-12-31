@@ -2245,7 +2245,7 @@ void fs_node_ag_drop_claims(fs_sh_t *sh, uint32_t dead)
 
 void fs_node_ag_want(fs_t *fs, int v) {
     if ((uint32_t)fs->node >= fs->sh->nt) v = 0;   /* 抜けるノードは求めない(段階 29.3c)*/
-    __atomic_store_n(&fs->sh->ag_want[fs->node], v ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&fs->sh->ag_want[fs->node], (uint32_t)v, __ATOMIC_RELEASE);   /* 2 = 待っても誰も譲らなかった(U25)*/
     if (v) fs_kick_all(fs->sh);
 }
 
@@ -2263,6 +2263,7 @@ static void ag_step(fs_t *fs)
         fs_alloc_adopt_ag(fs, ag);   /* 引き継ぎの mount が既に数えたものは数え直さない */
         {
             fs->ns.ag_got++;
+            fs->ag_hold_t = now;
             __atomic_store_n(&sh->ag_claim_ag[me], AG_TBL, __ATOMIC_RELEASE);
             __atomic_store_n(&sh->ag_gift[me], 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&sh->ag_want[me], 0u, __ATOMIC_RELEASE);
@@ -2288,21 +2289,22 @@ static void ag_step(fs_t *fs)
         __atomic_store_n(fs_ago(sh, ag), (uint8_t)to, __ATOMIC_RELEASE);
         __atomic_fetch_add(&sh->ag_gen, 1u, __ATOMIC_ACQ_REL);
         fs_node_stop_point(fs, FS_SP_GIFT);   /* 試験: 表を書き換えた後、知らせる前に止める */
+        fs->giving = -1;
+        fs_alloc_given(fs, ag);   /* 知らせる前に引く(後だと、受け手が使い始めた分だけ引く数がずれる)*/
         __atomic_store_n(&sh->ag_gift[to], ag + 1u, __ATOMIC_RELEASE);
         fs_kick(sh->fsn[to]);
-        fs->giving = -1;
-        fs_alloc_given(fs, ag);
         fs->ns.ag_given++;
         osal_log(OSAL_LOG_INFO, "fs%u: AG %u をノード %u へ譲った(%llu ms)\n", me, ag, to,
                  (unsigned long long)(ticks_to_us(now - fs->give_t0) / 1000u));
         return;
     }
     if (__atomic_load_n(&sh->ag_want[me], __ATOMIC_ACQUIRE)) return;   /* 自分が足りない */
+    if (fs_alloc_hold(fs)) return;
     if (fs->gv_ph || me >= sh->nt) return;   /* まとめて渡している・抜ける(段階 29.3c)*/
     for (uint32_t k = 0; k < sh->nt && k < sh->nn; k++) {
         if (k == me || !__atomic_load_n(&sh->ag_want[k], __ATOMIC_ACQUIRE) || !tok_live(sh, k)) continue;
         if (__atomic_load_n(&sh->ag_claim[k], __ATOMIC_ACQUIRE) || __atomic_load_n(&sh->ag_gift[k], __ATOMIC_ACQUIRE)) continue;
-        const int ag = fs_alloc_pick_gift(fs);
+        const int ag = fs_alloc_pick_gift(fs, __atomic_load_n(&sh->ag_want[k], __ATOMIC_ACQUIRE) >= 2u);
         if (ag < 0) return;
         uint32_t z = 0;
         if (!__atomic_compare_exchange_n(&sh->ag_claim[k], &z, me + 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;

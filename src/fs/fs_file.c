@@ -414,8 +414,8 @@ static int do_write(fs_t *fs, vfs_op_t *op)
         }
         if (s.kind != SEG_WRITTEN) {
             /* root でない人は予約(全体の 5%)に食い込めない(ext4 と同じ)*/
-            const uint64_t need = s.n + 16u + (fs_cred_root(op->cred) ? 0u : fs_reserved_blocks(fs));
-            const int sp = fs_space(fs, need);   /* 複数コア: 自分の AG が足りなければほかのノードから譲り受けて待つ(段階 12)*/
+            const uint64_t need = s.n + 16u, rsv = fs_cred_root(op->cred) ? 0u : fs_reserved_blocks(fs);
+            const int sp = fs_space(fs, need, rsv);   /* 複数コア: 自分の AG が足りなければほかのノードから譲り受けて待つ(段階 12)*/
             if (sp != 0) {
                 if (wio) fs_io_free(fs, wio);
                 if (sp > 0) { op->p.wait = W_NONE; return 0; }
@@ -441,7 +441,7 @@ static int do_write(fs_t *fs, vfs_op_t *op)
                     /* 割り当て中の組の補充・解放して確定 / UNMAP を待っているブロック・自分宛ての解放の記録があれば、使えるように
                      * なるのを待つ(大きなファイルを消した直後に、空きの数には入っているのに取れない間がある。ext4 は待たずに使える。
                      * xfstests generic/112・113)。周回や checkpoint では起こされないので、次の step でまた見る(2026-12-13)*/
-                    const int sw = fs_space_short(fs, need);
+                    const int sw = fs_space_short(fs, need + rsv);
                     if (sw > 0 && (fs->multi || p->restarts++ < 1000000u)) { op->p.wait = W_NONE; return 0; }
                     FAIL(op, VFS_ENOSPC);
                 }
