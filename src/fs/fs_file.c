@@ -319,18 +319,47 @@ static const uint8_t *wr_src(const vfs_op_t *op, uint64_t doff, uint32_t n, uint
     return tmp;
 }
 enum { WR_START = 0, WR_SEG, WR_RMW_WAIT, WR_FILL, WR_FILL_WAIT, WR_DATA_WAIT, WR_META, WR_DONE, WR_RELOCK };
+/* 切り詰め(SETATTR の大きさ)と穴あけの段 */
+enum { TR_START = 0, TR_ZERO_READ, TR_ZERO_WAIT, TR_ZERO_WWAIT, TR_FREE, TR_META, TR_RELOCK };
+enum { PH_START = 0, PH_HEAD, PH_ZWAIT, PH_ZWWAIT, PH_TAIL, PH_FREE, PH_META, PH_RELOCK };
 
-/* 段階 12: 書きかけの WRITE の錠を外させてよいか(fs_node.c の lock_backoff)。txn を開いておらず、出した書き込みも残っていない
+/* 段階 12: 途中の WRITE・READ・切り詰め・穴あけの錠を外させてよいか(fs_node.c の lock_backoff)。WRITE は、txn を開いておらず、出した書き込みも残っていない
  * ときだけ外す: 区間の頭(WR_SEG)か、データを書き終えて大きさ・時刻を変える前(WR_META の入口で inode のトークンを待つ)。
  * WR_RELOCK で錠を取り直してから同じ段へ戻る(書いた位置 p->pos と、割り当てたかの p->g はそのまま)。1 = 外した。
  * 前は書きかけの操作の錠を外さず、錠を持つ WRITE がより古い操作のノードの持つ枠を待ち、その古い操作(RENAME)が WRITE の錠の
- * 枠を待って止まった(2026-12-13、止めて戻す試験の片付けで書いている最中のファイルを消した)*/
-uint32_t g_fs_wr_backoff = 1u;   /* 0 = 外さない(前の形、`fs wrbackoff 0`。陰性対照)*/
-int fs_write_backoff(fs_t *fs, vfs_op_t *op)
+ * 枠を待って止まった(2026-12-13、止めて戻す試験の片付けで書いている最中のファイルを消した)。
+ * READ・切り詰め・穴あけも同じ形で止まる(2026-12-31、SMB の並行の試験。読み終えた READ が属性を取る所で待った)。これも、txn を
+ * 開いておらず I/O が残っていないときに外す:
+ *   READ      読む前 = 始めからやり直す。読み終えた後 = 錠はもう要らないので、外すだけ
+ *   切り詰め  錠を取り直し、今の大きさを見て続ける(TR_RELOCK。権限は見直さない: 途中まで外した後に断ることになる)
+ *   穴あけ    錠を取り直し、同じ段の頭へ戻る(PH_RELOCK) */
+uint32_t g_fs_wr_backoff = 2u;   /* 0 = 外さない、1 = WRITE だけ(前の形。陰性対照)、2 = 全部。`fs wrbackoff <0|1|2>` */
+int fs_file_backoff(fs_t *fs, vfs_op_t *op)
 {
     if (!g_fs_wr_backoff) return 0;
-    if (op->type != VFS_OP_WRITE && op->type != VFS_OP_ALLOCATE) return 0;
     if (op->p.handle != 0 || op->p.io_pending != 0 || op->p.iop != NULL || op->p.io_err != 0) return 0;
+    if (g_fs_wr_backoff > 1u) {
+        if (op->type == VFS_OP_READ) {
+            if (op->p.state == RD_LOOP) op->p.state = RD_START;
+            else if (op->p.state != RD_DONE) return 0;
+            fs_unlock(fs, op);
+            return 1;
+        }
+        if (op->type == VFS_OP_SETATTR) {
+            if (op->p.state != TR_ZERO_READ && op->p.state != TR_FREE && op->p.state != TR_META) return 0;
+            op->p.state = TR_RELOCK;
+            fs_unlock(fs, op);
+            return 1;
+        }
+        if (op->type == VFS_OP_PUNCH) {
+            if (op->p.state != PH_HEAD && op->p.state != PH_TAIL && op->p.state != PH_FREE && op->p.state != PH_META) return 0;
+            op->p.e = op->p.state;   /* 戻る段(p->e は ZWAIT / ZWWAIT の間だけ使う)*/
+            op->p.state = PH_RELOCK;
+            fs_unlock(fs, op);
+            return 1;
+        }
+    }
+    if (op->type != VFS_OP_WRITE && op->type != VFS_OP_ALLOCATE) return 0;
     if (op->p.state != WR_SEG && op->p.state != WR_META) return 0;
     op->p.f = op->p.state;   /* 戻る段(WR_SEG は始めに p->f を置き直すので、ここで使ってよい)*/
     op->p.state = WR_RELOCK;
@@ -600,7 +629,7 @@ static int do_write(fs_t *fs, vfs_op_t *op)
         p->state = WR_SEG;
         return 0;
     }
-    case WR_RELOCK:   /* 段階 12: 錠を外させられた(fs_write_backoff)。取り直して元の段(p->f)へ */
+    case WR_RELOCK:   /* 段階 12: 錠を外させられた(fs_file_backoff)。取り直して元の段(p->f)へ */
         TRY(fs, op, iget_fh(fs, &op->fh, &ip, &icb, op));
         if (alloc_only) { const uint64_t me[1] = { ip->ino }; TRY(fs, op, fs_lock(fs, op, me, 1)); }
         else TRY(fs, op, fs_lock_range(fs, op, ip->ino, op->off / FS_BLOCK, (op->off + op->len + FS_BLOCK - 1u) / FS_BLOCK, 1));
@@ -636,8 +665,6 @@ static int do_write(fs_t *fs, vfs_op_t *op)
 }
 
 /* ---- 切り詰め(SETATTR の大きさ)---- */
-enum { TR_START = 0, TR_ZERO_READ, TR_ZERO_WAIT, TR_ZERO_WWAIT, TR_FREE, TR_META };
-
 static int do_truncate(fs_t *fs, vfs_op_t *op)
 {
     fs_inode_t *ip;
@@ -651,6 +678,13 @@ static int do_truncate(fs_t *fs, vfs_op_t *op)
         if (ip->type != FS_IT_REG) FAIL(op, VFS_EINVAL);
         if (nsize > FS_MAX_FILE_BYTES) FAIL(op, VFS_EFBIG);
         TRY(fs, op, fs_setattr_check(fs, ip, op));
+        const uint64_t me[1] = { ip->ino };
+        TRY(fs, op, fs_lock(fs, op, me, 1));
+        p->state = nsize < ip->size ? TR_ZERO_READ : TR_META;
+        return 0;
+    }
+    case TR_RELOCK: {   /* 錠を外させられた(fs_file_backoff)。外した extent はそのままで、今の大きさから続ける */
+        TRY(fs, op, iget_fh(fs, &op->fh, &ip, &icb, op));
         const uint64_t me[1] = { ip->ino };
         TRY(fs, op, fs_lock(fs, op, me, 1));
         p->state = nsize < ip->size ? TR_ZERO_READ : TR_META;
@@ -774,8 +808,6 @@ static int do_truncate(fs_t *fs, vfs_op_t *op)
 /* ---- PUNCH(穴あけ。段階 5)----
  * 端の半端なブロックを 0 で埋め(書いてあるブロックだけ。読んで混ぜて書く)、丸ごと入るブロック [b0, b1) の extent を外す
  * (1 step に 1 つの extent。跨がる extent は左右に割る)。最後に mtime / ctime と suid / sgid(root でなければ落とす)。*/
-enum { PH_START = 0, PH_HEAD, PH_ZWAIT, PH_ZWWAIT, PH_TAIL, PH_FREE, PH_META };
-
 /* ブロック fb の [zs, ze)(ブロックの中のバイト)を 0 にする RMW を始める。1 = 要らない(書いていない)、0 = 出した */
 static int zero_start(fs_t *fs, vfs_op_t *op, fs_inode_t *ip, uint32_t icb, uint64_t fb, uint32_t zs, uint32_t ze, int *rc)
 {
@@ -825,6 +857,14 @@ static int do_punch(fs_t *fs, vfs_op_t *op)
         TRY(fs, op, fs_lock(fs, op, me, 1));
         p->d = ip->size;                       /* 0 で埋めるのは大きさの中だけ */
         p->state = PH_HEAD;
+        return 0;
+    }
+    case PH_RELOCK: {   /* 錠を外させられた(fs_file_backoff)*/
+        TRY(fs, op, iget_fh(fs, &op->fh, &ip, &icb, op));
+        const uint64_t me[1] = { ip->ino };
+        TRY(fs, op, fs_lock(fs, op, me, 1));
+        p->d = ip->size;
+        p->state = (int)p->e;
         return 0;
     }
     case PH_HEAD: case PH_TAIL: {

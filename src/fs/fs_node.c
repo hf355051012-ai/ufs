@@ -773,7 +773,7 @@ static void lock_backoff(fs_t *fs, uint32_t slot)
         vfs_op_t *o = fs->locks[i].owner;
         if (o == NULL || fs_tok_slot_ino(fs->sh, fs->locks[i].ino) != slot) continue;
         if (o->p.tkt != 0 && o->p.tkt <= oldest) continue;   /* 錠を持つ操作の方が古い */
-        if (fs_write_backoff(fs, o)) { fs->ns.lock_backoffs++; fs->ns.wr_backoffs++; continue; }   /* 書きかけの WRITE(区間の頭)*/
+        if (fs_file_backoff(fs, o)) { fs->ns.lock_backoffs++; fs->ns.wr_backoffs++; continue; }   /* 途中の WRITE・READ・切り詰め・穴あけ */
         if (o->p.handle != 0 || o->off != 0 || o->p.state != 0) continue;   /* 途中の操作は外さない */
         fs_unlock(fs, o);
         fs->ns.lock_backoffs++;

@@ -1675,6 +1675,10 @@ static void dispatch(char *line)
         unsigned d = 64, ms = 2000, nf = 4096, nc = 0;
         (void)sscanf(arg, "%u %u %u %u", &d, &ms, &nf, &nc);
         (void)fs_load_test(d, ms, nf, nc);
+    } else if (!strcmp(line, "fshot")) {
+        unsigned sd = 1, no = 60000;
+        (void)sscanf(arg, "%u %u", &sd, &no);
+        (void)fs_hot_test(sd, no, strstr(arg, "neg") != NULL);
     } else if (!strcmp(line, "fssnd")) {   /* 段階 29.5a: 全部のコアから同時に操作を出す */
         extern int fs_snd_test(uint32_t seed, uint32_t n, const char *mode, uint32_t node);
         unsigned sd = 1, n = 3000, k = 1;

@@ -4334,6 +4334,106 @@ int fs_bal_test(uint32_t nfiles, int mode)
     return bad ? 1 : 0;
 }
 
+/* fshot <種> <操作の数> [neg]: 同じ 12 個のファイルに、読む・書く・切り詰め・穴あけ・属性・名前の変更・消す・作るを同時に出し続ける(2026-12-31)。
+ * inode の錠を持つ操作がほかのノードの枠を待ち、その枠を持つノードの古い RENAME が錠の inode を待つ、の待ち合いを見る。どのファイルの中身も
+ * 位置だけで決まるので、読んだブロックは決まった中身か 0。neg = WRITE のほかは錠を外さない(前の形。止まる)*/
+enum { HT_OPS = 48, HT_F = 12, HT_D = 4, HT_IO = 16384, HT_BLKS = 16 };
+typedef struct { vfs_op_t op; uint8_t buf[HT_IO]; char n1[12], n2[12]; int f, busy; } hot_t;
+static uint32_t s_hot_done;
+static void hot_cb(vfs_op_t *op) { ((hot_t *)op->ctx)->busy = 2; s_hot_done++; }
+static void hot_fill(uint8_t *b, uint64_t off, uint32_t len) { for (uint32_t i = 0; i < len; i += 8u) { const uint64_t v = ((off + i) / FS_BLOCK + 1u) * 0x9E3779B97F4A7C15ull; memcpy(b + i, &v, 8); } }
+int fs_hot_test(uint32_t seed, uint32_t nops, int neg)
+{
+    static hot_t q[HT_OPS];
+    static uint8_t want[HT_IO];
+    static const uint8_t zero[FS_BLOCK];
+    extern uint32_t g_fs_wr_backoff;
+    vfs_fh_t root, dir[HT_D], fh[HT_F];
+    uint32_t bad = 0, cnt[VFS_OP_MAX_] = { 0 }, okn = 0, started = 0;
+    int hang = 0;
+    uart_printf("[fshot] ノード %u 個、種 %u、操作 %u%s\n", fs_node_cfg_count(), seed, nops, neg ? "、WRITE のほかは錠を外さない(陰性対照)" : "");
+    s_rng = seed ? seed : 1u;
+    if (vols_fresh(256) != 0 || fs_mkfs(blk_emul_ops(), s_T, &s_mkopt) != 0 || do_mount(s_T) != 0) return -1;
+    (void)vfs_root(0, &root);
+    memset(q, 0, sizeof(q));
+    for (int d = 0; d < HT_D; d++) { char nm[12]; snprintf(nm, sizeof(nm), "h%d", d); if (lane_create(&root, nm, 1, &dir[d]) != VFS_OK) bad++; }
+    for (int f = 0; f < HT_F; f++) { char nm[12]; snprintf(nm, sizeof(nm), "f%d", f); if (lane_create(&dir[f % HT_D], nm, 0, &fh[f]) != VFS_OK) bad++; }
+    g_fs_wr_backoff = neg ? 1u : 2u;
+    uint64_t t_prog = timer_now();
+    uint32_t last = s_hot_done = 0;
+    for (;;) {
+        int busy = 0;
+        for (int i = 0; i < HT_OPS && !hang; i++) {
+            hot_t *const h = &q[i];
+            vfs_op_t *const op = &h->op;
+            if (h->busy == 1) { busy++; continue; }
+            if (h->busy == 2) {
+                h->busy = 0;
+                const int st = op->status;
+                if (st == VFS_OK) okn++;
+                else if (st != VFS_ENOENT && st != VFS_ESTALE && bad++ < 8u) uart_printf("  NG %s: %d\n", vfs_op_name(op->type), st);
+                if (st == VFS_OK && op->type == VFS_OP_CREATE) { fh[h->f] = root; fh[h->f].ino = op->attr.ino; fh[h->f].gen = op->attr.gen; }
+                if (st == VFS_OK && op->type == VFS_OP_READ) {
+                    hot_fill(want, op->off, HT_IO);
+                    for (uint32_t b = 0; b < op->count; b += FS_BLOCK) {
+                        const uint32_t n = op->count - b < FS_BLOCK ? (uint32_t)op->count - b : FS_BLOCK;
+                        uint32_t k = 0;   /* 切り詰めで後ろだけ 0 になったブロックもある */
+                        while (k < n && h->buf[b + k] == want[b + k]) k++;
+                        if (memcmp(h->buf + b + k, zero, n - k) != 0 && bad++ < 8u) uart_printf("  NG 読んだ中身が違う(位置 %llu)\n", (unsigned long long)(op->off + b + k));
+                    }
+                }
+            }
+            if (started >= nops) continue;
+            started++;
+            const uint32_t r = rnd() >> 4;
+            const int f = (int)(rnd() >> 8) % HT_F;
+            memset(op, 0, sizeof(*op));
+            op->ctx = h; op->done = hot_cb;
+            h->f = f; h->busy = 1;
+            snprintf(h->n1, sizeof(h->n1), "f%d", f);
+            snprintf(h->n2, sizeof(h->n2), "f%d", (int)(rnd() >> 8) % HT_F);
+            op->fh = fh[f];
+            op->off = (uint64_t)((r >> 8) % HT_BLKS) * FS_BLOCK;
+            op->buf = h->buf; op->len = HT_IO;
+            switch (r % 16u) {
+            case 0: case 1: case 2: case 3: case 4: op->type = VFS_OP_READ; break;
+            case 5: case 6: case 7: op->type = VFS_OP_WRITE; hot_fill(h->buf, op->off, HT_IO); break;
+            case 8: op->type = VFS_OP_SETATTR; op->off = 0; op->buf = NULL; op->len = 0; op->sattr.mask = VFS_SA_SIZE; op->sattr.size = (uint64_t)((r >> 8) % HT_BLKS) * FS_BLOCK / 2u; break;
+            case 9: op->type = VFS_OP_PUNCH; op->buf = NULL; op->len = 3u * FS_BLOCK; break;
+            case 10: op->type = VFS_OP_GETATTR; op->off = 0; op->buf = NULL; op->len = 0; break;
+            case 11: op->type = VFS_OP_REMOVE; op->off = 0; op->buf = NULL; op->len = 0; op->fh = dir[(r >> 8) % HT_D]; op->name = h->n1; break;
+            case 12: op->type = VFS_OP_CREATE; op->off = 0; op->buf = NULL; op->len = 0; op->fh = dir[(r >> 8) % HT_D]; op->name = h->n1; op->sattr.mask = VFS_SA_MODE; op->sattr.mode = 0644; break;
+            default: op->type = VFS_OP_RENAME; op->off = 0; op->buf = NULL; op->len = 0; op->fh = dir[(r >> 8) % HT_D]; op->name = h->n1; op->fh2 = dir[(r >> 12) % HT_D]; op->name2 = h->n2; break;
+            }
+            cnt[op->type]++;
+            const int sr = vfs_submit(0, op);
+            if (sr != 0) { h->busy = 0; if (bad++ < 8u) uart_printf("  NG vfs_submit %d\n", sr); } else busy++;
+        }
+        if (!busy && started >= nops) break;
+        job_scheduler_tick();
+        if (s_hot_done != last) { last = s_hot_done; t_prog = timer_now(); }
+        else if (timeout_ms(t_prog, 3000)) { hang = 1; break; }
+    }
+    if (hang) {
+        uart_printf("  %s 3 秒進まない(%u 個まで答えた)\n", neg ? "止まった:" : "NG", s_hot_done);
+        if (!neg) { fs_node_dump(FS_SH0, uart_printf); fs_node_dump_wait(FS_SH0, uart_printf); }
+        g_fs_wr_backoff = 2u;   /* 錠を外させて、残りを終わらせる */
+        const uint64_t t1 = timer_now();
+        for (int left = 1; left && !timeout_ms(t1, 5000);) { job_scheduler_tick(); left = 0; for (int i = 0; i < HT_OPS; i++) left += q[i].busy == 1; if (!left) uart_printf("  錠を外させると、残りが全部終わった\n"); }
+    }
+    g_fs_wr_backoff = 2u;
+    uint64_t bo = 0, viol = fs_node_violations(FS_SH0);
+    for (uint32_t k = 0; k < fs_node_count(); k++) bo += fs_node_fs(FS_SH0, k)->ns.wr_backoffs;
+    fs_fsck_t fr;
+    if (do_unmount() != 0 || fsck_vol(s_T, 0, &fr) != 0) { uart_printf("  NG unmount / fsck\n"); bad++; }
+    if (viol) { uart_printf("  NG 違反 %llu\n", (unsigned long long)viol); bad++; }
+    uart_printf("  成功 %u、途中の操作の錠を外した %llu 回(READ %u WRITE %u SETATTR %u PUNCH %u RENAME %u)\n", okn, (unsigned long long)bo,
+                cnt[VFS_OP_READ], cnt[VFS_OP_WRITE], cnt[VFS_OP_SETATTR], cnt[VFS_OP_PUNCH], cnt[VFS_OP_RENAME]);
+    if (neg) uart_printf("[fshot] %s\n", hang && !bad ? "不合格 -- 陰性対照どおり" : "止まらない -- 陰性対照にならない");
+    else uart_printf("[fshot] %s\n", bad || hang ? "不合格" : "合格");
+    return bad || hang ? 1 : 0;
+}
+
 /* fsbal stop <種> <ノード> <点> [ブロック側の遅れ us]: 多数を作り、128 個ずつ同時に REMOVE(4 個に 1 個はほかのディレクトリへの RENAME)を
  * 流して併合を起こしながら、途中でノードを止める。点は merge(併合の途中)・unmap(メタデータの UNMAP を出した直後)のほか、
  * step / dirty / copy / home / yield(併合が入った txn のときだけ止める)。全部の操作が成功し、残した名前だけが引け、fsck の誤りが 0 であること */

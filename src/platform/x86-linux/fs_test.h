@@ -25,6 +25,7 @@ int  fs_acl_test(void);
 int  fs_snap_test(uint32_t seed, int nops, int every, int mode);   /* 段階 7。mode 0 = 陽性、1 = freeze しない、2 = 止めない */
 int  fs_busy_test(int nowake);   /* 段階 7。ブロック側に断られた読みが止まらない(nowake = 陰性対照)*/
 int  fs_share_test(int nowake);  /* 段階 17.1b。1 つのノードの資源を FS の間で分け合う(nowake = 陰性対照)*/
+int  fs_hot_test(uint32_t seed, uint32_t nops, int neg);   /* 同じ少数のファイルに全部の種類の操作を同時に出す */
 int  fs_part_test(uint32_t nfs, uint32_t nld);   /* 段階 29.3c: 参加するノードの数 */
 int  fs_part_stop_test(void);
 int  fs_max_test(uint32_t nfs, uint32_t ms, int stop);   /* 段階 17.1e: FS を上限の数まで */
