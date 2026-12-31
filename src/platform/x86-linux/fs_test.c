@@ -1229,8 +1229,8 @@ int fs_conc_test(uint32_t seed, int nfiles, int rounds)
                 (unsigned long long)nops_total, bad_status, (unsigned long long)commits, per10 / 10u, per10 % 10u,
                 e, u, fk ? "誤りあり" : "誤り無し");
     if (viol) uart_printf("  NG トークンの破れ %u 回\n", viol);
-    /* まとめて確定したかは、1 ノードに 4 ファイル以上あるときだけ見る(少ないと、まとめる相手が居ない。段階 29.3)*/
-    const int few = (uint32_t)nfiles < 4u * FS_SH0->nn;
+    /* まとめて確定したかは、1 ノードに 8 ファイル以上あるときだけ見る(少ないと、まとめる相手が居ない。段階 29.3。書き込みがその場で終わる形(29.5e)では 4 でも足りない)*/
+    const int few = (uint32_t)nfiles < 8u * FS_SH0->nn;
     const int ok = bad_status == 0 && e == 0 && u == 0 && fk == 0 && (few || commits < nops_total) && viol == 0;
     uart_printf("[fsconc] %s\n", !ok ? "不合格" : few ? "合格(まとめて確定したかは、ファイルが少ないので見ていない)" : "合格(まとめて確定した)");
     return ok ? 0 : 1;

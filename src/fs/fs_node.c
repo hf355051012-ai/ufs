@@ -2389,7 +2389,9 @@ uint32_t g_fs_lane_stale;     /* 試験: 送り手が渡す途中の印を見な
 uint32_t g_fs_lane_nobal;     /* 1 = 偏りを直さない(`fs lanebal 0`)*/
 uint32_t g_fs_lane_scan;      /* `fs lanescan`: 0 = 渡すノードの印に従う、1 = 受けたレーンを必ず見る、2 = 見ない(陰性対照)*/
 #define LANE_BAL_US 5000u
-static inline uint32_t lane_dflt(const fs_sh_t *sh, uint32_t l) { return l * sh->nt / sh->nlanes; }
+/* 続いたレーンは別々のノードへ。前は続いた範囲で分けたので(l * nt / nlanes)、1 つのノードで動いている間に作ったファイル(親ごとに続いた
+ * 8 本のレーンに入る。fs_lane_pick)が、ノードを増やした後も 1 つのノードに残った(8 コアの 1 MiB の WRITE が 3 割遅い。段階 29.5e)*/
+static inline uint32_t lane_dflt(const fs_sh_t *sh, uint32_t l) { return l % sh->nt; }
 
 /* 元のコアで動いているノードの一覧。戻り値 = 数。start = mount の初め(まだ載っていないノードは、これから載るコアで見る) */
 static uint32_t lane_homes(const fs_sh_t *sh, uint8_t *w, uint64_t *in, int start)
@@ -2407,7 +2409,7 @@ static uint32_t lane_homes(const fs_sh_t *sh, uint8_t *w, uint64_t *in, int star
 static inline uint32_t lane_want(const fs_sh_t *sh, uint32_t l, const uint8_t *w, uint32_t nw, uint64_t in)
 {
     const uint32_t d = lane_dflt(sh, l);
-    return nw == 0u || (in >> d & 1u) ? d : w[l % nw];
+    return nw == 0u || (in >> d & 1u) ? d : w[(l / sh->nt + d) % nw];   /* l % nw だと、nt と nw の公約数の分だけ偏る */
 }
 
 /* 止まったままのコアのノードには、初めから 1 本だけ割り当てる(mount の直後に渡し直すと、すぐの unmount がそれを待つ)*/

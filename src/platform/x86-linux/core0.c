@@ -246,9 +246,12 @@ static job_result_t c0_step(job_t *self)
             static const char *const n1[] = { "uart-drain" };
             (void)job_repin_halted(0u, me, n1, 1u);
         }
+        blk_emul_exec_lost(0u, me);
         blk_emul_set_done_core(me);
-        (void)tcp_core_abandon(0u);
-        if (g_net_core_lost_hook) g_net_core_lost_hook(0u, me, 0);
+        if (net_core0_take(me) != 0) {   /* コア 0 も受信を見ていれば(段階 29.5e)、受信キューごと引き継ぐ */
+            (void)tcp_core_abandon(0u);
+            if (g_net_core_lost_hook) g_net_core_lost_hook(0u, me, 0);
+        }
         /* 2. ほかのコアの接続の処理を止める(段階 29.5b)。止まってから、全部の接続を打ち切らせる(C0_DRAIN)3. FS の送り手を移し、ノード 0 を引き継がせる */
         rpc_svc_quiesce();
         smb_svc_quiesce();
@@ -329,6 +332,27 @@ int core0_back(void)
     return 0;
 }
 
+/* 段階 29.5e: 役のコア d も受信とプロトコルを処理するので、止まりうる。止まったら役をほかのコアへ移す(引き継いだコアで、
+ * vsec_core_lost() の後に呼ばれる。d がプロトコルの状態を書きかけて止まっていれば、新しい役のコアがすぐに立て直す)*/
+static void c0_role_lost(unsigned d)
+{
+    blk_emul_exec_lost(d, smp_core_index());   /* FS のノードを載せていないコアは、FS の側から締め出されない */
+    if (s_c0.st == C0_OFF || d != s_c0.core) return;
+    if (s_c0.st != C0_WATCH) osal_panic("コア 0 を引き継いだコアも止まった(相手のコントローラへ切り替える)");
+    for (unsigned c = 1; c < smp_ncores(); c++) {
+        if (c == d || smp_core_halted(c) || !smp_core_progress(c, NULL) || (net_core_in(0u) && !net_core_in(c))) continue;
+        static const char *const n[] = { "core0-watch" };
+        s_c0.core = c;
+        s_c0.t_hb = s_c0.t_check = 0;
+        (void)job_repin_halted(d, c, n, 1u);
+        uart_printf("[コア 0 の引き継ぎ] 見張る役を core%u から core%u へ移した\n", d, c);
+        return;
+    }
+    if (vsec_broken()) osal_panic("プロトコルの状態が書きかけで、立て直すコアがない");
+    vsec_set_watched(0);
+    uart_printf("[コア 0 の引き継ぎ] 見張る役を移せるコアがない(コア 0 が止まれば相手のコントローラへ切り替える)\n");
+}
+
 /* `core0 arm [コア]`: 像を取り、見張りを置く */
 int core0_arm(unsigned core)
 {
@@ -336,6 +360,7 @@ int core0_arm(unsigned core)
     if (fs_node_count() < 2u) { uart_printf("core0: FS のノードが 2 つ以上のときだけ(fs nodes)\n"); return -1; }
     if (core == 0u) core = fs_node_cfg_core(1);
     if (core == 0u || core >= smp_ncores()) { uart_printf("core0: 立て直す役のコア %u が使えない\n", core); return -1; }
+    if (net_core_in(0u) && !net_core_in(core)) { uart_printf("core0: 役のコア %u が受信を見ていない(コア 0 の受信キューを引き継げない)\n", core); return -1; }
     if (tcpq_live() != 0u) { uart_printf("core0: 接続が %u 本ある。客が繋ぐ前(設定を終えた直後)に取ること\n", tcpq_live()); return -1; }
     if (c0_snapshot() != 0) return -1;
     s_c0.core = core;
@@ -347,6 +372,7 @@ int core0_arm(unsigned core)
     }
     job_pin_to_core(s_c0.job, core);
     vsec_set_watched(1);
+    tcpq_on_core_lost(c0_role_lost);
     uart_printf("core0: core%u が core0 の心拍を見張る(%u ms 止まれば立て直す)\n", core, (unsigned)g_core0_dead_ms);
     return 0;
 }

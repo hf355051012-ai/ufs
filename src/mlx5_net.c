@@ -92,9 +92,7 @@ static netif_t        s_ctx_pf1;
 /*=================================================================
  * このコアが見る受信キューの番号。
  *
- * **RSS を有効にすると core1..coreN が rxq[0..N-1] を 1 対 1 で見る**
- * (core0 はシェルなので受信を持たせない。呼ばれない前提だが、
- * 万一呼ばれても rxq[0] を返して壊れないようにしてある)。
+ * **RSS を有効にすると、受信を見るコア(netif.h の net_core_in)が rxq[0..N-1] を 1 対 1 で見る**。
  * 単一コアのときは常に rxq[0] = 従来どおり。
  *
  * 戻り値:
@@ -108,8 +106,8 @@ static inline unsigned mlx5_net_rxq_index(void)
     if (__builtin_expect(t_net_rxq >= 0, 0)) return (unsigned)t_net_rxq;
     if (g_net_mt_cores <= 1u) return 0u;
     unsigned c = smp_core_index();
-    if (c == 0u) return 0u;
-    unsigned q = c - 1u;
+    if (c < g_net_mt_lo) return 0u;
+    unsigned q = c - g_net_mt_lo;
     return (q < mlx5_rxqs()) ? q : 0u;
 }
 
@@ -1443,7 +1441,7 @@ int mlx5_net_rss_table_step(unsigned ncores, const uint8_t *core_of)
     static unsigned s_i, s_wait;   /* 何台目か、命令を出して返事を待っているか */
     static int      s_rc;
     if (core_of != NULL) {
-        for (unsigned k = 0; k < MLX5_RSS_TABLE_SIZE; k++) s_tbl[k] = core_of[k];
+        for (unsigned k = 0; k < MLX5_RSS_TABLE_SIZE; k++) s_tbl[k] = (uint8_t)(core_of[k] - g_net_mt_lo);   /* コア -> 受信キュー */
         s_i = s_wait = 0;
         s_rc = 0;
     }

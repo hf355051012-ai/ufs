@@ -669,7 +669,7 @@ static volatile uint64_t s_net_back_req;   /* 戻ったコア(預かっている
 
 int net_core_back(unsigned d)
 {
-    if (d == 0u || d >= smp_ncores() || !(__atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE) & smp_bit(d))) return -1;
+    if (d >= smp_ncores() || !(__atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE) & smp_bit(d))) return -1;
     __atomic_or_fetch(&s_net_back_req, smp_bit(d), __ATOMIC_ACQ_REL);
     return 0;
 }
@@ -720,6 +720,14 @@ static void net_core_take(unsigned d, unsigned me)
                 d, me, (unsigned long long)g_net_adopt[me], nconn);
 }
 
+int net_core0_take(unsigned me)
+{
+    if (g_net_mt_cores <= 1u || !net_core_in(0u) || !net_core_in(me)) return -1;
+    __atomic_store_n(&s_net_claim[0], me + 1u, __ATOMIC_RELEASE);
+    net_core_take(0u, me);
+    return 0;
+}
+
 /*=================================================================
  * 網のコアの見張り(各網のコアが 10 ms ごと)。ほかの網のコアの心拍が g_net_dead_ms 進まなければ、CAS で取った 1 つの
  * コアがそれを止め、止まったのを確かめた次の回に引き継ぐ。引き継いだものは 10 ms ごとに上の層に掃き直させる。
@@ -737,14 +745,14 @@ static void net_core_watch(unsigned me)
     for (uint64_t b = __atomic_load_n(&s_net_back_req, __ATOMIC_ACQUIRE) & __atomic_load_n(&g_net_adopt[me], __ATOMIC_ACQUIRE); b != 0u; b &= b - 1u)
         net_core_give_back((unsigned)__builtin_ctzll(b), me);
     const uint64_t dead = __atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE);
-    for (unsigned k = 1u; k <= n && k < smp_ncores(); k++) {
+    for (unsigned k = 1u; k < g_net_mt_lo + n && k < smp_ncores(); k++) {   /* コア 0 は core0.c が見張る */
         if (k == me || (dead & smp_bit(k)) || s_net_claim[k] != 0u) continue;
         uint64_t hb = 0;
         (void)smp_core_progress(k, &hb);
         if (w->t[k] == 0u || hb != w->hb[k]) { w->hb[k] = hb; w->t[k] = now; continue; }
         if (lim == 0u || !timeout_ms(w->t[k], lim)) continue;
         uint32_t exp = 0u;
-        if (!__atomic_compare_exchange_n(&s_net_claim[k], &exp, me, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
+        if (!__atomic_compare_exchange_n(&s_net_claim[k], &exp, me + 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
         uart_printf("[網のコア] core%u の心拍が %u ms 進まない。core%u が止めて引き継ぐ\n", k, (unsigned)lim, me);
         smp_core_halt(k);
         w->pending |= smp_bit(k);
@@ -767,18 +775,18 @@ void net_core_watch_dump(void)
 {
     const uint64_t dead = __atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE);
     uart_printf("網のコア: 見張り %u ms、止まって引き継いだ 0x%llx\n", (unsigned)g_net_dead_ms, (unsigned long long)dead);
-    for (unsigned d = 1u; d < smp_ncores(); d++) {
+    for (unsigned d = 0; d < smp_ncores(); d++) {
         if (dead & smp_bit(d))
             uart_printf("  core%u -> core%u(捨てた TCP の接続 %u)\n", d, net_core_live(d), (unsigned)s_net_lost_conns[d]);
     }
-    for (unsigned c = 1u; c < smp_ncores(); c++)
+    for (unsigned c = 0; c < smp_ncores(); c++)
         if (g_net_adopt[c]) uart_printf("  core%u が見る止まったコアの受信キュー: 0x%llx\n", c, (unsigned long long)g_net_adopt[c]);
 }
 
 int net_core_has_rx(unsigned core)
 {
     unsigned n = g_net_mt_cores;
-    if (n > 1u) return core >= 1u && core <= n;
+    if (n > 1u) return net_core_in(core);
     for (unsigned i = 0; i < s_registered_count; i++) {
         if (s_registered[i]->is_poll_owner && s_registered[i]->owner_core == core) return 1;
     }
@@ -1206,6 +1214,7 @@ void netif_rxstat_show(int clear)
  * (s_conns[core] / s_priv[core])をコアまたぎで触ることにはならない。
  * net_buf は所有コアを持つので、渡した先で解放してよい(net_buf.c)。 */
 volatile uint32_t g_net_mt_cores = 1u;   /* 1 = 従来の単一コア(陰性対照) */
+volatile uint32_t g_net_mt_lo = 1u;
 
 /* RSS の鍵。**素性の分かっている標準の RSS 鍵を使う**(規則的な鍵だと入力ビットが出力の下位ビットへ効かず、
  * 全コネクションが同じバケツへ落ちた)。固定値なのは、起動ごとに分散先が変わると測定が再現しないため。
@@ -1240,7 +1249,7 @@ static unsigned rss_hash_idx(uint32_t sip, uint32_t dip, uint16_t sport, uint16_
     return h & (NET_RSS_TABLE_SIZE - 1u);   /* 表はハッシュの下位ビットで引く */
 }
 
-/* RSS の表の今の中身(マス -> コア番号。コア c は rxq[c-1] を見る)。書き換えるのは net_rss_place_poll() だけ */
+/* RSS の表の今の中身(マス -> コア番号。コア c は rxq[c - g_net_mt_lo] を見る)。書き換えるのは net_rss_place_poll() だけ */
 static volatile uint8_t s_rss_tbl[NET_RSS_TABLE_SIZE];
 
 int net_rss_core_v4(uint32_t sip, uint32_t dip, uint16_t sport, uint16_t dport)
@@ -1316,7 +1325,7 @@ void net_rss_place_reset(unsigned n)
 {
     if (n < 2u) return;
     uint8_t t[NET_RSS_TABLE_SIZE];
-    for (unsigned i = 0; i < NET_RSS_TABLE_SIZE; i++) s_rss_tbl[i] = t[i] = (uint8_t)(i % n + 1u);
+    for (unsigned i = 0; i < NET_RSS_TABLE_SIZE; i++) s_rss_tbl[i] = t[i] = (uint8_t)(i % n + g_net_mt_lo);
     if (g_net_rss_table_step) {   /* 起動の途中(接続なし)なので、ここでは待つ */
         int r = g_net_rss_table_step(n, t);
         while (r > 0) r = g_net_rss_table_step(n, NULL);
@@ -1335,7 +1344,7 @@ static uint64_t rss_best_cores(unsigned n)
     const uint64_t dead = __atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE);
     uint32_t best = ~0u;
     uint64_t set = 0;
-    for (unsigned c = 1u; c <= n && c < smp_ncores(); c++) {
+    for (unsigned c = g_net_mt_lo; c < g_net_mt_lo + n && c < smp_ncores(); c++) {
         if (dead & smp_bit(c)) continue;
         const uint32_t s = s_rss_conns[c] * 2u + (s_core_duty[c] != 0u ? 1u : 0u);
         if (s < best) { best = s; set = 0; }
@@ -1347,7 +1356,7 @@ static uint64_t rss_best_cores(unsigned n)
 /* 書き換えの途中の状態。s_rss_lock を持ったまま周回をまたぐ(持ち主が止まったら net_rss_place_adopt() が移す)*/
 static uint8_t  s_rss_cur[NET_RSS_TABLE_SIZE], s_rss_want[NET_RSS_TABLE_SIZE];
 static uint64_t s_rss_t0;
-static volatile uint32_t s_rss_busy_core;   /* NIC の返事を待っているコア(0 = 途中のものは無い)*/
+static volatile uint32_t s_rss_busy_core;   /* NIC の返事を待っているコア + 1(0 = 途中のものは無い)*/
 static int      s_rss_undo;                 /* 失敗して元の表を書き戻している */
 
 /* 途中の書き換えを進める(返事を受け取れたら終える)*/
@@ -1379,7 +1388,7 @@ static void net_rss_place_step(unsigned n)
 static void net_rss_place_adopt(unsigned d, unsigned me)
 {
     if (__atomic_load_n(&s_rss_lock, __ATOMIC_ACQUIRE) != d + 1u) return;
-    if (__atomic_load_n(&s_rss_busy_core, __ATOMIC_ACQUIRE) != d) {   /* 命令を出す前(か、終えた後)に止まった */
+    if (__atomic_load_n(&s_rss_busy_core, __ATOMIC_ACQUIRE) != d + 1u) {   /* 命令を出す前(か、終えた後)に止まった */
         __atomic_store_n(&s_rss_moving, 0u, __ATOMIC_SEQ_CST);
         __atomic_store_n(&s_rss_lock, 0u, __ATOMIC_RELEASE);
         return;
@@ -1387,7 +1396,7 @@ static void net_rss_place_adopt(unsigned d, unsigned me)
     __atomic_store_n(&s_rss_lock, me + 1u, __ATOMIC_RELEASE);
     if (g_net_rss_adopt && g_net_rss_adopt(d, me) == 0 && g_net_rss_table_step)   /* 出し直す(同じ表を 2 回書いても同じ)*/
         (void)g_net_rss_table_step(g_net_mt_cores, s_rss_undo ? s_rss_cur : s_rss_want);
-    __atomic_store_n(&s_rss_busy_core, me, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_rss_busy_core, me + 1u, __ATOMIC_RELEASE);
 }
 
 /*=================================================================
@@ -1399,7 +1408,7 @@ static void net_rss_place_adopt(unsigned d, unsigned me)
 static void net_rss_place_poll(unsigned me, unsigned n)
 {
     const uint32_t bc = __atomic_load_n(&s_rss_busy_core, __ATOMIC_ACQUIRE);
-    if (bc != 0u) { if (bc == me) net_rss_place_step(n); return; }
+    if (bc != 0u) { if (bc == me + 1u) net_rss_place_step(n); return; }
     if (g_net_rss_table_step == NULL) return;
     const uint64_t best = rss_best_cores(n);
     if (best == 0u || (unsigned)__builtin_ctzll(best) != me) return;
@@ -1418,7 +1427,7 @@ static void net_rss_place_poll(unsigned me, unsigned n)
     for (unsigned b = 0; b < NET_RSS_TABLE_SIZE; b++) {
         s_rss_cur[b] = s_rss_want[b] = s_rss_tbl[b];
         if (b == 0u || __atomic_load_n(&s_rss_cnt[b], __ATOMIC_SEQ_CST) != 0u) continue;
-        if (!g_net_rss_place) s_rss_want[b] = (uint8_t)(b % n + 1u);
+        if (!g_net_rss_place) s_rss_want[b] = (uint8_t)(b % n + g_net_mt_lo);
         else {
             if (m == 0u) m = best;
             s_rss_want[b] = (uint8_t)__builtin_ctzll(m);
@@ -1434,7 +1443,7 @@ static void net_rss_place_poll(unsigned me, unsigned n)
     }
     s_rss_undo = 0;
     s_rss_credit--;
-    __atomic_store_n(&s_rss_busy_core, me, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_rss_busy_core, me + 1u, __ATOMIC_RELEASE);
     if (g_net_rss_table_step(n, s_rss_want) <= 0) net_rss_place_step(n);   /* 装置が 1 台も無いなど、その場で終わった */
 }
 
@@ -1443,7 +1452,7 @@ void net_rss_place_show(void)
     uart_printf("rssplace: %u(1 = 新しい接続を空いているコアへ)、書き換え %llu 回(最大 %llu us、失敗 %llu、SYN と重なって残したマス %llu)、預かっている SYN %u\n",
                 (unsigned)g_net_rss_place, (unsigned long long)s_rss_n, (unsigned long long)s_rss_max_us, (unsigned long long)s_rss_fail,
                 (unsigned long long)s_rss_busy, (unsigned)g_tcp_syn_deferred);
-    for (unsigned c = 1u; c <= g_net_mt_cores && c < smp_ncores() && g_net_mt_cores > 1u; c++) {
+    for (unsigned c = g_net_mt_lo; net_core_in(c) && c < smp_ncores() && g_net_mt_cores > 1u; c++) {
         unsigned k = 0, u = 0;
         for (unsigned b = 0; b < NET_RSS_TABLE_SIZE; b++) if (s_rss_tbl[b] == c) { k++; u += s_rss_cnt[b] != 0u; }
         uart_printf("  core%u: 接続 %u 本、ほかの役 0x%x、マス %u(接続あり %u)\n", c, (unsigned)s_rss_conns[c], (unsigned)s_core_duty[c], k, u);
@@ -1475,15 +1484,14 @@ int net_poll_all_and_dispatch(void)
     netif_t *prev = g_active_ctx;
     int got_frame = 0;
 
-    /* **RSS 有効時は core1..coreN が自分の RQ だけを見る。**
+    /* **RSS 有効時は、受信を見るコア(net_core_in)が自分の RQ だけを見る。**
      * NIC が 4-tuple のハッシュで配るので、同じコネクションのフレームは
      * 必ず同じコアへ届く -- ソフトウェアで配り直す必要はない。
-     * **core0(シェル)は受信を持たない**(入力待ちで止まるとその RQ の
-     * コネクションが進まなくなるため)。
+     * 段階 29.5e: コア 0 も同じように見る(シェルは待たずに読み、命令の中の待ちでも受信を回す。main.c)。
      * 単一コアのときは従来どおり owner_core だけが見る。 */
     unsigned n = g_net_mt_cores;
     if (n > 1u) {
-        if (core == 0u || core > n) {
+        if (!net_core_in(core)) {
             netif_activate(prev);
             return 0;
         }
@@ -1523,7 +1531,7 @@ int net_poll_all_and_dispatch(void)
     if (n > 1u) {
         static uint32_t s_watch_div[SMP_MAX_CORES];
         if (((++s_watch_div[core]) & 0x3FFu) == 0u) net_core_watch(core);
-        if (__builtin_expect(g_net_stop_lock == core, 0)) { g_net_stop_lock = 0; tcp_test_stop_holding_lock(); }
+        if (__builtin_expect(g_net_stop_lock != 0u && g_net_stop_lock == core, 0)) { g_net_stop_lock = 0; tcp_test_stop_holding_lock(); }
     }
     /* 段階 29.0b: 新しい接続の向き先を直す。預かった SYN のうち、このコアが受けるべきものを受ける */
     if (n > 1u) {
@@ -1573,7 +1581,7 @@ int net_poll_all_and_dispatch(void)
     if (adopt == 0u) break;
     const unsigned d = (unsigned)__builtin_ctzll(adopt);
     adopt &= adopt - 1u;
-    t_net_rxq = (int)d - 1;
+    t_net_rxq = (int)(d - g_net_mt_lo);
     }
     t_net_rxq = -1;
     if (rs_on) {

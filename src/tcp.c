@@ -3403,6 +3403,7 @@ static uint32_t tcp_isn_gen(const netaddr_t *local, uint16_t lport,
  * ===============================================================*/
 #define TCP_EPHEMERAL_BASE 49152u
 #define TCP_EPHEMERAL_NUM  16384u
+#define TCP_Q_UNKNOWN      0xFFu   /* rxq_core: 分からない(どの番号とも重ならない値)*/
 
 static uint16_t tcp_pick_port(unsigned core, const netaddr_t *local, const netaddr_t *dst, uint16_t dport)
 {
@@ -3410,7 +3411,7 @@ static uint16_t tcp_pick_port(unsigned core, const netaddr_t *local, const netad
     const uint32_t off = tcp_keyed_hash('P', local, 0u, dst, dport);
     int      rss = 0;
     uint32_t rip = 0, lip = 0;
-    if (dst->family == NETADDR_V4 && core >= 1u) {
+    if (dst->family == NETADDR_V4 && net_core_in(core)) {
         rip = ((uint32_t)dst->a[0] << 24) | ((uint32_t)dst->a[1] << 16) |
               ((uint32_t)dst->a[2] << 8) | dst->a[3];
         lip = ((uint32_t)local->a[0] << 24) | ((uint32_t)local->a[1] << 16) |
@@ -5358,10 +5359,10 @@ static void tcp_connect_begin_addr(tcp_conn_t *conn, const netaddr_t *local_ip,
     tcp_priv_try_grant_mlx5_async_overflow(priv, core, (const netaddr_t *)&conn->local_ip);
 
     conn->owner_core = core;
-    conn->rxq_core = 0;   /* 張った接続の応答はどのキューに来るか分からない(段階 12)*/
+    conn->rxq_core = TCP_Q_UNKNOWN;   /* 張った接続の応答はどのキューに来るか分からない(段階 12)*/
     tcp_slot_set(core, (unsigned)slot, conn);
 
-    if (core >= 1u && dst->family == NETADDR_V4) {   /* ポートを選んだ後、数に入れる前に、表が書き換わった(段階 29.0b)。呼び手がやり直す */
+    if (net_core_in(core) && dst->family == NETADDR_V4) {   /* ポートを選んだ後、数に入れる前に、表が書き換わった(段階 29.0b)。呼び手がやり直す */
         const int rb = net_rss_bucket_v4(dst->a, local_ip->a, dst_port, lport);
         if (rb >= 0 && net_rss_queue_of((unsigned)rb) != (int)core) {
             conn->state = TCP_CLOSED;
@@ -7434,7 +7435,8 @@ void tcp_backlog_service(void)
  * ===============================================================*/
 int tcp_accept_ready_poll(int listener)
 {
-    tcp_poll_once_ex(0);
+    /* ここでは NIC を見ない(段階 29.5e)。受信と時間で進む処理は、コアの巡回が毎周 tcp_poll() で行う。前はここでも 1 回まわしていて、
+     * コア 0 も受信するようにしたら、届いた分の処理が受け付けのジョブの step に入った(SMB の step が最大 123 us、50 us 超えが 5,595 回)*/
     tcp_listener_slot_t *l = tcp_listener_for(listener);
     if (!l) return 0;
     if (tcp_abort_requested()) {
@@ -7708,7 +7710,7 @@ static int tcp_input_listen(unsigned core, const volatile uint8_t *in, uint16_t 
     aconn->snd_seq     = tcp_isn_gen((const netaddr_t *)&aconn->local_ip, dst_port, src, src_port);
 
     aconn->owner_core = core;
-    aconn->rxq_core = (uint8_t)(t_net_rxq >= 0 ? (unsigned)t_net_rxq + 1u : core);   /* 段階 12: 止まったコアのキューを預かって受けたか */
+    aconn->rxq_core = (uint8_t)(t_net_rxq >= 0 ? (unsigned)t_net_rxq + g_net_mt_lo : core);   /* 段階 12: 止まったコアのキューを預かって受けたか */
     tcp_slot_set(core, (unsigned)slot, aconn);
     if (backlog_index >= 0) {
         l->pending_since[backlog_index] = timer_now();
@@ -7809,7 +7811,7 @@ void tcp_syn_defer_service(void)
         if (q < 0) return;
         netif_t *prev = g_active_ctx;
         if (t.ni) netif_activate(t.ni);
-        t_net_rxq = q == (int)me ? -1 : q - 1;
+        t_net_rxq = q == (int)me ? -1 : q - (int)g_net_mt_lo;
         tcp_input_addr(t.seg, t.len, &t.src, &t.dst);
         t_net_rxq = -1;
         if (prev) netif_activate(prev);
@@ -7823,12 +7825,12 @@ static int tcp_input_syn(unsigned core, const volatile uint8_t *in, uint16_t len
 {
     int rb = -1;
     netaddr_t self;
-    if (g_net_mt_cores > 1u && core != 0u && src->family == NETADDR_V4) {
+    if (g_net_mt_cores > 1u && net_core_in(core) && src->family == NETADDR_V4) {
         if (dst == NULL) { self = netaddr_v4(NET_SELF_IP); dst = &self; }
         rb = net_rss_bucket_v4(src->a, dst->a, src_port, dst_port);
     }
     if (rb < 0) return tcp_input_listen(core, in, len, hdr_len, src, dst, src_port, dst_port);
-    if (net_rss_syn_enter((unsigned)rb, t_net_rxq >= 0 ? (unsigned)t_net_rxq + 1u : core) != 0) {
+    if (net_rss_syn_enter((unsigned)rb, t_net_rxq >= 0 ? (unsigned)t_net_rxq + g_net_mt_lo : core) != 0) {
         tcp_syn_defer((unsigned)rb, in, len, src, dst);
         return 1;
     }
@@ -8682,7 +8684,7 @@ unsigned tcp_core_abandon(unsigned d)
 unsigned tcp_core_rxq_abort(unsigned d)
 {
     const unsigned me = smp_core_index();
-    if (me >= smp_ncores() || d == 0u || d >= smp_ncores()) return 0;
+    if (me >= smp_ncores() || d >= smp_ncores()) return 0;
     unsigned n = 0;
     for (unsigned i = 0; i < s_high[me]; i++) {
         tcp_conn_t *c = s_conns[me][i];

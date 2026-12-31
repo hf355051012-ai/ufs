@@ -94,12 +94,12 @@ uint64_t mlx5_dma_addr(const volatile void *cpu_ptr);
 /* **受信キューの本数 = 分散できるコア数。** RSS(CREATE_RQT + Toeplitz の
  * TIR)で 4-tuple ハッシュにより振り分ける。**既定では catch-all の FTE が
  * rxq[0] の直接 TIR を指したまま**で、`netmt N` で RSS TIR へ張り替える。
- * core1..core8 が rxq[0..7] を 1 対 1 で見る(core0 はシェルなので持たない)。
+ * 受信を見るコア(netif.h の net_core_in)が 1 対 1 で見る。
  * 1 本あたり CQ 64KB + 受信データ 256 x ジャンボ枠を DMA プールから取る。 */
-/* 表の大きさはコアの数の上限。**実際に作る数は起動時のコアの数で決まる**(段階 29.2): 受信はコア 0 を除く数(1 個なら 1 本)、
- * 送信はコアの数。作るのは mlx5_hca_bringup()、回るときは mlx5_rxqs() / mlx5_txqs() を使う */
+/* 表の大きさはコアの数の上限。**実際に作る数は起動時のコアの数で決まる**(段階 29.2): 受信も送信もコアの数
+ * (段階 29.5e で、コア 0 も受信を持つ)。作るのは mlx5_hca_bringup()、回るときは mlx5_rxqs() / mlx5_txqs() を使う */
 #define MLX5_NUM_RXQ SMP_MAX_CORES
-static inline unsigned mlx5_rxqs(void) { const unsigned n = smp_ncores(); return n > 1u ? n - 1u : 1u; }
+static inline unsigned mlx5_rxqs(void) { return smp_ncores(); }
 static inline unsigned mlx5_txqs(void) { return smp_ncores(); }
 
 /* **RSS の振り分け表(RQT)の長さ。** 本数 n の RQT はこの長さの表を
@@ -289,8 +289,8 @@ int mlx5_net_register_single(mlx5_dev_t *dev, uint32_t ip);   /* 段階 13: 装�
 /* catch-all の FTE の転送先を直接 TIR / RSS TIR で張り替える(受信の分散)。 */
 int mlx5_set_rss_enable(mlx5_dev_t *dev, unsigned ncores);
 int mlx5_net_set_rss(unsigned ncores);
-/* RSS の表の中身を書き換える(段階 29.0b。core_of = マスごとのコア番号、長さ MLX5_RSS_TABLE_SIZE)。 */
-int mlx5_set_rss_table_begin(mlx5_dev_t *dev, unsigned ncores, const uint8_t *core_of);
+/* RSS の表の中身を書き換える(段階 29.0b。q_of = マスごとの受信キューの番号、長さ MLX5_RSS_TABLE_SIZE)。 */
+int mlx5_set_rss_table_begin(mlx5_dev_t *dev, unsigned ncores, const uint8_t *q_of);
 int mlx5_set_rss_table_poll(void);
 int mlx5_cmd_async_adopt(unsigned d, unsigned me);
 /* 両 PF の表を順に書き換える。最初は core_of を渡し、1 が返る間は NULL で呼び続ける。1=途中、0=全部成功、-1=失敗 */

@@ -381,6 +381,10 @@ int net_poll_all_and_dispatch(void);
  * **同じコネクションは必ず同じコアへ行く**ので、TCP の状態(s_conns[core])を
  * コアをまたいで触ることにはならない。 */
 extern volatile uint32_t g_net_mt_cores;
+/* 受信を見るコアは g_net_mt_lo から g_net_mt_cores 個(g_net_mt_cores > 1 のとき)。0 = 全部のコア(段階 29.5e の形)、1 = コア 0 を
+ * 除く前の形。コア c は受信キュー c - g_net_mt_lo を見る */
+extern volatile uint32_t g_net_mt_lo;
+static inline int net_core_in(unsigned c) { return c - g_net_mt_lo < g_net_mt_cores; }
 /* HCA が死んだ(R5。作り直しを待っている)。送信も受信も進まないので、待ちのループはこれを見て早く抜ける。 */
 extern volatile int g_net_hw_dead;
 
@@ -401,6 +405,8 @@ extern void (*g_net_core_lost_hook)(unsigned dead, unsigned adopter, int again);
 unsigned net_core_live(unsigned core);
 /* `netcore` の表示 */
 void net_core_watch_dump(void);
+/* 止めたコア 0 の受信を me が引き継ぐ(core0.c。ほかのコアは網のコアどうしの見張りが引き継ぐ)。0 = 引き継いだ、-1 = コア 0 は受信を見ていない */
+int  net_core0_take(unsigned me);
 /* 段階 12: 止まった網のコア d が戻った。預かっていたコアに受信キューを返させる(返し終えたら 1 を返す net_core_back_done)*/
 int  net_core_back(unsigned d);
 int  net_core_back_done(unsigned d);
@@ -414,7 +420,7 @@ extern const uint8_t g_net_rss_key[40];
  * IPv4 / TCP のフレーム(送信元 sip:sport -> 宛先 dip:dport)を、NIC の RSS がどのコアの受信キューへ
  * 配るかを返す。NIC と同じ Toeplitz のハッシュを計算し、表(rxq[0..n-1] の繰り返し)を引く。
  * 能動 open で、受信が自分のコアに来る送信元ポートを選ぶのに使う(tcp_connect_begin_addr())。
- * 戻り値: コア番号(1..g_net_mt_cores)。RSS を使っていなければ -1
+ * 戻り値: コア番号。RSS を使っていなければ -1
  * ===============================================================*/
 int net_rss_core_v4(uint32_t sip, uint32_t dip, uint16_t sport, uint16_t dport);
 
@@ -432,6 +438,7 @@ extern int (*g_net_rss_table_step)(unsigned n, const uint8_t *core_of);
 extern int (*g_net_rss_adopt)(unsigned dead, unsigned me);   /* 書き換えの途中で止まったコアの命令を引き継ぐ。0 = 返事を待つものは無い */
 #define NET_DUTY_FS   1u                           /* FS のノード */
 #define NET_DUTY_BLK  2u                           /* ブロック側の模擬 */
+#define NET_DUTY_HOME 4u                           /* 1 つだけの仕事(プロトコルのコア・シェル)*/
 void net_core_duty(unsigned core, uint32_t bit, int on);   /* 接続の受け持ちのほかの役 */
 void net_rss_place_reset(unsigned n);              /* 本数を決めたとき(接続が無いとき)。表を元の形に戻す */
 void net_rss_place_dirty(void);                    /* コアが止まった・戻った */

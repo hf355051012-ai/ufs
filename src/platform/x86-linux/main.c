@@ -1017,44 +1017,72 @@ static int bringup_pf(int slot, mlx5_dev_t *dev, uint8_t pf_index, const char *l
     return rc;
 }
 
-/* netmt N(SMP、段階 10): TCP / UDP の受信を NIC の RSS で core1..coreN へ配る(1 = 全部をコア 0 で。陰性対照)。
+/* netmt all(段階 29.5e): 受信を全部のコアへ配る。コア c が受信キュー c を見る。
+ * netmt N(SMP、段階 10): TCP / UDP の受信を NIC の RSS で core1..coreN へ配る(1 = 全部をコア 0 で。陰性対照)。
  * ファイル側(SMB / NFS の運び手・FS・ブロック側の模擬)とシェルはコア 0 のまま。TCP の接続は tcpq の
  * リングで、UDP は udp.c の待ち行列でコア 0 へ渡す。**接続が 1 本も無いときだけ変えられる**
  * (確立した接続の持ち主のコアは変わらないので、混ざると受信が届かないコアに接続が残る)。 */
 static void cmem_walk(cmem_t *m, size_t *net);
-static int set_netmt(unsigned n)
+static int set_netmt_lo(unsigned lo, unsigned n)
 {
     if (!s_nic) { uart_printf("netmt: NIC を立てていない\n"); return -1; }
-    if (n < 1u || n > smp_ncores() - 1u) { uart_printf("usage: netmt [1..%u]\n", smp_ncores() - 1u); return -1; }
-    if (n == g_net_mt_cores) return 0;
+    if (n < 1u || lo + n > smp_ncores()) { uart_printf("usage: netmt [all | 1..%u]\n", smp_ncores() - 1u); return -1; }
+    if (n == g_net_mt_cores && (n == 1u || lo == g_net_mt_lo)) return 0;
     if (tcpq_live() != 0u) { uart_printf("[!] netmt: 接続が %u 本ある(切ってから変える)\n", tcpq_live()); return -1; }
     /* 受信キューを持たせるコアを先に起こす(起きていないコアの RQ は誰も見ない)*/
-    if (n > 1u && smp_boot_cores_upto(n) != 0) { uart_printf("[!] netmt: core1..core%u の起動に失敗\n", n); return -1; }
+    if (n > 1u && smp_boot_cores_upto(lo + n - 1u) != 0) { uart_printf("[!] netmt: core1..core%u の起動に失敗\n", lo + n - 1u); return -1; }
+    if (g_net_mt_cores > 1u && lo != g_net_mt_lo) {   /* コアと受信キューの対応を変える: ほかのコアが受信の巡回を抜けるまで待つ */
+        g_net_mt_cores = 1u;
+        usleep(10000);
+    }
+    if (n > 1u) g_net_mt_lo = lo;
     if (mlx5_net_set_rss(n) != 0) { uart_printf("[!] netmt: RSS の切り替えに失敗\n"); return -1; }
     g_net_rss_table_step = mlx5_net_rss_table_step;
     g_net_rss_adopt = mlx5_cmd_async_adopt;
     net_rss_place_reset(n);
     g_net_mt_cores = n;
     for (unsigned c = 0; c < smp_ncores(); c++) g_net_mt_consumed[c].v = 0;
+    net_core_duty(0u, NET_DUTY_HOME, n > 1u && lo == 0u);
     return 0;
 }
+static int set_netmt(unsigned n) { return set_netmt_lo(1u, n); }
+static int set_netmt_all(void) { return set_netmt_lo(0u, smp_ncores()); }
 
 /* blkcore N(SMP、段階 10): ブロック側の模擬の実行(PI の照合・写し)をコア N へ。製品ではブロック側は
  * ファイル側のコアの外で動くので、ファイル側のコアの重さを製品に近づける。0 = コア 0(前と同じ)。
- * netmt の網のコア(1..netmt)と重ねないこと。要求が残っていないときだけ変えられる。 */
+ * netmt の網のコア(1..netmt)と重ねないこと。要求が残っていないときだけ変えられる。
+ * blkcore self(段階 29.5e): 読み書きを、出したコアがその場で実行する(注入を使う間とほかの要求はコア N のまま)。 */
 static int set_blkcore(unsigned n)
 {
     if (n >= smp_ncores()) { uart_printf("usage: blkcore [0..%u]\n", smp_ncores() - 1u); return -1; }
     if (n != 0u && smp_boot_core(n) != 0) { uart_printf("[!] blkcore: core%u を起こせない\n", n); return -1; }
     const int r = blk_emul_set_exec_core(n);
+    if (r == 0) (void)blk_emul_set_self(0);
     if (r == 0) for (unsigned c = 0; c < smp_ncores(); c++) net_core_duty(c, NET_DUTY_BLK, c == n);
     return r;
 }
 
-/* layout auto(段階 29.2): コアの数から役割を決める。網の受信は 1..N-2、ブロック側の模擬の実行は N-1、FS のノードは 0・N-1・3..N-2
- * (網の若いコアにはノードを載せず、足りない分だけ網の後ろのコアと重ねる)。今まで 6 コアで手で指定していた形と同じになる。
- * 全部のコアを同じ役にするのは 29.5 で、それまでの既定の配り方。FS を mount する前に使う */
+/* layout auto(段階 29.5e): 全部のコアを同じ役にする。どのコアも受信・プロトコル・FS のノード・ブロック側の模擬を持つ。
+ * コア 0 には、1 つだけの仕事(受け付け・状態の時計・シェル)が加わる。FS を mount する前に使う */
 static int layout_auto(void)
+{
+    const unsigned n = smp_ncores(), nodes = n < FS_NODES_MAX ? n : FS_NODES_MAX;
+    if (n > 1u && smp_boot_cores_upto(n - 1u) != 0) return -1;
+    if (s_nic && n > 1u && set_netmt_all() != 0) return -1;
+    if (set_blkcore(0u) != 0 || blk_emul_set_self(1) != 0) return -1;
+    net_core_duty(0u, NET_DUTY_BLK, 0);   /* どのコアも同じ */
+    char b[256];
+    unsigned k = (unsigned)snprintf(b, sizeof(b), "nodes %u", nodes);
+    for (unsigned i = 1; i < nodes; i++) k += (unsigned)snprintf(b + k, sizeof(b) - k, " %u", i);
+    uart_printf("layout: コア %u 個が全部同じ役(受信%s・プロトコル・ブロック側の模擬、FS のノード %u 個)\n", n, s_nic ? "" : "(NIC なし)", nodes);
+    fs_cmd(b);
+    return 0;
+}
+
+/* layout split(段階 29.2): コアの数から役割を決める。網の受信は 1..N-2、ブロック側の模擬の実行は N-1、FS のノードは 0・N-1・3..N-2
+ * (網の若いコアにはノードを載せず、足りない分だけ網の後ろのコアと重ねる)。今まで 6 コアで手で指定していた形と同じになる。
+ * 29.5e より前の配り方(比べるために残す)。FS を mount する前に使う */
+static int layout_split(void)
 {
     const unsigned n = smp_ncores(), net = n > 2u ? n - 2u : 1u;
     char b[256];
@@ -1369,7 +1397,17 @@ static void cmd_krb5(char *arg)
     } else uart_printf("krb5 keytab [設定の名前] | apreq <設定の名前> | rcclear | stat\n");
 }
 
+static void dispatch1(char *line);
+/* 命令の中の待ち(job_scheduler_tick() を回す所)でも、このコアが受信を見ていれば受信を回す(段階 29.5e)。命令はジョブの外か、
+ * 入れ子の tick を許したジョブ(shell_job_step)で動くので、tcp_poll() の中から呼ばれることはない */
+static void shell_net_poll(void) { if (s_nic && g_net_mt_cores > 1u && net_core_in(smp_core_index())) tcp_poll(); }
 static void dispatch(char *line)
+{
+    t_job_tick_hook = shell_net_poll;
+    dispatch1(line);
+    t_job_tick_hook = NULL;
+}
+static void dispatch1(char *line)
 {
     while (*line == ' ' || *line == '\t') line++;
     size_t n = strlen(line);
@@ -1438,12 +1476,14 @@ static void dispatch(char *line)
         kpar_show();
     }
     else if (!strcmp(line, "layout")) {
-        if (strcmp(arg, "auto")) uart_printf("usage: layout auto(コアの数から役割を決める)\n");
-        else if (layout_auto() != 0) uart_printf("[!] layout: 決められない\n");
+        const int sp = !strcmp(arg, "split");
+        if (!sp && strcmp(arg, "auto")) uart_printf("usage: layout auto | split(auto = 全部のコアを同じ役に、split = 役を分ける前の形)\n");
+        else if ((sp ? layout_split() : layout_auto()) != 0) uart_printf("[!] layout: 決められない\n");
     }
     else if (!strcmp(line, "blkcore")) {
-        if (*arg) (void)set_blkcore((unsigned)atoi(arg));
-        uart_printf("blkcore: %u(ブロック側の模擬の実行のコア。完了の cb はコア 0)\n", blk_emul_exec_core());
+        if (!strcmp(arg, "self")) { if (blk_emul_set_self(1) != 0) uart_printf("[!] blkcore: self にできない\n"); }
+        else if (*arg) (void)set_blkcore((unsigned)atoi(arg));
+        uart_printf("blkcore: %u%s(ブロック側の模擬の実行のコア)\n", blk_emul_exec_core(), blk_emul_self() ? " self = 読み書きは出したコアで" : "");
     }
     else if (!strcmp(line, "memplan")) {   /* 段階 29.2: コアの数を変えたときの固定のメモリ(取らずに計算だけ)*/
         extern size_t fs_memplan(unsigned cores, unsigned nodes, size_t cut);
@@ -1472,7 +1512,7 @@ static void dispatch(char *line)
     }
     else if (!strcmp(line, "netstop")) {   /* 段階 12: 網のコアを止める試験。netstop <コア> [lock | sec](lock = ロックを持ったまま、sec = プロトコルの状態を書いている途中で。段階 29.5c)*/
         const unsigned c = (unsigned)strtoul(arg, NULL, 0);
-        if (c == 0u || c > g_net_mt_cores) uart_printf("netstop: 網のコアは 1..%u\n", (unsigned)g_net_mt_cores);
+        if (c == 0u || g_net_mt_cores <= 1u || !net_core_in(c)) uart_printf("netstop: 網のコアは %u から %u 個(コア 0 は core0stop)\n", (unsigned)g_net_mt_lo, (unsigned)g_net_mt_cores);
         else if (strstr(arg, "lock")) g_net_stop_lock = c;
         else if (strstr(arg, "sec")) { uart_printf("[試験] core%u を、状態を書いている途中で止める\n", c); g_vsec_stop = c; }
         else { uart_printf("[試験] core%u を止める\n", c); smp_core_halt(c); }
@@ -1493,7 +1533,7 @@ static void dispatch(char *line)
         else {
             const blk_ops_t *bo = blk_emul_ops();
             if (bo && bo->core_unfence) bo->core_unfence(c);   /* ブロック側の締め出しを外す(FS のノードが戻ってくる前に)*/
-            const int net = (c >= 1u && c <= g_net_mt_cores) ? net_core_back(c) : -1;
+            const int net = (g_net_mt_cores > 1u && net_core_in(c)) ? net_core_back(c) : -1;
             extern int fs_node_core_back(unsigned core);
             const uint32_t nn = c ? (uint32_t)fs_node_core_back(c) : 0u;
             if (c == 0u) (void)core0_back();
@@ -1522,8 +1562,10 @@ static void dispatch(char *line)
         if (s_nic) netif_rxstat_show(!strcmp(arg, "clear"));
         else uart_printf("net: NIC を立てていない(./ufs <BDF0> <BDF1> で起動する)\n");
     } else if (!strcmp(line, "netmt")) {
-        if (*arg) (void)set_netmt((unsigned)atoi(arg));
-        uart_printf("netmt: %u(1 = コア 0 だけ、N = 受信を core1..coreN へ)\n", g_net_mt_cores);
+        if (!strcmp(arg, "all")) (void)set_netmt_all();
+        else if (*arg) (void)set_netmt((unsigned)atoi(arg));
+        uart_printf("netmt: %u%s(1 = コア 0 だけ、N = 受信を core1..coreN へ、all = 全部のコアへ)\n", g_net_mt_cores,
+                    g_net_mt_cores > 1u && g_net_mt_lo == 0u ? " all" : "");
     } else if (!strcmp(line, "rssplace")) {   /* 段階 29.0b: 新しい接続を空いているコアへ向ける(0 = 元の表。陰性対照)*/
         if (*arg) { g_net_rss_place = atoi(arg) != 0; net_rss_place_dirty(); }
         net_rss_place_show();
@@ -1847,8 +1889,8 @@ static void run_shell(void)
     uart_printf("\n==== ufs 常駐シェル(%s)help で一覧 ====\n> ", s_nic ? "NIC あり" : "NIC なし");
     char line[SHELL_LINE_MAX];
     size_t len = 0;
-    /* コア 0 の 1 周を軽くする(SMP、段階 10): 標準入力の read(システムコール)は 1 ms に 1 回、netmt N(受信は
-     * core1..N)のときのコア 0 の tcp_poll() は 10 us に 1 回にする。コア 0 の受信に残るのは UDP の受け渡し・ARP など */
+    /* コア 0 の 1 周を軽くする(SMP、段階 10): 標準入力の read(システムコール)は 1 ms に 1 回、コア 0 が受信を見ない形
+     * (netmt N、受信は core1..N)のときのコア 0 の tcp_poll() は 10 us に 1 回にする。コア 0 の受信に残るのは UDP の受け渡し・ARP など */
     uint64_t t_in = 0, t_net = 0;
     for (;;) {
         unsigned char ch;
@@ -1874,9 +1916,9 @@ static void run_shell(void)
         /* tcp_poll(): 受信に加えて、時間で進む TCP の処理(待たずに閉じた接続の FIN の再送・FIN_WAIT_2 の
          * 時間切れ、TIME_WAIT の掃除など)も回す。net_poll_all_and_dispatch() だけでは進まない。 */
         if (s_nic) {
-            if (g_net_mt_cores <= 1u || t_net == 0 || get_us_from(t_net) >= 10u) {
+            if (g_net_mt_cores <= 1u || net_core_in(0u) || t_net == 0 || get_us_from(t_net) >= 10u) {
                 t_net = timer_now();
-                tcp_poll();
+                job_cpustat_poll(tcp_poll);
             }
         } else usleep(200);
     }
@@ -2011,12 +2053,13 @@ int main(int argc, char **argv)
         extern sigjmp_buf g_smp_rejoin[];
         extern volatile int g_smp_rejoin_ok[];
         if (sigsetjmp(g_smp_rejoin[0], 1)) {
+            t_job_tick_hook = NULL;   /* シェルの命令の途中で止まっていた */
             uart_printf("[コアを戻す] core0 が動き出した\n");
             uint64_t t_net = 0;
             for (;;) {
                 job_scheduler_tick();
                 if (s_nic) {
-                    if (t_net == 0 || get_us_from(t_net) >= 10u) { t_net = timer_now(); tcp_poll(); }
+                    if (net_core_in(0u) || t_net == 0 || get_us_from(t_net) >= 10u) { t_net = timer_now(); job_cpustat_poll(tcp_poll); }
                 } else usleep(200);
             }
         }

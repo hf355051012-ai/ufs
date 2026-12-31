@@ -56,7 +56,8 @@ typedef struct {
     volatile uint64_t steps;
     volatile uint64_t busy_ns;      /* `cpustat`: 仕事をした step(JOB_BUSY_NS 以上かかった)の時間の和 */
     volatile uint64_t busy_steps;
-    uint8_t           pad[32];
+    volatile uint64_t poll_ns;      /* `cpustat`: ジョブの外の受信の処理(段階 29.5e)*/
+    uint8_t           pad[24];
 } job_stat_t;
 static job_stat_t s_job_stat[SMP_MAX_CORES] __attribute__((aligned(64)));
 
@@ -65,7 +66,7 @@ static job_stat_t s_job_stat[SMP_MAX_CORES] __attribute__((aligned(64)));
  * (計ると step ごとに時計を 2 回読む)。 */
 #define JOB_BUSY_NS 300u
 volatile int g_job_cpustat;
-static uint64_t s_cpustat_t0;
+static uint64_t s_cpustat_t0, s_cpustat_t1;
 static inline job_result_t job_step_timed(job_t *j, unsigned core)
 {
     if (!g_job_cpustat) return j->step(j);
@@ -260,6 +261,8 @@ int job_core_has_jobs(unsigned core)
     return 0;
 }
 
+__thread void (*t_job_tick_hook)(void);
+
 /* 自分のコアの表にあるジョブを、枠の番号の順に 1 回ずつ進める。**ロックは取らない**(JOB_DONE で枠を返すときだけ取る。前は毎 step
  * 取っていて、ファイル側のコアの時間の 3〜4 割がロックの待ちになった。2026-12-06)。付け替え(job_pin_to_core)の直後に 2 つの
  * コアが同時に step を呼ばないことは、claimed の CAS で守る。 */
@@ -305,6 +308,7 @@ void job_scheduler_tick(void)
     }
 
     s_ticking(core) = 0;
+    if (__builtin_expect(t_job_tick_hook != NULL, 0)) t_job_tick_hook();
 }
 
 /*=================================================================
@@ -416,24 +420,34 @@ void job_park_stats_dump(void)
 void job_cpustat_start(void)
 {
     g_job_cpustat = 0;
-    for (unsigned c = 0; c < smp_ncores(); c++) { s_job_stat[c].busy_ns = 0; s_job_stat[c].busy_steps = 0; }
+    for (unsigned c = 0; c < smp_ncores(); c++) { s_job_stat[c].busy_ns = 0; s_job_stat[c].busy_steps = 0; s_job_stat[c].poll_ns = 0; }
     s_cpustat_t0 = timer_now();
     g_job_cpustat = 1;
 }
 
-void job_cpustat_stop(void) { g_job_cpustat = 0; }
+void job_cpustat_stop(void) { if (g_job_cpustat) s_cpustat_t1 = timer_now(); g_job_cpustat = 0; }
+
+/* ジョブの外で回す受信の巡回(tcp_poll)も、仕事をした分を数える */
+void job_cpustat_poll(void (*fn)(void))
+{
+    if (!g_job_cpustat) { fn(); return; }
+    const uint64_t t0 = timer_now();
+    fn();
+    const uint64_t d = timer_now() - t0;
+    if (d >= JOB_BUSY_NS) s_job_stat[smp_core_index()].poll_ns += d;
+}
 
 void job_cpustat_dump(void)
 {
-    const uint64_t el = timer_now() - s_cpustat_t0;
+    const uint64_t el = (g_job_cpustat ? timer_now() : s_cpustat_t1) - s_cpustat_t0;
     uart_printf("cpustat: %s、%llu ms の間(%u ns 以上かかった step を仕事とした)\n", g_job_cpustat ? "計っている" : "止めた",
                 (unsigned long long)(el / 1000000u), JOB_BUSY_NS);
     if (el == 0) return;
     for (unsigned c = 0; c < smp_ncores(); c++) {
         if (!s_job_stat[c].busy_steps) continue;
-        const uint64_t pm = s_job_stat[c].busy_ns * 1000u / el;
-        uart_printf("  core%u: 稼働 %llu.%llu %%(仕事をした step %llu 回、平均 %llu ns)\n", c, (unsigned long long)(pm / 10u),
-                    (unsigned long long)(pm % 10u), (unsigned long long)s_job_stat[c].busy_steps,
+        const uint64_t pm = (s_job_stat[c].busy_ns + s_job_stat[c].poll_ns) * 1000u / el, pr = s_job_stat[c].poll_ns * 1000u / el;
+        uart_printf("  core%u: 稼働 %llu.%llu %%(うち受信 %llu.%llu %%、仕事をした step %llu 回、平均 %llu ns)\n", c, (unsigned long long)(pm / 10u),
+                    (unsigned long long)(pm % 10u), (unsigned long long)(pr / 10u), (unsigned long long)(pr % 10u), (unsigned long long)s_job_stat[c].busy_steps,
                     (unsigned long long)(s_job_stat[c].busy_ns / s_job_stat[c].busy_steps));
     }
 }

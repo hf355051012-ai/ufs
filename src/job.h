@@ -82,6 +82,8 @@ void job_park(job_t *job, const volatile uint32_t *wake_a, const volatile uint32
 void job_unpark(job_t *job);
 
 void job_scheduler_tick(void);
+/* 巡回の後に呼ぶもの(コアごと。シェルの命令が待っている間も受信を回すため。段階 29.5e)*/
+extern __thread void (*t_job_tick_hook)(void);
 
 /* 現在アクティブなジョブ数。 */
 unsigned job_active_count(void);
@@ -105,5 +107,6 @@ void job_park_stats_clear(void);
 void job_cpustat_start(void);
 void job_cpustat_stop(void);
 void job_cpustat_dump(void);
+void job_cpustat_poll(void (*fn)(void));
 
 #endif /* JOB_H */

@@ -99,6 +99,7 @@ typedef struct {
     int64_t          wl_idx;   /* write log の記録の番号(-1 = 記録しない)*/
     uint64_t         wl_gen;
     uint8_t          wl_begun;
+    uint8_t          fin;      /* 実行は済んだ。完了はまだ呼んでいない(ev_self_step)*/
     uint8_t          sub_core; /* 要求を出したコア(完了をそこで呼ぶ。段階 12)*/
 } ev_req_t;
 
@@ -154,6 +155,22 @@ static int        s_picheck;
  * movnti で書き、要求の完了を返す前に sfence で書き終わりを揃える(完了の cb は別のコアで、CGET はボリュームを直に読む)。 */
 static int        s_nt = 1;
 static ev_stat_t  s_st;
+/* 要求を出したコアがその場で実行する形(段階 29.5e、`blkcore self`)。ブロック側の製品はファイル側と同じコアで回る(D8)ので、
+ * 模擬も 1 つのコアに集めず、READ・WRITE・UNMAP はコアごとの待ち行列(書き手も読み手もそのコアだけ。ロックは無い)で進める。
+ * 注入・遅れ・順の入れ替え・write log・2 台で分け合う領域を使っている間と、ほかの要求は、前からの待ち行列 s_q を
+ * s_exec_core が実行する(同時に出ている要求の間に順番の約束は無いので、2 つの道に分かれてよい)。
+ * コアが止まったら、op_core_fence() を呼んだコアが、始めていた要求を終わらせて残りを捨てる。 */
+typedef struct {
+    ev_req_t *q;               /* EV_QD_MAX 個 */
+    volatile uint32_t head, n;
+    ev_stat_t st;              /* このコアの分の統計(表示で足す)*/
+    job_t    *job;
+} __attribute__((aligned(64))) ev_self_t;
+static ev_self_t s_self[SMP_MAX_CORES];
+static volatile int s_self_on;
+static volatile int s_inj;     /* fail / torn の注入を入れた(clear まで)*/
+static __thread ev_stat_t *t_st;
+#define ST (t_st ? t_st : &s_st)
 
 /* 1 LBA(520 バイト、8 バイト境界)をキャッシュを通さずに写す。 */
 static inline void ev_copy_nt(uint8_t *dst, const uint8_t *src)
@@ -279,18 +296,25 @@ static uint8_t *ev_blk_w(ev_vol_t *v, uint64_t lba)
 {
     if (v->dir == NULL) return v->mem + lba * BLK_LBA_STRIDE;
     uint32_t *d = &v->dir[lba >> EV_CH_SHIFT];
+    const uint32_t o = (uint32_t)(lba & (EV_CH_LBAS - 1u)) >> 3;
+    uint32_t c = __atomic_load_n(d, __ATOMIC_ACQUIRE);
+    if (c != 0 && (__atomic_load_n(&v->tb[(size_t)(c - 1u) * EV_CH_TB + (o >> 3)], __ATOMIC_ACQUIRE) >> (o & 7u) & 1u)) goto have;
+    static smp_spinlock_t s_sp;   /* 割り当てと印は、どのコアからも来る(段階 29.5e)*/
+    smp_spin_lock(&s_sp);
     if (*d == 0) {
         if (v->nch >= v->ch_max) { uart_printf("[blkemul] !! まばらなボリュームの区画を使い切った\n"); uart_flush(); _exit(3); }
-        *d = ++v->nch;
+        __atomic_store_n(d, ++v->nch, __ATOMIC_RELEASE);
     }
-    const uint32_t o = (uint32_t)(lba & (EV_CH_LBAS - 1u)) >> 3;
+    c = *d;
     uint8_t *t = &v->tb[(size_t)(*d - 1u) * EV_CH_TB + (o >> 3)];
     if (!(*t & (1u << (o & 7u)))) {
         if (v->ntl >= EV_TL_MAX) { uart_printf("[blkemul] !! まばらなボリュームに触れる量を使い切った\n"); uart_flush(); _exit(3); }
-        *t |= (uint8_t)(1u << (o & 7u));
         v->tl[v->ntl++] = lba >> 3;
+        __atomic_store_n(t, (uint8_t)(*t | (1u << (o & 7u))), __ATOMIC_RELEASE);
     }
-    return v->mem + (size_t)(*d - 1u) * EV_CH_BYTES + (size_t)(lba & (EV_CH_LBAS - 1u)) * BLK_LBA_STRIDE;
+    smp_spin_unlock(&s_sp);
+have:
+    return v->mem + (size_t)(c - 1u) * EV_CH_BYTES + (size_t)(lba & (EV_CH_LBAS - 1u)) * BLK_LBA_STRIDE;
 }
 
 /* 「書いていない」ブロック: データ 0、guard 0(0 の並びの CRC16 は 0)、app 0、ref = LBA */
@@ -744,6 +768,18 @@ static int ev_submit(const ev_req_t *r)
     const unsigned me = smp_core_index();
     if (me < smp_ncores() && (__atomic_load_n(&s_fenced, __ATOMIC_ACQUIRE) & smp_bit(me))) { s_fence_rejects++; return BLK_EIO; }
     if (dc_fenced()) { s_dc_rejects++; return BLK_EIO; }   /* 段階 13: 見張りに締め出された */
+    if (s_self_on && me < smp_ncores() && (r->op == OP_READ || r->op == OP_WRITE || r->op == OP_UNMAP) && !s_inj && !s_delay_us && !s_reorder_us && !s_wl_on &&
+        s_crash_after < 0 && s_dc == NULL && s_q_cap == EV_QD_MAX) {
+        ev_self_t *const c = &s_self[me];
+        if (c->n >= EV_QD_MAX) { c->st.busy_rejects++; return BLK_EBUSY; }
+        ev_req_t *q = &c->q[(c->head + c->n) % EV_QD_MAX];
+        *q = *r;
+        q->sub_core = (uint8_t)me;
+        q->wl_begun = 1;       /* write log には載せない(log を始める前に出した要求)*/
+        c->n++;
+        c->st.submitted++;
+        return BLK_OK;
+    }
     smp_spin_lock(&s_lock);
     if (s_q_count + ev_cq_n() >= s_q_cap) {   /* 完了を待ち行列に積んで cb を待つ分も数える(SMP)*/
         s_st.busy_rejects++;
@@ -989,8 +1025,8 @@ static int ev_pi_note(const uint8_t *blk, uint64_t lba)
 {
     const int e = ev_pi_bad(blk, lba);
     if (e) {
-        if (e == 1) s_st.pi_err_guard++; else s_st.pi_err_ref++;
-        s_st.pi_last_lba = lba;
+        if (e == 1) ST->pi_err_guard++; else ST->pi_err_ref++;
+        ST->pi_last_lba = lba;
     }
     return e;
 }
@@ -1003,13 +1039,13 @@ static int ev_pi_note(const uint8_t *blk, uint64_t lba)
  * 費用: 書き込み 1 ブロック = EV_COST_WRITE(PI の照合 + 写し)、読み出し・unmap 1 ブロック = 1。
  * 時間: step の始めから EV_STEP_US を過ぎたら区切る(その step で 1 ブロックも済んでいなければ区切らない)。
  * ===============================================================*/
-static uint64_t s_step_deadline;
-static unsigned s_step_units;   /* この step で済ませたブロックの数 */
+static __thread uint64_t s_step_deadline;
+static __thread unsigned s_step_units;   /* この step で済ませたブロックの数 */
 
 static int ev_more(const unsigned *budget, unsigned cost, int check_time)
 {
     if (*budget < cost) return 0;
-    if (check_time && s_step_units && timer_now() >= s_step_deadline) { s_st.time_cut++; return 0; }
+    if (check_time && s_step_units && timer_now() >= s_step_deadline) { ST->time_cut++; return 0; }
     return 1;
 }
 
@@ -1030,7 +1066,7 @@ static int ev_run(ev_req_t *r, unsigned *budget)
         const int writes = r->op == OP_WRITE || r->op == OP_UNMAP || r->op == OP_CPUT ||
                            (r->op == OP_CGET && (r->mode & BLK_CACHE_WRITE));
         int fail = 0;
-        if (data) {
+        if (data && s_inj) {
             smp_spin_lock(&s_lock);
             fail = ev_take_fail(r->vol, r->lba, r->nblk);
             if (!fail && r->op == OP_WRITE && !v->ro) r->n_eff = ev_take_torn(r->vol, r->lba, r->nblk, &r->torn);
@@ -1071,7 +1107,7 @@ static int ev_run(ev_req_t *r, unsigned *budget)
         if (!r->scanned) {
             if (r->scan_prog < n) return 0;
             r->scanned = 1;
-            if (r->pibad) { s_st.pi_rejects++; r->status = BLK_EPI; return 1; }
+            if (r->pibad) { ST->pi_rejects++; r->status = BLK_EPI; return 1; }
         }
         if (!r->wl_begun && n) r->wl_begun = 1, r->wl_idx = ev_wl_begin(OP_WRITE, r->vol, r->lba, n, &r->wl_gen);
         while (r->prog < n && ev_more(budget, EV_COST_WRITE, 1)) {
@@ -1231,6 +1267,82 @@ static job_result_t ev_step(job_t *self)
     return JOB_WAITING;
 }
 
+/* 自分のコアが出した要求を、その場で実行する(段階 29.5e)*/
+static job_result_t ev_self_step(job_t *self)
+{
+    ev_self_t *const c = (ev_self_t *)self->ctx;
+    if (c->n == 0u) return JOB_WAITING;
+    if (__builtin_expect((__atomic_load_n(&s_fenced, __ATOMIC_ACQUIRE) & smp_bit(smp_core_index())) != 0u, 0)) {
+        s_fence_drops += c->n;   /* 止まっていたコアが戻った: 止まる前の要求は実行しない(FS は引き継いだ側で進んでいる)*/
+        c->n = 0;
+        return JOB_WAITING;
+    }
+    const uint64_t t0 = timer_now();
+    unsigned budget = EV_STEP_COST, n = 0;
+    s_step_deadline = t0 + timer_freq() * EV_STEP_US / 1000000u;
+    s_step_units = 0;
+    t_st = &c->st;
+    while (n < EV_STEP_REQS && budget > 0 && c->n != 0u && !(s_step_units && timer_now() >= s_step_deadline)) {
+        ev_req_t *h = &c->q[c->head];
+        if (!h->fin) {
+            if (!ev_run(h, &budget)) { c->st.split++; break; }
+            h->fin = 1;
+            if (timer_now() >= s_step_deadline) break;   /* 完了の先(FS の続き)も長いことがある。次の step で呼ぶ */
+        }
+        const blk_done_fn cb = h->cb;
+        void *const arg = h->arg;
+        const int status = h->status;
+        c->st.completed[h->op & 7u]++;
+        c->head = (c->head + 1u) % EV_QD_MAX;
+        c->n--;
+        cb(arg, status);       /* この中から次の要求を出してよい */
+        n++;
+    }
+    t_st = NULL;
+    const uint64_t us = get_us_from(t0);
+    c->st.steps++;
+    if (us > c->st.step_max_us) c->st.step_max_us = us;
+    if (us > 50u) c->st.steps_over50++;
+    c->st.step_hist[us < 5 ? 0 : us < 10 ? 1 : us < 20 ? 2 : us < 50 ? 3 : us < 100 ? 4 : 5]++;
+    return JOB_WAITING;
+}
+
+int blk_emul_set_self(int on)
+{
+    if (s_job == NULL) return -1;
+    if (on) for (unsigned c = 0; c < smp_ncores(); c++) {
+        ev_self_t *const s = &s_self[c];
+        if (s->q == NULL) {
+            void *p = mmap(NULL, sizeof(ev_req_t) * EV_QD_MAX, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+            if (p == MAP_FAILED) return -1;
+            s->q = (ev_req_t *)p;
+        }
+        if (s->job == NULL) {
+            s->job = job_spawn(ev_self_step, s, "blk-emul-self");
+            if (s->job == NULL) return -1;
+            job_pin_to_core(s->job, c);
+        }
+        if (blk_emul_done_on(c) != 0) return -1;
+    }
+    __atomic_store_n(&s_self_on, on != 0, __ATOMIC_RELEASE);
+    return 0;
+}
+int blk_emul_self(void) { return s_self_on; }
+
+/* 止まったコア from が実行のコアなら、to で続ける(core0.c)。途中の要求は、済んだ LBA の続きから書き直す */
+void blk_emul_exec_lost(unsigned from, unsigned to)
+{
+    unsigned c = from;
+    /* 引き継ぐコアが 2 つ(FS のノードの引き継ぎと、受信の引き継ぎ)のことがある: 書き換えた方だけがジョブを移す */
+    if (__atomic_compare_exchange_n(&s_exec_core, &c, to, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        static const char *const nm[] = { "blk-emul" };
+        (void)job_repin_halted(from, to, nm, 1u);
+        uart_printf("[blkemul] 1 つのコアで実行する分を core%u から core%u へ移した\n", from, to);
+    }
+    c = from;
+    if (__atomic_compare_exchange_n(&s_done_core, &c, to, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) (void)blk_emul_done_on(to);
+}
+
 /* 完了の cb を done_core で呼ぶ(実行のコアが別のとき)。空なら眠り、s_cq_w と s_cq_r が食い違えば起きる */
 static job_result_t ev_done_step(job_t *self)
 {
@@ -1264,9 +1376,24 @@ static int op_core_fence(unsigned core)
 {
     if (core >= smp_ncores()) return BLK_EINVAL;
     __atomic_or_fetch(&s_fenced, smp_bit(core), __ATOMIC_ACQ_REL);
+    if (s_self_on) {
+        /* 止める知らせはすぐには届かない: 止まったのを見てから、そのコアの待ち行列に触る */
+        if (!smp_core_halted(core)) return BLK_EBUSY;
+        blk_emul_exec_lost(core, smp_core_index());   /* 1 つのコアで実行する分の担当も移す(コア 0 が一度止まった後は、ほかのコアが担当している)*/
+    }
     if (core == s_exec_core) {
         uart_printf("[!] blkemul: 締め出すコア %u がブロック側の実行のコア(待ち行列が進まない)\n", core);
         return BLK_EIO;
+    }
+    ev_self_t *const c = &s_self[core];
+    if (c->n != 0u) {   /* そのコアは止まっている: 始めていた要求だけを終わらせ(完了は呼ばない)、残りは捨てる */
+        unsigned budget = EV_STEP_COST;
+        s_step_deadline = timer_now() + timer_freq() * EV_STEP_US / 1000000u;
+        s_step_units = 0;
+        ev_req_t *h = &c->q[c->head];
+        if (h->started && !h->fin && !ev_run(h, &budget)) return BLK_EBUSY;
+        s_fence_drops += c->n;
+        c->n = 0;
     }
     smp_spin_lock(&s_lock);
     int left = 0;
@@ -1329,6 +1456,19 @@ int blk_emul_init(uint64_t vol0_mib, unsigned done_core)
  * ===============================================================*/
 static void ev_show(void)
 {
+    ev_stat_t s_st_all = s_st;
+    for (unsigned c = 0; c < smp_ncores(); c++) {
+        const ev_stat_t *a = &s_self[c].st;
+        s_st_all.submitted += a->submitted; s_st_all.busy_rejects += a->busy_rejects;
+        for (unsigned i = 0; i < 8u; i++) s_st_all.completed[i] += a->completed[i];
+        s_st_all.pi_err_guard += a->pi_err_guard; s_st_all.pi_err_ref += a->pi_err_ref; s_st_all.pi_rejects += a->pi_rejects;
+        if (a->pi_last_lba) s_st_all.pi_last_lba = a->pi_last_lba;
+        s_st_all.steps += a->steps; s_st_all.steps_over50 += a->steps_over50; s_st_all.split += a->split; s_st_all.time_cut += a->time_cut;
+        if (a->step_max_us > s_st_all.step_max_us) s_st_all.step_max_us = a->step_max_us;
+        for (unsigned i = 0; i < 6u; i++) s_st_all.step_hist[i] += a->step_hist[i];
+        if (a->submitted) uart_printf("  コア %u がその場で実行: read %llu write %llu(いま %u)\n", c, (unsigned long long)a->completed[OP_READ],
+                                      (unsigned long long)a->completed[OP_WRITE], (unsigned)s_self[c].n);
+    }
     uart_printf("blkemul: delay %u us、待ち行列 %u / %u、picheck %s、pistrict %s\n", (unsigned)s_delay_us, s_q_count, s_q_cap,
                 s_picheck ? "on" : "off", s_pistrict ? "on" : "off");
     if (s_dc != NULL)
@@ -1342,15 +1482,15 @@ static void ev_show(void)
                     v->is_snap ? " snap of " : "", v->is_snap ? v->name : "");
     }
     uart_printf("  要求 %llu(read %llu write %llu flush %llu unmap %llu cget %llu cput %llu snap %llu)、busy %llu、einval %llu\n",
-                (unsigned long long)s_st.submitted, (unsigned long long)s_st.completed[OP_READ],
-                (unsigned long long)s_st.completed[OP_WRITE], (unsigned long long)s_st.completed[OP_FLUSH],
-                (unsigned long long)s_st.completed[OP_UNMAP], (unsigned long long)s_st.completed[OP_CGET],
-                (unsigned long long)s_st.completed[OP_CPUT], (unsigned long long)s_st.completed[OP_SNAP],
-                (unsigned long long)s_st.busy_rejects, (unsigned long long)s_st.einval);
+                (unsigned long long)s_st_all.submitted, (unsigned long long)s_st_all.completed[OP_READ],
+                (unsigned long long)s_st_all.completed[OP_WRITE], (unsigned long long)s_st_all.completed[OP_FLUSH],
+                (unsigned long long)s_st_all.completed[OP_UNMAP], (unsigned long long)s_st_all.completed[OP_CGET],
+                (unsigned long long)s_st_all.completed[OP_CPUT], (unsigned long long)s_st_all.completed[OP_SNAP],
+                (unsigned long long)s_st_all.busy_rejects, (unsigned long long)s_st_all.einval);
     uart_printf("  注入: fail %llu 回、torn %llu 回。PI の誤り: guard %llu ref %llu(最後 LBA %llu)、断った %llu\n",
-                (unsigned long long)s_st.fail_hits, (unsigned long long)s_st.torn_hits,
-                (unsigned long long)s_st.pi_err_guard, (unsigned long long)s_st.pi_err_ref,
-                (unsigned long long)s_st.pi_last_lba, (unsigned long long)s_st.pi_rejects);
+                (unsigned long long)s_st_all.fail_hits, (unsigned long long)s_st_all.torn_hits,
+                (unsigned long long)s_st_all.pi_err_guard, (unsigned long long)s_st_all.pi_err_ref,
+                (unsigned long long)s_st_all.pi_last_lba, (unsigned long long)s_st_all.pi_rejects);
     for (unsigned i = 0; i < EV_MAX_FAIL; i++)
         if (s_fail[i].count) uart_printf("    fail vol %u lba %llu 残り %u 回\n", s_fail[i].vol,
                                          (unsigned long long)s_fail[i].lba, s_fail[i].count);
@@ -1358,27 +1498,28 @@ static void ev_show(void)
         if (s_torn[i].armed) uart_printf("    torn vol %u lba %llu k %u\n", s_torn[i].vol,
                                          (unsigned long long)s_torn[i].lba, s_torn[i].k);
     uart_printf("  step %llu 回(要求の途中で区切った %llu 回、うち時間で %llu 回)、最大 %llu us、50 us 超 %llu 回(<5 %llu / <10 %llu / <20 %llu / <50 %llu / <100 %llu / >=100 %llu)\n",
-                (unsigned long long)s_st.steps, (unsigned long long)s_st.split, (unsigned long long)s_st.time_cut,
-                (unsigned long long)s_st.step_max_us,
-                (unsigned long long)s_st.steps_over50,
-                (unsigned long long)s_st.step_hist[0], (unsigned long long)s_st.step_hist[1],
-                (unsigned long long)s_st.step_hist[2], (unsigned long long)s_st.step_hist[3],
-                (unsigned long long)s_st.step_hist[4], (unsigned long long)s_st.step_hist[5]);
+                (unsigned long long)s_st_all.steps, (unsigned long long)s_st_all.split, (unsigned long long)s_st_all.time_cut,
+                (unsigned long long)s_st_all.step_max_us,
+                (unsigned long long)s_st_all.steps_over50,
+                (unsigned long long)s_st_all.step_hist[0], (unsigned long long)s_st_all.step_hist[1],
+                (unsigned long long)s_st_all.step_hist[2], (unsigned long long)s_st_all.step_hist[3],
+                (unsigned long long)s_st_all.step_hist[4], (unsigned long long)s_st_all.step_hist[5]);
     uart_printf("  ic: send(相方なし)%llu、mirror_write %llu 回 %llu バイト、fence %llu 回、fence 待ち %llu、相方の側へ写した %llu、溢れて先に写した %llu\n",
-                (unsigned long long)s_st.ic_send_nopeer, (unsigned long long)s_st.mirror_writes,
-                (unsigned long long)s_st.mirror_bytes, (unsigned long long)s_st.fences,
-                (unsigned long long)s_st.mirror_pending, (unsigned long long)s_st.mirror_applied,
-                (unsigned long long)s_st.mirror_overflow);
+                (unsigned long long)s_st_all.ic_send_nopeer, (unsigned long long)s_st_all.mirror_writes,
+                (unsigned long long)s_st_all.mirror_bytes, (unsigned long long)s_st_all.fences,
+                (unsigned long long)s_st_all.mirror_pending, (unsigned long long)s_st_all.mirror_applied,
+                (unsigned long long)s_st_all.mirror_overflow);
     if (s_dc != NULL)
         uart_printf("  NTB: 繋がり %s、send %llu、写しを送れなかった %llu、fence の失敗 %llu、fence を省く %s\n",
-                    dc_ntb_connected() ? "あり" : "無し", (unsigned long long)s_st.ic_sends,
-                    (unsigned long long)s_st.ic_mirror_lost, (unsigned long long)s_st.ic_fence_fail, g_dc_nofence ? "はい" : "いいえ");
+                    dc_ntb_connected() ? "あり" : "無し", (unsigned long long)s_st_all.ic_sends,
+                    (unsigned long long)s_st_all.ic_mirror_lost, (unsigned long long)s_st_all.ic_fence_fail, g_dc_nofence ? "はい" : "いいえ");
     uart_printf("  write log: %s vol %u、%llu 件、データ %llu バイト%s\n", s_wl_on ? "on" : "off", s_wl_vol,
                 (unsigned long long)s_wl_n, (unsigned long long)s_wl_data_used, s_wl_overflow ? "(溢れた)" : "");
 }
 
 static void ev_clear_inject(void)
 {
+    s_inj = 0;
     smp_spin_lock(&s_lock);
     s_delay_us = 0;
     memset(s_fail, 0, sizeof(s_fail));
@@ -1408,6 +1549,7 @@ static int ev_word(char **p, const char *w)
 
 static int ev_add_fail(blk_vol_t vol, uint64_t lba, uint32_t count)
 {
+    s_inj = 1;
     smp_spin_lock(&s_lock);
     for (unsigned i = 0; i < EV_MAX_FAIL; i++) {
         if (s_fail[i].count == 0) {
@@ -1422,6 +1564,7 @@ static int ev_add_fail(blk_vol_t vol, uint64_t lba, uint32_t count)
 
 static int ev_add_torn(blk_vol_t vol, uint64_t lba, uint32_t k)
 {
+    s_inj = 1;
     smp_spin_lock(&s_lock);
     for (unsigned i = 0; i < EV_MAX_TORN; i++) {
         if (!s_torn[i].armed) {

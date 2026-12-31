@@ -190,7 +190,7 @@ static void *worker_main(void *argp)
          * 再送・TIME_WAIT の掃除など)も回す(tcp_poll() は net_poll_all_and_dispatch() を含む)。vfio_nvme は
          * 接続のジョブが tcp_recv() の中でポーリングするので要らなかったが、ufs の網のコアのジョブ(tcpq)は
          * 待たない受信しか使わない。 */
-        tcp_poll();
+        job_cpustat_poll(tcp_poll);
     }
     return 0; /* 到達しない */
 }

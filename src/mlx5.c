@@ -2682,14 +2682,14 @@ int mlx5_set_rss_enable(mlx5_dev_t *dev, unsigned ncores) {
  * 引数:
  *   dev     - 対象 HCA
  *   ncores  - 使っている RSS の本数(その本数の RQT を書き換える)
- *   core_of - マスごとのコア番号(1..ncores。コア c は rxq[c-1] を見る)
+ *   q_of    - マスごとの受信キューの番号(0..ncores-1)
  * 戻り値:
  *   0=命令を出した(結果は mlx5_set_rss_table_poll())、1=ほかの命令が出ている(後でやり直す)、-1=失敗(表は元のまま)
  * コール元:
  *   mlx5_net_rss_table_step()
  * ===============================================================*/
 #define MLX5_CMD_OP_MODIFY_RQT 0x917u
-int mlx5_set_rss_table_begin(mlx5_dev_t *dev, unsigned ncores, const uint8_t *core_of)
+int mlx5_set_rss_table_begin(mlx5_dev_t *dev, unsigned ncores, const uint8_t *q_of)
 {
     if (!dev || ncores < 2u || ncores > mlx5_rxqs() || !dev->rss_ready[ncores]) return -1;
     uint8_t in[272 + 4u * MLX5_RSS_TABLE_SIZE];
@@ -2703,8 +2703,8 @@ int mlx5_set_rss_table_begin(mlx5_dev_t *dev, unsigned ncores, const uint8_t *co
     in[32 + 26] = (uint8_t)(MLX5_RSS_TABLE_SIZE >> 8);    /* rqt_actual_size */
     in[32 + 27] = (uint8_t)MLX5_RSS_TABLE_SIZE;
     for (unsigned i = 0; i < MLX5_RSS_TABLE_SIZE; i++) {
-        if (core_of[i] < 1u || core_of[i] > ncores) return -1;
-        const uint32_t rqn = dev->rxq[core_of[i] - 1u].rqn;
+        if (q_of[i] >= ncores) return -1;
+        const uint32_t rqn = dev->rxq[q_of[i]].rqn;
         const unsigned off = 32u + 240u + 4u * i;
         in[off + 1] = (uint8_t)(rqn >> 16);
         in[off + 2] = (uint8_t)(rqn >> 8);

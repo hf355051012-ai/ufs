@@ -1256,9 +1256,9 @@ static uint32_t make_target(fs_t *fs, int type, uint64_t parent, uint64_t cookie
     const uint64_t h = ((parent ^ cookie) * 0xD6E8FEB86659FD93ull) >> 32;
     const uint32_t nn = fs->sh->nt, k = (uint32_t)((h * nn) >> 32), n = fs->sbc.nlanes;
     /* mount したときの割り当てでノード k が受け持つレーンの 1 つを選び、それを今受け持つノードへ(段階 29.3b。渡した分だけ、作るのも移る)*/
-    const uint32_t lo = (k * n + nn - 1u) / nn, m = ((k + 1u) * n + nn - 1u) / nn - lo;
+    const uint32_t m = (n - k + nn - 1u) / nn;   /* k, k + nn, k + 2nn, … の数(lane_dflt と同じ配り方。nn <= 64 <= n)*/
     const uint32_t p = (uint32_t)((parent * 0x9E3779B97F4A7C15ull) >> 40) + (uint32_t)((cookie >> 16) & 7u);
-    return fs_route_lane(fs->sh, lo + p % m);
+    return fs_route_lane(fs->sh, k + nn * (p % m));
 }
 
 /* 作る inode の中身(番号・世代・受け継ぐ ACL のブロック・長いリンクのブロックの外)。ディレクトリのノードで決める */

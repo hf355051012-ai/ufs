@@ -29,6 +29,9 @@ const blk_ops_t *blk_emul_ops(void);
  * (実行のコアと違えば、完了の待ち行列を done_core のジョブが回す)。待ち行列が空のときだけ変えられる。0 = 成功。
  * コアを起こすのは呼び手(smp_boot_cores_upto)。 */
 int  blk_emul_set_exec_core(unsigned core);
+int  blk_emul_set_self(int on);              /* 段階 29.5e: READ / WRITE を、出したコアがその場で実行する(1)*/
+int  blk_emul_self(void);
+void blk_emul_exec_lost(unsigned from, unsigned to);
 void blk_emul_set_done_core(unsigned core);   /* 段階 12: 完了のジョブの無いコアの完了を返す先(コア 0 の停止)*/
 unsigned blk_emul_exec_core(void);
 

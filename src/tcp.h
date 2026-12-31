@@ -228,7 +228,7 @@ typedef struct __attribute__((aligned(64))) {
      * family を見て分岐する(tcp_send_segment 系)。 */
     netaddr_t            local_ip;     /* 28:17 */
     netaddr_t            remote_ip;    /* 45:17 */
-    uint8_t              rxq_core;     /* 62: 1  ufs(段階 12): 受けた受信キューのコア(受け付けた接続だけ。0 = 分からない)*/
+    uint8_t              rxq_core;     /* 62: 1  ufs(段階 12): 受けた受信キューのコア(受け付けた接続だけ。TCP_Q_UNKNOWN = 分からない)*/
     uint8_t              pad1[1];      /* 63: 1  64 バイトちょうどに揃える */
 } tcp_conn_t;
 

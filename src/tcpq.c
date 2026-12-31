@@ -123,7 +123,7 @@ typedef struct {
     uint64_t     t_check;                /* 最後に確立を確かめた時刻(TCPQ_ACCEPT_US に 1 回)*/
 } tcpq_listener_t;
 
-/* 確立を確かめる間隔。tcp_accept_ready_poll() は NIC のポーリング・受け渡し・全体のロック(網のコアと取り合う)を
+/* 確立を確かめる間隔。tcp_accept_ready_poll() は受け渡し・全体のロック(網のコアと取り合う)を
  * 毎回行うので、ファイル側のコアの毎 step で呼ぶと重い(perf でコア 0 の約 7 %、段階 10)。受け付けが 50 us 遅れても困らない */
 #define TCPQ_ACCEPT_US 50u
 
