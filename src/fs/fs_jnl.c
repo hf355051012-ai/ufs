@@ -85,7 +85,7 @@ int fs_txn_begin(fs_t *fs, vfs_op_t *op, uint32_t est)
         /* 複数コア(段階 12): メタデータに使う予備のブロック(書きのトークンを先に取ったもの)。解放の記録の空き。
          * 受けた記録を当てる操作は、相手の枠を空ける仕事なので 1 件分の空きで始める(残りは 1 件ごとに見る)。前は同じ数を求めて
          * いて、2 つのノードの枠が同時に埋まると互いに相手が当てるのを待って止まった(2026-12-28)*/
-        if ((fs->multi && !noalloc && fs_pool_ready(fs, est) != 0) || fs_fi_room(fs, op->type == VFS_OP_FI_ ? FS_FI_ROOM1 : FS_FI_ROOM) != 0) { fs->st.txn_waits++; return FS_MISS; }
+        if ((fs->multi && !noalloc && fs_pool_ready(fs, est) != 0) || fs_fi_room(fs, op->type == VFS_OP_FI_ ? FS_FI_ROOM1 : g_fs_fi_room) != 0) { fs->st.txn_waits++; return FS_MISS; }
     }
     if (fs->ckpt_req || copying || t->nblocks + est > FS_TXN_MAX_BLOCKS || t->nfree + 100u > FS_TXN_FREES ||
         fs_busy_room(fs) < 64 || fs->free_est < est + 16u) {

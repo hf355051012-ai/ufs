@@ -1762,6 +1762,9 @@ static void dispatch1(char *line)
         (void)fs_mff_test(arg);
     } else if (!strcmp(line, "fsmfs")) {
         (void)fs_mfs_test(!strcmp(arg, "noidle"));   /* 段階 17.1c: 複数の本体の FS */
+    } else if (!strcmp(line, "fsfilock")) {
+        extern int fs_fi_lock_test(int neg);
+        (void)fs_fi_lock_test(!strcmp(arg, "neg"));
     } else if (!strcmp(line, "fssnaplink")) {
         (void)fs_snap_link_test();   /* U22 */
     } else if (!strcmp(line, "fssnap")) {

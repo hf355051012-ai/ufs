@@ -2429,6 +2429,64 @@ int fs_snap_link_test(void)
     return bad == 0 ? 0 : 1;
 }
 
+/* ---- 受けた解放の記録を当てる inode の錠を、記録の枠を待つ WRITE が持つとき(U29、段階 29.6b)----
+ * 記録を当てるのを遅らせている間に、ディレクトリと違うノードが受け持つファイルを作り、全部のファイルへの WRITE を出す。枠の余裕を厳しくして
+ * あるので、WRITE は錠を持ったまま枠の空きを待つ。遅らせるのをやめたとき、全部の WRITE が終わること。どのノードも、次に当てる記録の
+ * inode の錠を WRITE が持つので、錠を外させない形(neg = 陰性対照)では互いに待って終わらない */
+int fs_fi_lock_test(int neg)
+{
+    enum { N = 64, ND = 8 };
+    static vfs_op_t ops[N];
+    static uint8_t buf[8192];
+    const uint32_t nn = fs_node_cfg_count();
+    vfs_fh_t root, dir[ND], f[N];
+    char nm[16];
+    int bad = 0;
+    uart_printf("[fsfilock] ノード %u%s\n", nn, neg ? "(陰性対照: 錠を外させない)" : "");
+    if (nn < 2u || vols_fresh(64) != 0 || fs_mkfs(blk_emul_ops(), s_T, &s_mkopt) != 0 || do_mount(s_T) != 0) { uart_printf("[fsfilock] 不合格(用意)\n"); return -1; }
+    (void)vfs_root(0, &root);
+    for (int i = 0; i < ND && !bad; i++) { snprintf(nm, sizeof(nm), "d%d", i); if (lane_create(&root, nm, 1, &dir[i]) != VFS_OK) bad++; }
+    tick_us(20000);
+    g_fs_test_filate_us = 60000000u;
+    for (int i = 0; i < N && !bad; i++) { snprintf(nm, sizeof(nm), "f%d", i); if (lane_create(&dir[i % ND], nm, 0, &f[i]) != VFS_OK) bad++; }
+    uint32_t lo = 0xFFFFFFFFu;
+    for (uint32_t k = 0; k < nn; k++) { const uint32_t c = fs_node_fs(FS_SH0, k)->nfiq_in; if (c < lo) lo = c; uart_printf("  ノード %u: 当てていない記録 %u、出した記録 %u\n", k, c, fs_node_fs(FS_SH0, k)->nfiq_out); }
+    if (bad || lo == 0u) { uart_printf("  NG 用意\n"); bad++; }
+    const uint32_t room = g_fs_fi_room;
+    g_fs_fi_room = FS_FI_BLOCKS * (uint32_t)FS_FI_PER_BLOCK;   /* 出した記録が 1 つでも残っていれば待つ */
+    g_fs_fi_oldlock = neg ? 1u : 0u;
+    fill_pattern(buf, 0, sizeof(buf), 5u);
+    s_conc_left = N;
+    for (int i = 0; i < N; i++) {
+        memset(&ops[i], 0, sizeof(ops[i]));
+        ops[i].type = VFS_OP_WRITE; ops[i].fh = f[i]; ops[i].len = sizeof(buf); ops[i].buf = buf; ops[i].done = conc_cb;
+        if (vfs_submit(0, &ops[i]) != 0) { s_conc_left--; bad++; }
+    }
+    tick_us(20000);
+    const int held = s_conc_left;
+    g_fs_test_filate_us = 0;
+    const uint64_t t0 = timer_now();
+    while (s_conc_left > 0 && !timeout_ms(t0, 2000)) job_scheduler_tick();
+    const int left = s_conc_left;
+    const uint64_t us = get_us_from(t0);
+    uint64_t bo = 0;
+    for (uint32_t k = 0; k < nn; k++) bo += fs_node_fs(FS_SH0, k)->ns.fi_backoffs;
+    uart_printf("  枠を待った WRITE %d、2 秒で終わらない %d(かかった時間 %llu us)、錠を外させた %llu 回\n", held, left, (unsigned long long)us, (unsigned long long)bo);
+    g_fs_fi_oldlock = 0;
+    g_fs_fi_room = room;
+    for (int i = 0; i < ND && left; i++) { vfs_fh_t x; snprintf(nm, sizeof(nm), "w%d", i); if (lane_create(&dir[i], nm, 0, &x) != VFS_OK) bad++; }   /* 確定させて、待っている操作を起こす */
+    while (s_conc_left > 0 && !timeout_ms(t0, 10000)) job_scheduler_tick();
+    if (s_conc_left > 0) { uart_printf("  NG 元に戻しても終わらない\n"); fs_node_dump_wait(FS_SH0, uart_printf); return -1; }
+    for (int i = 0; i < N; i++) if (ops[i].status != VFS_OK) { uart_printf("  NG WRITE %d: %d\n", i, ops[i].status); bad++; }
+    fs_fsck_t fr;
+    memset(&fr, 0, sizeof(fr));
+    if (do_unmount() != 0 || fsck_vol(s_T, 1, &fr) != 0) { uart_printf("  NG unmount / fsck\n"); bad++; }
+    if (held == 0) bad++;
+    if (neg) { const int det = bad == 0 && left > 0; uart_printf("[fsfilock] %s\n", det ? "陰性対照どおり" : "陰性対照にならない"); return det ? 0 : -1; }
+    uart_printf("[fsfilock] %s\n", bad == 0 && left == 0 && bo > 0 ? "合格" : "不合格");
+    return bad == 0 && left == 0 && bo > 0 ? 0 : -1;
+}
+
 /* ---- (段階 7)ブロック側に断られた読みが止まらないこと ----
  * 実機で踏んだ止まり: 本体の書きで blk_emul の待ち行列(全部のボリュームで共有)が埋まり、スナップショットの FS の READ が
  * BLK_EBUSY で断られた。自分の I/O が 1 つも出ていないので誰にも起こされず、NFS の RPC の枠を 32 個とも握ったまま止まり、
@@ -4767,6 +4825,9 @@ void fs_cmd(const char *args)
     else if (!strcmp(tok[0], "partidle")) { g_fs_part_idle_ms = n > 1 ? (uint32_t)atoi(tok[1]) : 3000u; uart_printf("fs partidle %u ms\n", g_fs_part_idle_ms); }
     else if (!strcmp(tok[0], "partup")) { g_fs_part_up = n > 1 ? (uint32_t)atoi(tok[1]) : 25u; uart_printf("fs partup %u %%\n", g_fs_part_up); }
     else if (!strcmp(tok[0], "partnocf")) { g_fs_part_nocf = n > 1 ? (uint32_t)atoi(tok[1]) : 0u; uart_printf("fs partnocf %u\n", g_fs_part_nocf); }
+    else if (!strcmp(tok[0], "firoom")) { if (n > 1) g_fs_fi_room = (uint32_t)atoi(tok[1]); uart_printf("fs firoom %u\n", g_fs_fi_room); }
+    else if (!strcmp(tok[0], "filate")) { extern volatile uint32_t g_fs_test_filate_us; g_fs_test_filate_us = n > 1 ? (uint32_t)atoi(tok[1]) : 0u; uart_printf("fs filate %u us\n", g_fs_test_filate_us); }
+    else if (!strcmp(tok[0], "fioldlock")) { g_fs_fi_oldlock = n > 1 ? (uint32_t)atoi(tok[1]) : 0u; uart_printf("fs fioldlock %u\n", g_fs_fi_oldlock); }
     else if (!strcmp(tok[0], "fiqdrop")) { extern uint32_t g_fs_test_fiqdrop; g_fs_test_fiqdrop = n > 1 ? (uint32_t)atoi(tok[1]) : 0u; uart_printf("fs fiqdrop %u\n", g_fs_test_fiqdrop); }
     else if (!strcmp(tok[0], "mkprio")) { extern uint32_t g_fs_test_mkprio; g_fs_test_mkprio = n > 1 ? (uint32_t)atoi(tok[1]) : 0u; uart_printf("fs mkprio %u\n", g_fs_test_mkprio); }
     else if (!strcmp(tok[0], "laneshake")) { g_fs_lane_shake = n > 1 ? (uint32_t)atoi(tok[1]) : 0u; uart_printf("fs laneshake %u us\n", g_fs_lane_shake); }

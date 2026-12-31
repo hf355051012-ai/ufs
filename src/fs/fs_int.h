@@ -199,6 +199,7 @@ typedef struct { volatile uint64_t hold, st; } __attribute__((aligned(16))) fs_t
 #define FS_YIELDS     256u
 #define FS_POOL       64u
 #define FS_FI_ROOM    200u      /* ふつうの操作が txn を始めるのに要る、解放の記録の枠の空き */
+extern uint32_t g_fs_fi_room;     /* 今の値(試験で増やすと、枠を待つ操作が増える。`fs firoom <数>`)*/
 #define FS_FI_ROOM1   (FS_BT_MAXH + 2u)   /* 受けた記録を 1 つ当てるのに要る空き(持ち主が変わったブロックか、合わせて空いた節)*/
 #define FS_FIQ        1024u
 typedef struct { uint32_t slot; uint8_t mode; uint8_t rsv[3]; uint64_t t_sent; } fs_want_t;
@@ -719,6 +720,7 @@ typedef struct fs {
     struct {
         uint64_t tok_gets, tok_waits, tok_upgrades, tok_violations, tok_wait_handle;
         uint64_t yields, yield_homes, yield_drops, yield_max_us, yield_defer;
+        uint64_t fi_backoffs;        /* そのうち、受けた解放の記録を当てるため(段階 29.6b)*/
         uint64_t lock_backoffs;      /* 古い操作のために錠を外してやり直させた */
         uint64_t wr_backoffs;        /* そのうち途中の WRITE・READ・切り詰め・穴あけ */
         uint64_t ag_given, ag_got, ag_wants, ag_enospc;
@@ -1088,7 +1090,10 @@ int      fs_node_idle(fs_sh_t *sh);
 int      fs_node_post_op(fs_sh_t *sh, uint32_t src, uint32_t dst, vfs_op_t *op);
 uint32_t fs_node_epoch(fs_sh_t *sh, uint32_t k);
 int      fs_fi_add_ino(fs_t *fs, uint64_t ino, uint32_t kind, uint32_t owner);   /* 区切り 3 */
+#define FS_FI_LOCKED 7   /* fs_fi_ino_prep: 同じノードの操作が inode の錠を持っている */
 int      fs_fi_ino_prep(fs_t *fs, vfs_op_t *op, uint64_t ino);                    /* fs_ops.c: 当てる前に読む */
+void     fs_fi_lock_backoff(fs_t *fs, uint64_t ino);                              /* fs_node.c: 錠を持つ操作に、外してやり直させる */
+extern uint32_t g_fs_fi_oldlock;
 int      fs_fi_ino_apply(fs_t *fs, vfs_op_t *op, uint64_t ino, uint32_t kind);    /* fs_ops.c: txn の中で当てる */
 int      fs_node_quiet(fs_sh_t *sh);
 void     fs_node_set_off(fs_sh_t *sh, uint32_t k);

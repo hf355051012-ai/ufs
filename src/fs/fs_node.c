@@ -780,6 +780,23 @@ static void lock_backoff(fs_t *fs, uint32_t slot)
     }
 }
 
+/* 受けた解放の記録を当てるのに要る inode の錠を、このノードの操作が持っている。記録の枠の空きが足りないときは、その操作も空きを
+ * 待っているかもしれず、空くのはほかのノードがこちらの記録を当てた後なので、外せる所に居れば外してやり直させる(段階 29.6b)*/
+uint32_t g_fs_fi_oldlock;   /* 1 = 前の形(先にトークンを取り、錠を外させない。陰性対照 `fs fioldlock 1`)*/
+void fs_fi_lock_backoff(fs_t *fs, uint64_t ino)
+{
+    if (fs_fi_room(fs, g_fs_fi_room) == 0) return;
+    for (unsigned i = 0; i < FS_LOCKS; i++) {
+        vfs_op_t *o = fs->locks[i].owner;
+        if (o == NULL || fs->locks[i].ino != ino) continue;
+        if (fs_file_backoff(fs, o)) { fs->ns.lock_backoffs++; fs->ns.fi_backoffs++; continue; }
+        if (o->p.handle != 0 || o->off != 0 || o->p.state != 0) continue;   /* 途中の操作は外さない */
+        fs_unlock(fs, o);
+        fs->ns.lock_backoffs++;
+        fs->ns.fi_backoffs++;
+    }
+}
+
 /* 返せるまで進める。1 = 返した */
 static int yield_one(fs_t *fs, uint32_t slot, int target)
 {
@@ -945,6 +962,7 @@ static inline fs_fiblk_t *fi_blk(fs_t *fs, uint32_t b) { return (fs_fiblk_t *)(v
 
 static uint32_t fi_used(const fs_t *fs) { return fs->nfiq_out; }
 
+uint32_t g_fs_fi_room = FS_FI_ROOM;
 int fs_fi_room(fs_t *fs, uint32_t n)
 {
     if (!fs->fi_loaded) return 0;
@@ -1132,7 +1150,8 @@ int fs_fi_apply_step(fs_t *fs, vfs_op_t *op)
      * 揃ったものだけ(変える段で読みやトークンを待たない)。揃わないものは飛ばし、当てられるものが 1 つも無ければ待つ */
     uint64_t prepped[32];
     uint32_t nprep = 0, nblk = 0;
-    int any_ok = 0, any_wait = 0, any_poll = 0;
+    int any_ok = 0, any_wait = 0, any_poll = 0, any_lock = 0;
+    op->p.tkt = 1;   /* 一番古い扱い(fi_apply_kick)*/
     for (uint32_t i = 0; i < fs->nfiq_in; i++) {
         const fs_fiq_t *q = &fs->fiq_in[i];
         if (q->st != 1) continue;
@@ -1147,12 +1166,20 @@ int fs_fi_apply_step(fs_t *fs, vfs_op_t *op)
         }
         if (q->seq != fs->fi_applied[q->src] + 1u) continue;
         if (nprep >= 32u) continue;
-        if (fs_fi_ino_prep(fs, op, q->pblk) != 0) { any_wait = 1; continue; }
+        const int pr = fs_fi_ino_prep(fs, op, q->pblk);
+        if (pr == FS_FI_LOCKED) { any_lock = 1; continue; }
+        if (pr != 0) { any_wait = 1; continue; }
         prepped[nprep++] = q->pblk;
         any_ok = 1;
     }
     if (!any_ok && any_poll) { op->p.wait = 0; return 0; }   /* 起こされない待ち: 次の step でまた */
-    if (!any_ok && any_wait) { op->p.wait = 1; op->p.wait_gen = fs->event_gen; return 0; }
+    if (!any_ok && (any_wait || any_lock)) {
+        /* 錠だけを待つ間は古い扱いにしない: このノードがトークンを持ち続けても進まない */
+        if (!any_wait) op->p.tkt = 0;
+        op->p.wait = 1;
+        op->p.wait_gen = fs->event_gen;
+        return 0;
+    }
     /* 持ち主でなくなった AG のものは新しい持ち主へ回す(fs_free が自分の記録に書く)ので、記録の空きを先に見る */
     if (fs_fi_room(fs, FS_FI_ROOM1) != 0) { op->p.wait = 1; op->p.wait_gen = fs->event_gen; return 0; }
     const int r = fs_txn_begin(fs, op, 3u * (n < 32u ? n : 32u) + 8u);
@@ -3081,14 +3108,14 @@ void fs_node_dump(fs_sh_t *sh, void (*pr)(const char *fmt, ...))
     for (uint32_t k = 0; k < sh->nn; k++) {
         const fs_t *f = fs_node_fs(sh, k);
         pr("  node %u: %s コア %u epoch %u 送った操作 %llu、操作 %u、トークン 取得 %llu 待ち %llu 昇格 %llu 違反 %llu "
-           "handle で待った %llu、返した %llu(書き %llu 捨て %llu、最長 %llu us、古い操作のため待った %llu、錠を外した %llu)、知らせ 受 %llu 送 %llu 溢れ %llu、"
+           "handle で待った %llu、返した %llu(書き %llu 捨て %llu、最長 %llu us、古い操作のため待った %llu、錠を外した %llu(記録のため %llu))、知らせ 受 %llu 送 %llu 溢れ %llu、"
            "予備 %u(補充 %llu)、解放の記録 出 %llu(残り %u)受 %llu 返事 %llu、AG 譲った %llu 受けた %llu 求めた %llu 断った %llu、"
            "step 最大 %llu us(%s)50 us 超 %llu(1 つの操作 %llu / 積み %llu / jnl %llu)<50 %llu <100 %llu >=100 %llu、ノードの処理 最大 %llu us 50 us 超 %llu\n",
            k, s_nsname[sh->state[k] < 5u ? sh->state[k] : 0], sh->host[k], sh->epoch[k], (unsigned long long)routed[k], f->nops,
            (unsigned long long)f->ns.tok_gets, (unsigned long long)f->ns.tok_waits, (unsigned long long)f->ns.tok_upgrades,
            (unsigned long long)f->ns.tok_violations, (unsigned long long)f->ns.tok_wait_handle, (unsigned long long)f->ns.yields,
            (unsigned long long)f->ns.yield_homes, (unsigned long long)f->ns.yield_drops, (unsigned long long)f->ns.yield_max_us, (unsigned long long)f->ns.yield_defer,
-           (unsigned long long)f->ns.lock_backoffs, (unsigned long long)f->ns.msgs_in, (unsigned long long)f->ns.msgs_out, (unsigned long long)f->ns.msg_full,
+           (unsigned long long)f->ns.lock_backoffs, (unsigned long long)f->ns.fi_backoffs, (unsigned long long)f->ns.msgs_in, (unsigned long long)f->ns.msgs_out, (unsigned long long)f->ns.msg_full,
            f->npool, (unsigned long long)f->ns.pool_fills, (unsigned long long)f->ns.fi_out, f->nfiq_out,
            (unsigned long long)f->ns.fi_in, (unsigned long long)f->ns.fi_acks,
            (unsigned long long)f->ns.ag_given, (unsigned long long)f->ns.ag_got, (unsigned long long)f->ns.ag_wants, (unsigned long long)f->ns.ag_enospc,

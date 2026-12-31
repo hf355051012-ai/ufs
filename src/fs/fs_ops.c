@@ -1475,8 +1475,19 @@ static int op_mkino(fs_t *fs, vfs_op_t *op)
 }
 
 /* 記録を当てる前に(T、txn の外): inode を読み、錠とトークンを見る。0 = 当てられる、FS_MISS = 待つ */
+/* 錠はトークンより先に見る: 当てる操作は一番古い扱いなので、錠で進めないのにトークンだけを取ると、ほかのノードの当てる操作が
+ * 要るトークンを取り返し続ける。その錠を持つ操作が解放の記録の枠の空きを待っていると、枠を空けるのは相手の当てる操作なので、
+ * 両方が止まった(2 台構成で作成と削除を多重にし、コアの停止と復帰を繰り返した試験。U29、段階 29.6b)*/
 int fs_fi_ino_prep(fs_t *fs, vfs_op_t *op, uint64_t ino)
 {
+    if (!g_fs_fi_oldlock) {
+        const vfs_op_t *o = lock_owner(fs, ino);
+        if (o != NULL && o != op) {
+            fs_fi_lock_backoff(fs, ino);   /* 枠の空きを待っている持ち主には、錠を外させる */
+            o = lock_owner(fs, ino);
+            if (o != NULL && o != op) { fs->st.lock_waits++; return FS_FI_LOCKED; }
+        }
+    }
     fs_inode_t *ip;
     uint32_t cb;
     const int r = fs_iget(fs, ino, &ip, &cb, op);
