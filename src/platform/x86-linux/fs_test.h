@@ -29,6 +29,7 @@ int  fs_hot_test(uint32_t seed, uint32_t nops, int neg);   /* 同じ少数のフ
 int  fs_part_test(uint32_t nfs, uint32_t nld);   /* 段階 29.3c: 参加するノードの数 */
 int  fs_part_stop_test(void);
 int  fs_part_lead_test(int sole);
+int  fs_part_off_test(void);
 int  fs_max_test(uint32_t nfs, uint32_t ms, int stop);   /* 段階 17.1e: FS を上限の数まで */
 int  fs_mff_test(const char *arg);   /* 段階 17.1d: 複数の FS での引き継ぎ・障害 */
 int  fs_mfs_test(int noidle);    /* 段階 17.1c。複数の本体の FS を同時に(noidle = 陰性対照)*/

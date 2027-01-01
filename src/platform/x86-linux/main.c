@@ -965,6 +965,10 @@ static void smb_cmd(const char *arg)
         else { smb_share_t *sh = smb_share_get(s_smb_share); if (sh) { sh->fs = s_nfs_fs; sh->root = root; } }
         uart_printf("smb: 共有 ufs(番号 %d)、TCP %u で待ち受け -> %d\n", s_smb_share, SMB_PORT,
                     s_nic ? smb_svc_start(SMB_PORT) : -1);
+    } else if (!strcmp(a1, "oldu33")) {   /* 陰性対照(U33): 1 = FS の完了の後に、セッションとツリーが残っているかを見ない */
+        extern int g_smb2_old_u33;
+        g_smb2_old_u33 = atoi(a2);
+        uart_printf("smb: oldu33 %d\n", g_smb2_old_u33);
     } else if (!strcmp(a1, "share")) {   /* 段階 17.1c: nfs vol で足した FS を共有に */
         const int k = xv_find(a2);
         vfs_fh_t root;
@@ -1766,6 +1770,7 @@ static void dispatch1(char *line)
         unsigned nf = 256, nl = 8;
         (void)sscanf(arg, "%u %u", &nf, &nl);
         if (!strncmp(arg, "stop", 4)) (void)fs_part_stop_test();
+        else if (!strncmp(arg, "off", 3)) (void)fs_part_off_test();
         else if (!strncmp(arg, "lead", 4)) (void)fs_part_lead_test(strtoul(arg + 4, NULL, 0) == 2u);
         else (void)fs_part_test(nf, nl);
     } else if (!strcmp(line, "fsmax")) {
@@ -1821,6 +1826,10 @@ static void dispatch1(char *line)
         nfs_cmd(arg);
     } else if (!strcmp(line, "smb")) {
         smb_cmd(arg);   /* 段階 9: SMB 3.1.1 */
+    } else if (!strcmp(line, "nfs4") && !strncmp(arg, "olddup", 6)) {   /* 陰性対照(段階 29.6c): 処理中のスロットへの再送に、すぐ DELAY を返す */
+        extern int g_n4_dup_neg;
+        g_n4_dup_neg = atoi(arg + 6);
+        uart_printf("nfs4: olddup %d\n", g_n4_dup_neg);
     } else if (!strcmp(line, "nfs4")) {
         /* nfs4 [show] | restart | grace <秒> | rcache <数> | dirdeleg 0|1 | stat clear */
         if (!strncmp(arg, "restart", 7)) { nfs4_restart(); uart_printf("nfs4: 2049 の接続を %u 本閉じた\n", rpc_svc_tcp_drop(NFS_PORT)); }

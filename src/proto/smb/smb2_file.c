@@ -236,6 +236,7 @@ static uint32_t s_o_hi[SMB_OPENS];          /* oplock / リースの持ち主(�
 static lnk_t    s_o_fl[SMB_OPENS], s_o_bl[SMB_OPENS], s_o_hl[SMB_OPENS];   /* fh・base・持ち主の鎖 */
 static uint16_t s_o_fb[SMB_OPENS], s_o_bb[SMB_OPENS];   /* 入っている fh / base の桶 + 1(0 = 入っていない)*/
 static uint16_t s_o_fg[SMB_OPENS], s_o_bg[SMB_OPENS];   /* そのファイルの組(いまの区画は表で引く)*/
+#define s_o_bg VU_ST(s_o_bg)
 static uint16_t s_ofh_head[VPART_MAX][FP_N], s_obs_head[VPART_MAX][FP_N];
 #define OPH_LV 8u
 static uint32_t s_oph[OPH_LV][SMB_OPENS];   /* パスの 1〜8 段目までの頭のハッシュ(段ごとに並べる。1 段を見るのは 64 KiB)*/
@@ -636,6 +637,7 @@ typedef struct {
     uint8_t  buf[SMB_WATCH_BUF];
 } watch_t;
 static watch_t s_watch[SMB_WATCHES];
+#define s_watch VU_ST(s_watch)
 static uint32_t s_watch_n;
 
 /* 見張りを引く仕組み(段階 10、PLAN.md 7.1 の区切り D): 見張りの表を順に見ると、1 つの変化で 1,088 個の見張りと
@@ -2000,7 +2002,9 @@ static int create_fail_at(smb_slot_t *sl, uint32_t st, int line);
  * 無限にして、見た分で縮める。見ている途中に切れたものは dur_keep が縮める。見終えた後は本当のいちばん早い期限
  * 以下に保つ(繋ぎ直しなどで外れたものは残してよい。早めに見て何も無いだけ)ので、閉じる時刻は前と同じ */
 static uint64_t s_disc_min;
+#define s_disc_min VU_ST(s_disc_min)
 static uint32_t s_tick_at;                  /* 見ている途中の番号(0 = 見ていない)*/
+#define s_tick_at VU_ST(s_tick_at)
 #define SMB_TICK_N 2048u
 void smb2_file_tick(void)
 {

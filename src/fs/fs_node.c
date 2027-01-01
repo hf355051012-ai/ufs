@@ -45,7 +45,7 @@ void fs_sh_init(void)   /* ufs_init から 1 度だけ */
         sh->tok_bits = FS_TOK_BITS;
         sh->stamp = 2;
         sh->round = 1;
-        sh->tkt = 2;   /* 1 = mount */
+        sh->tkt = 3;   /* 1 = mount など、2 = 解放の記録を当てる操作 */
         sh->join_left = -1;
         sh->fsn[0] = &g_fs[i];
         sh->nn = sh->nt = sh->nmax = 1;
@@ -1140,6 +1140,8 @@ static void fi_ack_step(fs_t *fs)
     }
 }
 
+uint32_t g_fs_old_u30, g_fs_old_u31;   /* 1 = 前の形(陰性対照 `fs oldu30 1`・`fs oldu31 1`)*/
+#define FI_TKT (g_fs_old_u31 ? 1u : 2u)
 /* 当てる操作(持ち主の内側の操作)。番号の順に、出したノードごとに次の番号のものだけ */
 int fs_fi_apply_step(fs_t *fs, vfs_op_t *op)
 {
@@ -1151,7 +1153,7 @@ int fs_fi_apply_step(fs_t *fs, vfs_op_t *op)
     uint64_t prepped[32];
     uint32_t nprep = 0, nblk = 0;
     int any_ok = 0, any_wait = 0, any_poll = 0, any_lock = 0;
-    op->p.tkt = 1;   /* 一番古い扱い(fi_apply_kick)*/
+    op->p.tkt = FI_TKT;   /* mount の次に古い扱い(fi_apply_kick)*/
     for (uint32_t i = 0; i < fs->nfiq_in; i++) {
         const fs_fiq_t *q = &fs->fiq_in[i];
         if (q->st != 1) continue;
@@ -1241,8 +1243,10 @@ static void fi_apply_kick(fs_t *fs)
     fs->fi_op.done = fi_apply_done;
     fs->fi_op.ctx = fs;
     /* 解放の記録を当てるのは、ほかのノードの操作(記録の空きを待つ REAP など)を進める仕事なので一番古い扱い。前は番号 0
-     * (待っていない = 一番若い)のままで、記録を出したノードが当てるのに要る枠を「自分が古い」と持ち続けて止まった */
-    fs->fi_op.p.tkt = 1;
+     * (待っていない = 一番若い)のままで、記録を出したノードが当てるのに要る枠を「自分が古い」と持ち続けて止まった。
+     * ただし引き継ぎの mount(番号 1)よりは若い(U31、段階 29.6c): 前は同じ番号 1 で、番号の小さいノードが、止まったノードの持つ枠を
+     * 待ちながら、その引き継ぎの mount に要る SB の枠を持ち続け、どちらも進まなかった */
+    fs->fi_op.p.tkt = FI_TKT;
     fs->fi_busy = 1;
     fs_op_enqueue(fs, &fs->fi_op);
 }
@@ -2170,7 +2174,12 @@ static void rec_step(uint32_t me)
             const uint32_t st = sh->state[k];
             const int on = f->jon || sh->boot[k].busy;
             if (!on && st != NS_RECOVER && st != NS_JOIN) {
-                if (st == NS_OFF && sh->state[0] != NS_OFF) epoch_bump(sh, k);   /* 抜けた後に届いた操作を、返す前に止まった: 送り手に出し直させる */
+                if (st == NS_OFF && sh->state[0] != NS_OFF) {   /* 抜けた後に届いた操作を、返す前に止まった: 送り手に出し直させる */
+                    /* 送り手の合わせる先も進める(U30、段階 29.6c)。前は epoch だけを進めたので、このノードがまた参加すると、送り手の
+                     * 見終えた epoch と合わないままになり、次に引き継ぐか抜けるまで、このノードへの操作を 1 つも送らなかった */
+                    if (!g_fs_old_u30) __atomic_store_n(&sh->up_epoch[k], sh->epoch[k] + 1u, __ATOMIC_RELEASE);
+                    epoch_bump(sh, k);
+                }
                 continue;
             }
             sh->boot[k].busy = 0;

@@ -75,6 +75,11 @@ int vundo_on(void);                       /* このコアは、元へ戻せる�
 uint64_t vundo_others(void);              /* ほかのコアが確定した単位の数の合計。いま書いているコアがあれば ~0 */
 uint64_t vundo_undone(unsigned c);        /* コア c の単位を元へ戻した回数 */
 
+/* **静的な変数へ直接書くと、コンパイラは直前の呼び出しを入れない**(番地が決まっていて、検査の要が無いと見る。GCC の決まり。段階 29.6c、U35)。
+ * 要求を処理する間に変える静的な変数は、宣言のすぐ次の行に `#define s_x VU_ST(s_x)` と書く(番地を分からなくするので、呼び出しが入る。同じ名前の
+ * マクロは中で二度展開されない)。書き忘れは tools/undo_static_check.py が見つける */
+#define VU_ST(v) (*__extension__({ __typeof__(&(v)) p_ = &(v); __asm__("" : "+r"(p_)); p_; }))
+
 #ifndef VUNDO_SELF
 #define kpool_take(b, n, f)  vundo_pool_take((b), (n), (f))
 #define kpool_put(b, i)      vundo_pool_put((b), (i))

@@ -26,10 +26,12 @@ typedef struct {
 } sh_t;
 
 static sh_t     s_sh[VFS_SHARES];
+#define s_sh VU_ST(s_sh)
 static uint16_t s_head[VPART_MAX][VFS_SHARE_HASH];
 static uint64_t s_used[VFS_SHARES / 64u];
 static struct { uint32_t n __attribute__((aligned(64))); } s_pn[VPART_MAX];   /* 区画ごとの数(その区画のコアだけが書く。0 なら鎖を見ない)*/
 static int      s_inited;
+#define s_inited VU_ST(s_inited)
 _Static_assert(VFS_SHARES % 64u == 0u && VFS_SHARES < 0xFFFFu, "番号 + 1 が 16 ビットに入ること");
 static struct { uint64_t tag; int (*fn)(const vfs_lkey_t *, uint32_t, uint32_t); } s_check[4];
 static int  (*s_dlg_allow)(const vfs_lkey_t *k, uint32_t dtype);

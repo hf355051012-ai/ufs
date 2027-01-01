@@ -52,6 +52,7 @@ static uint16_t s_lgrp[VFS_LOCKS];         /* 組の番号 + 1 の影(0 = 使っ
 static uint32_t s_ocnt[VFS_LOCK_OHASH], s_gcnt[VFS_LOCK_OHASH];
 static kcnt_t   s_cnt;
 static int      s_inited;
+#define s_inited VU_ST(s_inited)
 _Static_assert(VFS_LOCKS % 64u == 0u && VFS_LOCKS < 0xFFFFu && VPART_GROUPS < 0xFFFFu, "番号 + 1 が 16 ビットに入ること");
 static void   (*s_notify)(const vfs_lkey_t *k);
 static void   (*s_release_hook)(const vfs_lkey_t *k, uint64_t owner, uint64_t start, uint64_t end);
@@ -430,6 +431,7 @@ void vfs_lock_exec(vfs_op_t *op)
 }
 
 static uint64_t s_grace_end_us;
+#define s_grace_end_us VU_ST(s_grace_end_us)
 void vfs_lock_grace_begin(uint64_t now_us, uint32_t sec)
 {
     const uint64_t end = now_us + (uint64_t)sec * 1000000ull;

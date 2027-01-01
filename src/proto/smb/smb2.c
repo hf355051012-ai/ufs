@@ -207,8 +207,11 @@ void smb_st_sum(void *out, const void *in, size_t one)
 static void chan_free(chan_t *c);
 static uint8_t s_server_guid[16];
 static uint64_t s_sess_ctr;
+#define s_sess_ctr VU_ST(s_sess_ctr)
 static uint32_t s_tree_ctr;
+#define s_tree_ctr VU_ST(s_tree_ctr)
 static uint32_t s_tree_free_hint;   /* 空いたツリーを探し始める番号 */
+#define s_tree_free_hint VU_ST(s_tree_free_hint)
 /* ツリーの持ち主のセッションの影(区切り E): 番号 + 1(0 = 空き)。セッションを消すときに 4,000 個のツリーの構造体
  * (125 KiB)を舐めず、2 バイトの配列だけを見る。s_tcnt = セッションごとのツリーの数(0 なら見ない)*/
 static uint16_t s_tsi[SMB_TREES];
@@ -229,6 +232,7 @@ typedef struct {
     uint64_t expired;           /* 期限の切れたセッションで断った */
     uint64_t sessions, logons_ok, logons_fail, trees;
     uint64_t not_smb2, bad_hdr, neg_again, before_neg, bad_mid;
+    uint64_t stale;             /* FS の完了を待つ間に、セッションかツリーが消えていた */
     uint64_t to_home, to_excl;  /* プロトコルのコアへ / 独占へ回した要求 */
 } __attribute__((aligned(64))) st_t;
 PER_CORE(st_t, s_sts);
@@ -1330,7 +1334,7 @@ static int dispatch(smb_slot_t *sl)
     r->last_tree = ~0u;
     r->tree_idx = tree_find(r->sess_idx, tid);
     if (r->tree_idx == ~0u) return err(sl, ST_NETWORK_NAME_DELETED);
-    r->last_tree = tid;
+    r->last_tree = r->tree_id = tid;
     if (cmd == CMD_TREE_DISCONNECT) return do_tree_disconnect(sl);
     const smb_share_t *sh = share_of(r->tree_idx);
     if (sh == NULL) return err(sl, ST_NETWORK_NAME_DELETED);
@@ -1752,6 +1756,7 @@ static uint8_t  s_akind[SMB_ASYNCS];
 static uint16_t s_asi[SMB_ASYNCS];
 static uint32_t s_akind_n[AS_KINDS];
 static uint64_t s_async_dlmin = ~0ull;
+#define s_async_dlmin VU_ST(s_async_dlmin)
 typedef struct { uint64_t parked, interim, quiet, reruns, reparked, cancels, cancel_miss, woken, finals, notices, notice_full, timeouts; } __attribute__((aligned(64))) as_st_t;
 PER_CORE(as_st_t, s_ass);
 #define s_as s_ass[smp_core_index()]
@@ -2354,6 +2359,7 @@ uint32_t smb2_async_run(smb_slot_t *sl)
     r->enc_sess = asi;
     r->sess_idx = asi;
     r->tree_idx = s_ash[ai].ti;
+    r->tree_id = r->tree_idx < SMB_TREES ? s_tree[r->tree_idx].id : 0u;
     r->last_sess = a->sid;
     r->last_tree = kld_le32(h + 36);
     r->last_fid_p = a->fid_p;
@@ -2536,8 +2542,21 @@ static uint32_t cont(smb_slot_t *sl)
 
 /* mv から進める。接続のコアでは区間の中で呼び、進められなければ SMB_MOVE を返す(運び手が枠を渡す)。プロトコルのコアでは、独占が
  * 要ると分かればその場で入ってやり直す。独占で始めた要求は、答えができるまで、続きも独占の中で動かす */
+/* FS の完了を待つ間に、セッションかツリーが消えていないか(U33)。接続が切れて客が繋ぎ直すと、同じ番号の枠が新しいセッション・ツリーに使われる。
+ * 前は番号だけを見たので、残っていた CREATE の開いたもの(と lease)が、新しいセッションのものとして残った。客はそれを知らないので、
+ * 同じファイルを開く要求が、ブレークの応答の期限(35 秒)まで待った。消えていれば無いものとして続ける(CREATE は開かずに終わる)*/
+int g_smb2_old_u33;   /* 陰性対照: 前の形 */
+static void stale_check(smb_req_t *r)
+{
+    if (r->tree_idx >= SMB_TREES || g_smb2_old_u33) return;
+    if (s_tree[r->tree_idx].in_use && s_tree[r->tree_idx].id == r->tree_id) return;
+    r->sess_idx = r->tree_idx = ~0u;
+    r->can_park = 0;
+    s_st.stale++;
+}
 static uint32_t advance(smb_slot_t *sl, uint32_t mv)
 {
+    if (mv == MV_CONT) stale_check(&sl->r);
     for (;;) {
         const int aw = smb_away(sl), x = sl->hm == VSEC_EXCL;
         if (x) vsec_excl_begin();
@@ -2794,8 +2813,8 @@ void smb2_show(void)
              (unsigned long long)st.bad_mid);
     osal_log(OSAL_LOG_INFO, "smb2: Kerberos の検証を準備で始めた %llu、期限の切れたセッションで断った %llu\n",
              (unsigned long long)st.krb_prep, (unsigned long long)st.expired);
-    osal_log(OSAL_LOG_INFO, "smb2: プロトコルのコアの独占へ回した要求 %llu、独占なしで回した %llu(段階 29.5d)%s\n", (unsigned long long)st.to_excl,
-             (unsigned long long)st.to_home, s_all_home ? "、全部を独占で動かしている" : "");
+    osal_log(OSAL_LOG_INFO, "smb2: プロトコルのコアの独占へ回した要求 %llu、独占なしで回した %llu(段階 29.5d)、FS の完了を待つ間にセッションが消えた %llu%s\n", (unsigned long long)st.to_excl,
+             (unsigned long long)st.to_home, (unsigned long long)st.stale, s_all_home ? "、全部を独占で動かしている" : "");
     static const char *const names[CMD_MAX_ + 1] = {
         "NEGOTIATE", "SESSION_SETUP", "LOGOFF", "TREE_CONNECT", "TREE_DISCONNECT", "CREATE", "CLOSE", "FLUSH", "READ",
         "WRITE", "LOCK", "IOCTL", "CANCEL", "ECHO", "QUERY_DIRECTORY", "CHANGE_NOTIFY", "QUERY_INFO", "SET_INFO",

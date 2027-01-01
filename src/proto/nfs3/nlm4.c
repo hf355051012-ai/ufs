@@ -56,6 +56,7 @@ static const char *const s_pname[NLMPROC4_NPROC] = {
 };
 
 static uint32_t s_boot_hosts;   /* 起動・引き継ぎで SM_NOTIFY を送った客の数(grace が終わったら 0)*/
+#define s_boot_hosts VU_ST(s_boot_hosts)
 
 /* ---- 表 ---- */
 typedef struct {
@@ -116,6 +117,7 @@ typedef struct {
 } nlm_share_t;
 
 static nlm_host_t  s_host[NLM_HOSTS];
+#define s_host VU_ST(s_host)
 static nlm_wait_t  s_wait[NLM_WAITS];
 static nlm_share_t s_share[NLM_SHARES];
 
@@ -128,6 +130,7 @@ _Static_assert(NLM_HOSTS < 0xFFFFu && NLM_WAITS < 0xFFFFu && NLM_SHARES < 0xFFFF
 _Static_assert(NLM_HASH == VPART_GROUPS && NLM_HOSTS % 64u == 0u && NLM_WAITS % 64u == 0u && NLM_SHARES % 64u == 0u, "桶 = 組");
 #define NLM_FHASH 256u   /* 待ち・共有の鎖の頭(区画ごと)*/
 static uint16_t s_hn_head[NLM_HASH], s_hn_next[NLM_HOSTS];   /* 客: 名前 */
+#define s_hn_head VU_ST(s_hn_head)
 static uint32_t s_host_ah[NLM_HOSTS];                        /* 客: アドレスのハッシュ + 1(0 = 空き)。SM_NOTIFY のときに順に見る */
 static uint64_t s_host_used[NLM_W(NLM_HOSTS)];
 static uint64_t s_host_ntf[NLM_W(NLM_HOSTS)];                /* SM_NOTIFY を送る(送り直す)印 */
@@ -148,9 +151,11 @@ static uint16_t s_sh_head[VPART_MAX][NLM_FHASH], s_sh_next[NLM_SHARES];  /* 共�
 static uint16_t s_share_host[NLM_SHARES];
 static uint64_t s_share_used[NLM_W(NLM_SHARES)];
 static uint32_t s_nshares;
+#define s_nshares VU_ST(s_nshares)
 #define A_INC(v) (void)__atomic_fetch_add(&(v), 1u, __ATOMIC_RELAXED)
 #define A_DEC(v) (void)__atomic_fetch_sub(&(v), 1u, __ATOMIC_RELAXED)
 static int32_t     s_state = 1;          /* NSM の状態(奇数 = 動いている)*/
+#define s_state VU_ST(s_state)
 static uint32_t    s_grace_s = NLM_GRACE_S_DEFAULT;
 static uint32_t    s_cookie;
 static job_t      *s_job;
@@ -1401,6 +1406,7 @@ static void host_store(uint32_t hi)
 }
 
 static int s_booted, s_rejoin;
+#define s_booted VU_ST(s_booted)
 void nlm_set_rejoin(int on) { s_rejoin = on; }
 uint32_t nlm_boot_hosts(void) { return s_boot_hosts; }
 

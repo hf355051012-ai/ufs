@@ -48,6 +48,9 @@ typedef struct n4c {
     int           sess, slot, cachethis, replayed;
     int           finished;
     int           redo;            /* 渡した先で進める所(AT_*)*/
+    uint64_t      dup_t;           /* 処理中のスロットへの再送として待たせた時刻(0 = 待たせていない)*/
+    int           dup_end;         /* 待たせたが、元の要求が終わらなかった */
+    uint8_t      *dup_busy;        /* 見ているスロットの印 */
     uint32_t      sess_gen;        /* sess の世代 */
     uint32_t      o_ref;           /* OPEN: 所有者に聞いている間持っている open-owner + 1 */
     xdr_dec_t     d0;              /* いまの操作の引数の頭 */
@@ -84,7 +87,7 @@ _Static_assert(sizeof(n4c_t) <= RPC_CALL_PROC_BYTES, "n4c_t は rpc_call_t の p
 /* 統計(コアごと)*/
 typedef struct {
     uint64_t compounds, ops[OP_MAX_], errs[OP_MAX_], last_err[OP_MAX_];
-    uint64_t replays, uncached_replays, minor_mismatch, submit_fail, cache_too_big, moved, moved_excl, refused, excl, lost;
+    uint64_t replays, uncached_replays, minor_mismatch, submit_fail, cache_too_big, moved, moved_excl, refused, excl, lost, dup_wait, dup_late;
 } __attribute__((aligned(64))) n4_st_t;
 static n4_st_t s_stc[SMP_MAX_CORES];
 #define s_st (s_stc[smp_core_index()])
@@ -713,6 +716,45 @@ static int seq_slot(n4c_t *c, n4_session_t *s, n4_slot_t *sl, uint32_t seq, uint
     return done(c, NFS4_OK);
 }
 
+/* ---- 処理中のスロットへの再送(段階 29.6c)----
+ * コアが止まると客は繋ぎ直して同じ通番で送り直すが、止まったコアの要求の片付け(n4_lost)や、ほかのコアで続いている元の要求より先に
+ * 届くことがある。DELAY を返すと、Linux の客は決まって 15 秒待つ。元の要求が終わるまで答えを保留し、終わってから SEQUENCE をやり直す
+ * (済んでいれば前の応答、戻されていればもう一度行う)。DUP_WAIT_US を過ぎたら、今までどおり DELAY を返す。
+ * 表に触るのはプロトコルのコアだけ(枠は渡されて来る)。表は取り消しの記録の対象なので、コアが止まっても次のコアが続ける */
+#define DUP_N        256u
+#define DUP_WAIT_US  5000000ull
+int g_n4_dup_neg;    /* 陰性対照: 保留せずに DELAY を返す */
+static n4c_t *s_dup[DUP_N];
+static uint32_t s_ndup;
+#define s_ndup VU_ST(s_ndup)
+static int dup_park(n4c_t *c, uint8_t *busy)
+{
+    if (s_ndup == DUP_N) return 0;
+    c->dup_t = timer_now();
+    c->dup_busy = busy;
+    s_dup[s_ndup] = c;
+    s_ndup++;
+    s_st.dup_wait++;
+    return 1;
+}
+static void dup_unpark(n4c_t *c)
+{
+    for (uint32_t i = 0; i < s_ndup; i++) if (s_dup[i] == c) { s_ndup--; s_dup[i] = s_dup[s_ndup]; break; }
+    c->dup_t = 0;
+}
+static void dup_step(void)
+{
+    for (uint32_t i = 0, n = 0; i < s_ndup && n < 4u; i++) {
+        n4c_t *const c = s_dup[i];
+        const int late = get_us_from(c->dup_t) >= DUP_WAIT_US;
+        if (__atomic_load_n(c->dup_busy, __ATOMIC_ACQUIRE) != 0u && !late) continue;
+        if (late) { c->dup_end = 1; s_st.dup_late++; }
+        resume(c, AT_OP);   /* 表から外すのは中で */
+        i--;
+        n++;
+    }
+}
+
 static int op_sequence(n4c_t *c)
 {
     xdr_dec_t *d = &c->d;
@@ -730,8 +772,12 @@ static int op_sequence(n4c_t *c)
     /* スロットは busy を取った側だけが触る(同じスロットの要求が、別のコアの接続に来うる。段階 29.5c)。取れない = 処理中: 同じ通番の
      * 再送は DELAY、ほかは SEQ_MISORDERED(knfsd の check_slot_seqid と同じ)*/
     uint8_t zero = 0;
-    if (!__atomic_compare_exchange_n(&sl->busy, &zero, (uint8_t)(smp_core_index() + 1u), 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-        return done_err(c, __atomic_load_n(&sl->seqid, __ATOMIC_RELAXED) == seq ? NFS4ERR_DELAY : NFS4ERR_SEQ_MISORDERED);
+    if (!__atomic_compare_exchange_n(&sl->busy, &zero, (uint8_t)(smp_core_index() + 1u), 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        if (__atomic_load_n(&sl->seqid, __ATOMIC_RELAXED) != seq) return done_err(c, NFS4ERR_SEQ_MISORDERED);
+        if (g_n4_dup_neg || c->dup_end) return done_err(c, NFS4ERR_DELAY);
+        if (away(c)) { vsec_want(VSEC_HOME); return done_err(c, NFS4ERR_DELAY); }   /* 待たせる表はプロトコルのコアだけが触る */
+        return dup_park(c, &sl->busy) ? N4_ASYNC : done_err(c, NFS4ERR_DELAY);
+    }
     const int r = seq_slot(c, s, sl, seq, slot, cachethis);
     if (c->slot < 0) vundo_late8(&sl->busy, 0);   /* 新しい要求でなかった: 返す */
     return r;
@@ -3070,7 +3116,10 @@ static void n4_home(rpc_call_t *call) { n4c_t *const c = (n4c_t *)(void *)call->
 static void resume(n4c_t *c, int at)
 {
     int r = N4_MOVE;
-    if (!away(c)) r = advance(c, at);
+    if (!away(c)) {
+        if (c->dup_t != 0u) { dup_unpark(c); E(c)->len = c->op_pos + 4u; c->opst = NFS4_OK; c->d = c->d0; }
+        r = advance(c, at);
+    }
     else if (vsec_enter() == 0) { r = advance(c, at); vsec_leave(); }
     else { c->redo = at; s_st.refused++; }
     if (r == N4_MOVE) rpc_call_move(c->call, n4_home);
@@ -3084,6 +3133,7 @@ int g_n4_lost_stop;   /* 試験: 次に片付けるコアを、片付けの中�
 static void n4_lost(rpc_call_t *call)
 {
     n4c_t *const c = (n4c_t *)(void *)call->proc;
+    if (c->dup_t != 0u && vsec_enter_wait() == 0) { dup_unpark(c); vsec_leave(); }   /* 待たせていた枠はプロトコルのコアが捨てる */
     if (c->finished || c->sess < 0 || c->slot < 0) return;
     if (vsec_enter_wait() != 0) return;
     if (__builtin_expect(g_n4_lost_stop != 0, 0) && smp_core_index() != 0u) { vundo_stop_at(smp_core_index(), (uint32_t)g_n4_lost_stop, NULL); g_n4_lost_stop = 0; }
@@ -3157,6 +3207,7 @@ static job_result_t nfs4_step(job_t *self)
         n4cb_tick();
         dd_tick();
     }
+    if (s_ndup != 0u) dup_step();
     return JOB_WAITING;
 }
 
@@ -3258,9 +3309,9 @@ void nfs4_show(void)
              "キャッシュに入らない %llu\n", (unsigned long long)st.compounds, (unsigned long long)st.replays,
              (unsigned long long)st.uncached_replays, (unsigned long long)st.minor_mismatch,
              (unsigned long long)st.submit_fail, (unsigned long long)st.cache_too_big);
-    osal_log(OSAL_LOG_INFO, "nfs4: 接続のコアからプロトコルのコアへ渡した %llu(独占が要る %llu、独占の間に来た %llu)、独占でやり直した %llu、止まったコアから戻したスロット %llu\n",
+    osal_log(OSAL_LOG_INFO, "nfs4: 接続のコアからプロトコルのコアへ渡した %llu(独占が要る %llu、独占の間に来た %llu)、独占でやり直した %llu、止まったコアから戻したスロット %llu、処理中のスロットへの再送を待たせた %llu(時間切れ %llu、いま %u)\n",
              (unsigned long long)(st.moved + st.moved_excl), (unsigned long long)st.moved_excl, (unsigned long long)st.refused,
-             (unsigned long long)st.excl, (unsigned long long)st.lost);
+             (unsigned long long)st.excl, (unsigned long long)st.lost, (unsigned long long)st.dup_wait, (unsigned long long)st.dup_late, s_ndup);
     char line[1024];
     uint32_t o = 0;
     for (uint32_t i = 0; i < OP_MAX_ && o + 64u < sizeof(line); i++) {

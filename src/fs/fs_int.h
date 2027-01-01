@@ -366,7 +366,7 @@ typedef struct fs_sh {
     volatile uint8_t lane_sc[FS_LANES_MAX];   /* 受けるノードが、消しかけの木を見る必要があるか(渡すノードが lane より先に書く。段階 29.3c)*/
     /* 通しの番号(全部のノードが CAS / 加算で変える)*/
     volatile uint64_t stamp __attribute__((aligned(64)));   /* 写しの頭の gen */
-    volatile uint64_t tkt __attribute__((aligned(64)));     /* 操作の古さの番号(1 = mount)*/
+    volatile uint64_t tkt __attribute__((aligned(64)));     /* 操作の古さの番号(1 = mount、2 = 解放の記録)*/
     volatile uint64_t prio[FS_NODES_MAX] __attribute__((aligned(64)));   /* 待っている一番古い操作の番号 */
     /* 周回(解放したメタデータの使い回し)*/
     volatile uint64_t round, round_req;

@@ -91,7 +91,9 @@ static n4_link_t s_oclink[N4_OWNERS];
 static uint64_t  s_own_used[N4_OWNERS / 64u];
 static uint64_t  s_rc_used[NFS4_RCACHE / 64u];   /* 応答のキャッシュの塊の使っている印(区切り E)*/
 static uint32_t  s_rc_n;                         /* 使っている塊の数 */
+#define s_rc_n VU_ST(s_rc_n)
 static uint32_t  s_nown;
+#define s_nown VU_ST(s_nown)
 /* client の co_ownerid(桶 = 客の組)*/
 static uint16_t  s_cohead[N4_CHASH];
 static n4_link_t s_colink[N4_CLIENTS];
@@ -167,10 +169,14 @@ typedef struct { uint8_t dig[32]; uint32_t len; uint8_t in_use, seen; uint16_t n
 static n4_rec_t s_rec[N4_RECLAIM];
 static uint16_t s_rhead[N4_RHASH];
 static uint32_t s_nrec;          /* 起動で読んだ記録の数 */
+#define s_nrec VU_ST(s_nrec)
 static uint32_t s_node, s_node_set;   /* 段階 13.4: 自分のコントローラの番号(nfs4_set_node)*/
 static uint32_t s_nseen;         /* s_rec のうち RECLAIM_COMPLETE を済ませた数(grace を早く終えるか。段階 10 で数えて持つ)*/
+#define s_nseen VU_ST(s_nseen)
 static int      s_grace_was;
+#define s_grace_was VU_ST(s_grace_was)
 static uint64_t s_boot_t;        /* 起動の処理をした時刻(取り戻しにかかった時間を出す)*/
+#define s_boot_t VU_ST(s_boot_t)
 
 static uint32_t rhash(const uint8_t dig[32]) { return kld_be32(dig) & (N4_RHASH - 1u); }
 
@@ -215,6 +221,8 @@ static uint16_t s_dref[N4_RECLAIM];
 static uint64_t s_dused[(N4_RECLAIM + 63u) / 64u];
 static int      s_dbuilt;
 static uint32_t s_purge_cur = N4_RECLAIM, s_purged;   /* grace の後の片付け(N4_RECLAIM = していない)*/
+#define s_purge_cur VU_ST(s_purge_cur)
+#define s_purged VU_ST(s_purged)
 
 static int disk_used(const n4_disk_rec_t *d, uint32_t i) { return d[i].mark == N4_REC_MARK; }
 
@@ -268,6 +276,7 @@ static void disk_drop(n4_disk_rec_t *d, uint32_t i)
 }
 
 static int s_n4_booted;   /* n4s_boot を済ませた(段階 12: n4s_reboot が下ろす)*/
+#define s_n4_booted VU_ST(s_n4_booted)
 
 static void new_boot(void)
 {
@@ -322,7 +331,9 @@ uint32_t n4s_vsrv_of(const netaddr_t *local)
 /* 相方の記録(引き継ぎ)。nfs4_takeover が写し、n4s_tick(プロトコルのコア)が取り込む */
 static struct { uint32_t len; uint8_t dig[32]; } s_tk_rec[N4_RECLAIM];
 static uint32_t s_tk_n;
+#define s_tk_n VU_ST(s_tk_n)
 static volatile uint32_t s_tk_req;
+#define s_tk_req VU_ST(s_tk_req)
 
 void nfs4_takeover(const void *area, uint32_t size, uint32_t tag)
 {
@@ -340,6 +351,8 @@ void nfs4_takeover(const void *area, uint32_t size, uint32_t tag)
 }
 
 static volatile uint32_t s_rel_req, s_rel_done;   /* 仮想サーバの client を捨てる頼み(tag + 1)*/
+#define s_rel_req VU_ST(s_rel_req)
+#define s_rel_done VU_ST(s_rel_done)
 void nfs4_release_vsrv(uint32_t tag) { __atomic_store_n(&s_rel_done, 0u, __ATOMIC_RELEASE); __atomic_store_n(&s_rel_req, tag + 1u, __ATOMIC_RELEASE); }
 int nfs4_release_done(void) { return (int)__atomic_load_n(&s_rel_done, __ATOMIC_ACQUIRE); }
 
@@ -823,6 +836,7 @@ void n4s_session_free(n4_session_t *s)
  * 空きは印の表の一番小さい番号(64 語を見る。1 us に届かない)。s_rc_lim は陰性対照で使ってよい数を絞る */
 static uint8_t  s_rc[NFS4_RCACHE][NFS4_CACHE_MAX] __attribute__((aligned(64)));
 static uint32_t s_rc_lim = NFS4_RCACHE, s_rc_max;
+#define s_rc_max VU_ST(s_rc_max)
 static uint64_t s_rc_miss, s_rc_takes;
 _Static_assert(NFS4_RCACHE % 64u == 0u && NFS4_RCACHE < 0xFFFFu, "印は 64 個ずつ、番号 + 1 を 16 ビットに");
 

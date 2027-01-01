@@ -61,6 +61,7 @@ typedef struct {
     uint8_t  related;          /* いまの要求に RELATED_OPERATIONS がある */
     uint32_t sess_idx;         /* いまの要求のセッション(~0 = 無い)*/
     uint32_t tree_idx;
+    uint32_t tree_id;          /* その TreeId(枠が使い回されていないかを、FS の完了の後に見る)*/
     /* 待つ要求(STATUS_PENDING)。can_park = 待ちに回せる(複合の残りの写しが入る)。ai = 待ちの表から
      * やり直している要求の番号 + 1(0 = 普通の要求)。park_* = 待ちに回すときに file 側が置く。
      * 複合の途中の要求も待ちに回せる(残りの要求を全部写し、やり直しの後で続ける)*/
