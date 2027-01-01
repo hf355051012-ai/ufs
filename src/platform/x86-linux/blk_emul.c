@@ -292,6 +292,7 @@ static inline uint8_t *ev_blk(const ev_vol_t *v, uint64_t lba)
     return ch ? v->mem + (size_t)(ch - 1u) * EV_CH_BYTES + (size_t)(lba & (EV_CH_LBAS - 1u)) * BLK_LBA_STRIDE : s_ev_none;
 }
 /* 書くための置き場(まばらなボリュームなら実体を割り当てて、触った印を付ける)*/
+static smp_spinlock_t s_sp;
 static uint8_t *ev_blk_w(ev_vol_t *v, uint64_t lba)
 {
     if (v->dir == NULL) return v->mem + lba * BLK_LBA_STRIDE;
@@ -299,7 +300,6 @@ static uint8_t *ev_blk_w(ev_vol_t *v, uint64_t lba)
     const uint32_t o = (uint32_t)(lba & (EV_CH_LBAS - 1u)) >> 3;
     uint32_t c = __atomic_load_n(d, __ATOMIC_ACQUIRE);
     if (c != 0 && (__atomic_load_n(&v->tb[(size_t)(c - 1u) * EV_CH_TB + (o >> 3)], __ATOMIC_ACQUIRE) >> (o & 7u) & 1u)) goto have;
-    static smp_spinlock_t s_sp;   /* 割り当てと印は、どのコアからも来る(段階 29.5e)*/
     smp_spin_lock(&s_sp);
     if (*d == 0) {
         if (v->nch >= v->ch_max) { uart_printf("[blkemul] !! まばらなボリュームの区画を使い切った\n"); uart_flush(); _exit(3); }
@@ -1187,6 +1187,31 @@ static int ev_run(ev_req_t *r, unsigned *budget)
     }
 }
 
+/* 実行した要求を待ち行列から外し、完了を出したコアの列へ積む。2 つの列と 3 つの数を書くので、する事を先に控え(s_rm)、止まったコアから
+ * ロックを取り上げたとき(ev_lock_fix)は控えの続きを行う。途中からもう 1 度行っても同じ結果になる順で書く(段階 29.6d)*/
+static struct { volatile int on; int shift, cross; unsigned li, head, cnt, tgt; uint32_t w; ev_cq_t e; } s_rm;
+static void ev_rm_apply(void)
+{
+    if (s_rm.shift) {   /* 途中から外す: 後ろを 1 つずつ前へ詰める(受ける側は末尾にしか書かない)*/
+        for (; s_rm.li < s_rm.cnt; __atomic_store_n(&s_rm.li, s_rm.li + 1u, __ATOMIC_RELEASE))
+            s_q[(s_rm.head + s_rm.li) % EV_QD_MAX] = s_q[(s_rm.head + s_rm.li + 1u) % EV_QD_MAX];
+    }
+    if (s_rm.cross) {
+        s_cqc[s_rm.tgt].e[s_rm.w % EV_QD_MAX] = s_rm.e;
+        __atomic_store_n(&s_cqc[s_rm.tgt].w, s_rm.w + 1u, __ATOMIC_RELEASE);
+    }
+    s_q_head = s_rm.head;
+    s_q_count = s_rm.cnt;
+    __atomic_store_n(&s_rm.on, 0, __ATOMIC_RELEASE);
+}
+static void ev_lock_fix(void) { if (s_rm.on) ev_rm_apply(); }
+static smp_spinlock_t s_sp;   /* まばらなボリュームの割り当てと印は、どのコアからも来る(段階 29.5e)。途中で止まっても区画が 1 つ余るだけ */
+void blk_emul_locks(void)
+{
+    smp_lock_reg(&s_lock, "blkemul", ev_lock_fix);
+    smp_lock_reg(&s_sp, "blkemul-map", NULL);
+}
+
 static job_result_t ev_step(job_t *self)
 {
     (void)self;
@@ -1228,29 +1253,25 @@ static job_result_t ev_step(job_t *self)
         const unsigned tgt = ev_done_target(r.sub_core);
         const int cross = !fenced && tgt != s_exec_core;
         smp_spin_lock(&s_lock);
-        if (idx == s_q_head) {
-            s_q_head = (s_q_head + 1u) % EV_QD_MAX;
-        } else {
-            /* 途中から外す: 後ろを 1 つずつ前へ詰める(受ける側は末尾にしか書かない。ロックの中で)*/
-            unsigned li = (idx + EV_QD_MAX - s_q_head) % EV_QD_MAX;
-            for (; li + 1u < s_q_count; li++)
-                s_q[(s_q_head + li) % EV_QD_MAX] = s_q[(s_q_head + li + 1u) % EV_QD_MAX];
-        }
+        s_rm.shift = idx != s_q_head;
+        s_rm.li = (idx + EV_QD_MAX - s_q_head) % EV_QD_MAX;
+        s_rm.head = s_rm.shift ? s_q_head : (s_q_head + 1u) % EV_QD_MAX;
+        s_rm.cnt = s_q_count - 1u;
+        s_rm.cross = cross;
         if (fenced) s_fence_drops++;
         if (cross) {
             /* 完了は s_q から外すのと同じロックの中で s_cq へ積む。前は外して(s_q_count--)ロックを放してから積んだので、
              * その間に ev_submit が 1 つ多く受け、s_cq が EV_QD_MAX 個を 1 つ超えて done_core がまだ読んでいない
              * 完了を上書きした(完了が 1 つ消え、別の 1 つが 2 回呼ばれる。段階 10 で 1 つの READ が区間を並べて
              * 出すようにしたら NFS の 1 MiB の READ が止まった)*/
-            ev_cqc_t *q = &s_cqc[tgt];
-            const uint32_t w = q->w;
-            ev_cq_t *e = &q->e[w % EV_QD_MAX];
-            e->cb = r.cb;
-            e->arg = r.arg;
-            e->status = r.status;
-            __atomic_store_n(&q->w, w + 1u, __ATOMIC_RELEASE);
+            s_rm.tgt = tgt;
+            s_rm.w = s_cqc[tgt].w;
+            s_rm.e.cb = r.cb;
+            s_rm.e.arg = r.arg;
+            s_rm.e.status = r.status;
         }
-        s_q_count--;
+        __atomic_store_n(&s_rm.on, 1, __ATOMIC_RELEASE);
+        ev_rm_apply();
         smp_spin_unlock(&s_lock);
         s_st.completed[r.op & 7u]++;
         if (!cross && !fenced) r.cb(r.arg, r.status);
@@ -1406,6 +1427,27 @@ static int op_core_fence(unsigned core)
 }
 
 static void op_core_unfence(unsigned core) { if (core < smp_ncores()) __atomic_and_fetch(&s_fenced, ~smp_bit(core), __ATOMIC_ACQ_REL); }
+
+/* 自己検査(`lktest`): 0 = 要求を 1 つ受ける(無いボリュームなので、実行するとすぐ BLK_EINVAL で終わる)、1 = 実行する、2 = 実行のコアを n へ、
+ * 3 = 全部のコアの完了を呼ぶ、4 = 順の入れ替え(途中から外す)を使う / 使わない。戻り値は待ち行列と完了の列に残る数 */
+unsigned blk_emul_lktest(int op, unsigned n, blk_done_fn cb, void *arg)
+{
+    if (op == 0) {
+        ev_req_t r;
+        memset(&r, 0, sizeof(r));
+        r.op = OP_FLUSH;
+        r.vol = 0xFFFFu;
+        r.cb = cb;
+        r.arg = arg;
+        (void)ev_submit(&r);
+    } else if (op == 1) (void)ev_step(NULL);
+    else if (op == 2) s_exec_core = n;
+    else if (op == 3) {
+        for (unsigned c = 0; c < smp_ncores(); c++)
+            while (s_cqc[c].r != s_cqc[c].w) { const ev_cq_t e = s_cqc[c].e[s_cqc[c].r++ % EV_QD_MAX]; e.cb(e.arg, e.status); }
+    } else if (op == 4) s_reorder_us = n;
+    return s_q_count + ev_cq_n();
+}
 
 void blk_emul_set_done_core(unsigned core)
 {

@@ -107,10 +107,11 @@ int pmtu_learn(const netaddr_t *dst, uint32_t reported_mtu)
     }
 
     unsigned slot = (free_slot >= 0) ? (unsigned)free_slot : 0u;  /* 空きが無ければ先頭を潰す */
+    __atomic_store_n(&s_cache[slot].valid, 0, __ATOMIC_RELEASE);   /* 書きかけで止まった項目は無かったことにする */
     s_cache[slot].dst        = *dst;
     s_cache[slot].mtu        = mtu;
-    s_cache[slot].valid      = 1;
     s_cache[slot].expires_at = expiry;
+    __atomic_store_n(&s_cache[slot].valid, 1, __ATOMIC_RELEASE);
     smp_spin_unlock(&s_lock);
 
     uart_printf("[PMTU] 学習: MTU=%u (family=%s)\n",
@@ -192,3 +193,5 @@ void pmtu_dump(void)
     smp_spin_unlock(&s_lock);
     if (shown == 0) uart_printf("  (学習済みエントリなし)\n");
 }
+
+void pmtu_locks(void) { smp_lock_reg(&s_lock, "pmtu", NULL); }

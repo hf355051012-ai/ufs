@@ -3023,7 +3023,7 @@ static void ipv6_timer_arm(netif_t *ni)
 void ipv6_timer_tick(void)
 {
     if (!s_timer_pending) return;
-    { uint32_t e = 0u; if (!__atomic_compare_exchange_n(&s_timer_lock, &e, smp_core_index() + 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return; }
+    if (!smp_spin_trylock(&s_timer_lock)) return;
 
     netif_t *prev = g_active_ctx;
     uint64_t now = timer_now();
@@ -4223,4 +4223,21 @@ void ipv6_cmem(cmem_t *m)
 {
     CMEM(m, s_echo6_buf, m->ncores, "icmpv6 エコーの返事");
     CMEM(m, s_req6_buf, m->ncores, "icmpv6 エコーの要求");
+}
+
+/* 止まったコアからロックを取り上げたとき(段階 29.6d): 仕事が残っているかを、次の回にもう 1 度見させる */
+static void timer_fix(void) { s_timer_pending = 1; }
+void ipv6_locks(void)
+{
+    smp_lock_reg(&s_err_lock, "icmp6err", NULL);   /* 送る頻度の数えだけ(1 個ずれてもよい)*/
+    smp_lock_reg(&s_timer_lock, "ipv6timer", timer_fix);
+}
+
+/* 自己検査(`lktest`): 0 = エラーを送ってよいか、1 = 時間の仕事の登録、2 = 進める(戻り値 1 = 仕事が残っている)*/
+int ipv6_lktest(int op, netif_t *ni)
+{
+    if (op == 0) return icmpv6_err_ratelimit_ok();
+    if (op == 1) ipv6_timer_arm(ni);
+    else ipv6_timer_tick();
+    return s_timer_pending;
 }

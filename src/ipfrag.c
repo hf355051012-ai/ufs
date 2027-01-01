@@ -469,3 +469,32 @@ void ipfrag_reset(void)
 }
 
 void ipfrag_cmem(cmem_t *m) { CMEM(m, s_out, m->ncores, "ip 断片の組み立ての受け皿"); }
+
+/* 止まったコアからロックを取り上げたとき(段階 29.6d): 組み立て途中のものを全部捨てる。断片は落ちてもよいもので(送り手の上の層が
+ * 送り直す)、どれが書きかけかを調べるより確かで短い */
+static void ipfrag_fix(void)
+{
+    for (uint32_t i = 0; i < IPFRAG_CTX_POOL; i++) s_ctx[i].in_use = 0;
+    s_nactive = 0;
+    s_mem_used = 0;
+    s_pool_ready = 0;
+    ipfrag_pool_init_locked();
+    for (unsigned c = 0; c < smp_ncores(); c++) if (smp_core_halted(c)) s_te_n[c] = 0;   /* 書きかけかもしれない、時間切れの知らせ */
+}
+void ipfrag_locks(void) { smp_lock_reg(&s_lock, "ipfrag", ipfrag_fix); }
+
+/* 自己検査: 数えの食い違い */
+unsigned ipfrag_check(void)
+{
+    uint32_t pg = 0, in = 0, bad = 0;
+    static uint8_t seen[IPFRAG_NPAGES];
+    if (!s_pool_ready) return 0;
+    for (uint32_t i = 0; i < IPFRAG_NPAGES; i++) seen[i] = 0;
+    for (uint32_t i = 0; i < s_nfree_page; i++) bad += seen[s_free_page[i]]++ != 0;
+    for (uint32_t i = 0; i < IPFRAG_CTX_POOL; i++) {
+        if (!s_ctx[i].in_use) continue;
+        in++;
+        for (uint32_t k = 0; k < IPFRAG_DGRAM_PAGES; k++) if (s_ctx[i].page[k] != IPFRAG_NO_PAGE) { pg++; bad += seen[s_ctx[i].page[k]]++ != 0; }
+    }
+    return bad + (in != s_nactive) + (pg + s_nfree_page != IPFRAG_NPAGES) + (s_mem_used != pg * IPFRAG_PAGE_BYTES + in * IPFRAG_CTX_COST);
+}

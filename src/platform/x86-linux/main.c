@@ -1409,6 +1409,19 @@ static void cmd_krb5(char *arg)
     } else uart_printf("krb5 keytab [設定の名前] | apreq <設定の名前> | rcclear | stat\n");
 }
 
+/* netstop / core0stop の lock [名前] [n] [番号]: コア c を、そのロックを取ってから n 命令進んだ所で止める(段階 29.6d。0 = やめる)*/
+static void lock_stop(unsigned c, const char *a)
+{
+    char name[24] = "listener";
+    unsigned long n = 1, i = 0;
+    (void)sscanf(a, " %23s %lu %lu", name, &n, &i);
+    smp_spinlock_t *const l = smp_lock_named(name, (unsigned)i);
+    if (l == NULL) { uart_printf("ロック %s は無い(`locks` で一覧)\n", name); return; }
+    uart_printf("[試験] core%u を、ロック %s の中の %lu 命令目で止める(0 = やめる)\n", c, name, n);
+    uart_flush();
+    (void)smp_lk_stop_at(n ? l : NULL, c, (uint32_t)n, 0, NULL);
+}
+
 static void dispatch1(char *line);
 /* 命令の中の待ち(job_scheduler_tick() を回す所)でも、このコアが受信を見ていれば受信を回す(段階 29.5e)。命令はジョブの外か、
  * 入れ子の tick を許したジョブ(shell_job_step)で動くので、tcp_poll() の中から呼ばれることはない */
@@ -1525,7 +1538,7 @@ static void dispatch1(char *line)
     else if (!strcmp(line, "netstop")) {   /* 段階 12: 網のコアを止める試験。netstop <コア> [lock | sec | undo <n> | lost <n> [neg]](lock = ロックを持ったまま、sec = プロトコルの状態を書いている途中で。段階 29.5c)*/
         const unsigned c = (unsigned)strtoul(arg, NULL, 0);
         if (c == g_net_role_core || g_net_mt_cores <= 1u || !net_core_in(c)) uart_printf("netstop: 網のコアは %u から %u 個(プロトコルのコア %u は core0stop)\n", (unsigned)g_net_mt_lo, (unsigned)g_net_mt_cores, (unsigned)g_net_role_core);
-        else if (strstr(arg, "lock")) g_net_stop_lock = c;
+        else if (strstr(arg, "lock")) lock_stop(c, strstr(arg, "lock") + 4);
         else if (strstr(arg, "lost")) {   /* このコアを止め、その要求を片付けるコアも、片付けの n 個目の点で止める(neg = 直す前の形)*/
             extern int g_n4_lost_stop, g_n4_lost_neg;
             g_n4_lost_neg = strstr(arg, "neg") != NULL;
@@ -1574,7 +1587,7 @@ static void dispatch1(char *line)
     else if (!strcmp(line, "core0stop")) {   /* 段階 12: プロトコルのコア(初めはコア 0。殻もここ)を止める試験。core0stop [lock | sec | undo <n>](netstop と同じ)*/
         const unsigned c = smp_core_index();
         if (c != g_net_role_core) uart_printf("core0stop: 殻のコア %u はプロトコルのコア(%u)ではない\n", c, (unsigned)g_net_role_core);
-        else if (strstr(arg, "lock")) tcp_test_stop_holding_lock();
+        else if (strstr(arg, "lock")) lock_stop(c, strstr(arg, "lock") + 4);
         else if (strstr(arg, "ntb")) { uart_printf("[試験] core%u を、NTB の錠を持ったところで止める\n", c); uart_flush(); dc_ntb_test_die(c); }
         else if (strstr(arg, "undo")) {
             extern void vundo_stop_at(unsigned core, uint32_t n, void (*fn)(void));
@@ -1586,6 +1599,7 @@ static void dispatch1(char *line)
         else if (strstr(arg, "sec")) { uart_printf("[試験] core%u を、状態を書いている途中で止める\n", c); uart_flush(); g_vsec_stop = c; if (c == 0u) g_vsec_stop = 0x80000000u; }
         else { uart_printf("[試験] core%u を止める\n", c); uart_flush(); smp_core_halt(c); }
     }
+    else if (!strcmp(line, "locks")) smp_locks_show();   /* 段階 29.6d: コアの間のロックと、止まったコアから取り上げた回数 */
     else if (!strcmp(line, "netcore")) {   /* 段階 12: 見張りの状態。netcore deadms <ms> / lockms <ms> で変える */
         if (!strncmp(arg, "deadms", 6)) g_net_dead_ms = (uint32_t)strtoul(arg + 6, NULL, 0);
         else if (!strncmp(arg, "tickle", 6)) g_tcp_no_tickle = strtoul(arg + 6, NULL, 0) == 0u;   /* tickle 0 = 止まったコアの接続の相手に言わせない(陰性対照)*/
@@ -1895,6 +1909,9 @@ static void dispatch1(char *line)
         } else if (!strncmp(arg, "shake", 5)) part_shake((uint32_t)strtoul(arg + 5, NULL, 0));
         else if (!strncmp(arg, "nolock", 6)) { extern int g_vpart_nolock; g_vpart_nolock = atoi(arg + 6); uart_printf("vpart: ロックを取らない = %d(陰性対照)\n", g_vpart_nolock); }
         vpart_show();
+    } else if (!strcmp(line, "lktest")) {   /* lktest [neg | nofix]: ロックを持ったままの停止(段階 29.6d)。ほかのコアを起こす前に */
+        extern int lk_test(const char *mode);
+        (void)lk_test(arg);
     } else if (!strcmp(line, "undotest")) {
         /* undotest <seed> <単位の数> [neg]: 状態を書いている途中の全部の点で止めて、元へ戻す(段階 29.6a)*/
         unsigned long seed = 1, n = 200;

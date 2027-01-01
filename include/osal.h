@@ -59,6 +59,8 @@ void osal_log_set_level(int level);
 /* ---- 止まる ------------------------------------------------------------
  * 続けられない不整合。戻らない。x86-linux では NIC の DMA を止めてから abort する。 */
 void osal_panic(const char *msg) __attribute__((noreturn));
+/* 記録の出力も使えないとき: msg だけを直に書いて止まる */
+void osal_abort(const char *msg) __attribute__((noreturn));
 
 /* 応答しないコアを止める(段階 12): 以後そのコアは何も実行しない(x86-linux はスレッドに信号を送り、信号の中で回り続ける)。
  * 呼んだ後にブロック側の core_fence で I/O を締め出す */

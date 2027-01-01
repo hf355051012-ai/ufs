@@ -421,6 +421,25 @@ int udp_send6(const uint8_t dst[16], const uint8_t dst_mac[6],
 void udp_cmem(cmem_t *m)
 {
     CMEM(m, s_udpq, m->ncores, "udp コアへの受け渡し");
+    /* 中身を書いてから w を進めるので、書きかけで止まったものは無かったことになる */
+    if (m->base) smp_lock_reg_n(&s_udpq[0].lock, m->ncores, (uint32_t)sizeof(s_udpq[0]), "udpq", NULL);
     CMEM(m, s_buf, m->ncores, "udp 送信の組み立て(v4)");
     CMEM(m, s_buf6, m->ncores, "udp 送信の組み立て(v6)");
+}
+
+/* 自己検査(`lktest`): 0 = コア core へ n を 1 つ渡す、1 = 読む(戻り値は中身。空なら -1、中身が揃っていなければ -2)*/
+int udp_lktest(int op, unsigned core, unsigned n)
+{
+    __typeof__(&s_udpq[0]) q = &s_udpq[core];
+    uint8_t d[64];
+    const netaddr_t a = netaddr_v4(0x0A090001u);
+    if (op == 0) {
+        for (unsigned i = 0; i < sizeof(d); i++) d[i] = (uint8_t)n;
+        udpq_push(core, 0, d, sizeof(d), &a, 1, &a, NULL);
+        return 0;
+    }
+    if (q->r == q->w) return -1;
+    const udpq_ent_t *const e = &q->e[q->r++ % UDPQ_DEPTH];
+    for (unsigned i = 1; i < sizeof(d); i++) if (e->data[i] != e->data[0]) return -2;
+    return e->len == sizeof(d) ? e->data[0] : -2;
 }

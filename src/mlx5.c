@@ -759,6 +759,10 @@ static int mlx5_cmdq_init(mlx5_dev_t *dev) {
  * 散らすと(rdmacores 2 以上)、受け皿の QP の作成・遷移・破棄が別々のコアから同時に走り、同じ entry と
  * メールボックスを書き合う。FW コマンドは冷たい経路なので、全装置で 1 本のロックで直列にする。 */
 static smp_spinlock_t s_mlx5_cmd_lock;
+/* 命令がどこまで進んだか(段階 29.6d。s_mlx5_cmd_lock の中)。持ったまま止まったコアから取り上げたとき、FW が命令を終えるまで口を使わないため */
+enum { CP_NONE = 0, CP_PREP, CP_BELL, CP_SENT };   /* 書いている / FW に知らせるところ / 知らせた */
+static mlx5_dev_t *s_cmd_dev;
+static volatile uint32_t s_cmd_ph;
 static int mlx5_cmd_exec_locked(mlx5_dev_t *dev, const uint8_t *in_buf, uint32_t in_len, void *out_buf, uint32_t out_len);
 
 static int mlx5_cmd_async_poll(int wait);
@@ -789,6 +793,8 @@ static int mlx5_cmd_start(mlx5_dev_t *dev, const uint8_t *in_buf, uint32_t in_le
     }
 
     volatile mlx5_cmd_layout_t *lay = (volatile mlx5_cmd_layout_t *)(void *)S_CMDQ(dev);
+    s_cmd_dev = dev;
+    __atomic_store_n(&s_cmd_ph, CP_PREP, __ATOMIC_RELEASE);
     for (unsigned i = 0; i < sizeof(*lay); i++) {
         ((volatile uint8_t *)lay)[i] = 0;
     }
@@ -859,8 +865,10 @@ static int mlx5_cmd_start(mlx5_dev_t *dev, const uint8_t *in_buf, uint32_t in_le
     lay->status_own = MLX5_CMD_OWNER_HW;
     dma_wmb();
 
+    __atomic_store_n(&s_cmd_ph, CP_BELL, __ATOMIC_RELEASE);
     if (dev->cmd_drop) dev->cmd_drop--;               /* 試験用(hcafault cmdto): 鳴らさずに待ち切れさせる */
     else mlx5_write32(dev, MLX5_ISEG_CMD_DBELL, 1u << 0); // entry 0
+    __atomic_store_n(&s_cmd_ph, CP_SENT, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -934,9 +942,8 @@ static struct {
 static int mlx5_cmd_async_begin(mlx5_dev_t *dev, const uint8_t *in, uint32_t in_len)
 {
     const uint32_t me = smp_core_index() + 1u;
-    uint32_t e = 0u;
     if (s_cmd_async.dev != NULL) return -1;
-    if (!__atomic_compare_exchange_n(&s_mlx5_cmd_lock, &e, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 1;   /* ほかの命令が出ている: 後で */
+    if (!smp_spin_trylock(&s_mlx5_cmd_lock)) return 1;   /* ほかの命令が出ている: 後で */
     if (mlx5_cmd_start(dev, in, in_len, sizeof(s_cmd_async.out)) != 0) { smp_spin_unlock(&s_mlx5_cmd_lock); return -1; }
     s_cmd_async.opcode = ((uint32_t)in[0] << 8) | in[1];
     s_cmd_async.t0 = timer_now();
@@ -982,11 +989,44 @@ static int mlx5_cmd_async_poll(int wait)
  * 0 = 待っているものは無い(受け取っていない結果は捨てる。呼び手が初めから出し直す)*/
 int mlx5_cmd_async_adopt(unsigned d, unsigned me)
 {
-    if (__atomic_load_n(&s_cmd_async.core1, __ATOMIC_ACQUIRE) != d + 1u) { s_cmd_async.dev = NULL; return 0; }
-    __atomic_store_n(&s_mlx5_cmd_lock, me + 1u, __ATOMIC_RELEASE);
+    uint32_t own = __atomic_load_n(&s_mlx5_cmd_lock, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&s_cmd_async.core1, __ATOMIC_ACQUIRE) != d + 1u || (own & 0xFFu) != d + 1u ||
+        !__atomic_compare_exchange_n(&s_mlx5_cmd_lock, &own, smp_lock_word(me), 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {   /* ほかのコアが先に取り上げた(cmd_fix)*/
+        s_cmd_async.dev = NULL;
+        return 0;
+    }
+    s_cmd_async.done = 0;   /* 結果を受け取った所で止まっていても、もう 1 度受け取ってロックを空ける(mlx5_cmd_async_poll)*/
     __atomic_store_n(&s_cmd_async.core1, me + 1u, __ATOMIC_RELEASE);
     return 1;
 }
+
+/* 止まったコアから命令の口のロックを取り上げたとき(段階 29.6d)。**FW が読み書きしている間に次の命令を書くと、両方が壊れる**ので、
+ * 出してある命令が終わるのを待つ(ふつうの命令も同じだけ待つので、待ちは増えない)。結果は捨てる: 受け取るはずのコアは止まっている
+ *   - 知らせる前だった: FW は見ていない。取り消す
+ *   - 知らせるところだった: 届いたか分からない。20 ms 待っても終わらなければ知らせ直す(届いていれば、とうに終わっている)*/
+static void cmd_fix(void)
+{
+    mlx5_dev_t *const dev = s_cmd_dev;
+    const uint32_t ph = s_cmd_ph;
+    if (dev != NULL && ph != CP_NONE) {
+        volatile mlx5_cmd_layout_t *const lay = (volatile mlx5_cmd_layout_t *)(void *)S_CMDQ(dev);
+        if (ph == CP_PREP) lay->status_own = 0;
+        const uint64_t t0 = timer_now();
+        int again = ph == CP_BELL;
+        while (mlx5_cmd_pending(dev) && !dev->hca_dead && !timeout_ms(t0, MLX5_CMD_TIMEOUT_MS)) {
+            if (again && timeout_ms(t0, 20u)) { again = 0; mlx5_write32(dev, MLX5_ISEG_CMD_DBELL, 1u << 0); }
+            __builtin_ia32_pause();
+        }
+        if (mlx5_cmd_pending(dev)) dev->cmd_timeouts++;
+        __atomic_store_n(&s_cmd_ph, CP_NONE, __ATOMIC_RELEASE);
+    }
+    if (__atomic_load_n(&s_cmd_async.core1, __ATOMIC_ACQUIRE) != 0u) {   /* 返事を待たない命令の途中だった。出した仕事を継ぐコアが出し直す */
+        __atomic_store_n(&s_cmd_async.core1, 0u, __ATOMIC_RELEASE);
+        s_cmd_async.rc = -1;
+        s_cmd_async.done = 1;
+    }
+}
+void mlx5_locks(void) { smp_lock_reg(&s_mlx5_cmd_lock, "mlx5cmd", cmd_fix); }
 
 #define MLX5_CMD_OP_ENABLE_HCA   0x104u
 #define MLX5_CMD_OP_QUERY_PAGES  0x107u
@@ -1183,7 +1223,7 @@ static int mlx5_cmd_exec_shutdown(mlx5_dev_t *dev, const uint8_t *in, uint32_t i
     const uint64_t st = timer_now();
     int locked = 0;
     while (!timeout_ms(st, 1000u)) {
-        { uint32_t e = 0u; if (__atomic_compare_exchange_n(&s_mlx5_cmd_lock, &e, smp_core_index() + 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) { locked = 1; break; } }
+        if (smp_spin_trylock(&s_mlx5_cmd_lock)) { locked = 1; break; }
         __builtin_ia32_pause();
     }
     if (!locked) uart_printf("mlx5: 終了処理: コマンドの排他が 1 秒空かないので、排他なしで出す\n");
@@ -5662,3 +5702,36 @@ void mlx5_monitor_dump_saved(void) {
     mlx5_monitor_dump_dev(&s_last_dev0, "PF0(port1)");
     mlx5_monitor_dump_dev(&s_last_dev1, "PF1(port2)");
 }
+
+/* 自己検査(`lktest`): 0 = 命令を 1 つ行う、1 = 返事を待たない命令を出す、2 = 結果を見る */
+int mlx5_lktest(int op, mlx5_dev_t *dev, uint8_t tag)
+{
+    uint8_t in[16] = { 0x01, tag }, out[16];
+    if (op == 0) return mlx5_cmd_exec(dev, in, sizeof(in), out, sizeof(out)) != 0 ? -1 : out[1];
+    if (op == 1) return mlx5_cmd_async_begin(dev, in, sizeof(in));
+    return mlx5_cmd_async_poll(0);
+}
+/* 装置の代わり: fin = 0 で、知らせ(ドアベル)が来ていれば命令を読む(1 = 読んだ)。fin = 1 で結果を書く(1 = 読んだときの命令が書きかけ
+ * だったか、読んでから結果を書くまでの間に書き換わった)*/
+int mlx5_lktest_fw(mlx5_dev_t *dev, volatile uint32_t *bell, int fin)
+{
+    static uint8_t s_in[sizeof(mlx5_cmd_layout_t)];
+    volatile mlx5_cmd_layout_t *const lay = (volatile mlx5_cmd_layout_t *)(void *)S_CMDQ(dev);
+    const volatile uint8_t *const b = (const volatile uint8_t *)lay;
+    uint8_t x = 0, df = 0;
+    if (!fin) {
+        if (*bell == 0u || !__atomic_exchange_n(bell, 0u, __ATOMIC_ACQ_REL)) return 0;
+        if (!(lay->status_own & MLX5_CMD_OWNER_HW)) return 0;   /* 終えた命令の知らせ直し: 何も無い */
+        for (unsigned i = 0; i < sizeof(*lay); i++) s_in[i] = b[i];
+        return 1;
+    }
+    for (unsigned i = 0; i < sizeof(*lay); i++) {
+        df |= s_in[i] ^ b[i];
+        if (&b[i] != (const volatile uint8_t *)&lay->status_own) x ^= s_in[i];
+    }
+    ((volatile uint8_t *)lay->out)[0] = 0;
+    ((volatile uint8_t *)lay->out)[1] = ((volatile uint8_t *)lay->in)[1];
+    __atomic_store_n(&lay->status_own, 0, __ATOMIC_RELEASE);
+    return x != 0xFFu || df != 0u;
+}
+uint64_t mlx5_lktest_bell_off(void) { return MLX5_ISEG_CMD_DBELL; }

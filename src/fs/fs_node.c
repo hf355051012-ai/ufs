@@ -63,6 +63,21 @@ void fs_sh_init(void)   /* ufs_init から 1 度だけ */
 uint32_t fs_node_cn(const fs_sh_t *sh, uint32_t k) { return (sh->base + k) % s_nn; }
 uint32_t fs_cn_node(const fs_sh_t *sh, uint32_t cn) { return (cn + s_nn - sh->base % s_nn) % s_nn; }
 
+/* 止まったコアから s_nx_lock を取り上げたとき(段階 29.6d): 借りている組は、FS ごとの表の「nn より前」だけが正。nn を先に(減らすとき)か
+ * 最後に(増やすとき)書くので、残りは途中で止まった分で、外して空きに戻せる */
+static void nx_fix(void)
+{
+    for (uint32_t i = 0; i < s_nx_n; i++) s_nx_use[i] = 0;
+    FS_SH_EACH(sh) {
+        const uint32_t nn = sh->nn;
+        for (uint32_t k = 1; k < nn; k++) if (sh->fsn[k] != &s_fs_none) s_nx_use[sh->fsn[k] - s_fs_nx] = 1;
+        for (uint32_t k = nn > 1u ? nn : 1u; k < s_nn; k++) {
+            fs_use_t *const u = &g_fs_core[fs_node_cn(sh, k)].use[sh->id];
+            if (sh->fsn[k] != &s_fs_none) __atomic_store_n(&sh->fsn[k], &s_fs_none, __ATOMIC_RELEASE);
+            if (u->fs >= s_fs_nx && u->fs < s_fs_nx + s_nx_n) u->fs = &s_fs_none;
+        }
+    }
+}
 /* 参加するノードを n 個まで減らし、余った置き場を返す(そのノードが下りているときだけ呼ぶ)*/
 void fs_node_trim(fs_sh_t *sh, uint32_t n)
 {
@@ -141,12 +156,19 @@ static int tok_alloc(fs_sh_t *sh, uint64_t nblocks)
     }
     return -VFS_ENOSPC;
 }
+/* 止まったコアから s_agc_lock を取り上げたとき(段階 29.6d): 使用中の印を、FS ごとの一覧(agc_n 個まで)から作り直す */
+static void agc_fix(void)
+{
+    for (uint32_t i = 1; i < FS_AGC_N; i++) s_agc_use[i] = 0;
+    FS_SH_EACH(sh) for (uint32_t i = 0; i < sh->agc_n; i++) s_agc_use[sh->agc[i]] = 1;
+}
 static void agc_free(fs_sh_t *sh)
 {
     smp_spin_lock(&s_agc_lock);
-    for (uint32_t i = 0; i < sh->agc_n; i++) { s_agc_use[sh->agc[i]] = 0; sh->agc[i] = 0; }
+    const uint32_t n = sh->agc_n;
+    __atomic_store_n(&sh->agc_n, 0u, __ATOMIC_RELEASE);
+    for (uint32_t i = 0; i < n; i++) s_agc_use[sh->agc[i]] = 0;
     smp_spin_unlock(&s_agc_lock);
-    sh->agc_n = 0;
 }
 void fs_node_tables_free(fs_sh_t *sh) { tok_free(sh); agc_free(sh); fs_node_trim(sh, 1); }
 int fs_node_ag_map(fs_sh_t *sh, uint32_t nag)
@@ -166,7 +188,13 @@ int fs_node_ag_map(fs_sh_t *sh, uint32_t nag)
         for (uint32_t i = 1; i < FS_AGC_N; i++) {
             const uint32_t x = s_agc_rotor;
             s_agc_rotor = s_agc_rotor + 1u >= FS_AGC_N ? 1u : s_agc_rotor + 1u;
-            if (!s_agc_use[x]) { s_agc_use[x] = 1; c = x; break; }
+            if (s_agc_use[x]) continue;
+            /* 印と一覧を同じロックの中で書く。表を空にするのは下(空にした数は agc_ok。途中で止まれば、上のループが空にする)*/
+            s_agc_use[x] = 1;
+            sh->agc[sh->agc_n] = (uint16_t)x;
+            __atomic_store_n(&sh->agc_n, sh->agc_n + 1u, __ATOMIC_RELEASE);
+            c = x;
+            break;
         }
         smp_spin_unlock(&s_agc_lock);
         if (c == 0) {
@@ -175,8 +203,7 @@ int fs_node_ag_map(fs_sh_t *sh, uint32_t nag)
         }
         kmemset(g_fs_agt[c], 0, sizeof(g_fs_agt[c]));
         for (uint32_t i = 0; i < FS_AGC_AGS; i++) g_fs_ago[c][i] = 0;
-        __atomic_store_n(&sh->agc[sh->agc_n], (uint16_t)c, __ATOMIC_RELEASE);
-        sh->agc_ok = ++sh->agc_n;
+        __atomic_store_n(&sh->agc_ok, sh->agc_n, __ATOMIC_RELEASE);
     }
     return 0;
 }
@@ -3054,12 +3081,29 @@ static uint32_t part_decide(fs_sh_t *sh)
     else if (nn > lo && ticks_to_us(now - sh->pt_idle_t) / 1000u >= g_fs_part_idle_ms) return lo;
     return nn;
 }
+/* 止まったコアから s_part_lock を取り上げたとき(段階 29.6d): 参加を始めているところだったら、頼みが出来上がっていれば出し、
+ * いなければ取り消す(ノード 0 の step がやり直す)。載せるコアが受け取った後(arm が下りた)は触らない */
+static struct { fs_sh_t *volatile sh; volatile uint32_t k; } s_pj;
+static void part_fix(void)
+{
+    fs_sh_t *const sh = s_pj.sh;
+    if (sh == NULL) return;
+    fs_boot_t *const b = &sh->boot[s_pj.k];
+    if (sh->state[s_pj.k] == NS_JOIN && b->arm) {
+        if (b->busy) fs_boot_post(b);
+        else fs_node_set_off(sh, s_pj.k);
+    }
+    s_pj.sh = NULL;
+}
 /* ノード k の参加を始める */
 static void part_join(fs_sh_t *sh, uint32_t k)
 {
     const uint32_t cn = fs_node_cn(sh, k);
     smp_spin_lock(&s_part_lock);
     if (s_nd[cn].st == ND_OK) {
+        sh->boot[k].arm = 1;
+        s_pj.k = k;
+        __atomic_store_n(&s_pj.sh, sh, __ATOMIC_RELEASE);
         const unsigned core = fs_node_place(cn, 0);
         fs_node_set_state(sh, k, 0, core);
         const int r = fs_join_start(sh, k, core);
@@ -3068,6 +3112,7 @@ static void part_join(fs_sh_t *sh, uint32_t k)
             fs_node_set_off(sh, k);
             sh->join_err = (int)k;
         }
+        __atomic_store_n(&s_pj.sh, NULL, __ATOMIC_RELEASE);
     }
     smp_spin_unlock(&s_part_lock);
 }
@@ -3484,4 +3529,49 @@ void fs_node_dump_wait(fs_sh_t *sh, void (*pr)(const char *fmt, ...))
             pr("\n");
         }
     }
+}
+
+void fs_locks(void)
+{
+    extern void fs_ops_locks(void);
+    smp_lock_reg(&s_nx_lock, "fs-nodes", nx_fix);
+    smp_lock_reg(&s_agc_lock, "fs-agtab", agc_fix);
+    smp_lock_reg(&s_part_lock, "fs-part", part_fix);
+    fs_ops_locks();
+}
+
+/* 自己検査: 参加の置き場と AG の表の、印と一覧の食い違いの数 */
+uint32_t fs_node_check(void)
+{
+    uint32_t bad = 0, use = 0, got = 0;
+    for (uint32_t i = 0; i < s_nx_n; i++) use += s_nx_use[i];
+    FS_SH_EACH(sh) for (uint32_t k = 1; k < FS_NODES_MAX; k++) {
+        const int on = sh->fsn[k] != &s_fs_none;
+        bad += on != (k < sh->nn);
+        if (on) { got++; bad += !s_nx_use[sh->fsn[k] - s_fs_nx]; }
+    }
+    bad += use != got;
+    use = got = 0;
+    for (uint32_t i = 1; i < FS_AGC_N; i++) use += s_agc_use[i];
+    FS_SH_EACH(sh) { got += sh->agc_n; for (uint32_t i = 0; i < sh->agc_n; i++) bad += !s_agc_use[sh->agc[i]]; }
+    return bad + (use != got);
+}
+/* 自己検査の操作(使っていない FS で。段階 29.6d)*/
+void fs_node_lktest(int op, uint32_t id, uint32_t n)
+{
+    fs_sh_t *const sh = &g_fs_sh[id];
+    if (op == 0) nx_add(sh, n);
+    else if (op == 1) fs_node_trim(sh, n);
+    else if (op == 2) (void)fs_node_ag_map(sh, n * FS_AGC_AGS);
+    else if (op == 3) agc_free(sh);
+    else if (op == 6) s_nn = g_fs_sz.nodes;
+    else if (op == 4) part_join(sh, n);
+    else if (op == 5) { if (sh->state[n] == NS_JOIN) { fs_boot_cancel(&sh->boot[n]); fs_node_set_off(sh, n); } }
+}
+/* 参加を始めた形か: 0 = 始めていない、1 = 頼みが出ている、-1 = どちらでもない(誰も進めない)*/
+int fs_node_join_look(uint32_t id, uint32_t k)
+{
+    const fs_sh_t *const sh = &g_fs_sh[id];
+    if (sh->state[k] == NS_OFF) return 0;
+    return sh->state[k] == NS_JOIN && sh->boot[k].busy && fs_boot_posted(&sh->boot[k]) ? 1 : -1;
 }

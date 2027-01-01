@@ -393,12 +393,11 @@ extern volatile int g_net_hw_dead;
  *   (1) 止まったコアの受信キューを自分のポーリングで見る(g_net_adopt。NIC の振り分けの表は変えない。ARP の届く rxq[0] も)、
  *   (2) そのコアの TCP の表を捨てる(tcp_core_abandon。相手の次のセグメントには、知らない接続として RST を返す → 客が張り直す)、
  *   (3) 上の層へ知らせる(g_net_core_lost_hook。tcpq が枠を自分へ付け替え、切れた扱いにする)。
- * 止まったコアがコアの間のロックを持っていたら、待った側がコントローラの障害にする(smp.h)。 */
+ * 止まったコアがコアの間のロックを持っていたら、取り上げて直す(smplock.c。段階 29.6d)。 */
 extern volatile uint32_t g_net_dead_ms;            /* 心拍が止まったとみなす時間(0 = 見張らない)*/
 extern volatile uint64_t g_net_dead_mask;          /* 引き継ぎ終えた網のコア(bit = コア番号)*/
 extern volatile uint64_t g_net_adopt[SMP_MAX_CORES];   /* bit d = このコアが止まったコア d の受信キューも見る */
 extern volatile uint8_t  g_net_alias[SMP_MAX_CORES];   /* 止まったコア -> 引き継いだコア */
-extern volatile uint32_t g_net_stop_lock;          /* 試験: このコアがロックを取ったまま自分を止める(`netstop <コア> lock`)*/
 /* 上の層への知らせ(引き継いだコアで呼ぶ。again = 1 は 10 ms ごとの掃き直し: 止める前に始まった受け付けの取りこぼしを拾う)*/
 extern void (*g_net_core_lost_hook)(unsigned dead, unsigned adopter, int again);
 /* 止まっていれば引き継いだコアを辿って、生きている網のコアを返す */
@@ -448,6 +447,7 @@ void net_rss_place_show(void);
 int  net_rss_bucket_v4(const uint8_t *remote, const uint8_t *local, uint16_t rport, uint16_t lport);   /* -1 = RSS なし */
 void net_rss_conn_add(unsigned b, unsigned core);  /* 接続を表に入れた / 外した(tcp.c)*/
 void net_rss_conn_del(unsigned b, unsigned core);
+void net_rss_core_lost(unsigned core);              /* 止まったコアの分の数を 0 に戻す */
 int  net_rss_syn_enter(unsigned b, unsigned qcore);   /* SYN を受ける前。0 = 受けてよい(net_rss_syn_leave() を呼ぶ)、-1 = 預ける */
 void net_rss_syn_leave(unsigned b);
 int  net_rss_queue_of(unsigned b);                 /* いまのマスの向き先(コア番号)。書き換え中なら -1 */

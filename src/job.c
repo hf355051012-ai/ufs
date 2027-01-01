@@ -24,6 +24,56 @@ void job_cmem(cmem_t *m)
     CMEM(m, s_mine, m->ncores, "コアごとのジョブの印");
 }
 
+/* 止まったコアから s_job_lock を取り上げたときの直し(段階 29.6d)。枠の中身が正で、コアごとの印は枠から作り直せる。
+ *   - edge が立っている枠は、作りかけ(作った側がまだ受け取っていない)か消しかけ。どちらも空きにする
+ *   - 印は、使っている枠の pinned_core のコアだけに立てる。ほかのコアはロックなしで印を読むので、違う所だけを書く */
+static void job_lock_fix(void)
+{
+    for (uint32_t i = 0; i < s_job_n; i++) {
+        job_t *const j = &s_jobs[i];
+        if (!j->edge) continue;
+        j->claimed = 0;
+        j->idle = 0;
+        __atomic_store_n(&j->pinned_core, -1, __ATOMIC_RELEASE);
+        __atomic_store_n(&j->in_use, 0, __ATOMIC_RELEASE);
+        j->edge = 0;
+    }
+    for (uint32_t w = 0; w < s_job_w; w++)
+        for (unsigned c = 0; c < smp_ncores(); c++) {
+            uint64_t bad = 0;
+            for (uint64_t b = __atomic_load_n(&s_mine[c].w[w], __ATOMIC_ACQUIRE); b; b &= b - 1u) {
+                const job_t *const j = &s_jobs[w * 64u + (uint32_t)__builtin_ctzll(b)];
+                if (!j->in_use || j->pinned_core != (int)c) bad |= b & -b;
+            }
+            if (bad) __atomic_and_fetch(&s_mine[c].w[w], ~bad, __ATOMIC_ACQ_REL);
+        }
+    for (uint32_t i = 0; i < s_job_n; i++) {
+        const int c = s_jobs[i].pinned_core;
+        const uint64_t b = 1ull << (i & 63u);
+        if (s_jobs[i].in_use && c >= 0 && !(s_mine[c].w[i / 64u] & b)) __atomic_or_fetch(&s_mine[c].w[i / 64u], b, __ATOMIC_ACQ_REL);
+    }
+}
+void job_locks(void) { smp_lock_reg(&s_job_lock, "job", job_lock_fix); }
+/* 自己検査: 枠と印の食い違いの数 */
+unsigned job_check(void)
+{
+    unsigned bad = 0;
+    for (uint32_t i = 0; i < s_job_n; i++) {
+        bad += s_jobs[i].edge != 0;
+        for (unsigned c = 0; c < smp_ncores(); c++)
+            bad += ((s_mine[c].w[i / 64u] >> (i & 63u)) & 1u) != (unsigned)(s_jobs[i].in_use && s_jobs[i].pinned_core == (int)c);
+    }
+    return bad;
+}
+
+/* ctx を渡した、この step のジョブ(無ければ NULL)*/
+job_t *job_find(job_step_fn step, const void *ctx)
+{
+    for (uint32_t i = 0; i < s_job_n; i++)
+        if (__atomic_load_n(&s_jobs[i].in_use, __ATOMIC_ACQUIRE) && !s_jobs[i].edge && s_jobs[i].step == step && s_jobs[i].ctx == ctx) return &s_jobs[i];
+    return NULL;
+}
+
 /* s_job_lock を持って呼ぶ: 枠 i を core の表へ(JOB_CORE_NOWHERE = どの表からも外す)*/
 static void job_place(uint32_t i, unsigned core)
 {
@@ -83,6 +133,7 @@ job_t *job_spawn(job_step_fn step, void *ctx, const char *name)
     for (uint32_t i = 0; i < s_job_n; i++) {
         job_t *j = &s_jobs[i];
         if (j->in_use) continue;
+        __atomic_store_n(&j->edge, 1, __ATOMIC_RELEASE);   /* 作りかけ: 途中で止まったら空きに戻す(job_lock_fix)*/
         /* 欄を全部書いてから in_use を立て、最後にコアの表へ載せる(巡回はロックを取らずに読む)*/
         j->step   = step;
         j->state  = 0;
@@ -96,6 +147,7 @@ job_t *job_spawn(job_step_fn step, void *ctx, const char *name)
         j->wake_b = NULL;
         __atomic_store_n(&j->in_use, 1, __ATOMIC_RELEASE);
         job_place(i, smp_core_index());
+        __atomic_store_n(&j->edge, 0, __ATOMIC_RELEASE);
         smp_spin_unlock(&s_job_lock);
         return j;
     }
@@ -236,10 +288,12 @@ void job_discard_halted(job_t *job)
     if (!job) return;
     smp_spin_lock(&s_job_lock);
     if (job->in_use) {
+        __atomic_store_n(&job->edge, 1, __ATOMIC_RELEASE);
         job_place((uint32_t)(job - s_jobs), JOB_CORE_NOWHERE);
         job->claimed = 0;   /* 止まったときに step の途中だった印。in_use を落とす前に下ろす */
         job->idle    = 0;
         __atomic_store_n(&job->in_use, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&job->edge, 0, __ATOMIC_RELEASE);
     }
     smp_spin_unlock(&s_job_lock);
 }
@@ -302,10 +356,12 @@ void job_scheduler_tick(void)
                     s_job_stat[core].steps++;
                     if (job_step_timed(j, core) == JOB_DONE) {
                         smp_spin_lock(&s_job_lock);
+                        __atomic_store_n(&j->edge, 1, __ATOMIC_RELEASE);
                         job_place((uint32_t)(j - s_jobs), JOB_CORE_NOWHERE);
                         j->claimed = 0;   /* in_use を落とす前に(落とした後に書くと、使い回した枠の claim を消しうる)*/
                         j->idle   = 0;
                         __atomic_store_n(&j->in_use, 0, __ATOMIC_RELEASE);
+                        __atomic_store_n(&j->edge, 0, __ATOMIC_RELEASE);
                         smp_spin_unlock(&s_job_lock);
                     } else {
                         __atomic_store_n(&j->claimed, 0, __ATOMIC_RELEASE);

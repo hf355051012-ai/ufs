@@ -88,8 +88,7 @@ static void ring_put(const char *p, uint32_t n)
 
 static job_result_t uart_drain_step(job_t *self)
 {
-    uint32_t e = 0u;
-    if (__atomic_compare_exchange_n(&s_out_lock, &e, smp_core_index() + 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {   /* その場の書き出しの最中なら次に */
+    if (smp_spin_trylock(&s_out_lock)) {   /* その場の書き出しの最中なら次に */
         ring_out(UART_DRAIN_CHUNK, 0);
         smp_spin_unlock(&s_out_lock);
     }
@@ -97,17 +96,11 @@ static job_result_t uart_drain_step(job_t *self)
     return JOB_WAITING;
 }
 
-/* 段階 12: コア core が止まった(core0.c)。出力のロックを持ったまま止まっていれば外す。ほかのロックと違ってコントローラの障害に
- * しない: 守っているのは試験の出力の溜め場だけ(途中まで溜めた行が欠けても、ファイルの中身や客への応答は食い違わない)*/
-void uart_core_lost(unsigned core)
+/* 守っているのは溜め場の 2 つの位置だけで、どちらも最後に進める(途中まで溜めた行が欠けるだけ。書き出しは重なることがある)*/
+void uart_locks(void)
 {
-    const uint32_t me = core + 1u;
-    uint32_t e = me;
-    if (__atomic_compare_exchange_n(&s_put_lock, &e, 0u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-        uart_printf("[!] 出力: core%u が溜め場のロックを持ったまま止まっていた。外した\n", core);
-    e = me;
-    if (__atomic_compare_exchange_n(&s_out_lock, &e, 0u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-        uart_printf("[!] 出力: core%u が書き出しのロックを持ったまま止まっていた。外した\n", core);
+    smp_lock_reg(&s_put_lock, "uart-put", NULL);
+    smp_lock_reg(&s_out_lock, "uart-out", NULL);
 }
 
 void uart_buffer_start(void)

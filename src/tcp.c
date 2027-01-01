@@ -820,10 +820,8 @@ static tcp_conn_t *(*s_conns)[TCP_MAX_CONNS];
 /* ufs(段階 10): 表の枠の私的な状態。表に入れるとき(tcp_slot_take())に s_priv_pool から借り、外すとき(tcp_slot_clear())に返す */
 static tcp_priv_t *(*s_privp)[TCP_MAX_CONNS];
 static tcp_priv_t  s_priv_pool[TCP_PRIV_N] __attribute__((aligned(64)));
-static uint16_t    s_priv_free[TCP_PRIV_N];
-static unsigned    s_priv_nfree;
-static int         s_priv_ready;
-static smp_spinlock_t s_priv_lock;
+static uint8_t     s_priv_own[TCP_PRIV_N] __attribute__((aligned(64)));   /* 持ち主のコア + 1(0 = 空き)。下の own_take() */
+static volatile uint32_t s_priv_hint;
 volatile uint32_t  g_tcp_priv_empty;     /* 置き場が尽きて断った回数 */
 /* コアごとの 4 つ組のハッシュ(持ち主のコアだけが書く)。値は枠の番号 + 1(0 = 無し) */
 static uint16_t    (*s_hhead)[TCP_HASH_N];
@@ -978,7 +976,7 @@ static void tcp_timewait_register(const netaddr_t *local_ip, uint16_t local_port
         }
     }
     if (!s_timewait[slot].in_use) __atomic_add_fetch(&s_timewait_n, 1u, __ATOMIC_RELEASE);
-    s_timewait[slot].in_use       = 1;
+    __atomic_store_n(&s_timewait[slot].in_use, 0, __ATOMIC_RELEASE);   /* 書きかけで止まった項目は無かったことにする(tw_fix)*/
     s_timewait[slot].local_ip     = *local_ip;
     s_timewait[slot].local_port   = local_port;
     s_timewait[slot].remote_ip    = *remote_ip;
@@ -987,6 +985,7 @@ static void tcp_timewait_register(const netaddr_t *local_ip, uint16_t local_port
     s_timewait[slot].started_ticks = now;
     s_timewait[slot].ts_ok        = ts_ok;
     s_timewait[slot].ts_recent    = ts_recent;
+    __atomic_store_n(&s_timewait[slot].in_use, 1, __ATOMIC_RELEASE);
     smp_spin_unlock(&s_timewait_lock);
 }
 
@@ -1052,6 +1051,7 @@ typedef struct {
 #define TCP_LISTENER_TOTAL (TCP_MAX_LISTENERS * smp_ncores())
 static tcp_listener_slot_t *s_listeners;
 static smp_spinlock_t      s_listener_lock;
+static volatile uint64_t   s_aband;          /* tcp_core_abandon() が片付けている(片付けた)止まったコア。s_listener_lock の中で立てる */
 
 /* 待ち行列の実効深さ。0 にすると backlog を使わず「受け皿が用意されている
  * ときだけ SYN を受理する」従来の挙動へ戻る(陰性対照。`txdrop` / `mld off`
@@ -1282,10 +1282,8 @@ uint32_t tcp_conn_arg(const tcp_conn_t *conn, uint32_t value)
 static inline int tcp_seq_lt(uint32_t a, uint32_t b) { return (int32_t)(a - b) < 0; }
 static inline int tcp_seq_gt(uint32_t a, uint32_t b) { return (int32_t)(a - b) > 0; }
 
-/* 順序外の置き場(全コア共通)。番号 0〜8191 が小、8192〜 が大の枠。順序外が起きるのは
- * ロスのときだけなので、1 本のロックで足りる(受け取った側のコアと、接続を初期化するコアが
- * 違うことがあるので、コアごとには分けない)。 */
-static smp_spinlock_t s_ooo_lock;
+/* 順序外の置き場(全コア共通)。番号 0〜8191 が小、8192〜 が大の枠。枠の貸し借りは下の own_take()(段階 29.6d)。
+ * 接続ごとの列(priv->ooo_head からの鎖)は、その接続の持ち主のコアだけが触る。 */
 
 /* ---- ufs(段階 10、PLAN.md 7.1): 表の枠・私的な状態の置き場・4 つ組のハッシュ・巡回の印 ---- */
 static inline unsigned tcp_hash4(const netaddr_t *rip, uint16_t rport, uint16_t lport)
@@ -1299,19 +1297,48 @@ static inline unsigned tcp_hash4(const netaddr_t *rip, uint16_t rport, uint16_t 
     return (h >> 16) & (TCP_HASH_N - 1u);
 }
 
+/* ---- 共有の置き場(接続の私的な状態・受信の塊・順序外)の枠の貸し借り(段階 29.6d)----
+ * 枠ごとに**持ち主のコア + 1** を 1 バイト持つ(0 = 空き)。借りるのは 0 からの CAS、返すのは 0 を書くだけなので、ロックが要らず、
+ * どこで止まっても途中の形が無い。コアが止まったら、そのコアの名前の枠を全部空きにする(own_sweep。借りてから表に入れるまでの
+ * 間に止まった分も漏れない)。前は空きの番号の積み重ねと 1 本ずつのロックで、持ったまま止まるとコントローラの障害になった。
+ * n は 8 の倍数。hint は次に見る所(返した枠を次に借りるので、暖まった枠を使い回す)*/
+static int own_take(uint8_t *own, uint32_t n, volatile uint32_t *hint, unsigned core)
+{
+    const uint32_t nw = n / 8u;
+    uint32_t h = __atomic_load_n(hint, __ATOMIC_RELAXED);
+    if (h >= n) h = 0;
+    for (uint32_t k = 0, w = h / 8u; k <= nw; k++, w = w + 1u == nw ? 0u : w + 1u) {
+        const uint64_t v = __atomic_load_n((const uint64_t *)(const void *)(own + w * 8u), __ATOMIC_RELAXED);
+        if (((v - 0x0101010101010101ull) & ~v & 0x8080808080808080ull) == 0u) continue;   /* 0 のバイトが無い */
+        for (uint32_t b = k == 0 ? h % 8u : 0u; b < 8u; b++) {
+            const uint32_t i = w * 8u + b;
+            uint8_t z = 0;
+            if (__atomic_load_n(&own[i], __ATOMIC_RELAXED) != 0u ||
+                !__atomic_compare_exchange_n(&own[i], &z, (uint8_t)(core + 1u), 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) continue;
+            __atomic_store_n(hint, i + 1u, __ATOMIC_RELAXED);
+            return (int)i;
+        }
+    }
+    return -1;
+}
+static void own_put(uint8_t *own, volatile uint32_t *hint, uint32_t i)
+{
+    __atomic_store_n(&own[i], 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(hint, i, __ATOMIC_RELAXED);
+}
+static unsigned own_sweep(uint8_t *own, uint32_t n, unsigned core)
+{
+    unsigned c = 0;
+    for (uint32_t i = 0; i < n; i++) if (own[i] == (uint8_t)(core + 1u)) { __atomic_store_n(&own[i], 0u, __ATOMIC_RELEASE); c++; }
+    return c;
+}
+static unsigned own_used(const uint8_t *own, uint32_t n) { unsigned c = 0; for (uint32_t i = 0; i < n; i++) c += own[i] != 0u; return c; }
+
 static tcp_priv_t *tcp_slot_take(unsigned core, unsigned i)
 {
-    tcp_priv_t *p = NULL;
-    smp_spin_lock(&s_priv_lock);
-    if (!s_priv_ready) {
-        for (unsigned k = 0; k < TCP_PRIV_N; k++) s_priv_free[k] = (uint16_t)(TCP_PRIV_N - 1u - k);
-        s_priv_nfree = TCP_PRIV_N;
-        s_priv_ready = 1;
-    }
-    if (s_priv_nfree > 0u) p = &s_priv_pool[s_priv_free[--s_priv_nfree]];
-    else g_tcp_priv_empty++;
-    smp_spin_unlock(&s_priv_lock);
-    if (p == NULL) return NULL;
+    const int x = own_take(s_priv_own, TCP_PRIV_N, &s_priv_hint, core);
+    if (x < 0) { __atomic_add_fetch(&g_tcp_priv_empty, 1u, __ATOMIC_RELAXED); return NULL; }
+    tcp_priv_t *const p = &s_priv_pool[x];
     /* 前に使ったときの外の輪・順序外の列は tcp_slot_clear() で返してある。初期化は呼び手の tcp_priv_init() */
     p->ooo_head = TCP_OOO_NONE;
     p->ooo_bytes = 0;
@@ -1364,12 +1391,10 @@ static void tcp_slot_clear(unsigned core, unsigned i)
     p->rx_buf = NULL;
     p->xr_buf = NULL;
     if (p->ooo_head != TCP_OOO_NONE) tcp_ooo_release_all(p);
-    smp_spin_lock(&s_priv_lock);
-    s_priv_free[s_priv_nfree++] = (uint16_t)(p - s_priv_pool);
-    smp_spin_unlock(&s_priv_lock);
+    own_put(s_priv_own, &s_priv_hint, (uint32_t)(p - s_priv_pool));
 }
 
-unsigned tcp_priv_free_count(void) { return s_priv_ready ? s_priv_nfree : TCP_PRIV_N; }
+unsigned tcp_priv_free_count(void) { return TCP_PRIV_N - own_used(s_priv_own, TCP_PRIV_N); }
 
 static inline void tcp_busy_mark(const tcp_conn_t *conn)
 {
@@ -1387,48 +1412,32 @@ static inline void tcp_ackdef_mark(const tcp_conn_t *conn, unsigned core)
 
 /* ufs: 受信の塊の共有の置き場(TCP_RX_BUF_SIZE x TCP_RXPOOL_N)。確立の前後の短い間だけ借りる。 */
 static uint8_t        s_rxpool[TCP_RXPOOL_N][TCP_RX_BUF_SIZE] __attribute__((aligned(64)));
-static uint16_t       s_rxpool_free[TCP_RXPOOL_N];
-static unsigned       s_rxpool_nfree;
-static int            s_rxpool_ready;
-static smp_spinlock_t s_rxpool_lock;
+static uint8_t        s_rxpool_own[TCP_RXPOOL_N] __attribute__((aligned(64)));
+static volatile uint32_t s_rxpool_hint;
 volatile uint32_t     g_tcp_rxpool_empty;   /* 借りられなかった回数 */
 
-static uint8_t *tcp_rxpool_get(void)
+static uint8_t *tcp_rxpool_get(unsigned core)
 {
-    uint8_t *b = NULL;
-    smp_spin_lock(&s_rxpool_lock);
-    if (!s_rxpool_ready) {
-        for (unsigned i = 0; i < TCP_RXPOOL_N; i++) s_rxpool_free[i] = (uint16_t)i;
-        s_rxpool_nfree = TCP_RXPOOL_N;
-        s_rxpool_ready = 1;
-    }
-    if (s_rxpool_nfree > 0u) b = s_rxpool[s_rxpool_free[--s_rxpool_nfree]];
-    else g_tcp_rxpool_empty++;
-    smp_spin_unlock(&s_rxpool_lock);
-    return b;
+    const int i = own_take(s_rxpool_own, TCP_RXPOOL_N, &s_rxpool_hint, core);
+    if (i < 0) { __atomic_add_fetch(&g_tcp_rxpool_empty, 1u, __ATOMIC_RELAXED); return NULL; }
+    return s_rxpool[i];
 }
 
 static void tcp_rxpool_put(uint8_t *b)
 {
     if (b == NULL) return;
-    const unsigned i = (unsigned)((b - &s_rxpool[0][0]) / TCP_RX_BUF_SIZE);
-    smp_spin_lock(&s_rxpool_lock);
-    s_rxpool_free[s_rxpool_nfree++] = (uint16_t)i;
-    smp_spin_unlock(&s_rxpool_lock);
+    own_put(s_rxpool_own, &s_rxpool_hint, (uint32_t)((b - &s_rxpool[0][0]) / TCP_RX_BUF_SIZE));
 }
 
-unsigned tcp_rxpool_free_count(void) { return s_rxpool_ready ? s_rxpool_nfree : TCP_RXPOOL_N; }
+unsigned tcp_rxpool_free_count(void) { return TCP_RXPOOL_N - own_used(s_rxpool_own, TCP_RXPOOL_N); }
 static uint8_t  s_ooo_small[TCP_OOO_SMALL_N][TCP_OOO_SMALL_BYTES] __attribute__((aligned(64)));
 static uint8_t  s_ooo_big[TCP_OOO_BIG_N][TCP_OOO_BIG_BYTES] __attribute__((aligned(64)));
 static uint32_t s_ooo_seq[TCP_OOO_NODES];
 static uint16_t s_ooo_len[TCP_OOO_NODES];
 static uint16_t s_ooo_next[TCP_OOO_NODES];
-static uint16_t s_ooo_free_small[TCP_OOO_SMALL_N];
-static uint16_t s_ooo_free_big[TCP_OOO_BIG_N];
-static uint32_t s_ooo_nfree_small;
-static uint32_t s_ooo_nfree_big;
-static uint8_t  s_ooo_ready;
-static uint32_t s_ooo_used;   /* 置き場全体の使用量(バイト) */
+static uint8_t  s_ooo_own[TCP_OOO_NODES] __attribute__((aligned(64)));   /* 小、その後ろに大 */
+static volatile uint32_t s_ooo_hint_small, s_ooo_hint_big;
+static volatile uint32_t s_ooo_used;   /* 置き場全体の使用量の目安(バイト。最大を見るためのもの。正しい量は own から数える)*/
 
 static inline uint32_t tcp_ooo_node_bytes(uint16_t n)
 {
@@ -1440,32 +1449,13 @@ static inline uint8_t *tcp_ooo_data(uint16_t n)
     return (n < TCP_OOO_SMALL_N) ? s_ooo_small[n] : s_ooo_big[n - TCP_OOO_SMALL_N];
 }
 
-/*=================================================================
- * 置き場の空き一覧を初めて使うときに作る(s_ooo_lock を持って呼ぶ)。
- * ===============================================================*/
-static void tcp_ooo_pool_init_locked(void)
-{
-    if (s_ooo_ready) return;
-    for (uint32_t i = 0; i < TCP_OOO_SMALL_N; i++) {
-        s_ooo_free_small[i] = (uint16_t)(TCP_OOO_SMALL_N - 1u - i);
-    }
-    for (uint32_t i = 0; i < TCP_OOO_BIG_N; i++) {
-        s_ooo_free_big[i] = (uint16_t)(TCP_OOO_SMALL_N + TCP_OOO_BIG_N - 1u - i);
-    }
-    s_ooo_nfree_small = TCP_OOO_SMALL_N;
-    s_ooo_nfree_big   = TCP_OOO_BIG_N;
-    s_ooo_ready = 1;
-}
-
-/*=================================================================
- * 枠を 1 つ返す(s_ooo_lock を持って呼ぶ)。
- * ===============================================================*/
-static void tcp_ooo_node_free_locked(tcp_priv_t *priv, uint16_t n)
+/* 枠を 1 つ返す(接続の持ち主のコアから)*/
+static void tcp_ooo_node_free(tcp_priv_t *priv, uint16_t n)
 {
     uint32_t b = tcp_ooo_node_bytes(n);
-    if (n < TCP_OOO_SMALL_N) s_ooo_free_small[s_ooo_nfree_small++] = n;
-    else                     s_ooo_free_big[s_ooo_nfree_big++] = n;
-    s_ooo_used -= b;
+    if (n < TCP_OOO_SMALL_N) own_put(s_ooo_own, &s_ooo_hint_small, n);
+    else                     own_put(s_ooo_own + TCP_OOO_SMALL_N, &s_ooo_hint_big, n - TCP_OOO_SMALL_N);
+    __atomic_sub_fetch(&s_ooo_used, b, __ATOMIC_RELAXED);
     priv->ooo_bytes -= b;
     if (priv->ooo_count > 0) priv->ooo_count--;
 }
@@ -1480,17 +1470,15 @@ static void tcp_ooo_release_all(tcp_priv_t *priv)
 {
     /* 一度も使っていない枠(.bss のゼロ = ooo_head 0)もここを通るので、数で判定する。 */
     if (priv->ooo_count == 0u && priv->ooo_bytes == 0u) { priv->ooo_head = TCP_OOO_NONE; return; }
-    smp_spin_lock(&s_ooo_lock);
     uint16_t n = priv->ooo_head;
     while (n != TCP_OOO_NONE) {
         uint16_t nx = s_ooo_next[n];
-        tcp_ooo_node_free_locked(priv, n);
+        tcp_ooo_node_free(priv, n);
         n = nx;
     }
     priv->ooo_head  = TCP_OOO_NONE;
     priv->ooo_bytes = 0;
     priv->ooo_count = 0;
-    smp_spin_unlock(&s_ooo_lock);
 }
 
 /*=================================================================
@@ -1513,8 +1501,6 @@ static int tcp_ooo_insert(tcp_priv_t *priv, uint32_t seq,
                           const volatile uint8_t *data, uint16_t len)
 {
     uint32_t s = seq, e = seq + len;
-    smp_spin_lock(&s_ooo_lock);
-    tcp_ooo_pool_init_locked();
 
     uint16_t prev = TCP_OOO_NONE, cur = priv->ooo_head;
     /* 新しい区間より完全に前にあるものは飛ばす。 */
@@ -1527,7 +1513,6 @@ static int tcp_ooo_insert(tcp_priv_t *priv, uint32_t seq,
     if (cur != TCP_OOO_NONE && tcp_seq_lt(s_ooo_seq[cur], s)) {
         uint32_t cend = s_ooo_seq[cur] + s_ooo_len[cur];
         if (!tcp_seq_lt(cend, e)) {          /* 丸ごと持っている */
-            smp_spin_unlock(&s_ooo_lock);
             return 0;
         }
         s    = cend;
@@ -1539,13 +1524,12 @@ static int tcp_ooo_insert(tcp_priv_t *priv, uint32_t seq,
            !tcp_seq_lt(e, s_ooo_seq[cur] + s_ooo_len[cur])) {   /* cur の終わり <= e */
         uint16_t nx = s_ooo_next[cur];
         if (prev == TCP_OOO_NONE) priv->ooo_head = nx; else s_ooo_next[prev] = nx;
-        tcp_ooo_node_free_locked(priv, cur);
+        tcp_ooo_node_free(priv, cur);
         cur = nx;
     }
     /* 後ろのセグメントが末尾にかかっている。 */
     if (cur != TCP_OOO_NONE && tcp_seq_lt(s_ooo_seq[cur], e)) e = s_ooo_seq[cur];
     if (s == e) {
-        smp_spin_unlock(&s_ooo_lock);
         return 0;
     }
 
@@ -1554,28 +1538,20 @@ static int tcp_ooo_insert(tcp_priv_t *priv, uint32_t seq,
     uint32_t nbytes = small ? TCP_OOO_SMALL_BYTES : TCP_OOO_BIG_BYTES;
     if (g_tcp_ooo_legacy) {
         if (priv->ooo_count >= TCP_OOO_SLOTS) {
-            smp_spin_unlock(&s_ooo_lock);
             return -2;
         }
     } else if (priv->ooo_bytes + nbytes > g_tcp_rcvbuf) {
-        smp_spin_unlock(&s_ooo_lock);
         return -1;
     }
-    uint16_t node;
-    if (small && s_ooo_nfree_small > 0u) {
-        node = s_ooo_free_small[--s_ooo_nfree_small];
-    } else if (s_ooo_nfree_big > 0u) {
-        node = s_ooo_free_big[--s_ooo_nfree_big];   /* 小が尽きたら大で代用する */
+    int x = small ? own_take(s_ooo_own, TCP_OOO_SMALL_N, &s_ooo_hint_small, smp_core_index()) : -1;
+    if (x < 0) {   /* 小が尽きたら大で代用する */
         nbytes = TCP_OOO_BIG_BYTES;
-        if (!g_tcp_ooo_legacy && priv->ooo_bytes + nbytes > g_tcp_rcvbuf) {
-            s_ooo_free_big[s_ooo_nfree_big++] = node;
-            smp_spin_unlock(&s_ooo_lock);
-            return -1;
-        }
-    } else {
-        smp_spin_unlock(&s_ooo_lock);
-        return -3;
+        if (!g_tcp_ooo_legacy && priv->ooo_bytes + nbytes > g_tcp_rcvbuf) return -1;
+        x = own_take(s_ooo_own + TCP_OOO_SMALL_N, TCP_OOO_BIG_N, &s_ooo_hint_big, smp_core_index());
+        if (x < 0) return -3;
+        x += (int)TCP_OOO_SMALL_N;
     }
+    const uint16_t node = (uint16_t)x;
     volatile_fast_copy(tcp_ooo_data(node), data + (s - seq), n_len);
     s_ooo_seq[node]  = s;
     s_ooo_len[node]  = (uint16_t)n_len;
@@ -1583,9 +1559,8 @@ static int tcp_ooo_insert(tcp_priv_t *priv, uint32_t seq,
     if (prev == TCP_OOO_NONE) priv->ooo_head = node; else s_ooo_next[prev] = node;
     priv->ooo_bytes += nbytes;
     priv->ooo_count++;
-    s_ooo_used += nbytes;
-    if (s_ooo_used > g_tcp_ooo_pool_peak) g_tcp_ooo_pool_peak = s_ooo_used;
-    smp_spin_unlock(&s_ooo_lock);
+    const uint32_t used = __atomic_add_fetch(&s_ooo_used, nbytes, __ATOMIC_RELAXED);
+    if (used > g_tcp_ooo_pool_peak) g_tcp_ooo_pool_peak = used;
     return 1;
 }
 
@@ -1613,7 +1588,7 @@ static void tcp_ooo_sweep(unsigned core)
  * ===============================================================*/
 void tcp_ooo_pool_stats(uint32_t *used, uint32_t *total, uint32_t *peak)
 {
-    if (used)  *used  = s_ooo_used;
+    if (used)  *used  = own_used(s_ooo_own, TCP_OOO_SMALL_N) * TCP_OOO_SMALL_BYTES + own_used(s_ooo_own + TCP_OOO_SMALL_N, TCP_OOO_BIG_N) * TCP_OOO_BIG_BYTES;
     if (total) *total = TCP_OOO_SMALL_N * TCP_OOO_SMALL_BYTES + TCP_OOO_BIG_N * TCP_OOO_BIG_BYTES;
     if (peak)  *peak  = g_tcp_ooo_pool_peak;
 }
@@ -5165,7 +5140,7 @@ static void tcp_priv_init(tcp_priv_t *priv, unsigned core)
     priv->fr_gen_short        = 0;
     priv->rx_read       = 0;
     priv->rx_count      = 0;
-    if (priv->rx_buf == NULL) priv->rx_buf = tcp_rxpool_get();   /* ufs: 共有の塊を借りる(表から外すときに返す)*/
+    if (priv->rx_buf == NULL) priv->rx_buf = tcp_rxpool_get(core);   /* ufs: 共有の塊を借りる(表から外すときに返す)*/
     priv->xr_buf        = NULL;
     priv->xr_mask       = 0;
     priv->xr_w          = NULL;
@@ -7106,7 +7081,6 @@ int tcp_listen(uint16_t port, netif_t *ctx)
     smp_spin_lock(&s_listener_lock);
     for (unsigned i = 0; i < TCP_LISTENER_TOTAL; i++) {
         if (!s_listeners[i].in_use) {
-            s_listeners[i].in_use       = 1;
             s_listeners[i].port         = port;
             s_listeners[i].bound_ctx    = ctx;
             s_listeners[i].accept_conn  = NULL;
@@ -7116,6 +7090,7 @@ int tcp_listen(uint16_t port, netif_t *ctx)
                 s_listeners[i].pending_estab[p] = 0;
                 s_listeners[i].pending[p].state = TCP_CLOSED;
             }
+            __atomic_store_n(&s_listeners[i].in_use, 1, __ATOMIC_RELEASE);   /* 最後に(書きかけで止まったら、空きのまま)*/
             smp_spin_unlock(&s_listener_lock);
             return (int)i;
         }
@@ -7428,12 +7403,13 @@ void tcp_backlog_service(void)
  *
  * 引数:
  *   listener - リッスンハンドル
+ *   conn     - tcp_accept_begin() で置いた受け皿
  * 戻り値:
  *   1=接続確立、0=まだ、-1=エラー
  * コール元:
  *   nvmet_admin_job_step(), nvmet_io_job_step_impl()
  * ===============================================================*/
-int tcp_accept_ready_poll(int listener)
+int tcp_accept_ready_poll(int listener, tcp_conn_t *conn)
 {
     /* ここでは NIC を見ない(段階 29.5e)。受信と時間で進む処理は、コアの巡回が毎周 tcp_poll() で行う。前はここでも 1 回まわしていて、
      * コア 0 も受信するようにしたら、届いた分の処理が受け付けのジョブの step に入った(SMB の step が最大 123 us、50 us 超えが 5,595 回)*/
@@ -7447,9 +7423,15 @@ int tcp_accept_ready_poll(int listener)
     (void)tcp_backlog_handoff(l, smp_core_index());
     smp_spin_lock(&s_listener_lock);
     int ready = l->accept_ready;
-    if (ready) {
+    if (l->accept_conn != conn) {
+        /* 呼び手のジョブのコアが、受け皿を置く前か、受け取った直後に止まり、ほかのコアで続いている(段階 29.6d)。接続が入って
+         * いれば受け取ったもの、無ければ置き直す。前は受け皿の無いまま待ち続けた */
+        ready = conn->state != TCP_CLOSED;
         l->accept_ready = 0;
-        l->accept_conn  = NULL;
+        if (!ready) l->accept_conn = conn;
+    } else if (ready) {
+        __atomic_store_n(&l->accept_conn, NULL, __ATOMIC_RELEASE);   /* この順なら、間で止まっても上の形になる */
+        l->accept_ready = 0;
     }
     smp_spin_unlock(&s_listener_lock);
     return ready;
@@ -8432,10 +8414,8 @@ void tcp_input_addr(const uint8_t *pkt, uint16_t len,
                 if (tcp_seq_gt(nseq, conn->rcv_seq)) break;          /* まだ穴がある */
                 ack_now_req = 1;   /* 穴が埋まった: すぐ ACK を返す(RFC 5681 4.2)*/
                 if (!tcp_seq_lt(conn->rcv_seq, nend)) {              /* 全部受け取り済み */
-                    smp_spin_lock(&s_ooo_lock);
                     priv->ooo_head = s_ooo_next[n];
-                    tcp_ooo_node_free_locked(priv, n);
-                    smp_spin_unlock(&s_ooo_lock);
+                    tcp_ooo_node_free(priv, n);
                     continue;
                 }
                 uint32_t off = conn->rcv_seq - nseq;
@@ -8444,10 +8424,8 @@ void tcp_input_addr(const uint8_t *pkt, uint16_t len,
                 if (!priv->recv_upcall && nlen > free_space) break;  /* 読まれるのを待つ */
                 tcp_deliver_data(priv, tcp_ooo_data(n) + off, nlen);
                 conn->rcv_seq += nlen;
-                smp_spin_lock(&s_ooo_lock);
                 priv->ooo_head = s_ooo_next[n];
-                tcp_ooo_node_free_locked(priv, n);
-                smp_spin_unlock(&s_ooo_lock);
+                tcp_ooo_node_free(priv, n);
                 if (priv->sack_tx_count) tcp_sack_tx_trim(priv, conn->rcv_seq);
             }
         } else if (seq == conn->rcv_seq) {
@@ -8634,7 +8612,7 @@ void tcp_tickle_service(void)
         tcp_tickle_t t;
         smp_spin_lock(&s_tickle_lock);
         const uint32_t n = g_tcp_tickle_n;
-        if (n != 0u) { t = s_tickle[n - 1u]; g_tcp_tickle_n = n - 1u; }
+        if (n != 0u) { t = s_tickle[n - 1u]; __atomic_store_n(&g_tcp_tickle_n, n - 1u, __ATOMIC_RELEASE); }
         smp_spin_unlock(&s_tickle_lock);
         if (n == 0u) return;
         netif_t *prev = g_active_ctx;
@@ -8647,6 +8625,7 @@ unsigned tcp_core_abandon(unsigned d)
 {
     if (d >= smp_ncores()) return 0;   /* 0 も(段階 12: プロトコルのコアの停止。クライアントとして張った接続)*/
     smp_spin_lock(&s_listener_lock);
+    __atomic_or_fetch(&s_aband, smp_bit(d), __ATOMIC_ACQ_REL);   /* ここからは listener_fix に d の表を触らせない */
     for (unsigned li = 0; li < TCP_LISTENER_TOTAL; li++) {
         tcp_listener_slot_t *l = &s_listeners[li];
         if (!l->in_use) continue;
@@ -8666,18 +8645,43 @@ unsigned tcp_core_abandon(unsigned d)
         if (c != NULL) {
             if (c->state != TCP_CLOSED && c->state != TCP_TIME_WAIT && !g_tcp_no_tickle) {
                 smp_spin_lock(&s_tickle_lock);
-                if (g_tcp_tickle_n < TCP_MAX_CONNS)
-                    s_tickle[g_tcp_tickle_n++] = (tcp_tickle_t){ .l = *(const netaddr_t *)&c->local_ip, .r = *(const netaddr_t *)&c->remote_ip, .lp = c->local_port, .rp = c->remote_port };
+                const uint32_t tn = g_tcp_tickle_n;
+                if (tn < TCP_MAX_CONNS) {
+                    s_tickle[tn] = (tcp_tickle_t){ .l = *(const netaddr_t *)&c->local_ip, .r = *(const netaddr_t *)&c->remote_ip, .lp = c->local_port, .rp = c->remote_port };
+                    __atomic_store_n(&g_tcp_tickle_n, tn + 1u, __ATOMIC_RELEASE);
+                }
                 smp_spin_unlock(&s_tickle_lock);
             }
             c->state = TCP_CLOSED;
             n++;
         }
-        tcp_slot_clear(d, i);
+        s_conns[d][i] = NULL;
+        s_privp[d][i] = NULL;
     }
+    /* 止まったコアは、表・ハッシュの鎖・順序外の列を書きかけていたかもしれない。1 つずつ外さず、コアごとの表はまとめて空にし、
+     * 共有の置き場は持ち主の名前で探して返す(段階 29.6d。前は枠を借りてから表に入れるまでの間に止まると、その枠を失った)*/
+    __builtin_memset(s_hhead[d], 0, sizeof(s_hhead[0]));
+    __builtin_memset(s_hnext[d], 0, sizeof(s_hnext[0]));
+    __builtin_memset(s_slot_rss[d], 0, sizeof(s_slot_rss[0]));
+    __builtin_memset(s_busy[d], 0, sizeof(s_busy[0]));
+    __builtin_memset(s_ackdef[d], 0, sizeof(s_ackdef[0]));
+    net_rss_core_lost(d);
+    for (uint32_t i = 0; i < TCP_PRIV_N; i++) {
+        if (s_priv_own[i] != (uint8_t)(d + 1u)) continue;
+        tcp_priv_t *const p = &s_priv_pool[i];
+        p->rx_buf = p->xr_buf = NULL;
+        p->ooo_head = TCP_OOO_NONE;
+        p->ooo_bytes = 0;
+        p->ooo_count = 0;
+    }
+    (void)own_sweep(s_ooo_own, TCP_OOO_NODES, d);
+    (void)own_sweep(s_rxpool_own, TCP_RXPOOL_N, d);
+    (void)own_sweep(s_priv_own, TCP_PRIV_N, d);
+    { uint32_t u = 0; tcp_ooo_pool_stats(&u, NULL, NULL); __atomic_store_n(&s_ooo_used, u, __ATOMIC_RELAXED); }   /* 目安を合わせ直す */
     s_high[d] = 0;
     s_ack_deferred_any[d] = 0;
     s_backlog_estab_cnt[d] = 0;
+    __atomic_and_fetch(&s_aband, ~smp_bit(d), __ATOMIC_ACQ_REL);   /* d の表は空になった(listener_fix が見ても何も無い)*/
     return n;
 }
 
@@ -8695,14 +8699,55 @@ unsigned tcp_core_rxq_abort(unsigned d)
     return n;
 }
 
-/* 試験(`netstop <コア> lock`): 受け付けの表のロックを取ったまま、このコアを止める(ほかのコアはそのロックを待って、
- * 持ち主が止まったのを見てコントローラの障害にする。smp_lock_wait())。 */
-void tcp_test_stop_holding_lock(void)
+/* ---- 止まったコアからロックを取り上げたときの直し(段階 29.6d、smplock.c)---- */
+static void tw_fix(void)   /* 項目は最後に in_use を立てる。数だけ数え直す */
 {
-    smp_spin_lock(&s_listener_lock);
-    uart_printf("[試験] core%u が受け付けの表のロックを取ったまま止まる\n", smp_core_index());
-    smp_core_halt(smp_core_index());
-    for (;;) __builtin_ia32_pause();
+    uint32_t n = 0;
+    for (unsigned i = 0; i < TCP_TIMEWAIT_TOTAL; i++) n += s_timewait[i].in_use != 0;
+    __atomic_store_n(&s_timewait_n, n, __ATOMIC_RELEASE);
+}
+static void syn_defer_fix(void)
+{
+    uint32_t n = 0;
+    for (unsigned i = 0; i < TCP_SYN_DEFER_N; i++) n += s_syn_defer[i].used != 0;
+    __atomic_store_n(&g_tcp_syn_deferred, n, __ATOMIC_RELEASE);
+}
+static int conn_listed(const tcp_conn_t *c)
+{
+    const unsigned core = c->owner_core;
+    for (unsigned i = 0; core < smp_ncores() && i < TCP_MAX_CONNS; i++) if (s_conns[core][i] == c) return 1;
+    return 0;
+}
+/* 待ち受けの表。止まったコアの接続は、この後 tcp_core_abandon() がまとめて捨てる。ここで直すのは、ほかのコアが見る 2 つだけ:
+ *   - 待ち行列の枠に使用中の印が無いのに、止まったコアの接続の表が指している(SYN を受けている途中)。ほかのコアがその枠を使うと、
+ *     後で捨てるときに生きている接続を消すので、表から外す
+ *   - 受け皿に接続を写しかけていて、どのコアの表にも載っていない(引き渡しの途中)。空の受け皿に戻す */
+static void listener_fix(void)
+{
+    const uint64_t ab = __atomic_load_n(&s_aband, __ATOMIC_ACQUIRE);
+    for (unsigned d = 0; d < smp_ncores(); d++) {
+        if (!smp_core_halted(d) || (ab & smp_bit(d))) continue;
+        for (unsigned i = 0; i < TCP_MAX_CONNS; i++) {
+            const tcp_conn_t *const c = s_conns[d][i];
+            if (c == NULL || (const uint8_t *)c < (const uint8_t *)s_listeners || (const uint8_t *)c >= (const uint8_t *)(s_listeners + TCP_LISTENER_TOTAL)) continue;
+            const tcp_listener_slot_t *const l = &s_listeners[((const uint8_t *)c - (const uint8_t *)s_listeners) / sizeof(*l)];
+            const int p = tcp_backlog_index_of(l, c);
+            if (p >= 0 && !l->pending_used[p]) s_conns[d][i] = NULL;
+        }
+    }
+    for (unsigned li = 0; li < TCP_LISTENER_TOTAL; li++) {
+        tcp_listener_slot_t *const l = &s_listeners[li];
+        tcp_conn_t *const a = l->accept_conn;
+        if (l->in_use && a != NULL && a->state != TCP_CLOSED && !conn_listed(a)) { a->state = TCP_CLOSED; l->accept_ready = 0; }
+    }
+}
+void tcp_locks(void)
+{
+    smp_lock_reg(&s_timewait_lock, "timewait", tw_fix);
+    smp_lock_reg(&s_listener_lock, "listener", listener_fix);
+    smp_lock_reg(&s_tcp_secret_lock, "tcpsecret", NULL);      /* 出来上がりの印を最後に立てる */
+    smp_lock_reg(&s_syn_defer_lock, "syndefer", syn_defer_fix);
+    smp_lock_reg(&s_tickle_lock, "tickle", NULL);             /* 数を最後に変える */
 }
 
 /* コアごとの大きい表を切り分ける(段階 29.2。起動時に 1 度)*/
@@ -8718,4 +8763,88 @@ void tcp_cmem(cmem_t *m)
     CMEM(m, s_listeners, (size_t)TCP_MAX_LISTENERS * n, "tcp 待ち受け");
     CMEM(m, s_async_mlx5_overflow, n, "tcp 非同期送信の予備");
     CMEM(m, s_seg_bufs, n, "tcp 送信のヘッダとデータの置き場");
+}
+
+/* ---- 自己検査(`lktest`、段階 29.6d)----
+ * ロックを持つ操作を 1 つずつ行う。接続は作り物(IP は 10.9.x.x。送信はしない)*/
+static int lk_put(int li, unsigned p)   /* 待ち行列の枠 p に、確立した接続を 1 本置く(tcp_input_listen() がすることの写し)*/
+{
+    const unsigned core = smp_core_index();
+    const int slot = tcp_find_free_slot();
+    tcp_priv_t *const pr = slot < 0 ? NULL : tcp_slot_take(core, (unsigned)slot);
+    if (pr == NULL) return -1;
+    tcp_listener_slot_t *const l = &s_listeners[li];
+    tcp_conn_t *const c = &l->pending[p];
+    pr->rx_buf = tcp_rxpool_get(core);
+    c->local_ip = netaddr_v4(0x0A090001u);
+    c->remote_ip = netaddr_v4(0x0A090100u + p + core * 32u);
+    c->remote_port = (uint16_t)(1000u + p);
+    c->local_port = l->port;
+    c->owner_core = core;
+    c->state = TCP_ESTABLISHED;
+    tcp_slot_set(core, (unsigned)slot, c);
+    l->pending_since[p] = timer_now();
+    l->pending_estab[p] = 1;
+    l->pending_used[p] = 1;
+    __atomic_add_fetch(&s_backlog_estab_cnt[core], 1u, __ATOMIC_ACQ_REL);
+    return 0;
+}
+int tcp_lktest(int op, int li, tcp_conn_t *c, unsigned n)
+{
+    const netaddr_t a = netaddr_v4(0x0A090001u), b = netaddr_v4(0x0A090100u + n);
+    uint8_t syn[20] = { 0 };
+    tcp_listener_slot_t *const l = li >= 0 ? &s_listeners[li] : NULL;
+    switch (op) {
+    case 0: tcp_timewait_register(&a, 2049, &b, 1000, 1, 0, 0); return 0;
+    case 1: return tcp_timewait_find(&b, 1000, 2049, &a, NULL);
+    case 2: tcp_timewait_restart(&b, 1000, 2049, &a); return 0;
+    case 3: s_timewait_reaped = 0; tcp_timewait_reap(timer_now() + 61000000000ull); return (int)s_timewait_n;
+    case 4: return tcp_listen((uint16_t)n, NULL);
+    case 5: tcp_unlisten(li); return 0;
+    case 6: tcp_accept_begin(li, c); return 0;
+    case 7: return tcp_accept_cancel(li, c);
+    case 8: return tcp_backlog_handoff(l, smp_core_index());
+    case 9: return tcp_accept_ready_poll(li, c);
+    case 10: for (unsigned p = 0; p < TCP_BACKLOG; p++) if (l->pending_used[p] && l->pending[p].owner_core == smp_core_index()) l->pending[p].state = TCP_CLOSED;
+             tcp_backlog_reap(); return 0;
+    case 11: wr16be(syn + TCP_OFF_SRC_PORT, 3000); syn[TCP_OFF_DATA_OFFSET] = 0x50;
+             return tcp_input_listen(smp_core_index(), syn, 20, 20, &b, &a, 3000, l->port);   /* ロックを空けた所で止めて使う(SYN|ACK は偽の NIC が捨てる)*/
+    case 12: tcp_syn_defer(1, syn, 20, &b, &a); return 0;
+    case 13: tcp_syn_defer_service(); return 0;
+    case 14: tcp_tickle_service(); return 0;
+    case 15: s_tcp_secret_ready = 0; tcp_secret_init(); return s_tcp_secret_ready;
+    case 16: return lk_put(li, n);
+    case 17: for (unsigned i = 0; i < TCP_SYN_DEFER_N; i++) s_syn_defer[i].used = 0; g_tcp_syn_deferred = 0; g_tcp_tickle_n = 0; return 0;
+    default: return -1;
+    }
+}
+/* 食い違いの数。core < コアの数なら、そのコアの分が空かも見る */
+unsigned tcp_check(unsigned core)
+{
+    unsigned bad = 0, np = 0, nr = 0, n = 0;
+    for (unsigned li = 0; li < TCP_LISTENER_TOTAL; li++) {
+        const tcp_listener_slot_t *const l = &s_listeners[li];
+        if (!l->in_use) continue;
+        for (unsigned p = 0; p < TCP_BACKLOG; p++) bad += l->pending_used[p] && !conn_listed(&l->pending[p]);
+        bad += l->accept_conn != NULL && l->accept_conn->state != TCP_CLOSED && !conn_listed(l->accept_conn);
+    }
+    for (unsigned c = 0; c < smp_ncores(); c++)
+        for (unsigned i = 0; i < TCP_MAX_CONNS; i++) {
+            const tcp_priv_t *const p = s_privp[c][i];
+            const tcp_conn_t *const k = s_conns[c][i];
+            if (c == core) bad += p != NULL || k != NULL;
+            if (p != NULL) { np++; nr += p->rx_buf != NULL; bad += s_priv_own[p - s_priv_pool] != (uint8_t)(c + 1u); }
+            if (k != NULL && (const uint8_t *)k >= (const uint8_t *)s_listeners && (const uint8_t *)k < (const uint8_t *)(s_listeners + TCP_LISTENER_TOTAL)) {
+                const tcp_listener_slot_t *const l = &s_listeners[((const uint8_t *)k - (const uint8_t *)s_listeners) / sizeof(*l)];
+                const int x = tcp_backlog_index_of(l, k);
+                bad += x < 0 || !l->pending_used[x] || k->state == TCP_CLOSED;
+            }
+        }
+    bad += np != own_used(s_priv_own, TCP_PRIV_N);
+    bad += nr != own_used(s_rxpool_own, TCP_RXPOOL_N);
+    for (unsigned i = 0; i < TCP_TIMEWAIT_TOTAL; i++) n += s_timewait[i].in_use != 0;
+    bad += n != s_timewait_n;
+    n = 0;
+    for (unsigned i = 0; i < TCP_SYN_DEFER_N; i++) n += s_syn_defer[i].used != 0;
+    return bad + (n != g_tcp_syn_deferred);
 }

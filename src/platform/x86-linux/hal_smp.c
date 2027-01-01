@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "smp.h"
 #include "timer.h"
 #include "job.h"
@@ -126,6 +129,7 @@ int smp_cores_init(void)
     }
     if (n == 0) return -1;
     g_smp_ncores = n;
+    smp_locks_init();
     uart_printf("[コア] %u 個を使う(CPU", n);
     for (unsigned i = 0; i < n; i++) uart_printf(" %u", s_cpu[i]);
     uart_printf(")%s\n", n < SMP_MIN_CORES ? "。約束する下限の 4 個より少ない" : "");
@@ -376,6 +380,7 @@ int smp_core_progress(unsigned core, uint64_t *hb)
  *   osal_core_halt()(fs_node.c の引き継ぎ・試験の止め)
  * ===============================================================*/
 #include <signal.h>
+#include <ucontext.h>
 #include <setjmp.h>
 static volatile uint64_t s_halted;
 /* 段階 12: 戻す。止めたスレッドはハンドラの中で s_resume を待ち、立ったらループの頭(s_rejoin。sigsetjmp で覚えた)へ跳ぶ。
@@ -383,15 +388,15 @@ static volatile uint64_t s_halted;
 sigjmp_buf               g_smp_rejoin[SMP_MAX_CORES];
 volatile int             g_smp_rejoin_ok[SMP_MAX_CORES];
 static volatile int      s_resume[SMP_MAX_CORES];
-static void halt_handler(int sig)
+static void halt_here(void)
 {
-    (void)sig;
     const unsigned c = smp_core_index();
     __atomic_or_fetch(&s_halted, smp_bit(c), __ATOMIC_ACQ_REL);
     for (;;) {
         if (c < smp_ncores() && __atomic_load_n(&s_resume[c], __ATOMIC_ACQUIRE) && g_smp_rejoin_ok[c]) {
             __atomic_store_n(&s_resume[c], 0, __ATOMIC_RELEASE);
             job_core_rejoin(c);
+            g_smp_lock_gen[c] += 256u;   /* 止まる前に取ったロックの語と区別する */
             __atomic_and_fetch(&s_halted, ~smp_bit(c), __ATOMIC_ACQ_REL);
             siglongjmp(g_smp_rejoin[c], 1);
         }
@@ -399,9 +404,13 @@ static void halt_handler(int sig)
     }
 }
 
+static void halt_handler(int sig) { (void)sig; halt_here(); }
+
 int smp_core_resume(unsigned core)
 {
     if (core >= smp_ncores() || !(__atomic_load_n(&s_halted, __ATOMIC_ACQUIRE) & smp_bit(core)) || !g_smp_rejoin_ok[core]) return -1;
+    (void)smp_locks_recover(core);   /* 誰も取りに来なかったロックも空けてから戻す */
+    if (smp_locks_held(core) != 0u) return -1;   /* 専用の引き継ぎがまだ */
     __atomic_store_n(&s_resume[core], 1, __ATOMIC_RELEASE);
     for (unsigned i = 0; i < 1000u; i++) {
         if (!(__atomic_load_n(&s_halted, __ATOMIC_ACQUIRE) & smp_bit(core))) return 0;
@@ -432,49 +441,77 @@ void smp_core_halt(unsigned core)
 }
 int smp_core_halted(unsigned core) { return core < smp_ncores() && (__atomic_load_n(&s_halted, __ATOMIC_ACQUIRE) & smp_bit(core)) != 0; }
 
-/*=================================================================
- * smp_spin_lock() の遅い道: ロックが空くまで待つ(段階 12)。持ち主のコアが止められている、または
- * `g_smp_lock_dead_ms` 待っても空かないときは、コントローラの障害として止まる(ロックが守る表は途中の形かもしれず、
- * ほかのコアで作り直す仕組みは持たない。製品では相手のコントローラへの切り替えに任せる)。
- * 引数:
- *   lock - ロックの語(持ち主のコア + 1、0 = 空き)
- *   me   - 自分のコア + 1
- * コール元:
- *   smp_spin_lock()
- * ===============================================================*/
-#include "uart.h"
-#include "osal.h"
-volatile uint32_t g_smp_lock_dead_ms = 3000u;   /* FW のコマンド 1 つの上限(2 秒)より長く */
-void smp_lock_wait(smp_spinlock_t *lock, uint32_t me)
+/* ロックの登録(段階 29.6d)。ロックを持つ部品は、自分のロックと直し方を登録する関数をここに並べる */
+void smp_locks_init(void)
 {
-    uint64_t start = 0;
-    uint32_t spins = 0;
-    for (;;) {
-        uint32_t exp = 0u;
-        if (__atomic_load_n(lock, __ATOMIC_RELAXED) == 0u &&
-            __atomic_compare_exchange_n(lock, &exp, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
-        __builtin_ia32_pause();
-        if (++spins < 4096u) continue;
-        spins = 0;
-        const uint32_t own = __atomic_load_n(lock, __ATOMIC_RELAXED);
-        if (own == 0u) continue;
-        if (start == 0u) start = timer_now();
-        const int halted = own <= smp_ncores() && smp_core_halted(own - 1u);
-        if (halted || timeout_ms(start, g_smp_lock_dead_ms)) {
-            /* 書き出しのロック自体を止まったコアが持っていると、uart_printf の中で同じスレッドが再びここへ来る。そのときは直に書いて
-             * 止まる。ほかのコアが同時に見つけたときは、最初のコアが止め終えるのを待つ(DMA を止める前に abort しない)。 */
-            static __thread int t_in;
-            static volatile uint32_t s_rep;
-            if (t_in) {
-                static const char m[] = "\n[コントローラの障害] 書き出しのロックも止まったコアが持っている\n";
-                (void)!write(2, m, sizeof(m) - 1u);
-                abort();
-            }
-            if (__atomic_fetch_add(&s_rep, 1u, __ATOMIC_ACQ_REL) != 0u) for (;;) usleep(100000);
-            t_in = 1;
-            uart_printf("\n[コントローラの障害] core%u がロック %p を持ったまま%s(待った core%u)\n",
-                        own - 1u, (void *)lock, halted ? "止まった" : "空けない", me - 1u);
-            osal_panic("ロックを持ったまま止まったコアがある(相手のコントローラへ切り替える)");
-        }
+    extern void uart_locks(void), osal_locks(void), blk_emul_locks(void), job_locks(void), netif_locks(void), tcp_locks(void), ipfrag_locks(void),
+        ipv6_locks(void), pmtu_locks(void), mlx5_locks(void), mlx5_qp_locks(void), fs_locks(void);
+    uart_locks(); osal_locks(); blk_emul_locks(); job_locks(); netif_locks(); tcp_locks(); ipfrag_locks(); ipv6_locks(); pmtu_locks();
+    mlx5_locks(); mlx5_qp_locks(); fs_locks();   /* UDP の待ち行列は、置き場を受け取った所で登録する(udp_cmem)*/
+}
+
+/*=================================================================
+ * 試験: ロックを取ったコアを、取ってから n 命令進んだ所で止める(段階 29.6d)。
+ *
+ * ロックを取った直後にプロセッサの 1 命令ずつの割り込み(TF。Linux では SIGTRAP)を入れ、1 命令ごとにロックの語を見る。自分の
+ * ものの間だけ数え、n 個目で止まる。**作り方を変えずに、中の全部の命令の間で止められる**(手で置いた点は、置き忘れた所を見ない)。
+ * n 個目より前にロックが空いたら、once でなければ半分の n で次に取ったときに止める(必ず中で止まる)。
+ * ===============================================================*/
+static struct { smp_spinlock_t *lk; void (*fn)(void); uint32_t word, n, k; unsigned core; int once; volatile int st; } s_sp;
+static void trap_handler(int sig, siginfo_t *si, void *ucv)
+{
+    (void)sig; (void)si;
+    ucontext_t *const uc = (ucontext_t *)ucv;
+    if (s_sp.st != 2 || t_core_index != s_sp.core) { uc->uc_mcontext.gregs[REG_EFL] &= ~0x100ll; return; }
+    if (*s_sp.lk != s_sp.word) {   /* 空けた */
+        uc->uc_mcontext.gregs[REG_EFL] &= ~0x100ll;
+        if (s_sp.once) { s_sp.st = 3; if (s_sp.once == 2 && s_sp.fn) s_sp.fn(); return; }   /* 2 = 空けた直後でも試験が跳んで戻る */
+        s_sp.n = s_sp.k / 2u + 1u;
+        s_sp.st = 1;
+        g_smp_lk_stop = s_sp.lk;
+        return;
     }
+    if (++s_sp.k < s_sp.n) return;
+    s_sp.st = 4;
+    if (s_sp.fn) s_sp.fn();   /* 試験が跳んで戻る */
+    halt_here();
+}
+
+__attribute__((noinline)) void smp_lk_stop_hit(smp_spinlock_t *lock, uint32_t me)
+{
+    if (s_sp.st != 1 || lock != s_sp.lk || t_core_index != s_sp.core) return;
+    g_smp_lk_stop = NULL;
+    s_sp.word = me;
+    s_sp.k = 0;
+    s_sp.st = 2;
+    __asm__ volatile("lea -128(%%rsp), %%rsp; pushfq; orq $0x100, (%%rsp); popfq; lea 128(%%rsp), %%rsp" ::: "cc", "memory");
+}
+
+int smp_lk_stop_at(smp_spinlock_t *lock, unsigned core, uint32_t n, int once, void (*fn)(void))
+{
+    static int s_inst;
+    g_smp_lk_stop = NULL;
+    const int was = s_sp.st;
+    s_sp.st = 0;
+    if (lock == NULL) return was;
+    if (!s_inst) {
+        struct sigaction sa;
+        __builtin_memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = trap_handler;
+        sa.sa_flags = SA_SIGINFO;
+        sigaction(SIGTRAP, &sa, 0);
+        s_inst = 1;
+    }
+    s_sp.lk = lock; s_sp.core = core; s_sp.n = n ? n : 1u; s_sp.once = once; s_sp.fn = fn; s_sp.k = 0;
+    __atomic_store_n(&s_sp.st, 1, __ATOMIC_RELEASE);
+    g_smp_lk_stop = lock;
+    return 0;
+}
+uint32_t smp_lk_stop_count(void) { return s_sp.k; }
+
+/* 自己検査: コア c が止まったことにする / 戻したことにする(スレッドは止めない)*/
+void smp_test_halted(unsigned c, int on)
+{
+    if (on) __atomic_or_fetch(&s_halted, smp_bit(c), __ATOMIC_ACQ_REL);
+    else { g_smp_lock_gen[c] += 256u; __atomic_and_fetch(&s_halted, ~smp_bit(c), __ATOMIC_ACQ_REL); }
 }

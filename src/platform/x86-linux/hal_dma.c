@@ -180,3 +180,13 @@ uint64_t mlx5_dma_addr(const volatile void *cpu_ptr)
     uart_printf("[hal_dma] mlx5_dma_addr: 未マップ領域のポインタ %p\n", (void *)cpu_ptr);
     return (uint64_t)p;
 }
+
+/* 自己検査(`lktest`): NIC なしで mlx5_dma_addr() を通す */
+void hal_dma_lktest(uintptr_t va, size_t n)
+{
+    if (s_nregions != 0) return;
+    s_regions[0].va_start = va;
+    s_regions[0].va_end = va + n;
+    s_regions[0].iova_start = DMA_IOVA_BASE;
+    s_nregions = 1;
+}

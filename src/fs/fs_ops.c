@@ -3606,9 +3606,11 @@ static job_result_t node_job_step(job_t *self)
 /* ノードのコアを決め、ジョブを用意する(FS を載せる前に)。載っている FS があれば、その FS と同じコア */
 static int node_job_ready(fs_core_t *cr, unsigned core)
 {
-    if (!fs_core_active(cr) && (cr->job == NULL || cr->core != core)) {
+    /* 作ってから cr->job に書くまでの間に止まったコアの分があれば、それを使う(2 つ作ると、同じ組を 2 つのジョブが進める。段階 29.6d)*/
+    if (cr->job == NULL) cr->job = job_find(node_job_step, cr);
+    if (!fs_core_active(cr)) {   /* コアの番号を書いてから付け替えるまでの間に止まっていても、もう 1 度行えば揃う */
         __atomic_store_n(&cr->core, core, __ATOMIC_RELEASE);
-        if (cr->job) job_pin_to_core(cr->job, core);
+        if (cr->job && cr->job->pinned_core != (int)core) job_pin_to_core(cr->job, core);
     }
     if (cr->job == NULL) {
         job_t *j = job_spawn(node_job_step, cr, "fs-node");
@@ -3976,6 +3978,25 @@ void fs_nodes_prepare(void)
     }
 }
 
+void fs_boot_post(fs_boot_t *b)
+{
+    const uint32_t x = (uint32_t)(b->fs->use - b->fs->cr->use);
+    __atomic_fetch_or(&b->fs->cr->boot[x / 64u], 1ull << (x & 63u), __ATOMIC_ACQ_REL);
+}
+int fs_boot_posted(const fs_boot_t *b)
+{
+    const uint32_t x = (uint32_t)(b->fs->use - b->fs->cr->use);
+    return (b->fs->cr->boot[x / 64u] >> (x & 63u)) & 1u;
+}
+void fs_boot_cancel(fs_boot_t *b)
+{
+    const uint32_t x = (uint32_t)(b->fs->use - b->fs->cr->use);
+    __atomic_fetch_and(&b->fs->cr->boot[x / 64u], ~(1ull << (x & 63u)), __ATOMIC_ACQ_REL);
+    b->busy = b->arm = 0;
+}
+/* s_job_lock: 置き場とジョブの用意は、途中で止まっても、次に頼むコアが初めから行えば揃う(fs_core_init・node_job_ready)*/
+void fs_ops_locks(void) { smp_lock_reg(&s_job_lock, "fs-job", NULL); }
+
 /* mount を始める(ノード 0・参加・引き継ぎ・スナップショット)。fs_t を消すのは 1 step では長い(3 ノードの参加で 166 us)ので、
  * 載せるコアのノードのジョブが 16 KiB ずつ消してから mount_on_node を呼ぶ(段階 17.1d でノードのジョブの中に入れた。前は FS ごとに
  * 小さなジョブを作っていて、引き継ぐ FS が多いとジョブの表が足りない)。載せた後の失敗は cb で知らせる */
@@ -3999,9 +4020,8 @@ static int boot_start(fs_sh_t *sh, fs_t *fs, fs_boot_t *b, uint32_t node, unsign
     if (r == 0) {
         nodes_ready();
         b->core = cr->core;
-        b->busy = 1;
-        const uint32_t x = (uint32_t)(fs->use - fs->cr->use);
-        __atomic_fetch_or(&cr->boot[x / 64u], 1ull << (x & 63u), __ATOMIC_ACQ_REL);
+        __atomic_store_n(&b->busy, 1, __ATOMIC_RELEASE);
+        fs_boot_post(b);
     }
     smp_spin_unlock(&s_job_lock);
     return r;
@@ -4012,6 +4032,7 @@ static int boot_step(fs_core_t *cr, uint32_t x)
 {
     fs_boot_t *b = x < FS_SHS ? &g_fs_sh[x].boot[fs_cn_node(&g_fs_sh[x], (uint32_t)(cr - g_fs_core))] : &s_sboot[x - FS_SHS];
     fs_t *fs = b->fs;
+    b->arm = 0;   /* 受け取った(part_fix)*/
     if (fs->jon) return 0;   /* 前の mount がまだ資源を返している(同じジョブが返し終える)*/
     if (b->off < sizeof(fs_t)) {
         size_t n = sizeof(fs_t) - b->off;

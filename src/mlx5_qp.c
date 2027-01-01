@@ -1021,3 +1021,6 @@ int mlx5_qp_post_rdma_sig(mlx5_dev_t *dev, mlx5_qp_t *qp, int idx, int mode, vol
     mlx5_qp_ring_sq(dev, qp, (volatile uint8_t *)(uintptr_t)mlx5_qp_dbr_addr(dev, qp), pc, last);
     return 0;
 }
+
+/* 送信の位置(sq_pc)は WQE を書き終えてから進める。知らせる前に止まったものは、次の送信が書き直すか、一緒に知らせる */
+void mlx5_qp_locks(void) { smp_lock_reg(&s_ud_send_lock, "ud-send", NULL); }

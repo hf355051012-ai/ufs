@@ -611,12 +611,12 @@ tcpq_conn_t *tcpq_accept_n(int l, volatile uint64_t *nw, uint64_t nb, size_t str
         }
         __builtin_memset(&q->tcp, 0, sizeof(q->tcp));
         q->st = TQ_ARMED;
+        L->armed = q;   /* 先に覚える: この間で止まっても、下の tcp_accept_ready_poll() が置き直す(段階 29.6d)*/
         tcp_accept_begin(L->tl, &q->tcp);
-        L->armed = q;
     }
     if (L->t_check != 0u && get_us_from(L->t_check) < TCPQ_ACCEPT_US) return NULL;
     L->t_check = timer_now();
-    if (!tcp_accept_ready_poll(L->tl)) return NULL;
+    if (!tcp_accept_ready_poll(L->tl, &L->armed->tcp)) return NULL;
     tcpq_conn_t *q = L->armed;
     L->armed = NULL;
     /* 段階 12: 受けた網のコアが止まって引き継がれていれば、引き継いだコアに持たせる(TCP の接続は捨てられて CLOSED なので、

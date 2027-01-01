@@ -47,21 +47,53 @@ void sim_delay_tick(void);
 
 typedef volatile uint32_t smp_spinlock_t;
 
-/* ufs(段階 12、2026-12-12): ロックの語に**持ち主のコア + 1** を書く(0 = 空き)。網のコアが止まっても、ほかのコアが
- * 引き継げるのはロックの外で止まったときだけ(ロックが守る表を作り直す仕組みは持たない。利用者の判断)。
- * ロックの中で止まった(持ち主のコアが止められた、または `g_smp_lock_dead_ms` 待っても空かない)ときは、待った側が
- * smp_lock_stuck() で**コントローラの障害**にする(記録を出して止まる。製品では相手のコントローラへの切り替えに任せる)。
- * 前は 1 を書くだけで、待つ側は上限なしに回っていた(持ち主が固まると、ほかのコアも全部固まった)。 */
+/* ロックの語 = **持ち主のコア + 1**(下の 8 ビット。0 = 空き)と、そのコアを立ち上げ直した回数。
+ * 持ったまま止まったコア(smp_core_halted)からは、待った側が取り上げ、登録してある関数で守っているものを直してから使う(段階 29.6d。
+ * smplock.c の説明)。立ち上げ直した回数は、止まったのを見てから取り上げるまでの間にそのコアが戻って同じロックを取り直したとき、
+ * 取り違えないためのもの。
+ * 前(段階 12)は、持ったまま止まったらいつもコントローラの障害にしていた。 */
 extern volatile uint32_t g_smp_lock_dead_ms;
-void smp_lock_wait(smp_spinlock_t *lock, uint32_t me);   /* 空くまで待つ(遅い道。hal_smp.c) */
-unsigned smp_core_index(void);
+extern volatile uint32_t g_smp_lock_gen[SMP_MAX_CORES];   /* 立ち上げ直した回数 x 256 */
+extern int g_smp_lock_neg, g_smp_lock_quiet;
+void smp_lock_wait(smp_spinlock_t *lock, uint32_t me);   /* 空くまで待つ(遅い道)*/
+int  smp_lock_try_slow(smp_spinlock_t *lock, uint32_t own, uint32_t me);
+
+/* ロックの登録(ほかのコアを起こす前に)。fix = 止まったコアから取り上げたときに直す関数(NULL = 直すものが無い書き方)*/
+void smp_lock_reg(smp_spinlock_t *lock, const char *name, void (*fix)(void));
+void smp_lock_reg_n(smp_spinlock_t *lock, uint32_t n, uint32_t stride, const char *name, void (*fix)(void));
+void smp_lock_reg_own(smp_spinlock_t *lock, const char *name);   /* 使う側に専用の引き継ぎがある */
+void smp_locks_init(void);                  /* 全部の部品の登録を呼ぶ(smp_cores_init から)*/
+unsigned smp_locks_recover(unsigned d);     /* 止まったコア d が持っているロックを全部、直して空ける */
+unsigned smp_locks_held(unsigned d);
+void smp_locks_show(void);
+smp_spinlock_t *smp_lock_named(const char *name, uint32_t i);
+const char *smp_lock_name(uint32_t k);
+
+/* 試験: このロックを取ったところから n 命令進んだ所で、取ったコアを止める(hal_smp.c)*/
+extern smp_spinlock_t *volatile g_smp_lk_stop;
+void smp_lk_stop_hit(smp_spinlock_t *lock, uint32_t me);
+int  smp_lk_stop_at(smp_spinlock_t *lock, unsigned core, uint32_t n, int once, void (*fn)(void));   /* lock = NULL で取りやめ(戻り値: 3 = 先に空いた、4 = 止めた)*/
+uint32_t smp_lk_stop_count(void);
+void smp_test_halted(unsigned c, int on);
+
+static inline uint32_t smp_lock_word(unsigned core) { return (core < SMP_MAX_CORES ? g_smp_lock_gen[core] : 0u) | (core + 1u); }
 
 static inline void smp_spin_lock(smp_spinlock_t *lock)
 {
-    const uint32_t me = smp_core_index() + 1u;
+    const uint32_t me = smp_lock_word(smp_core_index());
     uint32_t exp = 0u;
-    if (__builtin_expect(__atomic_compare_exchange_n(lock, &exp, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 1)) return;
-    smp_lock_wait(lock, me);
+    if (__builtin_expect(!__atomic_compare_exchange_n(lock, &exp, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0)) smp_lock_wait(lock, me);
+    if (__builtin_expect(g_smp_lk_stop == lock, 0)) smp_lk_stop_hit(lock, me);
+}
+
+/* 待たずに取る。1 = 取れた(止まったコアからの取り上げも含む)*/
+static inline int smp_spin_trylock(smp_spinlock_t *lock)
+{
+    const uint32_t me = smp_lock_word(smp_core_index());
+    uint32_t exp = 0u;
+    if (!__atomic_compare_exchange_n(lock, &exp, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED) && !smp_lock_try_slow(lock, exp, me)) return 0;
+    if (__builtin_expect(g_smp_lk_stop == lock, 0)) smp_lk_stop_hit(lock, me);
+    return 1;
 }
 
 static inline void smp_spin_unlock(smp_spinlock_t *lock)

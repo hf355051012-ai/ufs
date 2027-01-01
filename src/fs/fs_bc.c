@@ -107,11 +107,13 @@ int fs_core_init(uint32_t node, uint32_t ncb)
         if (s_node_mem == NULL) {
             /* 後からノードを増やせるように、ノードの数の上限まで取る(段階 29.2)。領域が足りなければ入るだけ。ただし設定の数より減らさない */
             const uint32_t cfg = fs_node_cfg_count() > 1u ? fs_node_cfg_count() - 1u : 1u;
-            s_node_each = (need + 4095u) & ~(size_t)4095u;
-            const size_t fit = osal_region_avail() / s_node_each;
-            s_node_n = g_fs_sz.nodes - 1u;
-            if (s_node_n > fit) s_node_n = (uint32_t)fit;
-            if (s_node_n < cfg) s_node_n = cfg;
+            if (s_node_n == 0) {   /* 大きさは 1 度だけ決める(受け取る途中で止まったコアの続きをほかのコアが行うとき、同じ大きさで頼む。段階 29.6d)*/
+                s_node_each = (need + 4095u) & ~(size_t)4095u;
+                const size_t fit = osal_region_avail() / s_node_each;
+                uint32_t n = g_fs_sz.nodes - 1u;
+                if (n > fit) n = (uint32_t)fit;
+                __atomic_store_n(&s_node_n, n < cfg ? cfg : n, __ATOMIC_RELEASE);
+            }
             s_node_mem = (uint8_t *)osal_region(OSAL_REGION_FS_NODE, s_node_each * s_node_n);
             if (s_node_mem == NULL)
                 osal_log(OSAL_LOG_ERR, "fs: コア %u 個分のキャッシュの置き場(%llu MiB)を取れない\n", s_node_n,

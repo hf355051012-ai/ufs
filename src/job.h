@@ -33,6 +33,7 @@ struct job {
     /* 1 行目: 立てるとき・止めるとき・眠るときだけ書く */
     int         in_use;
     int         pinned_core;
+    volatile int edge;   /* 1 = 枠を作りかけ / 消しかけ(ここで止まったら空きに戻す。job_lock_fix)*/
     /* 1=眠っている。スケジューラは起床条件が立つか JOB_IDLE_TICK_DIVISOR 回に
      * 1 回になるまで step を呼ばない。**判定はロックを取らずに行う**ので、
      * 眠っているジョブのコストは 2〜3 回のロードだけになる。
@@ -66,6 +67,8 @@ void     job_pinned_each(unsigned core, void (*fn)(const char *name, void *arg),
 uint32_t job_tick_count(unsigned core);
 /* 段階 12: 止まったコアが戻った(そのコアの中で、ループの頭へ跳ぶ前に呼ぶ)。止まったときに tick の途中だった印を下ろす */
 void job_core_rejoin(unsigned core);
+job_t *job_find(job_step_fn step, const void *ctx);   /* この step・ctx のジョブ(無ければ NULL)*/
+unsigned job_check(void);                              /* 自己検査: 枠と印の食い違いの数 */
 /* どのコアの表にも載っていない(終わったジョブ・捨てたジョブ)*/
 #define JOB_CORE_NOWHERE (~0u)
 /* **止めた後の**コアに残ったジョブを捨てて、枠を返す(段階 29.2。前は載せないだけで、止めるたびに枠が 1 つ減った)。

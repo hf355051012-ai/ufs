@@ -388,14 +388,13 @@ void     tcp_backlog_set_max(unsigned depth);
 void     tcp_backlog_stats(unsigned *waiting, unsigned *estab);
 unsigned tcp_backlog_capacity(void);
 
-int  tcp_accept_ready_poll(int listener);
+int  tcp_accept_ready_poll(int listener, tcp_conn_t *conn);   /* conn = 置いた受け皿 */
 /* 自コアが持ち主の、確立済みの待ち行列エントリを受け皿へ渡す(ポーリングの先頭で呼ぶ)。 */
 void tcp_backlog_service(void);
 /* 段階 12: 止まった網のコアの表を捨てる(netif.c の引き継ぎ)と、ロックを持ったまま止まる試験 */
 unsigned tcp_core_abandon(unsigned d);
 /* 段階 12(止まったコアを戻す): コア me(呼ぶコア)の接続のうち、受信キュー d から受けたものを RST で閉じる。戻り値 = 閉じた数 */
 unsigned tcp_core_rxq_abort(unsigned d);
-void tcp_test_stop_holding_lock(void);
 
 /* 用意した受け皿を取り下げる。1=取り下げた時点で既に使われていた(確立済み、
  * または SYN を直接受理して握手の途中。呼び出し側が tcp_close() すること)。 */

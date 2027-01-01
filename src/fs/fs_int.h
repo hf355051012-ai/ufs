@@ -323,6 +323,7 @@ typedef struct {
     void         *arg;
     size_t        off;                /* fs_t を消し終えた位置 */
     volatile int  busy;
+    volatile int  arm;                /* 参加を始めているところ(part_join が立て、載せるコアが下ろす。段階 29.6d)*/
     blk_vol_t     vol;
     int           rdonly;             /* スナップショット: 下の 3 つも使う */
     uint64_t      fsid_view;
@@ -1114,5 +1115,9 @@ int      fs_alloc_hold(fs_t *fs);
 void     fs_node_dump(fs_sh_t *sh, void (*pr)(const char *fmt, ...));
 void     fs_node_dump_wait(fs_sh_t *sh, void (*pr)(const char *fmt, ...));
 uint64_t fs_node_violations(fs_sh_t *sh);
+
+void fs_boot_post(fs_boot_t *b);          /* 出来上がった頼みを、載せるコアに見せる(2 度行ってもよい。fs_ops.c)*/
+int  fs_boot_posted(const fs_boot_t *b);
+void fs_boot_cancel(fs_boot_t *b);        /* 自己検査 */
 
 #endif /* FS_INT_H */

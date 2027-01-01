@@ -51,7 +51,6 @@ int osal_random(void *buf, size_t len)
 
 /* ---- ログ ---- */
 static volatile int s_log_level = OSAL_LOG_INFO;
-static smp_spinlock_t s_log_lock;
 
 void osal_log_set_level(int level) { s_log_level = level; }
 
@@ -62,9 +61,7 @@ void osal_vlog(int level, const char *fmt, va_list ap)
     char line[OSAL_LOG_LINE_MAX];
     const size_t np = kstrlcpy(line, pre[level < 0 ? 0 : level > 3 ? 3 : level], sizeof(line));
     kvsnprintf(line + np, sizeof(line) - np, fmt, ap);
-    smp_spin_lock(&s_log_lock);
-    uart_puts(line);
-    smp_spin_unlock(&s_log_lock);
+    uart_puts(line);   /* 1 行ずつ 1 度に溜めるので、ここのロックは要らない(段階 29.6d で外した)*/
 }
 
 void osal_log(int level, const char *fmt, ...)
@@ -86,6 +83,12 @@ void osal_panic(const char *msg)
     abort();
 }
 
+void osal_abort(const char *msg)
+{
+    (void)!write(2, msg, strlen(msg));
+    abort();
+}
+
 /* ---- メモリ ----
  * RTOS で起動時に受け取る静的な領域の代わり。最初に使うとき(main が起動時に osal_region_avail() で求める)に
  * 匿名の mmap で 1 回だけ取り、以後は切り出すだけ。触るまで実メモリを食わない。
@@ -101,6 +104,7 @@ static int s_arena_failed;        /* 1 = mmap に失敗した(取り直さない
 static size_t s_arena_used;
 static uint32_t s_region_taken;   /* id ごとのビット */
 static smp_spinlock_t s_region_lock;
+static struct { uint8_t *p; size_t sz; } s_region[OSAL_REGION_MAX];
 
 /* s_region_lock を持って呼ぶ。取れていれば 0 */
 static int arena_map_locked(void)
@@ -121,12 +125,18 @@ void *osal_region(uint32_t id, size_t size)
     smp_spin_lock(&s_region_lock);
     if (arena_map_locked() == 0 && !(s_region_taken & (1u << id)) && sz <= OSAL_ARENA_BYTES - s_arena_used) {
         p = &s_arena[s_arena_used];
-        s_arena_used += sz;
-        s_region_taken |= 1u << id;
+        s_region[id].p = p;
+        s_region[id].sz = sz;
+        __atomic_store_n(&s_arena_used, s_arena_used + sz, __ATOMIC_RELEASE);   /* この後で止まっても、使った量だけが進む */
+        __atomic_store_n(&s_region_taken, s_region_taken | 1u << id, __ATOMIC_RELEASE);
+    } else if ((s_region_taken & (1u << id)) && s_region[id].sz == sz) {
+        p = s_region[id].p;   /* 受け取る途中で止まったコアの続きを、ほかのコアがやり直している(段階 29.6d)*/
     }
     smp_spin_unlock(&s_region_lock);
-    return p;   /* 匿名の mmap なので 0 で埋まっている(一度しか渡さない)*/
+    return p;   /* 匿名の mmap なので 0 で埋まっている(同じ id に違う大きさでは渡さない)*/
 }
+
+void osal_locks(void) { smp_lock_reg(&s_region_lock, "region", NULL); }
 
 size_t osal_region_avail(void)
 {
