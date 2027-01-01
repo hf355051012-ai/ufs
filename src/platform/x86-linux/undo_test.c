@@ -13,6 +13,7 @@
 #include "vfs_lock.h"
 #include "vfs_part.h"
 #include "vfs_share.h"
+#include "vfs_stable.h"
 #include "nfs4_int.h"
 #define VUNDO_SELF
 #include "vfs_undo.h"
@@ -77,7 +78,7 @@ static uint32_t diff(const uint8_t *s, uint32_t *soft, const uint8_t **first)
         for (uint32_t k = 0; k < PG; k += 8u) {
             uint64_t v, o;
             memcpy(&v, p + k, 8); memcpy(&o, q + k, 8);
-            if (v == o || !in_region(p + k) || vpart_is_own(p + k) || vundo_is_seq(p + k)) continue;
+            if (v == o || !in_region(p + k) || vpart_is_own(p + k) || vfs_stable_is_own(p + k) || vundo_is_seq(p + k)) continue;
             const uint64_t d = v - o;
             if (d == 1u || d == 1ull << 32 || d == 1ull << 16 || d == 1ull << 48 || ((o & ~v) == 0 && __builtin_popcountll(v ^ o) == 1)) (*soft)++;
             else if (n++ == 0u) { *first = p + k; s_dv = v; s_do = o; }
@@ -249,7 +250,7 @@ static void probe(int when)
         const uint8_t *const p = s_im.pg[i], *const q = c->s + (size_t)i * PG;
         if (memcmp(p, q, PG) == 0) continue;
         for (uint32_t k = 0; k < PG; k++) {
-            if (p[k] == q[k] || !in_region(p + k) || vpart_is_own(p + k) || vundo_is_seq(p + k) || vundo_covers(p + k)) continue;
+            if (p[k] == q[k] || !in_region(p + k) || vpart_is_own(p + k) || vfs_stable_is_own(p + k) || vundo_is_seq(p + k) || vundo_covers(p + k)) continue;
             const uint64_t off = (uint64_t)(p + (k & ~7u) - __start_ufs_pbss);
             uint32_t j = 0;
             while (j < s_ck.nhit && s_ck.h[j].off != off) j++;

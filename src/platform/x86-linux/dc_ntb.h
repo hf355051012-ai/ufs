@@ -17,7 +17,7 @@ int  dc_ntb_send(const void *msg, uint32_t len);                 /* 0 = 積ん�
 int  dc_ntb_mirror_write(uint32_t off, const void *src, uint32_t len);
 int  dc_ntb_fence(void);                                          /* 0 = 先の書き込みが相方に届いた、-1 = 相方を失った */
 const uint8_t *dc_ntb_peer_mirror(uint32_t *size);                /* 相方から受けた写し(引き継ぎで読む)*/
-void dc_ntb_hold(int on);                                         /* コア 0 の引き継ぎの間(段階 29.6b)*/
+void dc_ntb_hold(int on);                                         /* プロトコルのコアの引き継ぎの間(段階 29.6b)*/
 void dc_ntb_test_die(unsigned core);                              /* 試験: このコアを、錠を持ったところで止める(~0 = 取り消す)*/
 void dc_ntb_cmd(const char *arg);                                 /* シェルの `dc ...` */
 

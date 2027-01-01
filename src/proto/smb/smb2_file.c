@@ -1665,6 +1665,7 @@ static int do_oplock_break(smb_slot_t *sl)
 /* ツリー / セッション / 接続の終わりで閉じるもの: delete-on-close なら消す(枠が無いので、ここの op で出して結果は見ない)*/
 #define SMB_DROPOPS 16u
 static struct { int busy; vfs_op_t op; vfs_cred_t cred; char name[NAME_MAX_ + 1u]; } s_dop[SMB_DROPOPS];
+/* 区間の外で書く(`undo leak` に 1 か所出る)。使っている枠には誰も触らず、空ける 1 回の書き込みだけなので、途中で止まっても半端にならない */
 static void dop_done(vfs_op_t *op)
 {
     if (op->status == VFS_ENOENT) s_st.only_miss++;
@@ -1800,7 +1801,7 @@ static void die_run(uint64_t t0, int all)
     }
     for (unsigned w = 0; w < SMB_OPENS / 64u && s_odie_n; w++) while (s_odie[w]) {
         open_drop(&s_open[w * 64u + (unsigned)__builtin_ctzll(s_odie[w])]);
-        if (!all) s_die_many++;
+        if (!all) { s_die_many++; vsec_point(); }   /* 1 つずつ確定する(控えを小さく保つ。段階 29.6c)*/
         if (!all && get_us_from(t0) >= SMB_REAP_US) return;
     }
 }

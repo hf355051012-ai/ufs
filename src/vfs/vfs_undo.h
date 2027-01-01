@@ -41,6 +41,10 @@ int  vundo_recover(unsigned d);
 void vundo_reset(void);       /* 立て直した後に */
 void vundo_region(void *base, size_t len);   /* 記録を取る領域(platform が初めに渡す)*/
 int  vundo_pending(volatile uint32_t *l);    /* このコアが放し残しているロックか */
+/* コア d の、最後の単位の番号と、最後に元へ戻した単位の番号(0 = 無い)。0 = 分かった、-1 = まだ単位の途中(戻していない)*/
+int  vundo_units(unsigned d, uint32_t *seq, uint32_t *rb);
+int  vundo_late_submit(void *sh, void *op, uint32_t snap);   /* FS への操作を、確定するときに出す。0 = 単位の外など(すぐに出す)*/
+int  vundo_kicked(void);      /* 確定で操作を出した(1 度だけ 1 を返す)*/
 int  vundo_ready(void);       /* 記録を取る形で作られ、領域を渡されている */
 void vundo_show(void);
 
@@ -65,6 +69,8 @@ void *vundo_memset(void *d, int c, size_t n);
 
 /* ---- 試験 ---- */
 extern int g_vundo_off;       /* 1 = 記録を取らない(どの単位も戻せない。前の形)*/
+extern int g_vundo_leak;      /* 1 = 単位の外でプロトコルの領域に書いた所を数える(包み忘れの検査。段階 29.6c)*/
+void vundo_leak_show(void);
 extern int g_vundo_neg;       /* 陰性対照: 控えを 16 個に 1 個落とす */
 /* コア c を、区間の中の n 個目の点(書き込み・ロック・確定の 1 段ずつ)で止める。fn があれば、止める代わりに呼ぶ(戻れば、そのまま続ける)*/
 void vundo_stop_at(unsigned c, uint32_t n, void (*fn)(void));

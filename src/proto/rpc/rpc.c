@@ -11,6 +11,7 @@
 #include "rpc.h"
 #include "klib.h"
 #include "osal.h"
+#include "vfs_part.h"
 
 rpc_stat_t g_rpc_stats[SMP_MAX_CORES];
 void rpc_stat_sum(rpc_stat_t *t)
@@ -281,8 +282,10 @@ void rpc_call_move(rpc_call_t *c, void (*fn)(rpc_call_t *c))
 }
 void rpc_call_run_home(rpc_call_t *c)
 {
-    if (c->home_fn) { c->home_fn(c); return; }
+    if (vsec_enter_wait() != 0) return;   /* 全部が立て直される */
+    if (c->home_fn) { c->home_fn(c); vsec_leave(); return; }
     const int st = ((const rpc_program_t *)c->hprog)->dispatch(&c->ctx, &c->args, &c->enc);
+    vsec_leave();
     if (st != RPC_ASYNC) rpc_call_finish(c, st);
 }
 

@@ -1,7 +1,9 @@
 /*=================================================================
  * ONC RPC の客の側(UDP)。説明は rpc_clnt.h。
  * ===============================================================*/
+#include "vfs_undo.h"   /* 一番初めに(書き込みの記録。段階 29.6c)*/
 #include "rpc_clnt.h"
+#include "vfs_part.h"
 #include "rpc.h"
 #include "klib.h"
 #include "osal.h"
@@ -31,6 +33,7 @@ typedef struct {
 } cl_t;
 
 static cl_t     s_cl[RPC_CLNT_CALLS];
+#define s_cl VU_ST(s_cl)
 static uint16_t s_lport;
 static uint32_t s_xid;
 static job_t   *s_job;
@@ -54,7 +57,7 @@ static int send_call(cl_t *c, int getport)
 {
     xdr_enc_t e;
     xdr_enc_init(&e, s_msg, sizeof(s_msg));
-    c->xid = ++s_xid;
+    c->xid = vundo_seq32(&s_xid);
     xdr_put_u32(&e, c->xid);
     xdr_put_u32(&e, RPC_CALL);
     xdr_put_u32(&e, RPC_VERS);
@@ -96,9 +99,14 @@ static job_result_t clnt_step(job_t *self)
 {
     (void)self;
     const uint64_t t0 = timer_now();
+    int in = 0;
     for (uint32_t i = 0; i < RPC_CLNT_CALLS && get_us_from(t0) < 20u; i++) {
         cl_t *c = &s_cl[i];
         if (c->st == CL_FREE) continue;
+        /* 1 件を 1 つの単位に: 終わりの印と、待っている側への知らせが、一緒に残るか一緒に戻る(段階 29.6c)*/
+        if (!in && vsec_enter_wait() != 0) return JOB_WAITING;
+        in = 1;
+        vsec_point();
         if (c->st == CL_ARP) {
             /* ARP の表はポートごと: 送り元のポートの表を引く(段階 6。起動し直した直後は客から ARP が来ないので、
              * ほかのポートの表を引くといつまでも見つからない)*/
@@ -128,6 +136,7 @@ static job_result_t clnt_step(job_t *self)
         c->tries++;
         if (send_call(c, c->st == CL_GETPORT) != 0) c->sent = timer_now();   /* 送れなくても次の周回で */
     }
+    if (in) vsec_leave();
     return JOB_WAITING;
 }
 
@@ -165,7 +174,7 @@ int rpc_clnt_call(const netaddr_t *local, const netaddr_t *dst, uint16_t port, u
     return -1;
 }
 
-int rpc_clnt_input(const uint8_t *msg, uint32_t len, const netaddr_t *src, uint16_t src_port)
+static int input(const uint8_t *msg, uint32_t len, const netaddr_t *src, uint16_t src_port)
 {
     (void)src_port;
     xdr_dec_t d;
@@ -200,6 +209,14 @@ int rpc_clnt_input(const uint8_t *msg, uint32_t len, const netaddr_t *src, uint1
     }
     s_st.stray++;
     return 1;
+}
+
+int rpc_clnt_input(const uint8_t *msg, uint32_t len, const netaddr_t *src, uint16_t src_port)
+{
+    if (vsec_enter_wait() != 0) return 1;
+    const int r = input(msg, len, src, src_port);
+    vsec_leave();
+    return r;
 }
 
 void rpc_clnt_cancel_ctx(const void *ctx)

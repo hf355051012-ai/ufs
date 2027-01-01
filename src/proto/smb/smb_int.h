@@ -154,6 +154,8 @@ struct smb_slot {
     uint8_t   want;            /* SMB2_MOVE のとき: 求める hm */
     uint8_t   mv;              /* SMB2_MOVE のとき: どこからやり直すか(smb2.c の MV_*)*/
     uint8_t   mark, fenced;
+    uint64_t  t_home;          /* プロトコルのコアの停止(段階 29.6c、rpc_svc.c の同じ名前の欄): 渡した時刻 */
+    uint8_t   hs, keep;        /* 動かし始めた / FS に出した操作が生きている */
     uint8_t   bigw;            /* 応答の置き場を待っている(動かしている分け前 + 1)*/
     uint32_t  ret;             /* プロトコルのコアから返す結果(smb2_process の戻り値)*/
     smb_slot_t *hnext;         /* s_home / ret の並び */
@@ -222,7 +224,9 @@ void smb_svc_big_wait(smb_slot_t *sl, uint32_t body_need);
 uint32_t smb_svc_iomax(void);                        /* MaxReadSize / MaxWriteSize */
 void smb_svc_later(smb_slot_t *sl);                  /* 独占の間で続きを始められなかった: 次の step で smb2_resume(sl) する */
 /* 枠の要求を、プロトコルのコアでない所で動かしているか */
-static inline int smb_away(const smb_slot_t *sl) { return sl->pid != 0u && sl->hm == 0u; }
+static inline int smb_away(const smb_slot_t *sl) { return sl->hm == 0u; }
+void smb_svc_running(smb_slot_t *sl);        /* プロトコルのコアで続きを動かしている間の印(段階 29.6c)*/
+void smb_svc_running_end(smb_slot_t *sl);
 
 /* smb_svc.c → smb2.c */
 /* 要求を処理する。戻り値 = SMB_PENDING / SMB_CLOSE / 0(答えない)/ 1(rep_off / rep_len に応答を作った)*/

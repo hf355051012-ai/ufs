@@ -1051,8 +1051,8 @@ static int do_msg(rpc_ctx_t *ctx, xdr_dec_t *a, uint32_t proc)
     return RPC_SUCCESS;
 }
 
-/* 所有者の答え(段階 13.3)*/
-static void aop_finish(vfs_op_t *op)   /* プロトコルのコアで */
+/* 所有者の答え(段階 13.3)。戻り値 = 答える呼び出し(NULL = 無い)*/
+static rpc_call_t *aop_finish(vfs_op_t *op)   /* プロトコルのコアで */
 {
     nlm_aop_t *a = (nlm_aop_t *)op;
     const int rc = op->status == VFS_OK ? 0 : op->status == VFS_EAGAIN ? 1 : -1;
@@ -1061,8 +1061,7 @@ static void aop_finish(vfs_op_t *op)   /* プロトコルのコアで */
         if (rc != 0) { const uint32_t p = vpart_flock(&k); share_undo(a->widx, a->wcookie); vpart_funlock(p); }
         put_res(&a->call->enc, a->vers, a->ck, a->ckn, rc == 0 ? NLM4_GRANTED : rc > 0 ? NLM4_DENIED : NLM4_DENIED_NOLOCKS);
         xdr_put_u32(&a->call->enc, 0);   /* sequence */
-        rpc_call_finish(a->call, RPC_SUCCESS);
-        return;
+        return a->call;
     }
     if (a->kind == A_PROBE) {
         const uint32_t p = vpart_flock(&k);
@@ -1075,7 +1074,7 @@ static void aop_finish(vfs_op_t *op)   /* プロトコルのコアで */
             if (s_wp[p].note_gen != a->note_gen) s_wp[p].rescan = 1;   /* 聞いている間に外れた知らせが来た: もう一度 */
         }
         vpart_funlock(p);
-        return;
+        return NULL;
     }
     uint8_t out[RPC_CLNT_ARGS_MAX];
     xdr_enc_t me;
@@ -1103,13 +1102,23 @@ static void aop_finish(vfs_op_t *op)   /* プロトコルのコアで */
         }
         vpart_funlock(p);
     }
-    if (a->call) { rpc_call_finish(a->call, RPC_SUCCESS); return; }
-    if (r->err) return;
+    if (a->call) return a->call;
+    if (r->err) return NULL;
     s_st.res_sent++;
     if (rpc_clnt_call(&a->local, &a->remote, 0, NLM_PROG, a->vers, a->proc + 5u, out, r->len, res_done, NULL) != 0) s_st.res_fail++;
+    return NULL;
 }
 
-static void aop_done(vfs_op_t *op) { aop_finish(op); aop_put((nlm_aop_t *)op); }   /* 使い終えてから空ける */
+static void aop_done(vfs_op_t *op)
+{
+    nlm_aop_t *const a = (nlm_aop_t *)op;
+    if (vsec_enter_wait() != 0) return;   /* 全部が立て直される */
+    if (a->call) vundo_keep(&a->call->enc, sizeof(a->call->enc));   /* 途中で止まれば、引き取ったコアが初めから行う */
+    rpc_call_t *const c = aop_finish(op);
+    aop_put(a);
+    if (c) rpc_call_finish(c, RPC_SUCCESS);
+    vsec_leave();
+}
 
 /* GRANTED_RES: 送った GRANTED(_MSG)の答え。cookie の後ろ 4 バイトが待ちの番号 */
 static int do_granted_res(xdr_dec_t *a)
@@ -1240,6 +1249,7 @@ static void host_gc_step(void);
 static job_result_t nlm_step(job_t *self)
 {
     (void)self;
+    if (vsec_enter_wait() != 0) return JOB_WAITING;
     /* 段階 29.4: 待ちの見直しと知らせ直しは区画ごと(段階 29.5 で、それぞれのコアが自分の区画だけを見る)。1 回の step の上限は
      * 全部の区画の合計で数え、続きは次の区画から */
     static uint32_t part, ntf_cur;
@@ -1260,6 +1270,7 @@ static job_result_t nlm_step(job_t *self)
             if (get_us_from(w->next) >= NLM_REGRANT_US) { send_granted(w); send--; }
         }
         vpart_unlock(VPART_FILE, p);
+        vsec_point();
         if (left) part = p + 1u < np ? p + 1u : 0u;   /* 上限に当たった区画は、次もそこから */
     }
     for (uint32_t n = 0, sent = 0, wrapped = 0; n < NLM_LOOK_N && sent < NLM_SEND_N; n++) {
@@ -1267,8 +1278,9 @@ static job_result_t nlm_step(job_t *self)
         if (i == NLM_HOSTS) { ntf_cur = 0; if (wrapped++) break; continue; }
         ntf_cur = i + 1u;
         nlm_host_t *h = &s_host[i];
-        if (h->in_use && !h->notify_inflight && get_us_from(h->notify_next) >= NLM_NOTIFY_RETRY_US) { send_notify(i); sent++; }
+        if (h->in_use && !h->notify_inflight && get_us_from(h->notify_next) >= NLM_NOTIFY_RETRY_US) { send_notify(i); sent++; vsec_point(); }
     }
+    vsec_leave();
     host_gc_step();
     if (s_boot_hosts && !nlm_in_grace()) s_boot_hosts = 0;   /* 段階 13.4: grace が終わったら、次の grace を NFSv4 が早く終えてよいように */
     return JOB_WAITING;
@@ -1410,7 +1422,7 @@ static int s_booted, s_rejoin;
 void nlm_set_rejoin(int on) { s_rejoin = on; }
 uint32_t nlm_boot_hosts(void) { return s_boot_hosts; }
 
-/* 段階 12: コア 0 の停止の後の立て直し(状態番号を進めて、見張っていた客へ知らせ直す)*/
+/* 段階 12: プロトコルを像へ戻した後の立て直し(状態番号を進めて、見張っていた客へ知らせ直す)*/
 void nlm_reboot(void)
 {
     s_booted = 0;

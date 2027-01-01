@@ -399,7 +399,7 @@ void vfs_share_exec(vfs_op_t *op)
     (void)vsec_wanted();
 }
 
-/* ---- コア 0 の停止の間、相方の客の予約をよけておく(段階 29.6b。この表の項目は全部、相方の客のもの)---- */
+/* ---- プロトコルのコアの停止の間、相方の客の予約をよけておく(段階 29.6b。この表の項目は全部、相方の客のもの)---- */
 static struct { vfs_lkey_t key; uint64_t owner; uint32_t access, deny; } s_keep[VFS_SHARES] VFS_KEEP;
 static uint32_t s_nkeep VFS_KEEP;
 int vfs_share_keep_save(uint32_t *pos)

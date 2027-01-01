@@ -527,7 +527,7 @@ static void dc_takeover(void)
                 (unsigned long long)((timer_now() - t0) * 1000ull / timer_freq()));
 }
 
-/* 殻と同じコアで回す(初めは main のループ、コア 0 が止まった後は殻のジョブ。段階 29.6b)*/
+/* 殻と同じコアで回す(初めは main のループ、プロトコルのコアが止まった後は殻のジョブ。段階 29.6b)*/
 static void dc_tick(void)
 {
     if (vfs_fwd_takeover_wanted() || s_ctl_req || (s_dc_peer_ip && !s_dc_ip_taken && vfs_fwd_peer_dead())) dc_takeover();
@@ -1524,7 +1524,7 @@ static void dispatch1(char *line)
     }
     else if (!strcmp(line, "netstop")) {   /* 段階 12: 網のコアを止める試験。netstop <コア> [lock | sec | undo <n> | lost <n> [neg]](lock = ロックを持ったまま、sec = プロトコルの状態を書いている途中で。段階 29.5c)*/
         const unsigned c = (unsigned)strtoul(arg, NULL, 0);
-        if (c == 0u || g_net_mt_cores <= 1u || !net_core_in(c)) uart_printf("netstop: 網のコアは %u から %u 個(コア 0 は core0stop)\n", (unsigned)g_net_mt_lo, (unsigned)g_net_mt_cores);
+        if (c == g_net_role_core || g_net_mt_cores <= 1u || !net_core_in(c)) uart_printf("netstop: 網のコアは %u から %u 個(プロトコルのコア %u は core0stop)\n", (unsigned)g_net_mt_lo, (unsigned)g_net_mt_cores, (unsigned)g_net_role_core);
         else if (strstr(arg, "lock")) g_net_stop_lock = c;
         else if (strstr(arg, "lost")) {   /* このコアを止め、その要求を片付けるコアも、片付けの n 個目の点で止める(neg = 直す前の形)*/
             extern int g_n4_lost_stop, g_n4_lost_neg;
@@ -1543,18 +1543,22 @@ static void dispatch1(char *line)
         else if (strstr(arg, "sec")) { uart_printf("[試験] core%u を、状態を書いている途中で止める\n", c); g_vsec_stop = c; }
         else { uart_printf("[試験] core%u を止める\n", c); smp_core_halt(c); }
     }
-    else if (!strcmp(line, "core0")) {   /* 段階 12: コア 0 の停止の引き継ぎ。core0 arm [コア] / deadms <ms> / 引数なしで状態 */
+    else if (!strcmp(line, "core0")) {   /* 段階 12: プロトコルのコアの停止の引き継ぎ。core0 arm [コア] / deadms <ms> / 引数なしで状態 */
         extern int core0_arm(unsigned core);
         extern void core0_show(void);
         extern volatile uint32_t g_core0_dead_ms;
         if (!strncmp(arg, "arm", 3)) (void)core0_arm((unsigned)strtoul(arg + 3, NULL, 0));
+        else if (!strncmp(arg, "discard", 7)) { extern void core0_set_discard(int on); core0_set_discard((int)strtol(arg + 7, NULL, 0)); }   /* 陰性対照: 状態を残さず像へ戻す */
         else if (!strncmp(arg, "deadms", 6)) g_core0_dead_ms = (uint32_t)strtoul(arg + 6, NULL, 0);
         core0_show();
     }
     else if (!strcmp(line, "coreback")) {   /* 段階 12: 止めたコアを戻す。coreback <コア> */
-        extern int core0_back(void);
+        extern void core0_back(unsigned core);
         const unsigned c = (unsigned)strtoul(arg, NULL, 0);
         if (!*arg || c >= smp_ncores() || !smp_core_halted(c)) uart_printf("coreback: core%u は止まっていない\n", c);
+        /* 書きかけのまま動き出すと、区間が閉じず、独占を始めるコアが待ち続ける */
+        else if (c == g_net_role_core || vsec_inside(c) || (g_net_mt_cores > 1u && net_core_in(c) && !net_core_taken(c)))
+            uart_printf("coreback: core%u は、まだ引き継ぎの途中(後でもう一度)\n", c);
         else if (smp_core_resume(c) != 0) uart_printf("coreback: core%u が動き出さない\n", c);
         else {
             dc_ntb_test_die(~0u);   /* 起きなかった試験の停止を取り消す */
@@ -1562,17 +1566,25 @@ static void dispatch1(char *line)
             if (bo && bo->core_unfence) bo->core_unfence(c);   /* ブロック側の締め出しを外す(FS のノードが戻ってくる前に)*/
             const int net = (g_net_mt_cores > 1u && net_core_in(c)) ? net_core_back(c) : -1;
             extern int fs_node_core_back(unsigned core);
-            const uint32_t nn = c ? (uint32_t)fs_node_core_back(c) : 0u;
-            if (c == 0u) (void)core0_back();
-            uart_printf("coreback: core%u を戻した(受信キュー%s、FS のノード %u 個を戻す%s)\n", c, net == 0 ? "を返させる" : "なし", nn,
-                        c == 0u ? "、プロトコルを戻す" : "");
+            const uint32_t nn = (uint32_t)fs_node_core_back(c);
+            core0_back(c);
+            uart_printf("coreback: core%u を戻した(受信キュー%s、FS のノード %u 個を戻す)\n", c, net == 0 ? "を返させる" : "なし", nn);
         }
     }
-    else if (!strcmp(line, "core0stop")) {   /* 段階 12: コア 0 を止める試験。core0stop [lock](lock = 網のコアと分け合うロックを持ったまま)*/
-        if (smp_core_index() != 0u) uart_printf("core0stop: core0 はもう止まっている(殻は core%u)\n", smp_core_index());
+    else if (!strcmp(line, "core0stop")) {   /* 段階 12: プロトコルのコア(初めはコア 0。殻もここ)を止める試験。core0stop [lock | sec | undo <n>](netstop と同じ)*/
+        const unsigned c = smp_core_index();
+        if (c != g_net_role_core) uart_printf("core0stop: 殻のコア %u はプロトコルのコア(%u)ではない\n", c, (unsigned)g_net_role_core);
         else if (strstr(arg, "lock")) tcp_test_stop_holding_lock();
-        else if (strstr(arg, "ntb")) { uart_printf("[試験] core0 を、NTB の錠を持ったところで止める\n"); uart_flush(); dc_ntb_test_die(0u); }
-        else { uart_printf("[試験] core0 を止める\n"); uart_flush(); smp_core_halt(0u); }
+        else if (strstr(arg, "ntb")) { uart_printf("[試験] core%u を、NTB の錠を持ったところで止める\n", c); uart_flush(); dc_ntb_test_die(c); }
+        else if (strstr(arg, "undo")) {
+            extern void vundo_stop_at(unsigned core, uint32_t n, void (*fn)(void));
+            const unsigned long n = strtoul(strstr(arg, "undo") + 4, NULL, 0);
+            uart_printf("[試験] core%u を、状態を書いている途中の %lu 個目の点で止める(0 = やめる)\n", c, n);
+            uart_flush();
+            vundo_stop_at(c, (uint32_t)n, NULL);
+        }
+        else if (strstr(arg, "sec")) { uart_printf("[試験] core%u を、状態を書いている途中で止める\n", c); uart_flush(); g_vsec_stop = c; if (c == 0u) g_vsec_stop = 0x80000000u; }
+        else { uart_printf("[試験] core%u を止める\n", c); uart_flush(); smp_core_halt(c); }
     }
     else if (!strcmp(line, "netcore")) {   /* 段階 12: 見張りの状態。netcore deadms <ms> / lockms <ms> で変える */
         if (!strncmp(arg, "deadms", 6)) g_net_dead_ms = (uint32_t)strtoul(arg + 6, NULL, 0);
@@ -1659,9 +1671,18 @@ static void dispatch1(char *line)
             uart_printf("fwd: nofix %d(1 = 陰性対照: 確定済みの出し直しを直さない)\n", nofix);
             return;
         }
+        else if (!strncmp(arg, "oldu34", 6)) {   /* 陰性対照(U34): 答えている途中の枠に来た新しい操作を捨てる(前の形)*/
+            g_fwd_old_u34 = atoi(arg + 6);
+            uart_printf("fwd: oldu34 %d\n", g_fwd_old_u34);
+            return;
+        } else if (!strncmp(arg, "stopreply", 9)) {   /* 試験: 答えを N 個送った所で、送ったコアを止める */
+            g_fwd_stop_reply = atoi(arg + 9);
+            uart_printf("fwd: 答えを %d 個送った所で止める\n", g_fwd_stop_reply);
+            return;
+        }
         else if (!strncmp(arg, "noresync", 8)) {
             vfs_fwd_set_noresync(atoi(arg + 8));
-            uart_printf("fwd: コア 0 を立て直した後に相方と合わせ直%s\n", atoi(arg + 8) ? "さない(陰性対照)" : "す");
+            uart_printf("fwd: プロトコルを立て直した後に相方と合わせ直%s\n", atoi(arg + 8) ? "さない(陰性対照)" : "す");
             return;
         }
         vfs_fwd_show();
@@ -1826,6 +1847,14 @@ static void dispatch1(char *line)
         nfs_cmd(arg);
     } else if (!strcmp(line, "smb")) {
         smb_cmd(arg);   /* 段階 9: SMB 3.1.1 */
+    } else if (!strcmp(line, "nfs4") && !strncmp(arg, "oldu35", 6)) {   /* 陰性対照(U35): 単位が確定する前に、要求を動かしている印を消す */
+        extern int g_rpc_old_u35;
+        g_rpc_old_u35 = atoi(arg + 6);
+        uart_printf("nfs4: oldu35 %d\n", g_rpc_old_u35);
+    } else if (!strcmp(line, "nfs4") && !strncmp(arg, "stophome", 8)) {   /* 試験(U35): 渡された要求が FS の完了を待ちに入って、単位が確定する前にコアを止める */
+        extern int g_n4_stop_home;
+        g_n4_stop_home = atoi(arg + 8);
+        uart_printf("nfs4: stophome %d\n", g_n4_stop_home);
     } else if (!strcmp(line, "nfs4") && !strncmp(arg, "olddup", 6)) {   /* 陰性対照(段階 29.6c): 処理中のスロットへの再送に、すぐ DELAY を返す */
         extern int g_n4_dup_neg;
         g_n4_dup_neg = atoi(arg + 6);
@@ -1876,6 +1905,13 @@ static void dispatch1(char *line)
         extern int g_vundo_off;
         extern void vundo_show(void);
         if (!strncmp(arg, "check", 5)) { undo_check((uint32_t)strtoul(arg + 5, NULL, 0)); return; }
+        if (!strncmp(arg, "leak", 4)) {   /* 単位の外の書き込み(包み忘れ)を数える(段階 29.6c)*/
+            extern int g_vundo_leak;
+            extern void vundo_leak_show(void);
+            if (arg[4]) g_vundo_leak = strstr(arg, "on") != NULL;
+            vundo_leak_show();
+            return;
+        }
         if (*arg) g_vundo_off = !strcmp(arg, "off");
         vundo_show();
     } else if (!strcmp(line, "parttest")) {
@@ -1927,7 +1963,7 @@ static void run_shell(void)
     const int fl = fcntl(0, F_GETFL, 0);
     if (fl != -1) (void)fcntl(0, F_SETFL, fl | O_NONBLOCK);
     setvbuf(stdout, NULL, _IONBF, 0);
-    uart_buffer_start();   /* ここからログは溜めて、コア 0 のジョブが書き出す */
+    uart_buffer_start();   /* ここからログは溜めて、プロトコルのコアのジョブが書き出す */
     const int in_tty = isatty(0);
 
     const char *init = getenv("UFS_INIT");
@@ -1976,7 +2012,7 @@ static void run_shell(void)
     }
 }
 
-/* 段階 12: コア 0 が止まった後の殻(core0.c が立て直した後に、立て直したコアのジョブとして回す)。読むのは 1 ms に 1 回。
+/* 段階 12: プロトコルのコアが止まった後の殻(core0.c が立て直した後に、立て直したコアのジョブとして回す)。読むのは 1 ms に 1 回。
  * コマンドの中でスケジューラを回して待つもの(mount など)のために、dispatch の間は入れ子の tick を許す */
 static char   s_sh_line[SHELL_LINE_MAX];
 static size_t s_sh_len;
@@ -2015,12 +2051,12 @@ static job_result_t shell_job_step(job_t *self)
     return JOB_WAITING;
 }
 
-void shell_start_on(unsigned core)
+void shell_start_on(unsigned from, unsigned core)
 {
     s_sh_len = 0;   /* 止まったコアが打ちかけていた行は捨てる */
     if (s_sh_job != NULL) {   /* 2 度目から: 止まったコアに残った殻のジョブを移す(新しく作ると、コアが戻ったときに 2 つの殻が読む)*/
         static const char *const nm[] = { "shell" };
-        (void)job_repin_halted(0u, core, nm, 1u);
+        (void)job_repin_halted(from, core, nm, 1u);
         uart_printf("\n==== 殻を core%u へ移した ====\n> ", core);
         return;
     }
@@ -2105,7 +2141,7 @@ int main(int argc, char **argv)
         if (nic_start_single(argv[1]) != 0) app_shutdown("bring-up に失敗", 1);
     }
     /* 段階 12: コア 0 を止めて戻すと、ここから立ち上げ直す。殻はほかのコアのジョブ(core0.c が移した)のままなので、ここでは
-     * ワーカと同じくジョブと TCP の時間の仕事だけを回す(殻のジョブはプロトコルと一緒にコア 0 へ戻る)*/
+     * ワーカと同じくジョブと TCP の時間の仕事だけを回す(殻のジョブとプロトコルの仕事は、引き継いだコアに残る。段階 29.6c)*/
     {
         extern sigjmp_buf g_smp_rejoin[];
         extern volatile int g_smp_rejoin_ok[];

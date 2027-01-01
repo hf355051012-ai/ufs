@@ -565,7 +565,7 @@ static uint32_t tree_find(uint32_t si, uint32_t id)
 static volatile uint32_t s_al __attribute__((aligned(64)));   /* 待つ要求と知らせの錠(s_async・s_ash・s_notice と、その鎖・数え・conn_t.rdy)*/
 static inline void al_take(void) { (void)klock_take(&s_al); }   /* 持ったまま止まったコアから取り上げたときは、全部を立て直す(vsec_core_lost)*/
 static inline void al_give(void) { klock_give(&s_al); }
-/* 分け前 0 で、接続を渡す前に */
+/* プロトコルのコア で、接続を渡す前に */
 void smb2_conn_open(uint32_t ci, uint32_t gen)
 {
     conn_t *c = &s_conn[ci];
@@ -1936,7 +1936,7 @@ void smb2_async_cancel_tree(uint32_t si, uint32_t ti, uint32_t final)
     al_give();
 }
 
-/* 分け前 0 で */
+/* プロトコルのコア で */
 void smb2_async_tick(void)
 {
     if (__atomic_load_n(&s_dying, __ATOMIC_RELAXED) != 0u) {   /* 答え終えた、消しかけのセッションを消す */
@@ -2570,7 +2570,13 @@ static uint32_t advance(smb_slot_t *sl, uint32_t mv)
         mv = sl->mv;
     }
 }
-uint32_t smb2_home(smb_slot_t *sl) { return advance(sl, sl->mv); }
+uint32_t smb2_home(smb_slot_t *sl)
+{
+    if (vsec_enter_wait() != 0) return SMB_PENDING;   /* 全部が立て直される */
+    const uint32_t ret = advance(sl, sl->mv);
+    vsec_leave();
+    return ret;
+}
 
 /* 止まったコアの枠(引き継いだコアの区間の中で)*/
 void smb2_slot_lost(smb_slot_t *sl)
@@ -2589,9 +2595,14 @@ void smb2_slot_lost(smb_slot_t *sl)
 void smb2_resume(smb_slot_t *sl)
 {
     const int aw = smb_away(sl);
-    if (aw && vsec_enter() != 0) { smb_svc_later(sl); return; }
+    if (aw) { if (vsec_enter() != 0) { smb_svc_later(sl); return; } }
+    else {
+        smb_svc_running(sl);
+        if (vsec_enter_wait() != 0) return;   /* 全部が立て直される */
+    }
     const uint32_t ret = advance(sl, MV_CONT);
-    if (aw) vsec_leave();
+    vsec_leave();
+    if (!aw) smb_svc_running_end(sl);   /* 番地だけを見る(SMB_PENDING なら、もう中身に触らない)*/
     if (ret != SMB_PENDING) smb_svc_done(sl, ret);
 }
 
@@ -2778,7 +2789,7 @@ int smb2_init(void)
     return 0;
 }
 
-/* 段階 12: コア 0 が止まり、プロトコルの層を設定を終えた時点へ戻した後(platform の core0.c)。セッションの番号を前と重ならない
+/* 段階 12: プロトコルのコアが止まり、プロトコルの層を設定を終えた時点へ戻した後(platform の core0.c)。セッションの番号を前と重ならない
  * 所から振り直す(戻した数えのままだと、止まる前に客が持っていた番号を別の客の新しいセッションに振りうる)*/
 void smb2_reboot(void)
 {

@@ -68,7 +68,7 @@ static void init(void)
 {
     if (s_inited) return;
     (void)vpart_on_move(lock_move);
-    s_inited = 1;   /* 表は 0 で埋まっている(起動の時、コア 0 の停止の後、vfs_lock_clear の後)*/
+    s_inited = 1;   /* 表は 0 で埋まっている(起動の時、プロトコルのコアの停止の後、vfs_lock_clear の後)*/
 }
 
 static uint32_t hash(const vfs_lkey_t *k)
@@ -452,7 +452,7 @@ void vfs_lock_foreach(int (*fn)(const vfs_lkey_t *k, const vfs_lconf_t *l, void 
     }
 }
 
-/* ---- コア 0 の停止の間、相方の客のロックをよけておく(段階 29.6b)---- */
+/* ---- プロトコルのコアの停止の間、相方の客のロックをよけておく(段階 29.6b)---- */
 static struct { vfs_lkey_t key; uint64_t owner, start, end; uint32_t type; } s_keep[VFS_LOCKS] VFS_KEEP;
 static uint32_t s_nkeep VFS_KEEP, s_nkeep_own VFS_KEEP;
 uint32_t vfs_lock_keep_own(void) { return s_nkeep_own; }

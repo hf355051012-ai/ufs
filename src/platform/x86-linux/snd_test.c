@@ -61,7 +61,8 @@ static void sd_done(vfs_op_t *op)
 {
     slot_t *const s = (slot_t *)op;
     work_t *const w = &s_w[(uintptr_t)op->ctx];
-    if (smp_core_index() != w->core) ng(w, s, "完了が別のコアで呼ばれた", smp_core_index());
+    /* 止まったコアの出した操作は、プロトコルのコアが引き取って答える(段階 29.6c)*/
+    if (smp_core_index() != w->core && !(smp_core_halted(w->core) && smp_core_index() == fs_node_sub_core())) ng(w, s, "完了が別のコアで呼ばれた", smp_core_index());
     const int st = op->status;
     w->acts[s->act]++;
     switch (s->act) {

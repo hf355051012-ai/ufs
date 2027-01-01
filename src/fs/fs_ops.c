@@ -16,6 +16,8 @@
 #include "vfs_fwd.h"
 #include "vfs_share.h"
 #include "fs_int.h"
+#define VUNDO_SELF
+#include "vfs_undo.h"
 
 fs_t g_fs[FS_MAX_MOUNTS];
 
@@ -449,18 +451,13 @@ void vfs_dir_deleg_clear(uint32_t who)
     for (uint32_t i = 0; i < GATE_H; i++) __atomic_store_n(&s_dd_n[who][i], 0u, __ATOMIC_RELAXED);
 }
 
-/* 複数コア(段階 12): 送り手のコアで。プロトコルのコアの送り手(0)は門を直に呼び、ほかの送り手(段階 29.5a)は、印を付けてから
+/* 複数コア(段階 12): 送り手のコアで。プロトコルのコアの送り手は門を直に呼び、ほかの送り手(段階 29.5a)は、印を付けてから
  * delegation の数を見て、0 でなければプロトコルのコアに聞く(聞いている間は印を付けたままなので、通してよいと答えた後に渡されない)*/
 int fs_ops_gate_take(vfs_op_t *op)
 {
     const uint32_t s = op->p.snd;
-    if (s == 0u) {
-        if (gate_blocked(op)) return -1;
-        op->p.gate = 1;
-        busy_mark(op, 1);
-        return 0;
-    }
     gate_ask_t *const q = &s_ask[s];
+    /* 聞いた後で、聞いたコア自身がプロトコルのコアになっていることもある(答えは fs_ops_gate_serve が自分の分にも書く)*/
     if (op->p.gate == 2u) {
         volatile uint32_t *const st = &q->a[op->p.gslot].st;
         const uint32_t v = __atomic_load_n(st, __ATOMIC_ACQUIRE);
@@ -470,6 +467,12 @@ int fs_ops_gate_take(vfs_op_t *op)
         busy_mark(op, 0);
         op->p.gate = 0;
         return -1;   /* 次に見るときにまた聞く */
+    }
+    if (smp_core_index() == fs_node_sub_core()) {
+        if (gate_blocked(op)) return -1;
+        op->p.gate = 1;
+        busy_mark(op, 1);
+        return 0;
     }
     const vfs_fh_t *k[2];
     const uint32_t n = gate_keys(op, k);
@@ -511,6 +514,8 @@ void fs_ops_gate_serve(int all)
         }
     }
 }
+/* 次の fs_ops_gate_serve に、全部の送り手の枠を見させる */
+void fs_ops_gate_ask_again(void) { for (uint32_t s = 0; s < s_busy_n; s++) __atomic_fetch_or(&s_ask_w[s / 64u], 1ull << (s & 63u), __ATOMIC_ACQ_REL); }
 void vfs_gate_pass(void)
 {
     for (uint32_t s = 0; s < s_busy_n; s++) for (uint32_t i = 0; i < GATE_ASKS; i++) {
@@ -518,16 +523,21 @@ void vfs_gate_pass(void)
         (void)__atomic_compare_exchange_n(&s_ask[s].a[i].st, &one, 2u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
     }
 }
-/* 送り手のコアの停止(段階 12): 古い操作が付けた印を全部外す。プロトコルのコア(0)なら、立て直すので delegation も無い */
+/* 送り手のコアの停止(段階 12): 古い操作が付けた印を全部外す */
 void fs_ops_gate_reset(uint32_t snd)
 {
     for (uint32_t i = 0; i < GATE_H; i++) s_busy[snd].n[i] = 0;
     for (uint32_t i = 0; i < GATE_ASKS; i++) __atomic_store_n(&s_ask[snd].a[i].st, 0u, __ATOMIC_RELEASE);
-    if (snd == 0u) for (uint32_t w = 0; w < VFS_DD_N; w++) vfs_dir_deleg_clear(w);
 }
 void fs_ops_gate_release(vfs_op_t *op)
 {
     if (op->p.gate == 1u) { busy_mark(op, 0); op->p.gate = 0; }
+}
+/* 転送中の操作の門の印を、引き継いだこのコアのものにする(止まったコアの印は fs_ops_gate_reset がまとめて外す。段階 29.6c)*/
+void fs_ops_gate_move(vfs_op_t *op)
+{
+    op->p.snd = (uint8_t)smp_core_index();
+    if (op->p.gate == 1u) busy_mark(op, 1);
 }
 /* 送り手のコアで呼ぶ。自分のプロトコルの口と、相方(段階 13.3、相方の客の delegation)へ */
 void fs_ops_dir_hook(uint64_t fsid, uint64_t ino, uint32_t origin)
@@ -3166,6 +3176,7 @@ void fs_op_enqueue(fs_t *fs, vfs_op_t *op) { list_add(fs, op); }
 void fs_ops_priv_reset(vfs_op_t *op)
 {
     const uint8_t fnode = op->p.fnode, gate = op->p.gate, snap = op->p.snap, snd = op->p.snd;
+    const uint16_t reg = op->p.reg;
     void *const sh = op->p.sh;
     const uint32_t origin = op->p.origin;
     const uint64_t t = op->p.t_submit, ftag = op->p.fwd_tag, oino = op->p.only_ino, ogen = op->p.only_gen;
@@ -3177,6 +3188,7 @@ void fs_ops_priv_reset(vfs_op_t *op)
     op->p.fnode = fnode;
     op->p.snap = snap;
     op->p.snd = snd;
+    op->p.reg = reg;
     op->p.sh = sh;
     op->p.gate = gate;
     op->p.origin = origin;
@@ -3654,6 +3666,7 @@ int vfs_submit(vfs_fs_t id, vfs_op_t *op)
         for (uint32_t k = FS_SHS; k < FS_MAX_MOUNTS; k++)
             if (snap_child(id, k) && s_pub[k].fsid == op->fh.fsid) { id = k; break; }
     }
+    if (fs_node_count() > 1u) vundo_note(&op->p, sizeof(op->p));   /* 元へ戻されたら、出していないことになる */
     kmemset(&op->p, 0, sizeof(op->p));
     op->p.origin = origin;
     op->p.fwd_tag = ftag;
@@ -3736,7 +3749,7 @@ static void ctl_done(vfs_op_t *op)
         fs_node_set_off(fs->sh, (uint32_t)fs->node);
         fs_node_stop_point(fs, FS_SP_LOFF);
     }
-    if (op->type == VFS_OP_MOUNT_ && op->status == VFS_OK && !fs->rdonly && fs->node == 0 && fs->multi && !fs->recover) {   /* 引き継ぎ(コア 0 の停止)は参加させない */
+    if (op->type == VFS_OP_MOUNT_ && op->status == VFS_OK && !fs->rdonly && fs->node == 0 && fs->multi && !fs->recover) {   /* 引き継ぎ(プロトコルのコアの停止)は参加させない */
         /* 複数コア(段階 12): ノード 0 が mount した。ほかのノードは、要るときに参加する(段階 29.3c、fs_node.c の part_step)。最少の数が
          * 2 以上なら、揃ってから知らせる(join_poll)*/
         fs->sh->join_cb = fs->ctl_cb;
@@ -3857,7 +3870,7 @@ void fs_nodes_ready(void) { smp_spin_lock(&s_job_lock); nodes_ready(); smp_spin_
 
 /* ---- スナップショットの載せ直し(段階 17.1d)----
  * スナップショットの FS はノード 0 の組を使うので、ノード 0 のコアが止まると一緒に止まる。引き継ぎの前に外して覚えておき、親の FS の
- * ノード 0 を引き継いだ後に載せ直す。それまでコア 0 の引き継ぎ(プロトコルの立て直し)は待つので、客からは続いて見える */
+ * ノード 0 を引き継いだ後に載せ直す。それまでプロトコルのコアの引き継ぎ(プロトコルの立て直し)は待つので、客からは続いて見える */
 static fs_boot_t s_sboot[FS_SNAP_MOUNTS];
 void fs_snaps_lost(uint32_t cn)
 {
@@ -3933,7 +3946,7 @@ static int mount_on_node(fs_sh_t *sh, fs_t *fs, blk_vol_t v, int rdonly, uint64_
     fs->sb_cb = 0xFFFFFFFFu;
     fs->committing = -1;
     fs->node = (int)node;
-    /* ノード 0 の引き継ぎ(コア 0 が止まった、段階 12)は、ほかのノードの引き継ぎと同じく自分のジャーナルだけを再生し、初めから複数コアの形 */
+    /* ノード 0 の引き継ぎ(プロトコルのコアが止まった、段階 12)は、ほかのノードの引き継ぎと同じく自分のジャーナルだけを再生し、初めから複数コアの形 */
     (void)core;   /* boot_start が決めてある */
     fs->core = fs->cr->core;
     fs->multi = node != 0 || recover;      /* ノード 0 は mount の終わりに(それまでは 1 つで全部の AG を持つ)*/

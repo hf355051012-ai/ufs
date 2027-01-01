@@ -8645,7 +8645,7 @@ void tcp_tickle_service(void)
 
 unsigned tcp_core_abandon(unsigned d)
 {
-    if (d >= smp_ncores()) return 0;   /* 0 も(段階 12: コア 0 の停止。クライアントとして張った接続)*/
+    if (d >= smp_ncores()) return 0;   /* 0 も(段階 12: プロトコルのコアの停止。クライアントとして張った接続)*/
     smp_spin_lock(&s_listener_lock);
     for (unsigned li = 0; li < TCP_LISTENER_TOTAL; li++) {
         tcp_listener_slot_t *l = &s_listeners[li];

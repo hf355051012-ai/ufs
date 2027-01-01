@@ -49,7 +49,7 @@ void nlm_restart(void);
 /* 起動したとき(段階 6): 安定記憶から NSM の状態番号と見張っていた客を読み、状態番号を進めて書き、記録にある客へ
  * SM_NOTIFY を送って grace に入る(客が無ければ grace に入らない)。fresh なら記録を捨ててから */
 void nlm_boot(int fresh);
-void nlm_reboot(void);   /* 段階 12: コア 0 の停止の後の立て直し */
+void nlm_reboot(void);   /* 段階 12: プロトコルを像へ戻した後の立て直し */
 uint32_t nlm_boot_hosts(void);   /* 起動で SM_NOTIFY を送った客の数(NFSv4 が grace を早く終えてよいかに使う)*/
 void nlm_set_grace(uint32_t sec);
 /* 段階 13.4(デュアルコントローラの引き継ぎ): 相手側の安定記憶の NSM の区画のコピー area から、客が繋いでいた自分のアドレスが ip

@@ -289,7 +289,7 @@ static void new_boot(void)
     (void)osal_random(g_n4_write_verf + 4, 4);
 }
 
-/* 段階 12: コア 0 が止まり、プロトコルの層の状態を設定を終えた時点へ戻した後(platform の core0.c)。サーバが起動し直したのと
+/* 段階 12: プロトコルのコアが止まり、プロトコルの層の状態を設定を終えた時点へ戻した後(platform の core0.c)。サーバが起動し直したのと
  * 同じに見せる: 起動の印(clientid・stateid・書きの検証子)を新しくし、安定記憶の記録を読み直して grace へ入る */
 void n4s_reboot(void)
 {

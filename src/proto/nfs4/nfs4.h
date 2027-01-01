@@ -110,7 +110,7 @@ int  nfs4_dispatch(rpc_ctx_t *ctx, xdr_dec_t *a, xdr_enc_t *r);
 void nfs4_restart(void);
 /* 起動したとき(段階 6): 安定記憶から取り戻せる client を読み、あれば grace に入る。fresh なら記録を捨てる */
 void nfs4_boot(int fresh);
-void nfs4_reboot(void);   /* 段階 12: コア 0 の停止の後(起動の印を新しくし、記録を読み直して grace へ)*/
+void nfs4_reboot(void);   /* 段階 12: プロトコルのコアの停止の後(起動の印を新しくし、記録を読み直して grace へ)*/
 void nfs4_set_grace(uint32_t sec);
 /* 段階 13.4: 仮想サーバ。客が繋いだ自分の IP で client を分ける(同じ客が両方のコントローラの IP に繋いでも、別のサーバの別の client)。
  * 番号はその IP を元から持つコントローラの番号。server_owner も番号ごとに変え、客が 2 つの IP をまとめない(trunking しない)。

@@ -74,7 +74,7 @@ $(BUILD_DIR)/smb_share.o: src/proto/smb/smb_share.c | $(BUILD_DIR)
 
 # 段階 29.6a(取り消しの記録、src/vfs/vfs_undo.h): 状態を書くファイルでは、コンパイラに書き込み 1 つずつの直前の関数の呼び出しを入れさせる
 # (検査の道具の実行時の部品は使わない。関数は vfs_undo.c が用意する)。SAN=… のときは同じ名前を検査の道具が使うので入れない(記録なし)
-UNDO_OBJS := $(addprefix $(BUILD_DIR)/,nfs4.o nfs4_state.o nfs4_cb.o nlm4.o smb2.o smb2_file.o vfs_lock.o vfs_share.o)
+UNDO_OBJS := $(addprefix $(BUILD_DIR)/,nfs4.o nfs4_state.o nfs4_cb.o nlm4.o rpc_clnt.o smb2.o smb2_file.o vfs_lock.o vfs_share.o vfs_fwd.o)
 ifeq ($(SAN),)
 $(UNDO_OBJS): PROTO_CFLAGS += -fsanitize=kernel-address --param asan-instrumentation-with-call-threshold=0 --param asan-stack=0 \
     --param asan-globals=0 --param asan-instrument-reads=0

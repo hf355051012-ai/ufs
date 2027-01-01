@@ -148,7 +148,7 @@ uint32_t n4s_client_sessions(const n4_client_t *c);
 void     n4s_renew(n4_client_t *c);
 int      n4s_reclaimable(const n4_client_t *c);   /* c の co_ownerid(要約 odig)が取り戻しの記録にあるか */
 void     n4s_record(n4_client_t *c);          /* 安定記憶に書く(RECLAIM_COMPLETE。段階 6)*/
-void     n4s_reboot(void);                     /* 段階 12: コア 0 の停止の後の立て直し */
+void     n4s_reboot(void);                     /* 段階 12: プロトコルを像へ戻した後の立て直し */
 void     n4s_boot(int fresh);                 /* 起動したとき: 安定記憶から取り戻せる client を読み、あれば grace へ */
 
 n4_session_t *n4s_session_by_id(const uint8_t id[NFS4_SESSIONID]);

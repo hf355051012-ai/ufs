@@ -111,6 +111,20 @@ void vfs_stable_fence(void)
     fence_now();
 }
 
+int vfs_stable_is_own(const void *p)
+{
+    const uintptr_t a = (uintptr_t)p;
+#define OWN(v) (a - ((uintptr_t)&(v) & ~(uintptr_t)7u) < sizeof(v) + 7u)
+    return OWN(s_dirty) || OWN(s_dirty_t) || OWN(s_last_fence) || OWN(s_st);
+#undef OWN
+}
+void vfs_stable_resync(void)
+{
+    if (s_base == NULL) return;
+    for (uint32_t i = 0; i < VFS_ST_AREAS_; i++) put(s_area[i].off, s_area[i].size);
+    fence_now();
+}
+
 void vfs_stable_set_late(uint32_t sec) { s_late = sec; }
 
 const void *vfs_stable_area_in(const void *base, uint32_t size, uint32_t id, uint32_t *asize)

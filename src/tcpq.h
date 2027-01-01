@@ -88,7 +88,7 @@ void tcpq_addr(const tcpq_conn_t *q, netaddr_t *local, uint16_t *lport, netaddr_
 
 /* 生きている接続の数(`netmt` を変えてよいかの判定に使う)。 */
 unsigned tcpq_live(void);
-/* 段階 12: コア 0 の停止(platform の core0.c)。全部の接続を RST で打ち切らせる / 打ち切り終えたか */
+/* 段階 12: プロトコルのコアの停止(platform の core0.c)。全部の接続を RST で打ち切らせる / 打ち切り終えたか */
 unsigned tcpq_abort_all(void);
 /* 段階 29.5b: 網のコア d の停止を引き継いだとき(枠を付け替えた後)に、引き継いだコアから呼ぶ関数を加える(加えた順に呼ぶ。同じ関数は
  * 1 度だけ)。ファイル側もそのコアで動く運び手(RPC・SMB)のため */

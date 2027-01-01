@@ -75,9 +75,14 @@ void     vfs_fwd_ctl_send(uint32_t kind, uint32_t arg);
 void     vfs_fwd_set_test(int hold_type, int nofix);
 void     vfs_fwd_set_hol(int on);   /* 試験の陰性対照(U18): 門で待つ操作が後ろを止める */
 void     vfs_fwd_test_post(vfs_fs_t fs, uint64_t fsid, uint64_t ino, uint64_t owner, uint32_t lk_type);   /* 試験(U19): 共有の予約を、答えを待たずに置く / 外す */
-/* 段階 29.6b: コア 0 の停止(core0.c)。lost = プロトコルの領域を像へ戻す前、reboot = 戻した後。相方と合わせ直す(vfs_fwd.c の頭)*/
+/* 段階 29.6b: プロトコルのコアの停止(core0.c)。lost = プロトコルの領域を像へ戻す前、reboot = 戻した後。相方と合わせ直す(vfs_fwd.c の頭)*/
 void     vfs_fwd_lost(void);
+/* 段階 29.6c: 状態を残したままプロトコルのコアが移った。ops_each / has は転送を待つ・転送中の操作を見る */
+void vfs_fwd_moved(void);
+void vfs_fwd_ops_each(void (*fn)(vfs_op_t *op, void *arg), void *arg);
+int  vfs_fwd_has(const vfs_op_t *op);
 void     vfs_fwd_reboot(uint32_t own_locks);
+extern int g_fwd_old_u34, g_fwd_stop_reply;   /* 試験(U34)*/
 void     vfs_fwd_set_noresync(int on);   /* 陰性対照: 相方に知らせない(前の形)*/
 void vfs_fwd_show(void);
 void vfs_fwd_clear(void);

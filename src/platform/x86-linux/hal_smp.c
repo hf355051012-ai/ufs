@@ -349,7 +349,7 @@ void smp_halt_point(void)
  * 止めている間(smp_halt_workers())は増えない。
  *
  * 引数:
- *   core - 1..smp_ncores()-1
+ *   core - 0..smp_ncores()-1(0 = 初めのスレッド。スケジューラの周回の数を見る)
  *   hb   - ハートビートの格納先
  * 戻り値:
  *   1=そのコアのワーカが起きている、0=起きていない
@@ -358,7 +358,8 @@ void smp_halt_point(void)
  * ===============================================================*/
 int smp_core_progress(unsigned core, uint64_t *hb)
 {
-    if (core == 0u || core >= smp_ncores()) return 0;
+    if (core >= smp_ncores()) return 0;
+    if (core == 0u) { if (hb) *hb = job_tick_count(0u); return 1; }
     volatile uint64_t *h;
     volatile int *alive;
     core_slots(core, &h, &alive);

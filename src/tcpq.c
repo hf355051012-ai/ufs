@@ -78,7 +78,7 @@ struct tcpq_conn {
     netaddr_t local, remote;
     uint16_t  lport, rport;
     volatile uint32_t close_req, sync_close;
-    volatile uint32_t abort_req;         /* 段階 12: RST で打ち切る(コア 0 の停止。tcpq_abort_all)*/
+    volatile uint32_t abort_req;         /* 段階 12: RST で打ち切る(プロトコルのコアの停止。tcpq_abort_all)*/
     volatile uint64_t *nw;               /* 読めるようになったら立てる印(tcpq_accept_n)。NULL = 立てない */
     uint64_t  nb;
     /* 初めに決まる(変わらない)*/
@@ -465,7 +465,7 @@ static void tcpq_core_lost(unsigned d, unsigned me, int again)
 }
 
 /*=================================================================
- * 段階 12: コア 0(プロトコルのコア)が止まった。ほかのコアから呼ぶ。プロトコルの層の状態を捨てて立て直すので、
+ * 段階 12: プロトコルのコアが、途中の変更を元へ戻せない所で止まった。ほかのコアから呼ぶ。プロトコルの層の状態を捨てて立て直すので、
  * 全部の接続を RST で打ち切らせる(客は繋ぎ直す)。読めたことの知らせ(nw)と留め(holds)はプロトコルの領域の話なので
  * ここで外す。tcpq_abort_settled() が 1 になれば、網のコアはもう接続のためにプロトコルの領域を読み書きしない。
  * 待ち受けと、その受け皿(ARMED)は残す(立て直したプロトコルがそのまま使う)。

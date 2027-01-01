@@ -22,7 +22,7 @@
  *   - 区画のロックは 2 種類(ファイル・客)。同じコアは重ねて取れる。順はファイル → 客。ファイルのロックは同時に 1 つの区画だけ。
  *   - 処理の区間: プロトコルのコア(下)でないコアは、状態に触る間を vsec_enter / vsec_leave で囲む。
  *   - 独占: client・セッション・NLM の客の表を変える、エクスポートを変える、組を渡す、再起動の模擬などのまれな仕事は、プロトコルのコア
- *     (コア 0。止まったら立て直した先)だけが行い、vsec_excl_begin / end で囲む。begin は、ほかのコアが区間を出るのを待ち、end までは
+ *     (初めはコア 0。止まったら、見張っていたコアへ移る)だけが行い、vsec_excl_begin / end で囲む。begin は、ほかのコアが区間を出るのを待ち、end までは
  *     ほかのコアは区間に入れない(入れなければ、その要求をプロトコルのコアへ渡す)。独占を始めるときは区画のロックを持たない。
  *   - 処理の途中で独占かプロトコルのコアが要ると分かったら、vsec_want に書いて失敗の形で戻る。操作の外側が見て、始めからやり直す。
  * ===============================================================*/
@@ -73,12 +73,13 @@ static inline uint32_t vpart_flock(const vfs_lkey_t *k) { const uint32_t p = vpa
 static inline void vpart_funlock(uint32_t p) { vpart_unlock(VPART_FILE, p); }
 
 int  vsec_enter(void);        /* 0 = 入った、-1 = 独占の間(入っていない)*/
-/* 渡す先が無いとき(FS の口の中など): 独占が終わるのを待って入る。-1 = 独占しているコアが止まっている(全部が立て直される)*/
+/* 渡す先が無いとき(プロトコルのコア・FS の口の中など): 独占が終わるのを待って入る。独占しているコアが止まっていれば、その変更を元へ戻してから
+ * 入る。-1 = 戻せない(全部が立て直される)*/
 int  vsec_enter_wait(void);
 void vsec_leave(void);
 /* 区間の中で、ここまでの変更を確定する(要求 1 つを終えて、別のコアや次の要求へ渡す前に。重ねた区間の中なら何もしない。vfs_undo.h)*/
 void vsec_point(void);
-void vsec_excl_begin(void);   /* 重ねてよい */
+void vsec_excl_begin(void);   /* 重ねてよい。区間の外なら、終わるまでが 1 つの区間になる(段階 29.6c)*/
 void vsec_excl_end(void);
 int  vsec_excl(void);         /* このコアが独占しているか */
 enum { VSEC_NONE = 0, VSEC_HOME, VSEC_EXCL };   /* VSEC_HOME = プロトコルのコアで、VSEC_EXCL = そこの独占で */
@@ -86,6 +87,7 @@ void vsec_want(uint32_t w);
 uint32_t vsec_wanted(void);   /* 読んで、無しに戻す */
 uint32_t vsec_pending(void);  /* 読むだけ */
 /* コア d が止まった(引き継いだコアで)。区間の中で止まっていれば、途中の変更を元へ戻す(段階 29.6a)。戻せなければ vsec_broken が 1 になる */
+int  vsec_inside(unsigned c);   /* コア c は区間の中か(止まったコアなら、まだ誰も引き継いでいない)*/
 void vsec_core_lost(unsigned d);
 int  vsec_broken(void);
 /* 網のコア d の停止を引き継いだコアで、運び手の片付けより先に 1 度だけ(tcpq_on_core_lost): vfs_core_lost と vsec_core_lost */

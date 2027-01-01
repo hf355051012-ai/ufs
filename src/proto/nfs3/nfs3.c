@@ -805,7 +805,7 @@ rpc_program_t g_nfs3_program = { NFS_PROG, 3u, 3u, "nfs", nfs3_dispatch, 0, 1 };
 
 
 
-/* 段階 12: コア 0 の停止の後の立て直し(書きの検証子を変え、確定していない書きを客に出し直させる)*/
+/* 段階 12: プロトコルを像へ戻した後の立て直し(書きの検証子を変え、確定していない書きを客に出し直させる)*/
 void nfs3_reboot(void) { s_verf = osal_wallclock_ns(); nfs_export_edit_reset(); }
 
 int nfs3_init(void)

@@ -478,6 +478,7 @@ typedef struct fs_core {
     vfs_op_t       *bq_h[SMP_MAX_CORES], *bq_t[SMP_MAX_CORES];
     /* 送り手ごとに、受けた操作と返した操作の数(書くのはこのノードのコアだけ。止まった送り手の流し切りを待つ)*/
     volatile uint32_t sin[SMP_MAX_CORES], sdone[SMP_MAX_CORES];
+    volatile uint32_t rxseq;         /* 奇数 = 知らせを読んで配っている途中(取り出した操作が、まだ sin に数えられていない。段階 29.6c)*/
     fs_use_t        use[FS_USES];    /* 0.. = 本体の FS、FS_SHS.. = スナップショット */
     fs_io_t        *ios;             /* nios 個 */
     uint32_t        nslots, nios, njb;   /* 1 ノードの取り分(g_fs_sz)*/
@@ -1007,9 +1008,10 @@ extern uint32_t g_fs_dead_ms;
 uint32_t fs_node_count(void);
 uint32_t fs_node_cfg_count(void);
 unsigned fs_node_cfg_core(uint32_t k);
-/* コア 0 の停止(段階 12、fs_node.c の説明)*/
+/* プロトコルのコアの停止(段階 12、fs_node.c の説明)*/
 uint64_t fs_node_heartbeat(uint32_t k);
-int      fs_node_core0_lost(unsigned core);
+int      fs_node_role_lost(unsigned from, unsigned core, int discard);
+void     fs_ops_gate_ask_again(void);
 int      fs_node_core0_drained(void);
 void fs_node_core0_why(void);
 int      fs_node_home_ok(uint32_t k, unsigned *core);
@@ -1040,7 +1042,6 @@ void     fs_kick_all(fs_sh_t *sh);
 int      fs_core_active(const fs_core_t *cr);      /* 載っている(載せる途中の)FS がある */
 int      fs_alloc_detach(fs_t *fs);                /* 下りる: 解放待ちの枠を返す。1 = 続きがある */
 extern volatile int g_fs_test_noidle;              /* 1 = 用事の無い FS も毎回進める(段階 17.1c の前と同じ)*/
-void     fs_node_sub_move(unsigned core);
 int      fs_node_config(uint32_t n, const unsigned *cores);
 fs_t    *fs_node_fs(fs_sh_t *sh, uint32_t k);
 int      fs_node_up(fs_sh_t *sh, uint32_t k);

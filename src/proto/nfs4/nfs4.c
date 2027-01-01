@@ -16,6 +16,7 @@
 #include "vfs_undo.h"   /* 一番初めに(書き込みの記録。段階 29.6a)*/
 #include "nfs4_int.h"
 #include "vfs_part.h"
+#include "rpc_svc.h"
 #include "nfs3.h"
 #include "vfs_share.h"
 #include "rpcbind.h"
@@ -3112,15 +3113,20 @@ static int advance(n4c_t *c, int at)
 
 static void n4_home(rpc_call_t *call) { n4c_t *const c = (n4c_t *)(void *)call->proc; resume(c, c->redo); }
 
+int g_n4_stop_home VFS_KEEP;   /* 試験(U35): N 個目の、FS の完了を待ちに入った要求の、外側の単位が確定する前にこのコアを止める */
 /* 後で答える COMPOUND を進める(FS の完了・CB_GETATTR の答え・渡された先)*/
 static void resume(n4c_t *c, int at)
 {
     int r = N4_MOVE;
     if (!away(c)) {
+        const int m = rpc_svc_running(c->call);
+        if (vsec_enter_wait() != 0) return;   /* 全部が立て直される */
         if (c->dup_t != 0u) { dup_unpark(c); E(c)->len = c->op_pos + 4u; c->opst = NFS4_OK; c->d = c->d0; }
         r = advance(c, at);
-    }
-    else if (vsec_enter() == 0) { r = advance(c, at); vsec_leave(); }
+        vsec_leave();
+        if (m) rpc_svc_running_end();
+        if (__builtin_expect(g_n4_stop_home != 0, 0) && r == N4_ASYNC && vsec_inside(smp_core_index()) && --g_n4_stop_home == 0) vundo_stop_at(smp_core_index(), 1u, NULL);
+    } else if (vsec_enter() == 0) { r = advance(c, at); vsec_leave(); }
     else { c->redo = at; s_st.refused++; }
     if (r == N4_MOVE) rpc_call_move(c->call, n4_home);
     else if (r == N4_DONE) rpc_call_finish(c->call, RPC_SUCCESS);
@@ -3200,13 +3206,18 @@ static job_result_t nfs4_step(job_t *self)
 {
     static uint64_t last;
     (void)self;
+    if (vsec_enter_wait() != 0) return JOB_WAITING;
     dd_step();   /* ディレクトリの delegation の呼び戻しを送る(段階 10)*/
+    vsec_point();
     if (last == 0 || get_us_from(last) >= 20000ull) {   /* n4s_tick は 1 回に client 128 個ずつ(1,088 個で約 170 ms で一回り)*/
         last = timer_now();
         n4s_tick();
+        vsec_point();
         n4cb_tick();
+        vsec_point();
         dd_tick();
     }
+    vsec_leave();
     if (s_ndup != 0u) dup_step();
     return JOB_WAITING;
 }

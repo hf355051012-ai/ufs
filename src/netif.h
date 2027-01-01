@@ -406,7 +406,9 @@ unsigned net_core_live(unsigned core);
 /* `netcore` の表示 */
 void net_core_watch_dump(void);
 /* 止めたコア 0 の受信を me が引き継ぐ(core0.c。ほかのコアは網のコアどうしの見張りが引き継ぐ)。0 = 引き継いだ、-1 = コア 0 は受信を見ていない */
-int  net_core0_take(unsigned me);
+int  net_role_take(unsigned d, unsigned me);
+int  net_core_taken(unsigned d);   /* 止まったコア d を、ほかのコアが引き継いだか */
+extern volatile uint32_t g_net_role_core;   /* プロトコルのコア(core0.c が見張るので、ここの見張りから除く)*/
 /* 段階 12: 止まった網のコア d が戻った。預かっていたコアに受信キューを返させる(返し終えたら 1 を返す net_core_back_done)*/
 int  net_core_back(unsigned d);
 int  net_core_back_done(unsigned d);

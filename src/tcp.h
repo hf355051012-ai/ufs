@@ -332,7 +332,7 @@ void tcp_close(tcp_conn_t *conn);
  * tcp_close_done(): 1 = 閉じ終わった(表から外れた。tcp_conn_t を使い回してよい)、0 = まだ閉じている途中。
  * 状態(conn->state)は「閉じ始めた」= FIN_WAIT_1 / FIN_WAIT_2 / CLOSING / LAST_ACK、「閉じ終わった」= CLOSED。 */
 void tcp_close_begin(tcp_conn_t *conn);
-/* RST を送ってその場で外す(持ち主のコアで呼ぶ。段階 12: コア 0 の停止でプロトコルを立て直すとき)*/
+/* RST を送ってその場で外す(持ち主のコアで呼ぶ。段階 12: プロトコルのコアの停止でプロトコルを立て直すとき)*/
 void tcp_abort(tcp_conn_t *conn);
 int  tcp_close_done(const tcp_conn_t *conn);
 /* conn を指す表の枠をどのコアの表からでも探す(ufs、区切り F の確かめ)。1 = 見つけた */

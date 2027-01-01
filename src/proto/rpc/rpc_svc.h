@@ -15,6 +15,7 @@
  * freestanding(osal / tcp / udp / job / klib)。
  * ===============================================================*/
 #include <stdint.h>
+#include "rpc.h"
 
 #define RPC_SVC_MAX_TCP     4u        /* 待ち受けるポートの数 */
 #define RPC_SVC_CONNS       512u      /* 1 ポートの同時の接続(段階 10、PLAN.md 7.1。接続の ID の 12 ビットに入る数)*/
@@ -41,8 +42,12 @@ int  rpc_svc_udp_start(uint16_t port);
 void rpc_svc_show(void);
 /* そのポートの接続を全部閉じさせる(サーバの再起動の模擬: 客に繋ぎ直させる。接続のコアが閉じる)。戻り値 = 頼んだ数 */
 uint32_t rpc_svc_tcp_drop(uint16_t port);
-/* コア 0 の停止(段階 29.5b、core0.c)。quiesce で全部の分け前に止まるよう頼み、quiesced が 1 になれば、もう誰もプロトコルの領域と
+/* プロトコルのコアの停止(段階 29.5b、core0.c)。quiesce で全部の分け前に止まるよう頼み、quiesced が 1 になれば、もう誰もプロトコルの領域と
  * 呼び出しの枠に触らない。領域を戻した後に reboot で初めに戻して動かす */
+/* プロトコルのコアで: 要求の続き(FS の完了など)を動かしている間の印(段階 29.6c)*/
+int  rpc_svc_running(rpc_call_t *call);   /* 1 = 付けた(終わりに rpc_svc_running_end)*/
+void rpc_svc_running_end(void);
+void rpc_svc_role_lost(unsigned from);   /* プロトコルのコアの停止を引き継いだコアで(core0.c)*/
 void rpc_svc_quiesce(void);
 int  rpc_svc_quiesced(void);
 void rpc_svc_reboot(void);

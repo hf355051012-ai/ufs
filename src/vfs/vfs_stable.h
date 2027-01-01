@@ -31,6 +31,9 @@ void    *vfs_stable_area(uint32_t id, uint32_t *size);
 void     vfs_stable_write(uint32_t id, uint32_t off, uint32_t len);
 /* 応答の前に呼ぶ: 写しが溜まっていればダミーリードで確定する */
 void     vfs_stable_fence(void);
+/* 止まったコアの途中の変更を元へ戻した後に: 自分の側の全部をもう一度写す(戻す前の中身を写していたかもしれない。段階 29.6c)*/
+void     vfs_stable_resync(void);
+int  vfs_stable_is_own(const void *p);   /* 試験: 書き直すと変わる変数か */
 /* 段階 13.4: 相方の安定記憶のコピー(base, size。生き残った側が受けていたもの)の中の区画 id。見出しの印と版が合わなければ NULL */
 const void *vfs_stable_area_in(const void *base, uint32_t size, uint32_t id, uint32_t *asize);
 /* 陰性対照(`stable late <秒>`): 応答の前に確定せず、tick でその秒数ごとにまとめて確定する(落ちると直前の記録が欠ける)。0 = 戻す */

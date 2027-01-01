@@ -673,6 +673,7 @@ int net_core_back(unsigned d)
     __atomic_or_fetch(&s_net_back_req, smp_bit(d), __ATOMIC_ACQ_REL);
     return 0;
 }
+int net_core_taken(unsigned d) { return d < smp_ncores() && (__atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE) & smp_bit(d)) != 0; }
 int net_core_back_done(unsigned d) { return d < smp_ncores() && !(__atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE) & smp_bit(d)); }
 
 /* 預かっているコア me が、戻ったコア d に受信キューを返す(me のコアで、受信のポーリングの外)。d のキューから受けた自分の接続は RST で閉じる
@@ -720,11 +721,12 @@ static void net_core_take(unsigned d, unsigned me)
                 d, me, (unsigned long long)g_net_adopt[me], nconn);
 }
 
-int net_core0_take(unsigned me)
+volatile uint32_t g_net_role_core;
+int net_role_take(unsigned d, unsigned me)
 {
-    if (g_net_mt_cores <= 1u || !net_core_in(0u) || !net_core_in(me)) return -1;
-    __atomic_store_n(&s_net_claim[0], me + 1u, __ATOMIC_RELEASE);
-    net_core_take(0u, me);
+    if (g_net_mt_cores <= 1u || !net_core_in(d) || !net_core_in(me)) return -1;
+    __atomic_store_n(&s_net_claim[d], me + 1u, __ATOMIC_RELEASE);
+    net_core_take(d, me);
     return 0;
 }
 
@@ -745,8 +747,8 @@ static void net_core_watch(unsigned me)
     for (uint64_t b = __atomic_load_n(&s_net_back_req, __ATOMIC_ACQUIRE) & __atomic_load_n(&g_net_adopt[me], __ATOMIC_ACQUIRE); b != 0u; b &= b - 1u)
         net_core_give_back((unsigned)__builtin_ctzll(b), me);
     const uint64_t dead = __atomic_load_n(&g_net_dead_mask, __ATOMIC_ACQUIRE);
-    for (unsigned k = 1u; k < g_net_mt_lo + n && k < smp_ncores(); k++) {   /* コア 0 は core0.c が見張る */
-        if (k == me || (dead & smp_bit(k)) || s_net_claim[k] != 0u) continue;
+    for (unsigned k = g_net_mt_lo; k < g_net_mt_lo + n && k < smp_ncores(); k++) {
+        if (k == me || k == g_net_role_core || (dead & smp_bit(k)) || s_net_claim[k] != 0u) continue;
         uint64_t hb = 0;
         (void)smp_core_progress(k, &hb);
         if (w->t[k] == 0u || hb != w->hb[k]) { w->hb[k] = hb; w->t[k] = now; continue; }

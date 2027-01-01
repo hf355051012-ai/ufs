@@ -230,6 +230,8 @@ typedef struct {
     uint8_t  gate;           /* ディレクトリの delegation の門: 1 = 通った(段階 10。通ったら変えているディレクトリの表に載る)、2 = プロトコルのコアに聞いている(段階 29.5a)*/
     uint8_t  gslot;          /* 聞いている枠(段階 29.5a)*/
     uint8_t  snd;            /* 出した送り手の番号(段階 29.5a)*/
+    volatile uint8_t fin;    /* ノードが終えた(送り手のコアが止まっても、結果は残っている。段階 29.6c)*/
+    uint16_t reg;            /* 送り手の表の番号(段階 29.6c)*/
     uint8_t  rtype;          /* ノード: 送り手へ返すのを待っている知らせの種類(段階 29.5a)*/
     uint64_t txn;
     uint64_t t_submit;
@@ -262,6 +264,7 @@ typedef struct vfs_op {
     vfs_sattr_t sattr;       /* SETATTR / CREATE / MKDIR / SYMLINK / MKNOD の属性 */
     uint32_t  flags;         /* CREATE: VFS_CF_*、READDIR: VFS_RDF_PLUS */
     const vfs_cred_t *cred;  /* 権限の判定(NULL = root)*/
+    const void *slot;        /* 操作が要求の枠の外にあるとき、待っている要求の枠の中の番地(枠の中にあるか、待つ要求が無ければ NULL)*/
     uint64_t  verf;          /* CREATE の VFS_CF_VERF: 排他の作成の verifier */
     uint32_t  mknod_type;    /* MKNOD: VFS_CHR / VFS_BLK / VFS_FIFO / VFS_SOCK */
     uint32_t  rdev_major, rdev_minor;
@@ -341,21 +344,42 @@ uint64_t vfs_dir_gate_waits(void);   /* 門で待たせた操作の数(表示)*/
 
 /* 受けたら 0(完了は done で)。受けられなければ負(done は呼ばない)。 */
 /* 段階 13.4: FS id を mount したときに再生した txn に、転送された操作の番号 tag があったか(= 前の所有者で確定済み)*/
-/* コア 0 が止まってプロトコルの領域を像へ戻すとき、戻さずに残す変数(段階 29.6b。Makefile の proto_cc は .bss だけを名前を付け替える)*/
+/* プロトコルのコアが元へ戻せない所で止まってプロトコルの領域を像へ戻すとき、戻さずに残す変数(段階 29.6b。Makefile の proto_cc は .bss だけを名前を付け替える)*/
 #define VFS_KEEP __attribute__((section(".bss.keep")))
 int vfs_fwd_committed(vfs_fs_t id, uint64_t tag);
 /* 段階 29.5a: どのコアから呼んでもよい(FS のノードが 2 つ以上のとき)。done は呼んだコアで呼ぶ。ノードが 1 つのときと、相方の FS への
  * 転送は、プロトコルのコアだけ(ほかのコアからは -VFS_EINVAL)*/
 int vfs_submit(vfs_fs_t fs, vfs_op_t *op);
+/* 転送した操作に答える(vfs_fwd.c だけが使う。fs_node.c)*/
+void vfs_done_begin(vfs_op_t *op);
+void vfs_done_run(vfs_op_t *op);
 /* 段階 29.5b: プロトコルの処理をコアごとに分ける運び手のための口。
  *   vfs_any_core      fs への操作をどのコアからでも出せるか(0 = プロトコルのコアだけ: FS のノードが 1 つか、相方の FS)
- *   vfs_core_lost     コア c(プロトコルのコアでない)が止まった。c が出していた操作を捨てる(done は呼ばない)
+ *   vfs_core_lost     コア c が止まった。c が出していた操作は、ノードが終えるのを待ってから、プロトコルのコアが引き取る(段階 29.6c):
+ *                     終わっていたものは done を呼び、終わらなかったものは出し直す
  *   vfs_core_drained  c が出していた操作を、FS が全部終えたか(終えるまで、操作とデータの置き場を使い直さない)
+ *   vfs_core_taken    引き取りが済んだ(止まっていないときも 1)
+ *   vfs_done_passed   done の中で、要求を運び手に返す直前に: ここから先で止まっても、done をもう一度呼ばせない
+ *   vfs_core_ready    c から操作を出してよいか(引き取りが済み、送り手が動いている)
+ *   vfs_lost_ops_each 止まったコアが出したままの、引き取りを待つ操作を順に渡す
+ *   vfs_lost_hooks    運び手が差す: ready(c) = コア c の枠と接続の片付けが済んだ(済むまで引き取らない)、taken(op) = 引き取った
+ *                     (done を呼ぶ・出し直す直前に、引き取ったコアで)、owns(op) = 操作が要求の枠の中にある(done の途中で止まったら、
+ *                     枠の中身も書きかけなので、もう一度は呼ばない。運び手が、その要求を失ったものとして片付ける)
+ *   vfs_done_op       コア c が、done の途中で止まった操作(NULL = 無い)
  *   vfs_gate_pass     プロトコルのコアが止まった: 門の答えを待っている操作を通す(delegation は立て直しで全部なくなる)*/
 int  vfs_any_core(vfs_fs_t fs);
 void vfs_core_lost(unsigned c);
 int  vfs_core_drained(unsigned c);
+int  vfs_core_ready(unsigned c);
+int  vfs_core_taken(unsigned c);
+void vfs_done_passed(void);
+void vfs_lost_ops_each(void (*fn)(vfs_op_t *op, void *arg), void *arg);
+void vfs_lost_hooks(int (*ready)(unsigned c), void (*taken)(vfs_op_t *op), int (*owns)(const vfs_op_t *op));
+vfs_op_t *vfs_done_op(unsigned c);
 void vfs_gate_pass(void);
+/* 区間の中で出した操作は、単位が確定してから送り手に載る(元へ戻された単位は、操作も出していない。段階 29.6c)。送るのは区間を出た後 */
+void vfs_submit_late(unsigned core, void *sh, vfs_op_t *op, uint32_t snap, int mine);
+void vfs_snd_kick(void);
 /* FS の根のハンドル(mount している間。根は作り直さないので世代はいつも 1)。0 = 成功 */
 int vfs_root(vfs_fs_t fs, vfs_fh_t *fh);
 /* 名前の大小文字(ASCII)を区別しない FS か。所有者でない FS は分からないので 0 */

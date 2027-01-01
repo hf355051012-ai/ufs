@@ -65,7 +65,7 @@ static mlx5_qp_t     s_qp;
 static volatile uint32_t s_lk;             /* klock。持ったままコアが止まれば取り上げて、QP を作り直す(段階 29.6b)*/
 static volatile int  s_torn;               /* 取り上げた: QP の状態は書きかけかもしれない */
 static volatile int  s_in_step;            /* ntb_step の途中(ここで止まったら QP を作り直す)*/
-static volatile int  s_hold;               /* コア 0 の引き継ぎの途中: 受けたものを渡さない */
+static volatile int  s_hold;               /* プロトコルのコアの引き継ぎの途中: 受けたものを渡さない */
 static volatile int  s_die;                /* 試験(core0stop ntb / netstop N ntb): 次にこのコア + 1 が錠を取ったら、持ったまま止まる */
 static volatile int  s_conn;
 static volatile int  s_cut;   /* 段階 13.4 の陰性対照(`dc cut on`): 相方の死を知らせずに通信だけ切る(送らない・受けたものを渡さない。繋がりは保つ)*/
@@ -504,12 +504,12 @@ static job_result_t ntb_step1(void)
     for (unsigned n = 0; n < NTB_PER_STEP && s_rq_handled != __atomic_load_n(&s_rq_done, __ATOMIC_ACQUIRE); n++) {
         const unsigned slot = s_rq_handled % NTB_NRECV;
         uint8_t *m = s_recv + (size_t)slot * NTB_MSG_MAX;
-        s_rx_total++;
-        ntb_deliver(m, s_rlen[slot]);
+        ntb_deliver(m, s_rlen[slot]);   /* 途中でコアが止まれば、引き継いだコアがもう一度渡す(受ける側が二度目を捨てる。段階 29.6c)*/
         s_rq_handled++;
         ntb_lock();
         (void)mlx5_qp_post_recv(s_dev, &s_qp, m, NTB_MSG_MAX);
         ntb_unlock();
+        s_rx_total++;
     }
     /* 処理した数を相方へ知らせる(相方の送り手の空きの数えと、残した SEND を捨てる印)。RECV を積んだ後に書くので、相方が見た時には枠がある */
     if (s_conn && s_credit_tx != s_rx_total) {
@@ -530,7 +530,7 @@ static job_result_t ntb_step(job_t *self)
     return r;
 }
 
-/* 段階 29.6b: コア 0 が止まった(ジョブは core0.c が移す)。転送の層を立て直すまで、受けたものは渡さない(繋がりは保つ。写しと fence は
+/* 段階 29.6b: プロトコルのコアが止まった(ジョブは core0.c が移す)。転送の層を立て直すまで、受けたものは渡さない(繋がりは保つ。写しと fence は
  * ほかのコアが続ける)。step の途中で止まっていれば、受けた数や張り直しの段が中途半端なので QP を作り直す */
 void dc_ntb_hold(int on)
 {

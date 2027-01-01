@@ -4,6 +4,7 @@
 #include "vfs_undo.h"
 #include "osal.h"
 #include "vfs.h"
+#include "vfs_stable.h"
 
 vpart_t g_vpart;
 #define VPART_MOVES 8u
@@ -15,7 +16,7 @@ static uint64_t s_moved;
 typedef struct { volatile uint32_t own; uint32_t depth; } __attribute__((aligned(64))) plock_t;
 static plock_t s_lock[VPART_KINDS][VPART_MAX];
 /* コアごと。in = 区間の深さ(独占を始めるコアが読む)*/
-static struct { volatile uint32_t in; uint32_t want, nfile; uint64_t two; } __attribute__((aligned(64))) s_c[SMP_MAX_CORES];
+static struct { volatile uint32_t in; uint32_t want, nfile, xopen; uint64_t two; } __attribute__((aligned(64))) s_c[SMP_MAX_CORES];
 static volatile uint32_t s_excl __attribute__((aligned(64)));   /* 独占しているコア + 1 */
 static uint32_t s_excl_depth;
 static volatile uint32_t s_broken, s_watched;
@@ -34,7 +35,7 @@ void vpart_lock(uint32_t kind, uint32_t p)
      * それまでの間も、鎖は途中まで書かれていても辿れる(番号は表の範囲を出ない)*/
     (void)vundo_lock(&l->own);
     l->depth = 1;
-    if (__builtin_expect(g_vsec_stop != 0u && g_vsec_stop == c && s_c[c].in != 0u, 0)) { g_vsec_stop = 0u; osal_core_halt(c); for (;;) { } }
+    if (__builtin_expect(g_vsec_stop != 0u && (g_vsec_stop & 0x7FFFFFFFu) == c && s_c[c].in != 0u, 0)) { g_vsec_stop = 0u; osal_core_halt(c); for (;;) { } }
 }
 void vpart_unlock(uint32_t kind, uint32_t p)
 {
@@ -45,7 +46,14 @@ void vpart_unlock(uint32_t kind, uint32_t p)
     vundo_unlock(&l->own);
 }
 
-/* ---- 区間と独占 ---- */
+/* ---- 区間と独占 ----
+ * 独占(段階 29.6c): 区間の外で始めたら、自分で区間に入り、終わりに出る(= 1 つの単位)。区間の中で始めたら、終わっても、その単位を確定するまで
+ * ほかのコアを入れない(先に入れると、ほかのコアが書いた場所を元の値へ戻してしまう)。s_excl が自分で s_excl_depth が 0 = 確定を待っている */
+static int sec_recover(uint32_t d);
+static inline void excl_drop(uint32_t c)
+{
+    if (__builtin_expect(s_excl == c + 1u, 0) && s_excl_depth == 0u) __atomic_store_n(&s_excl, 0u, __ATOMIC_RELEASE);
+}
 int vsec_enter(void)
 {
     const uint32_t c = smp_core_index();
@@ -62,23 +70,30 @@ int vsec_enter_wait(void)
 {
     while (vsec_enter() != 0) {
         const uint32_t x = __atomic_load_n(&s_excl, __ATOMIC_ACQUIRE);
-        if (x != 0u && smp_core_halted(x - 1u)) return -1;
+        if (x != 0u && smp_core_halted(x - 1u) && sec_recover(x - 1u) != 0) return -1;
     }
     return 0;
 }
 void vsec_leave(void)
 {
     const uint32_t c = smp_core_index();
-    if (s_c[c].in == 1u) vundo_end();
+    if (s_c[c].in == 1u) { vundo_end(); excl_drop(c); }
     __atomic_store_n(&s_c[c].in, s_c[c].in - 1u, __ATOMIC_RELEASE);
+    if (s_c[c].in == 0u && vundo_kicked()) vfs_snd_kick();
 }
-void vsec_point(void) { if (s_c[smp_core_index()].in == 1u) vundo_commit(); }
+void vsec_point(void)
+{
+    const uint32_t c = smp_core_index();
+    if (s_c[c].in == 1u) { vundo_commit(); excl_drop(c); if (vundo_kicked()) vfs_snd_kick(); }
+}
 /* 止まったコア d が区間の中なら、途中の変更を戻して、区間を出たことにする。-1 = 戻せない */
 static int sec_recover(uint32_t d)
 {
     if (__atomic_load_n(&s_c[d].in, __ATOMIC_ACQUIRE) == 0u) return 0;
     if (vundo_recover(d) != 0) return -1;
-    s_c[d].want = s_c[d].nfile = 0;
+    s_c[d].want = s_c[d].nfile = s_c[d].xopen = 0;
+    uint32_t x = d + 1u;   /* 独占していた(役のコア) */
+    (void)__atomic_compare_exchange_n(&s_excl, &x, 0u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
     __atomic_store_n(&s_c[d].in, 0u, __ATOMIC_RELEASE);
     return 1;
 }
@@ -87,7 +102,9 @@ void vsec_excl_begin(void)
     const uint32_t c = smp_core_index();
     if (s_excl == c + 1u) { s_excl_depth++; return; }
     const uint64_t t0 = timer_now();
-    __atomic_store_n(&s_excl, c + 1u, __ATOMIC_RELAXED);
+    if (s_c[c].in == 0u) { (void)vsec_enter_wait(); if (s_c[c].in != 0u) s_c[c].xopen = 1; }
+    for (uint32_t x = 0; !__atomic_compare_exchange_n(&s_excl, &x, c + 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE); x = 0)
+        if (x != 0u && smp_core_halted(x - 1u) && sec_recover(x - 1u) != 0) { __atomic_store_n(&s_excl, c + 1u, __ATOMIC_RELEASE); break; }   /* 戻せない: 全体を立て直す */
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     for (uint32_t i = 0; i < smp_ncores(); i++)
         while (i != c && __atomic_load_n(&s_c[i].in, __ATOMIC_ACQUIRE) != 0u) if (smp_core_halted(i) && sec_recover(i) != 0) break;
@@ -99,17 +116,21 @@ void vsec_excl_begin(void)
 void vsec_excl_end(void)
 {
     if (--s_excl_depth != 0u) return;
-    __atomic_store_n(&s_excl, 0u, __ATOMIC_RELEASE);
+    const uint32_t c = smp_core_index();
+    if (s_c[c].xopen) { s_c[c].xopen = 0; vsec_leave(); }
+    else if (s_c[c].in == 0u) excl_drop(c);
 }
-int vsec_excl(void) { return s_excl == smp_core_index() + 1u; }
+int vsec_excl(void) { return s_excl == smp_core_index() + 1u && s_excl_depth != 0u; }
 void vsec_want(uint32_t w) { uint32_t *const v = &s_c[smp_core_index()].want; if (w > *v) *v = w; }
 uint32_t vsec_wanted(void) { uint32_t *const v = &s_c[smp_core_index()].want; const uint32_t w = *v; *v = 0; return w; }
 
+int vsec_inside(unsigned c) { return c < smp_ncores() && __atomic_load_n(&s_c[c].in, __ATOMIC_ACQUIRE) != 0u; }
 uint32_t vsec_pending(void) { return s_c[smp_core_index()].want; }
 
 void vsec_core_lost(unsigned d)
 {
     const int r = sec_recover(d);
+    if (r > 0) vfs_stable_resync();
     if (r > 0) osal_log(OSAL_LOG_WARN, "vpart: コア %u がプロトコルの状態を書いている途中で止まった。途中の変更を元へ戻した\n", d);
     if (r >= 0) return;
     if (!s_watched) osal_panic("プロトコルの状態を書いている途中のコアが止まり、立て直す役がいない");
@@ -136,7 +157,7 @@ void vsec_reboot(void)
 {
     kmemset(s_lock, 0, sizeof(s_lock));
     vundo_reset();
-    for (uint32_t i = 0; i < smp_ncores(); i++) { s_c[i].in = 0; s_c[i].want = s_c[i].nfile = 0; }
+    for (uint32_t i = 0; i < smp_ncores(); i++) { s_c[i].in = 0; s_c[i].want = s_c[i].nfile = s_c[i].xopen = 0; }
     s_excl_depth = 0;
     s_broken = 0;
     __atomic_store_n(&s_excl, 0u, __ATOMIC_RELEASE);
